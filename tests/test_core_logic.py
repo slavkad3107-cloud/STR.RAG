@@ -1458,6 +1458,38 @@ def test_section_gen_resumes_after_crash(tmp_path, monkeypatch):
     assert G.read_state("Обрыв")["status"] == "done"
 
 
+def test_v056_section_gen_second_pass_and_object_hints(tmp_path, monkeypatch):
+    # приёмка Т6, рек. 13: расчётные главы оставались пустыми (расчёты лежат только в томах
+    # ООС) → второй заход по томам самого раздела с пометкой «ПРОВЕРИТЬ»; подсказки по типу
+    # объекта (у дороги нет котельных/вентиляции); ФИО из штампов в текст не выводятся
+    monkeypatch.setenv("PMOOS_DATA_DIR", str(tmp_path))
+    from pmoos.pipeline import section_gen as G
+    from pmoos.projects import register_project
+    register_project("Втор")
+    u52 = next(u for u in G.form_units("OOS") if u["n"] == "5.2")
+    assert "котельн" in G._needs_for(u52, "площадной") and "котельн" not in G._needs_for(u52, "линейный")
+    seen = {"target_calls": 0}
+
+    def retrieve(q):
+        return [{"payload": {"file": "ПЗ.docx", "loc": "с. 3", "text": "общие сведения"}, "score": 0.8}]
+
+    def target(q):
+        seen["target_calls"] += 1
+        return [{"payload": {"file": "Том 6.1.pdf", "loc": "стр. 40", "text": "РАСЧЁТ ВЫБРОСОВ: азота диоксид 0,36 г/с"}, "score": 0.9}]
+    retrieve.target = target
+
+    def chat(cfg, msgs, **kw):
+        if "РАСЧЁТ ВЫБРОСОВ" in msgs[1]["content"]:
+            return "СТАТУС: ДОСТАТОЧНО\nВыброс азота диоксида 0,36 г/с [Том 6.1.pdf, стр. 40]. Расчёт выполнил инженер Иванов И.И."
+        return "СТАТУС: НЕДОСТАТОЧНО — нужно: расчёт выбросов"
+    out = G.run_section_gen("Втор", "OOS", retrieve=retrieve, chat=chat, object_type="линейный")
+    from docx import Document
+    txt = "\n".join(p.text for p in Document(str(out)).paragraphs)
+    assert seen["target_calls"] >= 20 and "0,36 г/с" in txt
+    assert "сформирован по СУЩЕСТВУЮЩЕМУ тому раздела" in txt
+    assert "Иванов И.И." not in txt and "котельн" not in txt
+
+
 def test_section_gen_from_other_sections(tmp_path, monkeypatch):
     # ТЗ 05.09: «по исходным данным из разделов ПД (без ООС/ИЭИ/ОЦЕНКИ) сгенерировать
     # эти разделы в автоматическом режиме» — главы, источники, таблицы, пробелы

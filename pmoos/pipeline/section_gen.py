@@ -40,7 +40,13 @@ _SYS = (
     "или «СТАТУС: НЕДОСТАТОЧНО — нужно: …» (перечисли, какие документы/данные и "
     "из какого раздела нужны) — тогда текст подраздела НЕ пиши. Отдельные "
     "пробелы внутри достаточного текста помечай строкой «◈ ВНЕСТИ: …». "
-    "Не повторяй текст замечаний экспертизы, не пиши вступлений и извинений."
+    "Не повторяй текст замечаний экспертизы, не пиши вступлений и извинений. "
+    "ВЫВОДЫ О СОСТОЯНИИ СРЕДЫ («не выявлено», «соответствует нормам», «без ограничений», «отсутствуют») "
+    "пиши ТОЛЬКО если во фрагменте прямо приведён результат обследования/измерения именно этого объекта "
+    "(почвы ≠ воды ≠ воздух); требования норм, таблицы ПДК и перечни запретов результатом не являются. "
+    "Не приводи фамилии и инициалы людей (исполнители, подписи из штампов). Не пиши общих ссылок вида "
+    "«[соответствующие источники]» — только конкретный [файл, место]. Показатель одного пускового "
+    "комплекса не выдавай за показатель всего объекта."
 )
 _USER = (
     "РАЗДЕЛ: {target}\nПОДРАЗДЕЛ {n}: {chapter}\n"
@@ -232,7 +238,7 @@ def _parse_status(text: str) -> tuple[bool, str, str]:
 
 def placeholder_text(unit: dict, extra_need: str = "", hits: int = 0,
                      sources: list[str] | None = None) -> str:
-    need = unit.get("needs", "")
+    need = unit.get("_needs") or unit.get("needs", "")
     if extra_need:
         need = f"{extra_need}. По форме раздела также: {need}"
     if hits == 0:
@@ -386,6 +392,17 @@ def _fragments_text(hits: list[dict], limit_chars: int = 9000) -> str:
     return "\n\n".join(out) or "(фрагменты не найдены)"
 
 
+def _needs_for(unit: dict, object_type: str) -> str:
+    """Подсказка «что нужно» под тип объекта: у линейного объекта нет котельных, вентиляции,
+    трансформаторов и стоянок (приёмка: такие подсказки стояли у дороги)."""
+    need = unit.get("needs", "")
+    if (object_type or "").lower().startswith("лин"):
+        need = re.sub(r",?\s*ИОС:\s*(?:котельная, вентиляция, стоянки|источники шума \(вентиляция,\s*"
+                      r"трансформаторы, транспорт\))", ", ТКР/ИОС: транспортный поток, очистные сооружения, освещение", need)
+        need = re.sub(r"\b(?:котельн\w*|вентиляци\w*|трансформатор\w*|стоянк\w*),?\s*", "", need)
+    return re.sub(r"\s{2,}", " ", need).strip(" ,")
+
+
 def default_retriever(cfg, project: str, object_type: str, target: str) -> Callable[[str], list[dict]]:
     """Поиск по базе проекта по разделам-источникам целевого раздела.
     Возвращает функцию query → hits и объект для close()."""
@@ -403,11 +420,24 @@ def default_retriever(cfg, project: str, object_type: str, target: str) -> Calla
         except Exception as e:  # noqa: BLE001
             print(f"[gen] поиск: {e}", flush=True)
             return []
+    def run_target(query: str) -> list[dict]:
+        """Фрагменты САМОГО раздела (существующие тома ООС в базе) — для второго захода."""
+        try:
+            return retr.batch_search(project, [query], sections=[target], top=int(cfg.get("gen.top_k", 12)))[0]
+        except Exception as e:  # noqa: BLE001
+            print(f"[gen] поиск по томам раздела: {e}", flush=True)
+            return []
     run.close = retr.close  # type: ignore[attr-defined]
+    run.target = run_target  # type: ignore[attr-defined]
     return run
 
 
 # ───────────────────── основной проход ─────────────────────
+# «Иванов И.И.», «И.И. Иванов» — подписи из штампов в текст раздела не выводим
+_FIO_RX = re.compile(r"(?:,?\s*(?:инженер|ГИП|исполнител\w+|разработчик|проверил|директор)[\w ]{0,20})?"
+                     r"\s*(?:[А-ЯЁ][а-яё]{2,}\s+[А-ЯЁ]\.\s?[А-ЯЁ]\.|[А-ЯЁ]\.\s?[А-ЯЁ]\.\s?[А-ЯЁ][а-яё]{2,})")
+
+
 def _strip_own_heading(text: str, n: str, chapter: str) -> str:
     """ИИ часто начинает текст строкой-заголовком подраздела — в docx он уже есть
     (тестировщик №5: заголовок продублирован в 11 подразделах)."""
@@ -492,6 +522,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
     try:
         for k, u in enumerate(units, start=1):
             n, chapter = u["n"], u["title"]
+            u = dict(u, _needs=_needs_for(u, object_type))
             if str(n) in cached:
                 results.append(cached[str(n)])
                 _progress(project, total, k, f"Подраздел {n} ({k}/{total}) — взят из прерванного запуска.")
@@ -528,7 +559,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                       f"Подраздел {n} ({k}/{total}): ИИ пишет — «{chapter[:60]}»")
             msgs = [{"role": "system", "content": _SYS.format(target=tname)},
                     {"role": "user", "content": _USER.format(
-                        target=tname, n=n, chapter=chapter, needs=u.get("needs", ""),
+                        target=tname, n=n, chapter=chapter, needs=_needs_for(u, object_type),
                         indicators=indicators, fragments=_fragments_text(hits))}]
             ai_failed = False
             try:
@@ -538,11 +569,40 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                 raw = (f"СТАТУС: НЕДОСТАТОЧНО — нужно: повторить генерацию, ИИ недоступен "
                        f"({str(e)[:160]})")
             ok, need, text = _parse_status(raw)
+            if (not ok or not text.strip()) and not ai_failed and hasattr(retrieve, "target"):
+                # ВТОРОЙ ЗАХОД ПО СУЩЕСТВУЮЩИМ ТОМАМ РАЗДЕЛА (приёмка, рек. 13: расчётные главы
+                # 5.x, 8.x, 9.x, 10.x оставались пустыми — расчёты лежат только в томах ООС)
+                hits2 = retrieve.target(query)  # type: ignore[attr-defined]
+                if hits2:
+                    _progress(project, total, k - 1, f"Подраздел {n} ({k}/{total}): второй заход — по томам раздела")
+                    msgs2 = [msgs[0], {"role": "user", "content": _USER.format(
+                        target=tname, n=n, chapter=chapter, needs=_needs_for(u, object_type),
+                        indicators=indicators, fragments=_fragments_text(hits2 + hits[:4]))}]
+                    try:
+                        raw2 = chat(cfg, msgs2, module="module4", max_tokens=3500) or ""
+                        ok2, need2, text2 = _parse_status(raw2)
+                        if ok2 and text2.strip():
+                            ok, need, text = ok2, need2, text2
+                            res["from_target"] = True
+                            for h in hits2:
+                                pl = h.get("payload") or {}
+                                s2 = f"{pl.get('file', '')} {pl.get('loc', '')}".strip()
+                                if s2 and s2 not in srcs:
+                                    srcs.append(s2)
+                            res["sources"] = srcs[:12]
+                    except Exception:  # noqa: BLE001 — второй заход не обязателен
+                        pass
             if not ok or not text.strip():
                 res.update(text=placeholder_text(u, need, hits=len(hits), sources=srcs), placeholder=True,
                            ai_need=need)
             else:
-                res.update(text=_strip_own_heading(text.strip(), n, chapter))
+                text = _strip_own_heading(text.strip(), n, chapter)
+                text = _FIO_RX.sub("", text)
+                text = re.sub(r"\s*\[(?:соответствующ\w+|указанн\w+)\s+источник\w*\]", "", text)
+                if res.get("from_target"):
+                    text = ("◈ ПРОВЕРИТЬ: подраздел сформирован по СУЩЕСТВУЮЩЕМУ тому раздела (данных в других "
+                            "разделах проекта не хватило) — сверьте расчёты и показатели с актуальными решениями.\n" + text)
+                res.update(text=text)
             results.append(res)
             if not ai_failed:                 # отказ ИИ не запоминаем — повторим при перезапуске
                 cached[str(n)] = res
