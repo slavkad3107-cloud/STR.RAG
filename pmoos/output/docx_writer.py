@@ -894,7 +894,7 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
         if i >= 0:
             i, k, kept = _trim_window(ix, i, k, was, used)
             bad = _unsafe_replace(ix, i, k, was) or _off_topic(ix, i, k, was, remark) \
-                or _list_boundary(ix, i, k, was)
+                or _list_boundary(ix, i, k, was) or _loses_info(was, shall)
             if bad:
                 # замена небезопасна (фрагмент таблицы / окно заметно больше «было») —
                 # в ручной раздел с найденным местом
@@ -1150,6 +1150,24 @@ def _off_topic(ix: "_Index", i: int, k: int, was: str, remark: str) -> str:
     return "" if len(rw & ww) >= 2 else "цитата «было» найдена, но место не по теме замечания"
 
 
+def _loses_info(was: str, shall: str) -> str:
+    """Замена стёрла бы сведения «было», которых в «стало» нет (приёмка: 6.2 №36 — по
+    замечанию о высоте источника переписан абзац и пропали УПРЗА «Эколог», сертификат,
+    МРР-2017, версия программы). Три и более потерянных именованных сущности → вручную."""
+    sk = _alnum_key(shall)
+    ents: list[str] = []
+    for rx in (_REF_RX, re.compile(r"«[^»\n]{3,40}»"), re.compile(r"\b[A-ZА-ЯЁ]{2,}[-‑–]\d{2,4}\b"),
+               re.compile(r"(?:верси[яи]|version)\s*\d+(?:\.\d+)+", re.I)):
+        for m in rx.finditer(was or ""):
+            t = m.group(0).strip()
+            k = _alnum_key(t)
+            if len(k) >= 3 and k not in sk and t not in ents:
+                ents.append(t)
+    if len(ents) >= 3:
+        return "замена стёрла бы сведения, которых нет в «стало»: " + "; ".join(e[:40] for e in ents[:4])
+    return ""
+
+
 def _list_boundary(ix: "_Index", i: int, k: int, was: str) -> str:
     """«Было» обрывается внутри списка или на метке «…:» — замена оставила бы хвост старого
     списка рядом с новым текстом (приёмка, рек. 4: 6.1 №10, 6.3 №55)."""
@@ -1162,6 +1180,9 @@ def _list_boundary(ix: "_Index", i: int, k: int, was: str) -> str:
     item = re.compile(r"^(?:[-–—•]|\d{1,2}[.)]|[а-я]\))\s")
     if last.endswith(":") and nxt and item.match(nxt):
         return "«было» кончается на вводной фразе списка — сам список остался бы старым"
+    first = decode_garbled(ix.text[i]).lstrip()
+    if item.match(first) and last.endswith((";", ".")) and nxt and item.match(nxt):
+        return ""            # «было» — целый пункт списка: замена пункт-на-пункт безопасна (№73)
     if last.endswith(";") and nxt and (item.match(nxt) or nxt[:1].islower()):
         return "«было» обрывается внутри списка — хвост списка остался бы старым"
     return ""
