@@ -477,7 +477,7 @@ def test_apply_safety_rules(tmp_path, monkeypatch):
          "edit_was": was1, "edit_shall": "ПЕРВАЯ ПРАВКА: количество отходов 1380 тонн."},
         {"number": "2", "status": "accepted", "answer": "о", "remark": "отходы",
          "edit_was": was1, "edit_shall": "ВТОРАЯ ПРАВКА: уточнён норматив образования."},
-        {"number": "3", "status": "accepted", "answer": "о", "remark": "фкко",
+        {"number": "3", "status": "accepted", "answer": "о", "remark": "классы опасности по ФККО, приказ № 1027",
          "edit_was": "Классы опасности отходов приняты по ФККО, см. таблицу 5.4 приложения",
          "edit_shall": "Классы опасности приняты по ФККО (приказ № 1027)."},
     ]}, ensure_ascii=False), encoding="utf-8")
@@ -1112,7 +1112,66 @@ def test_round5_safe_replace_and_no_auto_insert(tmp_path, monkeypatch):
     assert rows["6"]["status"] == "✓ заменено"
     assert all(rows[n]["status"] == "вручную" for n in ("1", "2", "3", "4", "5"))
     assert "выключена" in rows["1"]["note"] and "таблиц" in rows["2"]["note"]
-    assert "реквизиты" in rows["4"]["note"] and "заглушка" in rows["5"]["note"]
+    assert "без источника" in rows["4"]["note"] and "заглушка" in rows["5"]["note"]
+
+
+def test_v056_novelty_guard_claims_topic_and_safe_autoedits(tmp_path, monkeypatch):
+    # приёмка Т6 (18.09), рек. 1–5 и 10: в том ушли выдумки ИИ со статусом «✓ заменено»
+    # (ПП № 881 с выдуманным названием, ст. 87 ЗК РФ, «Росатомнадзор»), ложное «таблица
+    # пересчитана», замена не по теме замечания, хвост старого списка
+    import json as _json
+    monkeypatch.setenv("PMOOS_DATA_DIR", str(tmp_path))
+    from docx import Document
+    from pmoos.paths import project_paths
+    from pmoos.output import docx_writer as DW
+    assert DW._novel_entities("по ст. 87 ЗК РФ и СП 2.1.6.279-2015, согласовано с ФГАУ «Рыболовство»", "замечание про земли") == \
+        ["ст. 87", "СП 2.1.6.279-2015", "ФГАУ «Рыболовство»"]
+    assert DW._novel_entities("ставки по № 1043 от 31.05.2023 «Методика расчёта дорожного движения»", "актуализировать ставки платы")[0].startswith("название документа")
+    assert DW._novel_entities("ставки по постановлению № 1043 от 31.05.2023", "актуализировать ставки платы") == []
+    assert DW._clean_shall("**Письмо** № <номер> от <дата>") == "Письмо № _____ от _____"
+    long_ = "Текст раздела с описанием проектных решений и мероприятий, достаточно длинный для тела тома. "
+    d = Document()
+    d.add_paragraph("3.5.1. Шумовое воздействие на окружающую среду")
+    for _ in range(3):
+        d.add_paragraph(long_)
+    d.add_paragraph("Расчёт рассеивания выполнен в программе УПРЗА Эколог версии 4.6 с учётом фоновых концентраций района.")
+    d.add_paragraph("Интенсивность движения принята по данным учёта на следующие периоды:")
+    d.add_paragraph("- на 2025 г.: 1200 авт./сут;")
+    d.add_paragraph("- на 2045 г.: 2100 авт./сут.")
+    d.add_paragraph("7.4. Плата за негативное воздействие")
+    for _ in range(3):
+        d.add_paragraph(long_)
+    d.add_paragraph("Все работы согласованы с территориальным управлением Росрыболовства письмом.")
+    src = tmp_path / "Том 6.1.docx"
+    d.save(str(src))
+    pp = project_paths("Н56")
+    pp["answers"].write_text(_json.dumps({"answers": [
+        {"number": "1", "status": "accepted", "remark": "Уточнить категорию земель участка", "edit_location": "Том 6.1, п. 7.4",
+         "edit_was": long_.strip(), "edit_shall": "Категория земель — земли населённых пунктов (ст. 87 Земельного кодекса РФ).", "attachments": []},
+        {"number": "2", "status": "accepted", "remark": "Откорректировать расчёт платы за размещение отходов", "edit_location": "Том 6.1, п. 7.4",
+         "edit_was": "", "edit_shall": "Таблица 7.5 пересчитана с учётом актуальных ставок платы.", "attachments": []},
+        {"number": "3", "status": "accepted", "remark": "Высоту источников выбросов № 6509, № 6510 принять по методическому пособию",
+         "edit_location": "Том 6.1, п. 3.5.1",
+         "edit_was": "Расчёт рассеивания выполнен в программе УПРЗА Эколог версии 4.6 с учётом фоновых концентраций района.",
+         "edit_shall": "Высота источников принята 2 м.", "attachments": []},
+        {"number": "4", "status": "accepted", "remark": "Уточнить интенсивность движения на расчётные периоды учёта", "edit_location": "Том 6.1, п. 3.5.1",
+         "edit_was": "Интенсивность движения принята по данным учёта на следующие периоды:",
+         "edit_shall": "Интенсивность движения принята по данным учёта 2026 года.", "attachments": []},
+        {"number": "5", "status": "accepted", "remark": "Приложить согласование Росрыболовства на работы", "edit_location": "Том 6.1, п. 7.4", "edit_was": "",
+         "edit_shall": "Все работы согласованы с территориальным управлением Росрыболовства (письмо № <номер> от <дата>).", "attachments": []},
+    ]}, ensure_ascii=False), encoding="utf-8")
+    outs, failed = DW.write_corrected_volumes("Н56", [str(src)])
+    paras = [p.text for p in Document(str(outs[0])).paragraphs]
+    body = "\n".join(paras).split("ТРЕБУЮЩИЕ РУЧНОГО РАЗМЕЩЕНИЯ")[0]
+    rows = {r["number"]: r for r in DW.last_report("Н56")["volumes"][0]["rows"]}
+    assert rows["1"]["status"] == "вручную" and "ст. 87" in rows["1"]["note"] and "ст. 87" not in body
+    assert rows["2"]["status"] == "вручную" and "заявление о сделанном" in rows["2"]["note"] and "пересчитана" not in body
+    assert rows["3"]["status"] == "вручную" and "не по теме" in rows["3"]["note"] and "УПРЗА Эколог" in body
+    assert rows["4"]["status"] == "вручную" and "списк" in rows["4"]["note"] and "на 2045 г." in body
+    # рек. 10: пустое «было», но в названном пункте есть почти такое же предложение → замена
+    assert rows["5"]["status"] == "✓ заменено" and "письмо № _____ от _____" in body
+    assert "согласованы с территориальным управлением Росрыболовства письмом." not in body
+    assert all(r["note"] for r in rows.values() if r["status"] == "вручную")
 
 
 def test_strict_placement_reserved_appendix_and_final_check(tmp_path, monkeypatch):

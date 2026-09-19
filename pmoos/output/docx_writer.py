@@ -797,6 +797,7 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
         shall = decode_garbled((a.get("edit_shall") or a.get("correction") or "").strip())
         # литеральные «\n» из JSON-ответа ИИ — это переводы строк (приёмка: 8 штук в 6.3 №55)
         shall = shall.replace("\\n", "\n").replace("\\t", " ")
+        shall = _clean_shall(shall)
         was = decode_garbled((a.get("edit_was") or "").strip())
         loc = decode_garbled((a.get("edit_location") or "").strip())
         remark = decode_garbled((a.get("remark") or "").strip())
@@ -821,6 +822,23 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
             # вместо текста правки — указание, что сделать («см. таблицу выше»,
             # «<значение по методике>», «(существующие строки…)»): в том не вносим
             e["hint"] = f"в «стало» не текст правки, а указание/заглушка: «{meta.group(0)[:50]}»"
+            plan.append(e)
+            continue
+        claim = _DONE_CLAIM_RX.search(shall)
+        if claim and not e["is_table"]:
+            # «таблица 7.5 пересчитана», «значения уточнены» — заявление о сделанном, а не
+            # текст правки (приёмка: 6.2 №48 внесла в том ложное «пересчитана»)
+            e["hint"] = (f"в «стало» заявление о сделанном вместо самой правки: «{claim.group(0)[:60]}» — "
+                         f"пересчёт/таблицу выполнить и внести вручную")
+            plan.append(e)
+            continue
+        novel = _novel_entities(shall, was + " " + e["basis"], ix)
+        if novel:
+            # СТОРОЖ НОВИЗНЫ (приёмка, рек. 1): нормативы, статьи, названия документов и
+            # организации из «стало», которых нет ни в «было», ни в замечании, ни в
+            # источниках ответа, ни в самом томе, — выдумка ИИ до проверки экспертом
+            e["hint"] = "в «стало» новые ссылки/организации без источника: " + "; ".join(novel[:5]) + \
+                        " — проверить и внести вручную"
             plan.append(e)
             continue
         if a.get("unsupported_requisites"):
@@ -851,7 +869,9 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
             # по заголовку НЕ ставим; остаётся только дословное «было»
             heads = []
             insert_heads = []
-            e["hint"] = "место в ответе не соответствует замечанию — проверить том и пункт"
+            _lv = ", ".join(sorted(_volume_tokens(loc))) or "другой том"
+            e["hint"] = (f"место в ответе не соответствует замечанию: правка адресована в том {_lv} — "
+                         f"в этот том ООС автоматически не вносится")
         i, k, s, via = -1, 0, 0.0, ""
         near = None
         if was:
@@ -873,7 +893,8 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
                     near = (i2, k2, s2)
         if i >= 0:
             i, k, kept = _trim_window(ix, i, k, was, used)
-            bad = _unsafe_replace(ix, i, k, was)
+            bad = _unsafe_replace(ix, i, k, was) or _off_topic(ix, i, k, was, remark) \
+                or _list_boundary(ix, i, k, was)
             if bad:
                 # замена небезопасна (фрагмент таблицы / окно заметно больше «было») —
                 # в ручной раздел с найденным местом
@@ -891,7 +912,7 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
             # похожее место есть, но не дословно: вставка «рядом» оставляла старый
             # абзац (противоречия 66/82 чел. — тестировщик №3) → вручную с подсказкой
             i2, k2, s2 = near
-            e["hint"] = (f"похожий фрагмент (сходство {int(s2 * 100)} %): "
+            e["hint"] = ("цитата «было» найдена в томе не дословно — сверьте место: "
                          f"«{decode_garbled(' '.join(ix.text[i2:i2 + k2]))[:120]}»")
         elif was:
             # «было» есть, но в томе не найдено — под заголовок НЕ вставляем
@@ -900,6 +921,23 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
         else:
             # 3) сразу после заголовка нужного пункта/таблицы (в теле тома) —
             #    только для ДОБАВЛЯЕМОГО текста (без «было»)
+            for h, hi_ in insert_heads:
+                # в названном пункте уже есть почти такое же предложение (приёмка, рек. 10):
+                # ≥ 0,97 — правка уже в томе (пропуск); 0,85–0,97 — это и есть «было» → замена
+                i6, k6, s6 = ix.find(shall, used, hi_, min(len(ix.pars), hi_ + 400))
+                if s6 >= 0.97:
+                    e.update(mode="skip", hint=f"такой текст уже есть в п. {h} — менять нечего")
+                    break
+                if s6 >= 0.85 and not _unsafe_replace(ix, i6, k6, shall):
+                    found = decode_garbled(" ".join(ix.text[i6:i6 + k6]))
+                    used.update(range(i6, i6 + k6))
+                    e.update(mode="replace", idx=i6, k=k6, score=round(s6, 2), was=found,
+                             via=f"в п. {h} найдено предложение, которое правка уточняет",
+                             par_text=found[:200])
+                    break
+            if e["mode"] != "manual":
+                plan.append(e)
+                continue
             mt = re.match(r"^\s*таблица\s*№?\s*(\d+(?:\.\d+)*)", shall, re.I)
             if mt and ix.find_heading(mt.group(1).rstrip("."), "table") >= 0:
                 # «стало» — таблица, которая в томе УЖЕ ЕСТЬ: вставка дала бы дубль
@@ -977,6 +1015,10 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
                     e.update(mode="insert", idx=last, k=1, score=round(s3, 2),
                              via="по цитате из замечания",
                              par_text=decode_garbled(" ".join(ix.text[i3:i3 + k3]))[:160])
+        if e["mode"] == "manual" and not e.get("hint"):
+            # причина есть у КАЖДОЙ ручной строки (приёмка: у 6 строк причины не было)
+            e["hint"] = ("дословная цитата «было» в томе не найдена" if was else
+                         "в ответе нет цитаты «было», а заголовок пункта из «где править» в томе не найден")
         plan.append(e)
     return plan, ix
 
@@ -1032,6 +1074,97 @@ def _trim_window(ix: "_Index", i: int, k: int, was: str, used: set[int]) -> tupl
             and nxt not in ix.holders and nxt not in ix.head_lines:
         k += 1
     return i, k, kept
+
+
+_DONE_CLAIM_RX = re.compile(
+    r"(?:таблиц\w*|расч[её]т\w*|значени\w*|показател\w*|данны\w*|плат\w*|объ[её]м\w*)(?:[^.;\n]|\.(?=\d)){0,80}?"
+    r"\b(?:пересчитан\w*|обновлен\w*|уточнен\w*|откорректирован\w*|актуализирован\w*|приведен\w*\s+в\s+соответстви\w*)",
+    re.I)
+_ORG_RX = re.compile(
+    r"(?:ООО|ОАО|ЗАО|ПАО|АО|ФГБУ|ФГАУ|ФГБНУ|ФБУ|ФБУЗ|ФГУП|ГУП|МУП|ГБУ|ГКУ|ИП)\s*[«\"][^»\"\n]{2,80}[»\"]|"
+    r"(?:Департамент|Управлени[ея]|Комитет|Министерств[оа]|Служб[аы]|Инспекци[яи])\s+[а-яё][а-яё \-]{4,70}|"
+    r"\b[А-ЯЁ][а-яё]*надзор[а-яё]*", re.U)
+_TITLE_AFTER_REF_RX = re.compile(
+    r"(?:№\s*[\w/\-–‑]*\d[\w/\-–‑]*|\d+-ФЗ)(?:\s*от\s*[\d.]+(?:\s*г\.?)?)?\s*[«\"]([^»\"\n]{12,160})[»\"]")
+_DATE_LAW_RX = re.compile(r"(?:кодекс\w*|закон\w*|ФЗ)[^.;\n]{0,40}?\bот\s+(\d{1,2}\.\d{1,2}\.\d{4})", re.I)
+
+
+def _clean_shall(shall: str) -> str:
+    """«Стало» перед внесением (приёмка, рек. 5 и 10б): без markdown-выделения; шаблонные
+    поля реквизитов «№ <номер> от <дата>» — в вид «№ _____ от _____» (заполняет эксперт)."""
+    t = re.sub(r"\*\*|__|`", "", shall or "")
+    t = re.sub(r"(?m)^\s*#+\s*", "", t)
+    t = re.sub(r"(№|от|N)\s*<[^<>\n]{0,40}>", lambda m: m.group(1) + " _____", t)
+    return t.strip()
+
+
+def _alnum_key(t: str) -> str:
+    return re.sub(r"[^0-9a-zа-я]+", "", (t or "").lower().replace("ё", "е"))
+
+
+def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None) -> list[str]:
+    """Сущности «стало», которых нет в «было»/замечании/источниках и в самом томе:
+    нормативы и статьи, НАЗВАНИЕ документа после номера, даты законов, организации."""
+    base = _alnum_key(basis)
+    if ix is not None:
+        if not hasattr(ix, "_all_key"):
+            ix._all_key = _alnum_key(" ".join(decode_garbled(t) for t in ix.text))
+        base += ix._all_key
+    out = [r for r in _new_refs(shall, basis) if _alnum_key(re.split(r"\s+от\s+", r)[0]) not in base]
+    for m in _TITLE_AFTER_REF_RX.finditer(shall or ""):
+        title = m.group(1).strip()
+        if _alnum_key(title)[:60] not in base and not _registry_title(title):
+            out.append(f"название документа «{title[:70]}»")
+    for m in _DATE_LAW_RX.finditer(shall or ""):
+        if _alnum_key(m.group(1)) not in base:
+            out.append(f"дата закона {m.group(1)}")
+    for m in _ORG_RX.finditer(shall or ""):
+        org = m.group(0).strip(" ,.;")
+        k = _alnum_key(org)
+        if len(k) >= 8 and k not in base and k[: max(8, int(len(k) * 0.7))] not in base:
+            out.append(org[:80])
+    return list(dict.fromkeys(out))
+
+
+def _registry_title(title: str) -> bool:
+    """Название совпадает с названием норматива из справочника программы."""
+    try:
+        from ..normatives.engine import _registry
+        k = _alnum_key(title)[:40]
+        return bool(k) and any(k in _alnum_key(str(it.get("title") or "")) or
+                               _alnum_key(str(it.get("title") or ""))[:40] in _alnum_key(title)
+                               for it in _registry().values() if it.get("title"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _off_topic(ix: "_Index", i: int, k: int, was: str, remark: str) -> str:
+    """Цитата найдена, но не по теме замечания (приёмка, рек. 3: 6.2 №36 стёрла сведения
+    об УПРЗА по замечанию о высоте источников): у замечания и места правки (окно ± 2
+    строки) должно быть хотя бы два общих значимых слова."""
+    rw = {w[:6] for w in _sig_words(remark or "")}
+    if len(rw) < 4:
+        return ""
+    lo, hi = max(0, i - 2), min(len(ix.text), i + k + 2)
+    ww = {w[:6] for j in range(lo, hi) for w in _sig_words(decode_garbled(ix.text[j]))}
+    return "" if len(rw & ww) >= 2 else "цитата «было» найдена, но место не по теме замечания"
+
+
+def _list_boundary(ix: "_Index", i: int, k: int, was: str) -> str:
+    """«Было» обрывается внутри списка или на метке «…:» — замена оставила бы хвост старого
+    списка рядом с новым текстом (приёмка, рек. 4: 6.1 №10, 6.3 №55)."""
+    last = decode_garbled(ix.text[i + k - 1]).rstrip()
+    nxt = ""
+    for j in range(i + k, min(len(ix.text), i + k + 3)):
+        nxt = decode_garbled(ix.text[j]).strip()
+        if nxt:
+            break
+    item = re.compile(r"^(?:[-–—•]|\d{1,2}[.)]|[а-я]\))\s")
+    if last.endswith(":") and nxt and item.match(nxt):
+        return "«было» кончается на вводной фразе списка — сам список остался бы старым"
+    if last.endswith(";") and nxt and (item.match(nxt) or nxt[:1].islower()):
+        return "«было» обрывается внутри списка — хвост списка остался бы старым"
+    return ""
 
 
 def _unsafe_replace(ix: "_Index", i: int, k: int, was: str) -> str:
@@ -1403,6 +1536,29 @@ def _known_actual(ref: str) -> bool:
         return False
 
 
+def _old_text_below(texts: list[str], mark: str, shall: str) -> str:
+    """Три следующих непустых абзаца после внесённой замены повторяют «стало» (сходство
+    5-грамм ≥ 0,7) — значит старый вариант текста остался ниже (приёмка, рек. 4)."""
+    try:
+        pos = next(i for i, t in enumerate(texts) if mark in t)
+    except StopIteration:
+        return ""
+    gs = _grams(_norm(shall))
+    if len(gs) < 30:
+        return ""
+    got: list[str] = []
+    for t in texts[pos + 1: pos + 12]:
+        if t.strip():
+            got.append(decode_garbled(t))
+        if len(got) >= 4:
+            break
+    tail = " ".join(got)
+    gt = _grams(_norm(tail))
+    if len(gt) >= 30 and len(gt & gs) / len(gt) >= 0.7:
+        return tail
+    return ""
+
+
 def _stale_normative_nearby(texts: list[str], mark: str, shall: str, radius: int = 4) -> str:
     """Устаревший норматив, оставшийся в ±radius строках от внесённой правки, если «стало»
     уже называет его замену («№ 913» рядом с новым «№ 1043»)."""
@@ -1454,7 +1610,8 @@ def verify_corrected(out_path, plan: list[dict]) -> list[dict]:
         else:
             if cnt == 1:
                 status = "✓ заменено" if e["mode"] == "replace" else "✓ вставлено (старый текст не тронут)"
-                note = f"{e['mode']}: {e.get('via', '')}"
+                note = ("заменён найденный фрагмент" if e["mode"] == "replace" else "вставлено после заголовка") + \
+                    (f" ({e.get('via')})" if e.get("via") else "")
                 new_refs = _new_refs(e.get("shall") or "", (e.get("was") or "") + " " + (e.get("basis") or ""))
                 if e["mode"] == "replace" and new_refs:
                     # замена аккуратна, но «стало» называет нормативы/реквизиты, которых нет ни в
@@ -1462,6 +1619,11 @@ def verify_corrected(out_path, plan: list[dict]) -> list[dict]:
                     # названием, ст. 87 ЗК РФ, несуществующий СП) — без «✓», на проверку
                     status = "⚠ заменено — проверить ссылки, которых нет в источниках"
                     note += "; проверить: " + "; ".join(new_refs[:5])
+                dup = _old_text_below(texts, mark, e.get("shall") or "") if e["mode"] == "replace" else ""
+                if dup:
+                    status = ("⚠ заменено, ниже остался старый текст — удалить вручную" if status.startswith("✓")
+                              else status + "; ниже остался старый текст")
+                    note += f"; ниже повторяется: «{dup[:80]}»"
                 left = _stale_normative_nearby(texts, mark, e.get("shall") or "")
                 if left:
                     # новая ссылка вставлена, а старая осталась строкой выше (тестировщик №5:
