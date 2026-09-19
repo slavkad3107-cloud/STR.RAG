@@ -845,6 +845,11 @@ def test_answer_pack_end_to_end_with_stubs(tmp_path, monkeypatch):
     assert a["requires_docs"] is False and isinstance(a["unsupported_numbers"], list)
     # справка об устаревших нормативах попала в системный промпт
     assert "УСТАРЕВШИЕ НОРМАТИВЫ" in B._sys_for("OOS") and "913" in B._sys_for("OOS")
+    # v0.56: обязательные источники по теме — замечание о количестве строителей вызывает
+    # прицельный запрос в раздел ПОС, фрагмент приходит с меткой {ПО ТЕМЕ: …}
+    assert any(kw.get("sections") == ["POS"] for kw in _Retr.calls), "тематический поиск по ПОС"
+    topic_rx = [t for t in B._TOPIC_SOURCES if t[2] == "параметры источников выбросов"][0][0]
+    assert topic_rx.search("высоту источников выбросов № 6509 принять по пособию") and not topic_rx.search("уточнить категорию земель")
 
 
 def test_volumes_pk_binding_and_was_contract(tmp_path, monkeypatch):

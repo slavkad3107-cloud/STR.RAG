@@ -54,6 +54,35 @@ _DONE_RX = re.compile(
     r"выполнен[ыоа]?|представлен[ыоа]?)\b", re.I)
 
 
+# тема замечания → прицельный запрос; разделы None = искать в томе-адресате (его приложения)
+_TOPIC_SOURCES: list[tuple[Any, str, str, list[str] | None]] = [
+    (re.compile(r"высот\w*\s+источник|газовоздушн|\bГВС\b|параметр\w*\s+(?:источник|выброс)|диаметр\w*\s+усть", re.I),
+     "Параметры источников выбросов: номер ИЗА, высота, диаметр устья, объём и температура газовоздушной смеси",
+     "параметры источников выбросов", None),
+    (re.compile(r"рассеиван|приземн\w*\s+концентрац|УПРЗА|расч[её]тн\w*\s+точк", re.I),
+     "Результаты расчёта рассеивания: максимальные приземные концентрации в расчётных точках, доли ПДК",
+     "расчёт рассеивания", None),
+    (re.compile(r"\bшум|акустич|уров\w+\s+звук", re.I),
+     "Расчёт шума: источники шума, уровни звука, расчётные точки, эквивалентный и максимальный уровень, дБА",
+     "расчёт шума", None),
+    (re.compile(r"деревь|вырубк|зел[её]н\w*\s+насажден|древесн|корчев", re.I),
+     "Ведомость вырубки деревьев и кустарника: количество, диаметр стволов, порода, корчёвка пней",
+     "вырубка деревьев", ["TKR", "PPO", "POS", "PZU"]),
+    (re.compile(r"светильник|освещени|\bламп", re.I),
+     "Наружное освещение: марка и количество светильников, тип ламп, опоры",
+     "наружное освещение", ["TKR", "IOS_ES", "IOS"]),
+    (re.compile(r"очистн\w*\s+сооружен|\bЛОС\b|поверхностн\w*\s+сток|ливнев", re.I),
+     "Локальные очистные сооружения поверхностного стока: марка, производительность, расход, степень очистки",
+     "очистные сооружения", ["TKR", "IOS_VK", "IOS_NVK", "IOS"]),
+    (re.compile(r"отход\w*[^.]{0,80}(?:количеств|объ[её]м|расч[её]т|норматив)|(?:количеств|объ[её]м)\w*[^.]{0,40}отход", re.I),
+     "Ведомость объёмов работ: демонтаж, разборка покрытия, объёмы материалов и отходов, потери материалов",
+     "объёмы работ и отходов", ["POS", "TKR", "SM"]),
+    (re.compile(r"численност|количеств\w*\s+(?:работающ|строител|рабочих)", re.I),
+     "Потребность в кадрах: максимальная численность работающих, рабочие, ИТР, служащие, МОП",
+     "численность работающих", ["POS"]),
+]
+
+
 def _was_fits_shall(was: str, shall: str) -> bool:
     """«Стало» — правка ЭТОЙ цитаты: заметное сходство (≥ 0,5) либо цитата целиком входит
     в «стало»; markdown-таблица против одной фразы — не подходит."""
@@ -603,6 +632,57 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                     hits_per[i] = hits_per[i][:nvol] + add + hits_per[i][nvol:]
         finally:
             retr3.close()
+
+    # ОБЯЗАТЕЛЬНЫЕ ИСТОЧНИКИ ПО ТЕМЕ ЗАМЕЧАНИЯ (тестировщики №2/№4: у расчётных замечаний
+    # суть ответа 0,26 из 2 — общий поиск не приносит приложения тома и листы ТКР, где лежат
+    # высоты ИЗА, ведомости вырубки, марки светильников, параметры ЛОС). Для каждой темы —
+    # прицельный запрос: в том-адресат (приложения) или в профильные разделы проекта
+    try:
+        _present = {str((fi or {}).get("section") or "") for fi in _state_files(project).values()}
+        _topic_jobs: list[tuple[int, str, str, list[str] | None, list[str] | None]] = []
+        for _k, _r in enumerate(remarks):
+            for _rx, _q, _label, _secs in _TOPIC_SOURCES:
+                if not _rx.search(_r.text or ""):
+                    continue
+                if _secs is None:                       # искать в томе-адресате (приложения)
+                    _files = [oos_map[t] for t in tv_by_idx.get(_k, []) if t in oos_map][:3]
+                    if _files:
+                        _topic_jobs.append((_k, _q, _label, None, _files))
+                else:
+                    _use = [c for c in _secs if c in _present]
+                    if _use:
+                        _topic_jobs.append((_k, _q, _label, _use, None))
+        if _topic_jobs:
+            retr4 = HybridRetriever(cfg)
+            try:
+                for _k, _q, _label, _use, _files in _topic_jobs[:120]:
+                    try:
+                        if _files:
+                            _hs = retr4.batch_search(project, [_q], files=_files, top=2, candidates=16,
+                                                     use_expansion=False)[0]
+                        else:
+                            _hs = retr4.batch_search(project, [_q], sections=_use, top=2, candidates=16,
+                                                     use_expansion=False)[0]
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[block1] поиск по теме «{_label}»: {e}", flush=True)
+                        _hs = []
+                    _pk = None
+                    _tvk = tv_by_idx.get(_k, [])
+                    if len(_tvk) == 1:
+                        from .volumes import pk_of as _pk_of2
+                        _pk = _pk_of2(_tvk[0])
+                    _hs = pk_filter(_hs, _pk, set(oos_map.values())) if _pk else _hs
+                    for h in _hs:
+                        h["payload"] = dict(h.get("payload") or {}, _tag=f"ПО ТЕМЕ: {_label}")
+                    _seen = {str(h.get("id")) for h in hits_per[_k]}
+                    _add = [h for h in _hs if str(h.get("id")) not in _seen]
+                    _n0 = sum(1 for h in hits_per[_k]
+                              if (h.get("payload") or {}).get("_tag", "").startswith(("ТОМ-АДРЕСАТ", "ОСНОВАНИЕ")))
+                    hits_per[_k] = hits_per[_k][:_n0] + _add + hits_per[_k][_n0:]
+            finally:
+                retr4.close()
+    except Exception as e:  # noqa: BLE001 — тематический поиск не должен ронять ответы
+        print(f"[block1] источники по теме: {e}", flush=True)
 
     # 3) формируем задания для ИИ (с few-shot из памяти прошлых проектов)
     use_mem = bool(cfg.get("memory.enabled", True))
