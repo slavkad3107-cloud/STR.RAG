@@ -162,6 +162,8 @@ def find_location(doc, location: str, lines: list | None = None):
             for text, bbox in pl:
                 if not rx.search(text):
                     continue
+                if label.startswith("п. ") and (len(text) < 12 or len(re.findall(r"[A-Za-zА-Яа-яЁё]{3,}", text)) < 2):
+                    continue              # «5.1 Итого» — ячейка таблицы, а не заголовок пункта
                 if re.search(r"(\.{3,}|…)\s*\d*\s*$", text) or re.search(r"\s\d{1,3}\s*$", text):
                     continue              # строка оглавления
                 return pno, bbox, label
@@ -225,8 +227,9 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                     r0 = fitz.Rect(*bbox)
                     note = doc[pno].add_text_annot(
                         fitz.Point(max(r0.x0 - 18, 5), r0.y0),
-                        f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — РАЗМЕСТИТЬ В ЭТОМ ПУНКТЕ\n"
-                        + (f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {it['warn'][:300]}\n" if it.get("warn") else "")
+                        (f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — НЕ ПОДТВЕРЖДЕНА ПРОГРАММОЙ\n"
+                         f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {it['warn'][:300]}\n" if it.get("warn")
+                         else f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — РАЗМЕСТИТЬ В ЭТОМ ПУНКТЕ\n")
                         +
                         f"ГДЕ: {it.get('edit_location') or '—'}\n"
                         + (f"БЫЛО (не найдено дословно): {was[:400]}\n" if was else "")
@@ -238,7 +241,8 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                     report.append({"number": num, "status": "выноска у пункта", "page": pno + 1,
                                    "note": f"{why}; выноска у «{label}», стр. {pno + 1}"})
                 else:
-                    loose.append((num, it.get("edit_location") or "—", was, shall, why))
+                    loose.append((num, it.get("edit_location") or "—", was, shall,
+                                  why + (f"; ⚠ {it['warn'][:200]}" if it.get("warn") else "")))
                     report.append({"number": num, "status": "сводка на стр. 1", "page": 1,
                                    "note": f"{why}; место в PDF не определено — см. сводку на первой странице"})
                 continue

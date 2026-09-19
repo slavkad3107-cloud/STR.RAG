@@ -805,7 +805,7 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
              "par_text": "", "shall": shall, "was": was, "location": loc,
              "sources": [f"{s.get('file', '')} {s.get('loc', '')}".strip()
                          for s in (a.get("sources") or [])[:4]],
-             "is_table": _is_md_table(shall), "via": "",
+             "is_table": _is_md_table(shall), "via": "", "remark": remark,
              # текст, которым правка подтверждается: замечание + фрагменты-источники
              "basis": remark + " " + " ".join(str(s.get("snippet") or "") for s in (a.get("sources") or [])[:8]),
              # документы, которых не хватает, — под них резервируется место
@@ -832,8 +832,10 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
                          f"пересчёт/таблицу выполнить и внести вручную")
             plan.append(e)
             continue
+        e["suspect"] = bool(a.get("unsupported_requisites"))
         novel = _novel_entities(shall, was + " " + e["basis"], ix)
         if novel:
+            e["suspect"] = True
             # СТОРОЖ НОВИЗНЫ (приёмка, рек. 1): нормативы, статьи, названия документов и
             # организации из «стало», которых нет ни в «было», ни в замечании, ни в
             # источниках ответа, ни в самом томе, — выдумка ИИ до проверки экспертом
@@ -1081,6 +1083,10 @@ def _trim_window(ix: "_Index", i: int, k: int, was: str, used: set[int]) -> tupl
     return i, k, kept
 
 
+# «приложение» из ответа ИИ, которое на деле норматив (его в том не вкладывают)
+_NORMATIVE_ATT_RX = re.compile(
+    r"^\s*(?:ГОСТ|СП\s|СНиП|СанПиН|Федеральн\w+\s+закон|Постановлени\w+\s+Правительств|Приказ\s+Мин|Распоряжени\w+\s+Правительств|"
+    r"Методическ\w+\s+(?:пособи|указани|рекомендаци)|Кодекс|ФЗ\b)", re.I)
 _DONE_CLAIM_RX = re.compile(
     r"(?:таблиц\w*|расч[её]т\w*|значени\w*|показател\w*|данны\w*|плат\w*|объ[её]м\w*)(?:[^.;\n]|\.(?=\d)){0,80}?"
     r"\b(?:пересчитан\w*|обновлен\w*|уточнен\w*|откорректирован\w*|актуализирован\w*|приведен\w*\s+в\s+соответстви\w*)",
@@ -1474,8 +1480,8 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index") -> dict:
             _yellow(r3)
     # ЗАРЕЗЕРВИРОВАННЫЕ ПРИЛОЖЕНИЯ: под каждый недостающий документ — отдельный
     # лист с выделенной пустой рамкой-заглушкой (ТЗ 08.09)
-    reserved = [(e["number"], att) for e in plan if e["mode"] != "skip"
-                for att in (e.get("attachments") or [])]
+    reserved = [(e["number"], att) for e in plan if e["mode"] != "skip" and not e.get("suspect")
+                for att in (e.get("attachments") or []) if not _NORMATIVE_ATT_RX.search(att)]
     stats["reserved"] = len(reserved)
     if reserved:
         # один раздел-перечень с выделенным пустым местом под КАЖДЫЙ документ
@@ -1662,6 +1668,7 @@ def verify_corrected(out_path, plan: list[dict]) -> list[dict]:
             else:
                 status, note = "⚠ дубль", f"метка встречается {cnt} раз"
         rows.append({"number": num, "mode": e["mode"], "status": status, "note": note,
+                     "remark": (e.get("remark") or "")[:700],
                      "where": (e.get("par_text") or e.get("location") or "")[:120],
                      "location": e.get("location", ""),
                      "was": (e.get("was") or "")[:600], "shall": (e.get("shall") or "")[:1200],
@@ -1704,29 +1711,40 @@ def _write_report(project: str, report: dict) -> Path:
             doc.add_paragraph("Правок для этого тома нет.")
             continue
         pdf_rows = {str(r.get("number")): r for r in (pdf.get("rows") or [])}
-        tbl = doc.add_table(rows=1, cols=7)
+        tbl = doc.add_table(rows=1, cols=8)
         try:
             tbl.style = "Table Grid"
         except KeyError:
             pass
-        for j, hdr in enumerate(("№", "Где (том, пункт)", "БЫЛО", "СТАЛО", "Основание (источник в ПД)",
-                                 "Способ внесения", "Приложения")):
+        for j, hdr in enumerate(("№", "Замечание", "Где (том, пункт)", "БЫЛО", "СТАЛО",
+                                 "Основание (источник в ПД)", "Способ внесения / что сделать", "Приложения")):
             tbl.rows[0].cells[j].text = hdr
         for r in rows:
             c = tbl.add_row().cells
             pr = pdf_rows.get(str(r["number"]))
             way = r["status"] + (f"; в PDF: {pr['status']}" + (f" стр. {pr['page']}" if pr.get("page") else "")
                                  if pr else "")
+            def _cut(t: str, n: int) -> str:
+                return t if len(t) <= n else t[:n].rstrip() + " … [обрезано, полностью — в ответе]"
             c[0].text = r["number"]
-            c[1].text = (r.get("location") or r.get("where") or "")
-            c[2].text = r.get("was") or "—"
-            c[3].text = r.get("shall") or "—"
-            c[4].text = "; ".join(r.get("sources") or []) or "—"
-            c[5].text = (way + (f"\n{r['note']}" if r.get("note") else "")).strip()
-            c[6].text = "; ".join(r["attachments"])
+            c[1].text = _cut(r.get("remark") or "—", 500)
+            c[2].text = (r.get("location") or r.get("where") or "")
+            c[3].text = _cut(r.get("was") or "—", 590)
+            c[4].text = _cut(r.get("shall") or "—", 1190)
+            c[5].text = "; ".join(_human_source(x) for x in (r.get("sources") or [])) or "—"
+            c[6].text = (way + (f"\n{r['note']}" if r.get("note") else "")).strip()
+            c[7].text = "; ".join(r["attachments"])
     p = out_dir / f"{_REPORT_NAME}.docx"
     doc.save(str(p))
     return p
+
+
+def _human_source(src: str) -> str:
+    """«Раздел ПД №5_ПОС1_том 5.1.2.pdf стр. 125» → «ПОС1, том 5.1.2, стр. 125»."""
+    m = re.match(r"(?:Раздел ПД №\d+_)?([^_]+?)_?том\s*([\d.]+)\.(?:pdf|docx?)\s*(.*)$", src.strip(), re.I)
+    if m:
+        return f"{m.group(1).strip()}, том {m.group(2).rstrip('.')}" + (f", {m.group(3).strip()}" if m.group(3).strip() else "")
+    return re.sub(r"\.(?:pdf|docx?)\b", "", src.strip(), flags=re.I)
 
 
 def last_report(project: str) -> dict:
@@ -1937,7 +1955,7 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
                 items = [{"number": e["number"], "edit_was": e.get("was", ""),
                           "edit_shall": e["shall"], "edit_location": e.get("location", ""),
                           "location_mismatch": "не соответствует замечанию" in (e.get("hint") or ""),
-                          "warn": (e.get("hint") or "") if e["mode"] == "manual" else ""}
+                          "warn": (e.get("hint") or "программа не подтвердила место правки") if e["mode"] == "manual" else ""}
                          for e in plan if e["mode"] != "skip"]
                 pdf_rep = annotate_pdf(orig_pdf, items, out_dir / f"{src.stem}_ПРАВКИ.pdf")
                 by_num = {str(r.get("number")): r for r in pdf_rep.get("rows") or []}
