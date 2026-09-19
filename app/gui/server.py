@@ -407,6 +407,7 @@ def api_answers(q, body):
                "shall_unverified": bool(a.get("shall_unverified")),
                "no_change": bool(a.get("no_change")),
                "answer_overclaims": bool(a.get("answer_overclaims")),
+               "foreign_pk_values": a.get("foreign_pk_values") or [],
                "was_kept_from_previous": bool(a.get("was_kept_from_previous")),
                "edit_was_candidates": a.get("edit_was_candidates") or [],
                "attachments": a.get("attachments") or [],

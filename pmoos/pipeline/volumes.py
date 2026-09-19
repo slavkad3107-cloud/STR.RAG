@@ -308,9 +308,9 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
     except Exception:  # noqa: BLE001
         _same_text = lambda a, b: False      # noqa: E731
     try:
-        passport = passport_text(project, oos_volumes(project, "OOS"))
+        passport_txt = passport_text(project, oos_volumes(project, "OOS"))
     except Exception:  # noqa: BLE001
-        passport = ""
+        passport_txt = ""
     changed = cleared = added = nochange = 0
     for a in answers:
         shall = (a.get("edit_shall") or "").strip()
@@ -327,10 +327,31 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             for t in toks:
                 for m in list(_rx.finditer(texts[t]))[:3]:
                     near_parts.append(texts[t][max(0, m.start() - 1500): m.end() + 1500])
-        ctx = "\n".join(near_parts) + "\n" + (a.get("remark") or "") + "\n" + passport + "\n" + \
+        ctx = "\n".join(near_parts) + "\n" + (a.get("remark") or "") + "\n" + passport_txt + "\n" + \
             "\n".join(str(x.get("snippet") or "") for x in (a.get("sources") or []) + (a.get("retrieved_sources") or []))
         old = list(a.get("unsupported_numbers") or [])
         new = unsupported_numbers(shall, ctx)
+        if new:
+            # приёмка, рек. 7: 78 % флагов были ложными — число есть в томе, но дальше 1500
+            # знаков. Окрестность обязательна только когда «стало» МЕНЯЕТ число из «было»
+            # (в «было» есть значение той же единицы); иначе подтверждает весь том-адресат
+            _, was_pairs = _num_unit_pairs(a.get("edit_was") or "")
+            was_fams = {f for _, f in was_pairs}
+            whole_nums, whole_pairs = _num_unit_pairs("\n".join(texts[t] for t in toks))
+            kept = []
+            for label in new:
+                head = _num_head(label)
+                canon = head.rstrip("0").rstrip(".") if "." in head else head
+                _nm = _NUM_TOK_RX.match(label)
+                um = _UNIT_AFTER_RX.match(label[_nm.end():]) if _nm else None
+                fam = (um.lastgroup or "") if um else ""
+                if fam and fam in was_fams:
+                    kept.append(label)                      # меняет значение из «было» — строго
+                elif (fam and (canon, fam) in whole_pairs) or (not fam and canon in whole_nums):
+                    continue                                # есть в томе — не выдумка
+                else:
+                    kept.append(label)
+            new = kept
         if sorted(_num_head(x) for x in old) != sorted(_num_head(x) for x in new):
             new_heads = {_num_head(x) for x in new}
             old_heads = {_num_head(x) for x in old}
@@ -343,6 +364,23 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             a["no_change"] = True
             nochange += 1
             changed += 1
+        # показатели чужого пускового комплекса (приёмка, рек. 6) — без ИИ, по паспорту ПК
+        try:
+            pp_all = passport(project)
+            tvs = list(a.get("target_volumes") or [])
+            fp: list[str] = []
+            if len(tvs) == 1:
+                fp = foreign_pk_values(shall, pk_of(tvs[0]), pp_all)
+            for tok, ed in (a.get("volume_edits") or {}).items():
+                if isinstance(ed, dict):
+                    fp += [f"том {tok}: {x}" for x in foreign_pk_values(ed.get("edit_shall") or "", pk_of(tok), pp_all)]
+            if fp != list(a.get("foreign_pk_values") or []):
+                a["foreign_pk_values"] = fp
+                changed += 1
+                if fp and a.get("confidence") != "low":
+                    a["confidence"] = "low"
+        except Exception:  # noqa: BLE001 — проверка вторична
+            pass
         su = bool(a.get("unsupported_numbers")) and bool(a.get("requires_docs"))
         if su != bool(a.get("shall_unverified")):
             a["shall_unverified"] = su
@@ -410,9 +448,13 @@ _NOT_VALUE_RXS = [
     re.compile(r"(?:№|N)\s*[\w./\-–‑]+", re.I),                                          # № 2409-р, № 717/14/15-П-1
     re.compile(r"\b\d+(?:[/\-–‑]\d+)+(?:[/\-–‑][А-ЯA-Zа-яa-z\d.]+)+"),                   # 117-24/С
     re.compile(r"\b(?:ст|стать\w+|п|пп|пункт\w*|табл\w*|таблиц\w*|рис\w*|прил\w*|приложени\w*|раздел\w*|глав\w*|"
-               r"том\w*|лист\w*|стр|ИЗА|источник\w*\s*№?)\.?\s*№?\s*\d+(?:\.\d+)*", re.I),
+               r"том\w*|лист\w*|стр|ИЗА|источник\w*\s*№?)\.?\s*№?\s*\d+(?:\.\d+)*"
+               r"(?:\s*(?:,|и|–|-|‑|—)\s*№?\s*\d+(?:\.\d+)*)*", re.I),
 ]
 _UNIT_FAMILIES = [
+    ("t_m3", r"т/м[³3]"), ("kg_m3", r"кг/м[³3]"), ("mg_m3", r"мг/м[³3]"), ("g_s", r"г/с\b"), ("t_year", r"т/год"),
+    ("m3_s", r"м[³3]/с\b"), ("m3_h", r"м[³3]/ч\w*"), ("m3_day", r"м[³3]/сут\w*"), ("km_h", r"км/ч\w*"), ("l_s", r"л/с\b"),
+    ("rub_t", r"руб\w*\.?/т\b"),
     ("mes", r"мес\w*"), ("mm", r"мм\b"), ("mg", r"мг\b"), ("m3", r"м[³3]|куб\w*\.?\s*м\w*"),
     ("m2", r"м[²2]|кв\.?\s*м\w*"), ("km", r"км\b|километр\w*"), ("ha", r"га\b|гектар\w*"),
     ("db", r"дб\s?а?\b"), ("kg", r"кг\b"), ("pct", r"%|процент\w*"), ("chel", r"чел\w*"),
@@ -464,7 +506,9 @@ def unsupported_numbers(text: str, context: str, *, strict_units: bool = True) -
         um = _UNIT_AFTER_RX.match(masked[m.end(): m.end() + 14])
         if um and strict_units:
             fam = um.lastgroup or ""
-            if (c, fam) in ctx_pairs:
+            # «663,2 руб.» подтверждается и «663,2 руб./т»: сравниваем основу единицы
+            base = fam.split("_")[0]
+            if (c, fam) in ctx_pairs or any(cc == c and ff.split("_")[0] == base for cc, ff in ctx_pairs):
                 continue
             label = f"{raw} {um.group(0).strip()}"
         else:
@@ -571,6 +615,50 @@ def passport(project: str) -> dict[str, dict]:
                     alts.append(d)
             out.setdefault(pk, {})[key] = dict(best, alts=alts[:2])
     return dict(sorted(out.items()))
+
+
+def foreign_pk_values(text: str, pk: str | None, pp: dict[str, dict]) -> list[str]:
+    """Показатели ДРУГОГО пускового комплекса в тексте правки для тома ПК `pk` (приёмка,
+    рек. 6: в том 6.2 уходили «82 чел.» ПК 1 и «16,8 км» всего объекта): значение чужого
+    ПК с той же единицей стоит в тексте, а своего значения там нет."""
+    if not pk or not text or pk not in pp:
+        return []
+    _, pairs = _num_unit_pairs(text)
+    fam_of = {"length_route": "km", "workers": "chel", "duration": "mes"}
+    out: list[str] = []
+
+    def canon(v: str) -> str:
+        v = str(v).replace(",", ".")
+        return v.rstrip("0").rstrip(".") if "." in v else v
+    for key, fam in fam_of.items():
+        own = canon((pp.get(pk, {}).get(key) or {}).get("value") or "")
+        if not own:
+            continue
+        own_present = any(f == fam and _close_num(c, own) for c, f in pairs)
+        for other, vals in pp.items():
+            if other == pk:
+                continue
+            val = canon((vals.get(key) or {}).get("value") or "")
+            if val and not _close_num(val, own) and any(f == fam and _close_num(c, val) for c, f in pairs) \
+                    and not own_present:
+                out.append(f"{val} {(vals.get(key) or {}).get('unit', '')} — показатель ПК {other}, а том относится к ПК {pk} "
+                           f"(своё значение: {own})")
+    # «протяжённость … 16,8 км» — длина всего объекта в томе одного комплекса
+    own_len = canon((pp.get(pk, {}).get("length_route") or {}).get("value") or "")
+    if own_len:
+        for m in re.finditer(r"(?:протяж[её]нност\w*|длин\w*)[^.;\n]{0,160}?(\d+(?:[.,]\d+)?)\s*км\b", text, re.I):
+            v = canon(m.group(1))
+            if not _close_num(v, own_len) and not any(v in x for x in out):
+                out.append(f"протяжённость {m.group(1)} км не совпадает с длиной ПК {pk} ({own_len} км по ТКР)")
+    return out
+
+
+def _close_num(a: str, b: str) -> bool:
+    try:
+        fa, fb = float(a), float(b)
+        return abs(fa - fb) <= 0.005 * max(abs(fa), abs(fb), 1e-9)
+    except ValueError:
+        return a == b
 
 
 def passport_text(project: str, oos_map: dict[str, str] | None = None, *, for_answer: bool = True) -> str:

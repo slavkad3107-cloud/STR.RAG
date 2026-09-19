@@ -841,6 +841,11 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
                         " — проверить и внести вручную"
             plan.append(e)
             continue
+        if a.get("foreign_pk_values"):
+            e["hint"] = "в «стало» показатель другого пускового комплекса: " + \
+                        "; ".join(str(x) for x in a["foreign_pk_values"][:3])
+            plan.append(e)
+            continue
         if a.get("unsupported_requisites"):
             # реквизиты (№ … от …, организации), которых нет в источниках, — не вносить
             reqs = "; ".join(str(x) for x in (a.get("unsupported_requisites") or [])[:5])
@@ -1026,7 +1031,7 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
 _HEAD_LINE_RX = re.compile(r"^\s*\d{1,2}(?:\.\d{1,2}){1,4}\.?\s+[А-ЯЁA-Z]")
 _META_RX = re.compile(r"см\.\s*поле|edit_shall|edit_was|<[^<>\n]{2,80}>|\{[^{}\n]{2,60}\}|"
                       r"\(существующ\w+\s+(?:строк|данн|текст|значен)[^)]{0,80}\)|см\.\s*(?:таблиц\w*\s*)?(?:выше|ниже)|"
-                      r"паспорт\w*\s+проекта|таблиц\w*\s+[XХ](?:[./][YУ])?\b|№\s*[\w\-]*(?:…|\.{3})|"
+                      r"паспорт\w*\s+проекта|служебн\w+\s+справк\w+|фрагмент\w*\s*\[\d+\]|раздел\w*\s+OOS\b|attachments|таблиц\w*\s+[XХ](?:[./][YУ])?\b|№\s*[\w\-]*(?:…|\.{3})|"
                       r"^\s*в\s+раздел\w*\s+[^.]{0,60}\bдобавить", re.I | re.M)
 
 
@@ -1835,6 +1840,14 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
             out.append(a2)
         else:
             out.append(a)
+    # флаг «показатель чужого ПК» относится к КОНКРЕТНОМУ тому («том 6.2: …») — в остальных
+    # томах он правку не блокирует
+    if tok:
+        for k, a in enumerate(out):
+            fp = a.get("foreign_pk_values") or []
+            mine_fp = [x for x in fp if not str(x).startswith("том ") or str(x).startswith(f"том {tok}:")]
+            if len(mine_fp) != len(fp):
+                out[k] = dict(a, foreign_pk_values=mine_fp)
     return out
 
 

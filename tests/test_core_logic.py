@@ -747,7 +747,7 @@ def test_unsupported_numbers_location_and_normatives(tmp_path, monkeypatch):
     from pmoos.pipeline import volumes as V
     ctx = "Объём ГВС 0,2135 м³/с при температуре 450 °C. Высота источника 2 м. Таблица 4.2."
     got = V.unsupported_numbers("Объём газовоздушной смеси принят 5 м³/с (18 000 м³/ч) при 20 °C, высота 0,2 м; см. п. 3.5.2, табл. 4.2, 2024 г.", ctx)
-    assert "18 000 м³" in got and "20 °C" in got and "0,2 м" in got and "3.5.2" not in " ".join(got) and "2024" not in got
+    assert "18 000 м³/ч" in got and "20 °C" in got and "0,2 м" in got and "3.5.2" not in " ".join(got) and "2024" not in got
     assert V.unsupported_numbers("Объём ГВС 0,2135 м³/с при 450 °C", ctx) == []
     # раунд 4 (тестировщик №4): число с единицей подтверждается только той же парой
     # «число + единица»; даты, ФККО, шифры, нормативы, номера ИЗА — не значения
@@ -1172,6 +1172,24 @@ def test_v056_novelty_guard_claims_topic_and_safe_autoedits(tmp_path, monkeypatc
     assert rows["5"]["status"] == "✓ заменено" and "письмо № _____ от _____" in body
     assert "согласованы с территориальным управлением Росрыболовства письмом." not in body
     assert all(r["note"] for r in rows.values() if r["status"] == "вручную")
+
+
+def test_v056_foreign_pk_values_and_was_carryover():
+    # приёмка Т6, рек. 6 и 8: в том ПК 2 уходили «82 чел.» (ПК 1) и «16,8 км» (весь объект);
+    # подтверждённое «было» прошлого прогона подставлялось к несогласованному «стало»
+    from pmoos.pipeline import volumes as V
+    from pmoos.pipeline.block1_answers import _was_fits_shall
+    pp = {"1": {"workers": {"value": "82", "unit": "чел."}, "length_route": {"value": "7.3", "unit": "км"}},
+          "2": {"workers": {"value": "75", "unit": "чел."}, "length_route": {"value": "5.92", "unit": "км"}}}
+    got = V.foreign_pk_values("Численность работающих 82 человека, протяжённость реконструируемого участка 16,8 км.", "2", pp)
+    assert any("ПК 1" in x for x in got) and any("16,8" in x for x in got)
+    assert V.foreign_pk_values("Численность 75 чел., протяжённость 5,92 км; скорость 60 км/ч (в ПК 1 — 82 чел.)", "2", pp) == []
+    assert V.foreign_pk_values("82 чел.", None, pp) == []
+    assert _was_fits_shall("Численность работающих 66 человек.", "Численность работающих 82 человека.")
+    assert not _was_fits_shall("Численность работающих 66 человек.", "| N | Машина |\\n|---|---|\\n| 1 | Экскаватор |\\n| 2 | Бульдозер |")
+    # составные единицы и списки таблиц — не выдуманные числа
+    assert V.unsupported_numbers("плотность 7,85 т/м³, см. в таблицах 3.33, 3.34 и 3.35; скорость 60 км/ч",
+                                 "плотность стали 7,85 т/м3; скорость 60 км/ч") == []
 
 
 def test_strict_placement_reserved_appendix_and_final_check(tmp_path, monkeypatch):

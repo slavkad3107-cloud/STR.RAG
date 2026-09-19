@@ -54,6 +54,23 @@ _DONE_RX = re.compile(
     r"выполнен[ыоа]?|представлен[ыоа]?)\b", re.I)
 
 
+def _was_fits_shall(was: str, shall: str) -> bool:
+    """«Стало» — правка ЭТОЙ цитаты: заметное сходство (≥ 0,5) либо цитата целиком входит
+    в «стало»; markdown-таблица против одной фразы — не подходит."""
+    import difflib
+    from .volumes import normalize
+    w, s = normalize(was), normalize(shall)
+    if not w or not s:
+        return False
+    if s.count("|") >= 4 and w.count("|") < 2:
+        return False
+    if w in s:
+        return True
+    if len(s) > 4 * len(w) or len(w) > 4 * len(s):
+        return False
+    return difflib.SequenceMatcher(None, w, s, autojunk=False).ratio() >= 0.5
+
+
 def _sys_for(target: str, scope_text: str | None = None) -> str:
     """scope_text — замечание + найденные фрагменты: справка об устаревших
     нормативах даётся только по документам, которые там названы."""
@@ -407,13 +424,30 @@ def run_block1(project: str, cfg: Config | None = None, *,
             # часто даёт пересказ там, где раньше стояла дословная цитата тома — старая
             # цитата и её место сохраняются, новое «стало» остаётся
             old = prev_by_num.get(str(a["number"])) or {}
-            if old.get("was_verified") and not a.get("was_verified") and (old.get("edit_was") or "").strip():
+            if old.get("was_verified") and not a.get("was_verified") and (old.get("edit_was") or "").strip() \
+                    and not _was_fits_shall(old.get("edit_was") or "", a.get("edit_shall") or ""):
+                # цитата есть, но новое «стало» к ней не подходит (приёмка, рек. 8: таблица против
+                # одной фразы) — не подставляем, а отдаём как кандидата места
+                a.setdefault("edit_was_candidates", []).insert(
+                    0, {"volume": "", "score": old.get("was_score", 0.0), "quote": (old.get("edit_was") or "")[:500],
+                        "note": "подтверждённая цитата прошлого прогона"})
+            elif old.get("was_verified") and not a.get("was_verified") and (old.get("edit_was") or "").strip():
                 a["edit_was_unverified"] = a.get("edit_was") or a.get("edit_was_unverified") or ""
                 a["edit_was"] = old["edit_was"]
                 a["edit_was_src"] = old.get("edit_was_src") or {}
                 a["was_verified"] = True
                 a["was_score"] = old.get("was_score", 0.0)
                 a["was_kept_from_previous"] = True
+                # и в правку по тому-адресату — иначе цитата не доходила до тома (приёмка)
+                for _tok, _ed in (a.get("volume_edits") or {}).items():
+                    _old_ed = (old.get("volume_edits") or {}).get(_tok) or {}
+                    if isinstance(_ed, dict) and not (_ed.get("edit_was") or "").strip():
+                        _q = (_old_ed.get("edit_was") or "") if _old_ed.get("was_verified") else ""
+                        if not _q and len(a.get("target_volumes") or []) == 1:
+                            _q = old["edit_was"]
+                        if _q and _was_fits_shall(_q, _ed.get("edit_shall") or ""):
+                            _ed["edit_was"] = _q
+                            _ed["was_verified"] = True
             by_num[str(a["number"])] = a
         _save_merged(project, remarks, by_num, cfg, object_type, partial=True)
         # ИИ МЁРТВ ЦЕЛИКОМ (все провайдеры упали на всём пакете) — дальше идти
@@ -716,6 +750,19 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         requires_docs = bool((data.get("missing_data") or "").strip()) or \
             answer_text.lstrip().lower().startswith("требуется") or bool(data.get("attachments"))
         unsupported_nums = unsupported_numbers(data.get("edit_shall", ""), _ctx_full + "\n" + (r.text or ""))
+        foreign_pk: list[str] = []
+        try:
+            from .volumes import foreign_pk_values, passport as _passport, pk_of as _pk_of
+            _pp = _passport(project)
+            _tvs = tv_by_idx.get(idx, [])
+            if len(_tvs) == 1:
+                foreign_pk = foreign_pk_values(data.get("edit_shall", ""), _pk_of(_tvs[0]), _pp)
+            for _tok, _ed in (data.get("volume_edits") or {}).items() if isinstance(data.get("volume_edits"), dict) else []:
+                if isinstance(_ed, dict):
+                    foreign_pk += [f"том {_tok}: {x}" for x in
+                                   foreign_pk_values(_ed.get("edit_shall") or "", _pk_of(_tok), _pp)]
+        except Exception:  # noqa: BLE001 — проверка вторична
+            foreign_pk = []
         shall_unverified = bool(unsupported_nums) and requires_docs
         # флаги качества правки
         _shall = (data.get("edit_shall") or "").strip()
@@ -744,6 +791,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         if answer_overclaims:
             _need = (data.get("missing_data") or "").strip() or (
                 "«стало» совпадает с «было»" if no_change else "заполнить отмеченные поля/подтвердить числа")
+            _need = re.sub(r"\s+", " ", _need).strip(" .;")
             answer_text = (f"ПРАВКА НЕ ЗАВЕРШЕНА — требуется: {_need[:400]}. После получения данных правка "
                            f"вносится в: {(data.get('edit_location') or 'место уточнить')[:160]}.\n"
                            f"Черновик ответа: {answer_text}")
@@ -776,7 +824,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         # «было» + непустое «стало» + ни одного неподтверждённого реквизита/числа +
         # есть источники; «Требуется»/нет источников → не выше medium; выдумки → low
         if unsupported_refs or low_support or unsupported or shall_unverified or no_change \
-                or answer_overclaims or not _shall:
+                or answer_overclaims or not _shall or foreign_pk:
             confidence = "low"
         elif was_verified and _shall and used_sources and not requires_docs and not location_mismatch \
                 and not no_change and not unsupported_nums:
@@ -827,6 +875,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             "shall_missing": shall_missing,
             "no_change": no_change,
             "answer_overclaims": answer_overclaims,
+            "foreign_pk_values": foreign_pk,
             "requires_docs": requires_docs,
             "attachments": data.get("attachments", []),
             "confidence": confidence,
