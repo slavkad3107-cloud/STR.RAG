@@ -833,7 +833,10 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
             plan.append(e)
             continue
         e["suspect"] = bool(a.get("unsupported_requisites"))
-        novel = _novel_entities(shall, was + " " + e["basis"], ix)
+        # перепроверка ответов (reverify) уже сверила «стало» со ВСЕЙ базой проекта — берём её
+        # итог; иначе сверяем сами с «было», замечанием, источниками и томом
+        novel = (list(a.get("unsupported_entities_shall") or []) if "unsupported_entities_shall" in a
+                 else _novel_entities(shall, was + " " + e["basis"], ix))
         if novel:
             e["suspect"] = True
             # СТОРОЖ НОВИЗНЫ (приёмка, рек. 1): нормативы, статьи, названия документов и
@@ -841,6 +844,11 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
             # источниках ответа, ни в самом томе, — выдумка ИИ до проверки экспертом
             e["hint"] = "в «стало» новые ссылки/организации без источника: " + "; ".join(novel[:5]) + \
                         " — проверить и внести вручную"
+            plan.append(e)
+            continue
+        if a.get("already_in_volume"):
+            e["mode"] = "skip"
+            e["hint"] = "такой текст уже есть в томе — менять нечего"
             plan.append(e)
             continue
         if a.get("foreign_pk_values"):
@@ -1113,10 +1121,10 @@ def _alnum_key(t: str) -> str:
     return re.sub(r"[^0-9a-zа-я]+", "", (t or "").lower().replace("ё", "е"))
 
 
-def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None) -> list[str]:
+def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_key: str = "") -> list[str]:
     """Сущности «стало», которых нет в «было»/замечании/источниках и в самом томе:
     нормативы и статьи, НАЗВАНИЕ документа после номера, даты законов, организации."""
-    base = _alnum_key(basis)
+    base = _alnum_key(basis) + (extra_key or "")
     if ix is not None:
         if not hasattr(ix, "_all_key"):
             ix._all_key = _alnum_key(" ".join(decode_garbled(t) for t in ix.text))
@@ -1131,6 +1139,8 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None) -> list[
             out.append(f"дата закона {m.group(1)}")
     for m in _ORG_RX.finditer(shall or ""):
         org = m.group(0).strip(" ,.;")
+        if "<" in org or "_" in org:
+            continue
         k = _alnum_key(org)
         if len(k) >= 8 and k not in base and k[: max(8, int(len(k) * 0.7))] not in base:
             out.append(org[:80])
@@ -1522,7 +1532,7 @@ _REPORT_NAME = "КОРР_финал-проверка"
 
 
 _REF_RX = re.compile(
-    r"(?:ГОСТ(?:\s*Р)?|СП|СНиП|СанПиН|РД|ОДМ|ВСН|МУ|ГН)\s*№?\s*\d[\d./\-–‑]*\d|"
+    r"(?<![А-Яа-яЁёA-Za-z])(?:ГОСТ(?:\s*Р)?|СП|СНиП|СанПиН|РД|ОДМ|ВСН|МУ|ГН)\s*№?\s*\d[\d./\-–‑]*\d|"
     r"(?:ст\.|стать[яеию])\s*\d+(?:\.\d+)?|"
     r"№\s*[\w/\-–‑]*\d[\w/\-–‑]*(?:\s*от\s*\d{1,2}[.\s][\w.]+\s*\d{2,4})?|"
     r"\d+-ФЗ", re.I)

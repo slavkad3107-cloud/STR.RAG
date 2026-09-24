@@ -408,6 +408,8 @@ def api_answers(q, body):
                "no_change": bool(a.get("no_change")),
                "answer_overclaims": bool(a.get("answer_overclaims")),
                "foreign_pk_values": a.get("foreign_pk_values") or [],
+               "unsupported_entities": a.get("unsupported_entities") or [],
+               "already_in_volume": bool(a.get("already_in_volume")),
                "was_kept_from_previous": bool(a.get("was_kept_from_previous")),
                "edit_was_candidates": a.get("edit_was_candidates") or [],
                "attachments": a.get("attachments") or [],

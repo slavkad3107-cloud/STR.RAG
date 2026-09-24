@@ -862,6 +862,13 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             if data.get(_k):
                 data[_k] = _svc_rx.sub("по данным томов ПОС и ТКР", data[_k])
         _shall = (data.get("edit_shall") or "").strip()
+        answer_text = re.sub(r"\*\*|__|`", "", answer_text or "")
+        for _k in ("edit_shall", "edit_was", "correction", "edit_location", "missing_data"):
+            if isinstance(data.get(_k), str):
+                data[_k] = re.sub(r"\*\*|`", "", data[_k])
+        if isinstance(data.get("edit_location"), str):
+            data["edit_location"] = re.sub(r",?\s*раздел\w*\s+OOS\b,?", ",", data["edit_location"], flags=re.I).strip(" ,")
+        _shall = (data.get("edit_shall") or "").strip()
         _placeholders = bool(re.search(r"<[^<>\n]{2,80}>|_{3,}|\bХХ+\b|\bXX+\b", _shall))
         # завершённая замена по подтверждённому «было» без заглушек и без чисел без источника —
         # это сделанная правка, даже если ИИ попутно перечислил «чего не хватает» (приёмка: №47, №74)
@@ -874,7 +881,11 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             _need = (data.get("missing_data") or "").strip() or (
                 "«стало» совпадает с «было»" if no_change else "заполнить отмеченные поля/подтвердить числа")
             _need = re.sub(r"\s+", " ", _need).strip(" .;")
-            answer_text = (f"ПРАВКА НЕ ЗАВЕРШЕНА — требуется: {_need[:400]}. После получения данных правка "
+            _need = re.sub(r"(?:раздел\w*|пол[ея])\s+(?:attachments|missing_data|edit_\w+)", "перечень приложений", _need, flags=re.I)
+            if len(_need) > 400:                       # режем по границе предложения, а не слова
+                _cut = max(_need[:400].rfind(". "), _need[:400].rfind("; "))
+                _need = _need[:_cut] if _cut > 120 else _need[:400].rsplit(" ", 1)[0] + "…"
+            answer_text = (f"ПРАВКА НЕ ЗАВЕРШЕНА — требуется: {_need}. После получения данных правка "
                            f"вносится в: {(data.get('edit_location') or 'место уточнить')[:160]}.\n"
                            f"Черновик ответа: {answer_text}")
         # адрес правки: из подтверждённого «было» (лист) или из текста замечания
@@ -898,7 +909,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         # СЛАБАЯ ОПОРА НА ИСТОЧНИКИ (по итогам dex-ревью): для замечаний экспертизы
         # ответ «от себя» недопустим. Если retrieval НИЧЕГО не нашёл в ПД — помечаем
         # ответ, чтобы инженер проверил вручную (галлюцинация вероятна).
-        low_support = not hits
+        low_support = not hits or not used_sources
         # ГЕЙТ ДОСТОВЕРНОСТИ: выдуманные нормативы/ЗВ/техника (consistency.issues)
         # или отсутствие опоры → принудительно снижаем confidence и помечаем.
         unsupported_refs = bool(cons.get("issues"))

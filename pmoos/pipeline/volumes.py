@@ -298,6 +298,46 @@ def _num_head(label: str) -> str:
     return re.sub(r"\s", "", m.group(0)).replace(",", ".") if m else (label or "")
 
 
+_VOL_KEYS: dict[tuple[str, int], str] = {}
+_PROJECT_KEYS: dict[str, tuple[float, str]] = {}
+
+
+def project_text_key(project: str) -> str:
+    """Весь проиндексированный текст проекта без пробелов и знаков (из кэша поиска
+    bm25_corpus.pkl, без открытия векторной базы) — чтобы реальные реквизиты из любого
+    тома проекта (справки ЦГМС в ИЭИ, письма в ИРД) не считались выдумкой. Нет кэша — «»."""
+    from ..paths import project_paths
+    from ..output.docx_writer import _alnum_key, decode_garbled
+    fp = project_paths(project)["root"] / "bm25_corpus.pkl"
+    try:
+        mt = fp.stat().st_mtime
+    except OSError:
+        return ""
+    hit = _PROJECT_KEYS.get(project)
+    if hit and hit[0] == mt:
+        return hit[1]
+    try:
+        import pickle
+        with fp.open("rb") as f:
+            data = pickle.load(f)
+        key = _alnum_key(decode_garbled(" ".join(data.get("texts") or [])))
+    except Exception:  # noqa: BLE001
+        key = ""
+    _PROJECT_KEYS.clear()
+    _PROJECT_KEYS[project] = (mt, key)
+    return key
+
+
+def _vol_key(tok: str, texts: dict[str, str]) -> str:
+    """Текст тома без пробелов и знаков (кэш на время процесса) — для проверки «уже есть в томе»."""
+    from ..output.docx_writer import _alnum_key
+    k = (tok, len(texts.get(tok, "")))
+    if k not in _VOL_KEYS:
+        _VOL_KEYS.clear()
+        _VOL_KEYS[k] = _alnum_key(texts.get(tok, ""))
+    return _VOL_KEYS[k]
+
+
 def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
     """ПЕРЕПРОВЕРКА ФЛАГОВ готовых ответов без ИИ (раунд 4, тестировщик №4): числа
     «стало» сверяются с ПОЛНЫМ текстом тома-адресата + фрагментами-источниками +
@@ -379,6 +419,34 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                 changed += 1
                 if fp and a.get("confidence") != "low":
                     a["confidence"] = "low"
+        except Exception:  # noqa: BLE001 — проверка вторична
+            pass
+        # НЕЧИСЛОВЫЕ ВЫДУМКИ (приёмка: «Полигон № 12», ФГАУ «Рыболовство», ПП № 881 с выдуманным
+        # названием — детектор чисел их не видит): нормативы, статьи, названия документов и
+        # организации из «стало» и текста ответа, которых нет в замечании, источниках и томе
+        try:
+            from ..output.docx_writer import _novel_entities, _alnum_key
+            basis = (a.get("remark") or "") + " " + (a.get("edit_was") or "") + " " + \
+                " ".join(str(x.get("snippet") or "") for x in (a.get("sources") or []) + (a.get("retrieved_sources") or [])) + \
+                " " + " ".join(texts[t] for t in toks)
+            pkey = project_text_key(project)
+            ents_shall = _novel_entities(shall, basis, extra_key=pkey)
+            ents = ents_shall + [x for x in _novel_entities(
+                re.sub(r"^ПРАВКА НЕ ЗАВЕРШЕНА[^\n]*\n", "", a.get("answer") or ""), basis, extra_key=pkey)
+                if x not in ents_shall]
+            if ents != list(a.get("unsupported_entities") or []) or "unsupported_entities_shall" not in a:
+                a["unsupported_entities"] = ents
+                a["unsupported_entities_shall"] = ents_shall
+                changed += 1
+            if ents and a.get("confidence") != "low":
+                a["confidence"] = "low"
+            # «СТАЛО» УЖЕ ЕСТЬ В ТОМЕ (приёмка: №29, 44, 66 — «уточнены», а текст повторяет том)
+            key = _alnum_key(shall)
+            if len(key) >= 80 and not a.get("no_change") and any(key in _vol_key(t, texts) for t in toks):
+                a["no_change"] = True
+                a["already_in_volume"] = True
+                nochange += 1
+                changed += 1
         except Exception:  # noqa: BLE001 — проверка вторична
             pass
         su = bool(a.get("unsupported_numbers")) and bool(a.get("requires_docs"))
