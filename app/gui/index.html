@@ -611,6 +611,11 @@ function showAns(i) {
     ${a.location_mismatch ? `<div class="warn">⚠ «Где править» указывает на чужой том (не том-адресат) — уточните адрес правки в томе ООС.</div>` : ""}
     <h3>КАК БЫЛО ${a.was_verified ? '<span class="badge g">цитата подтверждена в томе</span>' : (a.edit_was ? '<span class="badge w">не проверено</span>' : "")}</h3>${ta("edWas", a.edit_was, 3)}
     ${a.edit_was_unverified ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${esc(a.edit_was_unverified.slice(0,300))}» — впишите дословную цитату из тома или оставьте пустым.</div>` : ""}
+    ${((window._placeCands||{})[String(a.number)]||[]).length ? `<div class="warn">Программа нашла в томе похожее место, но не дословно. Если это тот абзац — нажмите «Принять место»: он станет «было», и правка внесётся заменой при записи.</div>` +
+      (window._placeCands[String(a.number)]).map((c, j) => `<div style="margin:2px 0;padding:4px 6px;border-left:3px solid #c90">
+        <button class="act" data-placecand="${j}" style="padding:1px 8px">✔ Принять место (том ${esc(c.volume)}, сходство ${Math.round(c.score*100)}%)</button>
+        <div class="mut" style="margin-top:3px"><b>В томе сейчас:</b> ${esc(c.text.slice(0, 500))}</div>
+        <div class="mut"><b>Станет:</b> ${esc((c.shall||"").slice(0, 300))}</div></div>`).join("") : ""}
     ${(a.edit_was_candidates||[]).length ? `<div class="mut">Похожие фрагменты тома (выберите дословное «было»):</div>` +
       a.edit_was_candidates.map((c, i) => `<div style="margin:2px 0;padding:3px 6px;border-left:3px solid var(--line)">
         <button class="sec" data-wascand="${i}" style="padding:1px 6px">✔ взять</button> <span class="mut">том ${esc(c.volume)} · ${Math.round(c.score*100)}%</span>
@@ -635,6 +640,16 @@ function showAns(i) {
     $("edWas").value = (a.edit_was_candidates[+b.dataset.wascand] || {}).quote || "";
     toast("Цитата подставлена в «КАК БЫЛО» — нажмите «💾 Сохранить правку».");
   });
+  $("ansDetail").querySelectorAll("[data-placecand]").forEach(b => b.onclick = async () => {
+    const c = ((window._placeCands||{})[String(a.number)]||[])[+b.dataset.placecand];
+    if (!c) return;
+    try {
+      await api("corr_accept", {project: P, number: a.number, volume: c.volume, text: c.text});
+      toast("Место принято: абзац тома стал «было». Нажмите «🔎 Проверить размещение» ещё раз.");
+      delete window._placeCands[String(a.number)];
+      await renderAnswers();
+    } catch (e) { err(e); }
+  });
   $("ansDetail").querySelectorAll("[data-scan]").forEach(b => b.onclick = () => {
     $("scanBox2").innerHTML = `<img class="scan" src="${b.dataset.scan}&t=${Date.now()}"
       onerror="this.outerHTML='<div class=warn>Лист недоступен: исходник удалён после индексации — доступен текст фрагмента выше.</div>'">`;
@@ -657,8 +672,12 @@ async function checkPlacement() {
   try {
     const r = await api("corr_preview", {project: P});
     const map = {};
-    for (const v of r.volumes) for (const c of v.changes) map[String(c.number)] = `${v.volume}: ${c.placed}`;
-    window._placement = map;
+    const cands = {};
+    for (const v of r.volumes) for (const c of v.changes) {
+      map[String(c.number)] = `${v.volume}: ${c.placed}`;
+      if (c.candidate && c.candidate.text) (cands[String(c.number)] = cands[String(c.number)] || []).push({volume: c.volume_token || v.volume, text: c.candidate.text, score: c.candidate.score, shall: c.correction});
+    }
+    window._placement = map; window._placeCands = cands;
     (window._ans||[]).forEach((a, i) => { const el = $("ansPl"+i); if (el && map[String(a.number)]) el.textContent = map[String(a.number)].slice(0, 60); });
     toast(`Размещение: по месту ${(r.stats.replace||0)+(r.stats.insert||0)}, вручную ${r.stats.manual||0}. Только ПРИНЯТЫЕ ответы.`);
     if (window._ansSel >= 0) showAns(window._ansSel);

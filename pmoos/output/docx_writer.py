@@ -945,8 +945,14 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
             # похожее место есть, но не дословно: вставка «рядом» оставляла старый
             # абзац (противоречия 66/82 чел. — тестировщик №3) → вручную с подсказкой
             i2, k2, s2 = near
+            cand = decode_garbled(" ".join(ix.text[i2:i2 + k2])).strip()
             e["hint"] = ("цитата «было» найдена в томе не дословно — сверьте место: "
-                         f"«{decode_garbled(' '.join(ix.text[i2:i2 + k2]))[:120]}»")
+                         f"«{cand[:120]}»")
+            # УЗЕЛ 1 (dex 7/7 = Opus): кандидат места — эксперт принимает его кнопкой «Принять
+            # место», текст абзаца становится «было», и правка вносится заменой (все защиты
+            # — таблица, список, потеря сведений, выдумки — остаются)
+            if not e.get("suspect") and not a.get("shall_unverified") and not a.get("foreign_pk_values"):
+                e["candidate"] = {"text": cand[:1500], "score": round(s2, 2)}
         elif was:
             # «было» есть, но в томе не найдено — под заголовок НЕ вставляем
             # (старый текст остался бы рядом с новым): в ручное размещение
@@ -1979,7 +1985,9 @@ def preview_corrections(project: str, sources: list) -> dict:
                 "шрифтом. Для чистого результата лучше исходный Word-том.")
         for e in plan:
             vol["changes"].append({"number": e["number"], "placed": _placed_text(e),
-                                   "correction": e["shall"][:300], "mode": e["mode"]})
+                                   "correction": e["shall"][:300], "mode": e["mode"],
+                                   "hint": e.get("hint", ""), "was": (e.get("was") or "")[:600],
+                                   "candidate": e.get("candidate"), "volume_token": _src_volume_token(src)})
             result["stats"][e["mode"]] = result["stats"].get(e["mode"], 0) + 1
         result["volumes"].append(vol)
         result["total"] += len(plan)

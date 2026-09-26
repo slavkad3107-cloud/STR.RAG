@@ -484,6 +484,14 @@ def api_reask(q, body):
     return {"ok": True, "marked": n}
 
 
+def api_corr_accept(q, body):
+    """УЗЕЛ 1: «Принять место» — найденный программой абзац тома становится «было»."""
+    from pmoos.pipeline.block1_answers import accept_placement
+    a = accept_placement(body["project"], str(body.get("number", "")), str(body.get("volume", "")),
+                         str(body.get("text", "")))
+    return {"ok": True, "status": a.get("status"), "edit_was": a.get("edit_was", "")}
+
+
 def api_answer_edit(q, body):
     """Ручная правка ответа: ответ / где / было / стало / приложить / не хватает."""
     from pmoos.pipeline.block1_answers import edit_answer
@@ -892,6 +900,7 @@ ROUTES_RAW = {"upload": api_upload, "remarks_upload": api_remarks_upload,
               "project_import": api_project_import}
 ROUTES_BIN = {"scan": api_scan, "page_scan": api_page_scan}
 ROUTES_JSON["answer_edit"] = api_answer_edit
+ROUTES_JSON["corr_accept"] = api_corr_accept
 ROUTES_JSON["missing_docs"] = api_missing_docs
 ROUTES_JSON["reask"] = api_reask
 

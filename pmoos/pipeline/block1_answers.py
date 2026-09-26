@@ -1228,6 +1228,38 @@ _EDIT_FIELDS = ("answer", "correction", "edit_location", "edit_was", "edit_shall
                 "missing_data")
 
 
+def accept_placement(project: str, number: str, volume: str, text: str) -> dict:
+    """УЗЕЛ 1: эксперт принял найденное программой место — текст абзаца тома становится
+    дословным «было» (и в правке по этому тому), правка при записи вносится заменой.
+    Храним текст, а не номер абзаца: том могут перезагрузить."""
+    data = load_answers(project)
+    by_num = {str(a.get("number")): a for a in data.get("answers", [])}
+    a = by_num.get(str(number))
+    if a is None:
+        raise KeyError(f"замечание №{number} не найдено")
+    text = (text or "").strip()
+    if len(text) < 12:
+        raise ValueError("слишком короткий фрагмент места")
+    a["edit_was"] = text
+    a["was_verified"] = True
+    a["edit_was_unverified"] = ""
+    a["edit_was_candidates"] = []
+    a.setdefault("placements", {})[str(volume or "")] = {"was": text,
+                                                         "accepted_at": datetime.now().isoformat(timespec="seconds")}
+    ve = (a.get("volume_edits") or {}).get(str(volume or ""))
+    if isinstance(ve, dict):
+        ve["edit_was"] = text
+        ve["was_verified"] = True
+    if a.get("status") == "proposed":
+        a["status"] = "accepted"
+    _save(project, data)
+    dec = project_paths(project)["decisions"]
+    with dec.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(_audit_entry(data, str(number), "placement", f"том {volume}: {text[:200]}"),
+                           ensure_ascii=False) + "\n")
+    return a
+
+
 def edit_answer(project: str, number: str, fields: dict) -> dict:
     """РУЧНАЯ ПРАВКА ответа (ТЗ 08.09: таблица с возможностью редактирования):
     ответ / где / было / стало / приложить / не хватает. Статус → edited,
