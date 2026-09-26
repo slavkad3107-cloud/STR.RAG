@@ -121,7 +121,9 @@ _USER_TMPL = (
     "ЗАМЕЧАНИЕ ЭКСПЕРТА №{num}:\n«{remark}»\n\n"
     "{volumes_block}"
     "НАЙДЕННЫЕ ФРАГМЕНТЫ ПРОЕКТНОЙ ДОКУМЕНТАЦИИ (источники; фрагменты с меткой "
-    "{{ТОМ-АДРЕСАТ …}} — из самого тома, который правим; {{ОСНОВАНИЕ …}} — из тома, названного в "
+    "{{ТОМ-АДРЕСАТ …}} — из самого тома, который правим: ТОЛЬКО для дословной цитаты edit_was, "
+    "ФАКТЫ и ЧИСЛА для «стало» из него не брать (в нём и есть ошибки, на которые указал эксперт); "
+    "{{ОСНОВАНИЕ …}} — из тома, названного в "
     "замечании; {{ПО ТЕМЕ: …}} — прицельно найденные по теме замечания таблицы и ведомости: числа для "
     "правки бери в первую очередь из них; {{ДОЗАГРУЖЕНО для №N}} — документ, который эксперт добавил "
     "специально по этому замечанию: используй его обязательно):\n{context}\n\n"
@@ -528,8 +530,14 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         # 14 520 из 44 067 фрагментов (ППО, ТКР-как-АР, ОДИ, ПБ, ИОС.СС) — треть
         # базы. Ограничить набор можно только осознанно: answers.search_all_sections: false.
         all_sections = bool(cfg.get("answers.search_all_sections", True))
+        # ТОМА ЦЕЛЕВОГО РАЗДЕЛА (неисправленные ООС) ИЗ ОБЩЕГО ПОИСКА ИСКЛЮЧЕНЫ (задание 14.09:
+        # «весь проект без неисправленных ООС как источников»; аудит Opus 25.09: они стояли
+        # первыми в подборке). Фрагменты тома-адресата приходят отдельно, прицельно — только
+        # как основа для цитаты «было»
+        _target0 = str(cfg.get("target_section", "OOS") or "OOS")
         hits_per = retr.batch_search(project, queries,
                                      sections=(None if all_sections else (src_codes or None)),
+                                     exclude_sections=[_target0] if all_sections else None,
                                      top=int(cfg.get("retrieval.top_k", 8)))
         # №10-5: к какому ТОМУ ООС относится замечание — лёгкий поиск top-1
         # только по разделу OOS (томов может быть несколько). Расширение запроса
@@ -853,7 +861,11 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         _loc_vols = _vt(data.get("edit_location") or "")
         _tv_set = set(tv_by_idx.get(idx, []))
         location_mismatch = bool(_loc_vols and _tv_set and not (_loc_vols & _tv_set))
-        _ctx_full = "\n".join((h.get("text") or "") for h in hits) + "\n" + passport
+        # контекст для проверки чисел/реквизитов «стало» — БЕЗ фрагментов исправляемого тома
+        # (том не подтверждает «стало»; окрестность «было» проверяется отдельно в reverify)
+        _ctx_full = "\n".join((h.get("text") or "") for h in hits
+                              if not str((h.get("payload") or {}).get("_tag", "")).startswith("ТОМ-АДРЕСАТ")) \
+            + "\n" + passport
         unsupported = unsupported_requisites(
             " ".join([answer_text, data.get("edit_shall", ""), data.get("correction", "")]), _ctx_full)
         # ЧИСЛА В «СТАЛО» БЕЗ ИСТОЧНИКА и режим «нет данных» (тестировщик №2, рек. 1–2):
