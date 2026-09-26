@@ -849,13 +849,21 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
             novel = _novel_entities(shall, was + " " + e["basis"], None, extra_key=_pkey)
         if novel:
             e["suspect"] = True
-            # СТОРОЖ НОВИЗНЫ (приёмка, рек. 1): нормативы, статьи, названия документов и
-            # организации из «стало», которых нет ни в «было», ни в замечании, ни в
-            # источниках ответа, ни в самом томе, — выдумка ИИ до проверки экспертом
-            e["hint"] = "в «стало» новые ссылки/организации без источника: " + "; ".join(novel[:5]) + \
-                        " — проверить и внести вручную"
-            plan.append(e)
-            continue
+            # СТОРОЖ НОВИЗНЫ: сущности «стало», которых нет ни в «было», ни в замечании, ни в
+            # источниках ответа, ни в остальной базе проекта. Три исхода (узел 3, Opus):
+            # реквизиты и организации — обезвреживаются заглушкой «____ (уточнить)» и правка
+            # идёт дальше; нормативы/статьи/названия документов — вручную с причиной
+            shall2, defused, remaining = _defuse_requisites(shall, novel)
+            if defused:
+                shall = shall2
+                e["shall"] = shall
+                e["defused"] = defused
+                e["via_note"] = "заглушки вместо неподтверждённых реквизитов: " + "; ".join(defused[:4])
+            if remaining:
+                e["hint"] = "в «стало» ссылки без источника: " + "; ".join(remaining[:5]) + \
+                            " — проверить и внести вручную"
+                plan.append(e)
+                continue
         if a.get("already_in_volume"):
             e["mode"] = "skip"
             e["hint"] = "такой текст уже есть в томе — менять нечего"
@@ -1142,7 +1150,7 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
     out = [r for r in _new_refs(shall, basis) if _alnum_key(re.split(r"\s+от\s+", r)[0]) not in base]
     for m in _TITLE_AFTER_REF_RX.finditer(shall or ""):
         title = m.group(1).strip()
-        if _alnum_key(title)[:60] not in base and not _registry_title(title):
+        if _alnum_key(title)[:60] not in base and not _registry_title(title, m.group(0)):
             out.append(f"название документа «{title[:70]}»")
     for m in _DATE_LAW_RX.finditer(shall or ""):
         if _alnum_key(m.group(1)) not in base:
@@ -1157,16 +1165,46 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
     return list(dict.fromkeys(out))
 
 
-def _registry_title(title: str) -> bool:
-    """Название совпадает с названием норматива из справочника программы."""
+def _registry_title(title: str, ref_with_number: str = "") -> bool:
+    """Название совпадает с названием ТОГО норматива из справочника, чей номер стоит перед
+    ним; если номер справочнику неизвестен — по любому названию справочника."""
     try:
         from ..normatives.engine import _registry
+        from ..pipeline.volumes import _norm_key
         k = _alnum_key(title)[:40]
-        return bool(k) and any(k in _alnum_key(str(it.get("title") or "")) or
-                               _alnum_key(str(it.get("title") or ""))[:40] in _alnum_key(title)
-                               for it in _registry().values() if it.get("title"))
+        if not k:
+            return False
+        num = _norm_key(re.sub(r"[«\"].*$", "", ref_with_number or ""))
+        items = [it for it in _registry().values() if it.get("title")]
+        same_num = [it for it in items if num and _norm_key(str(it.get("id") or "")) == num]
+        pool = same_num or items
+        return any(k in _alnum_key(str(it.get("title") or "")) or
+                   _alnum_key(str(it.get("title") or ""))[:40] in _alnum_key(title) for it in pool)
     except Exception:  # noqa: BLE001
         return False
+
+
+def _defuse_requisites(shall: str, novel: list[str]) -> tuple[str, list[str], list[str]]:
+    """ОБЕЗВРЕЖИВАНИЕ (узел 3, Opus): неподтверждённые организации, лицензии и реквизиты
+    «№ … от …» заменяются на «____ (уточнить)» — правка идёт дальше обычным путём;
+    нормативы, статьи и названия документов без источника обезвредить нельзя — остаются
+    причиной ручного размещения. → (новое «стало», обезвреженные, оставшиеся)."""
+    defused: list[str] = []
+    remaining: list[str] = []
+    t = shall or ""
+    for ent in novel:
+        e = ent.strip()
+        is_norm = bool(re.match(r"(?:ГОСТ|СП\b|СНиП|СанПиН|РД|ОДМ|ВСН|МУ|ГН|ст\.|стать|название документа|дата закона|\d+-ФЗ)", e, re.I))
+        if is_norm:
+            remaining.append(e)
+            continue
+        if e in t:
+            t = t.replace(e, "____ (уточнить)")
+            defused.append(e)
+        else:
+            remaining.append(e)
+    t = re.sub(r"(?:____ \(уточнить\)[,;\s]*){2,}", "____ (уточнить) ", t)
+    return t.strip(), defused, remaining
 
 
 def _off_topic(ix: "_Index", i: int, k: int, was: str, remark: str) -> str:
@@ -1562,13 +1600,13 @@ def _new_refs(shall: str, basis: str) -> list[str]:
         head = re.split(r"\s+от\s+", ref)[0]              # «№ 1043 от 31.05.2023» → «№ 1043»
         if key(ref) in base or key(head) in base or ref in out:
             continue
-        if _known_actual(head):
-            continue                                        # действующий норматив из справочника программы
+        if _known_actual(head, ref):
+            continue                                        # действующий норматив из справочника (номер + дата) программы
         out.append(ref)
     return out
 
 
-def _known_actual(ref: str) -> bool:
+def _known_actual(ref: str, full: str = "") -> bool:
     try:
         from ..normatives.engine import _registry
         from ..pipeline.volumes import _norm_key
@@ -1577,8 +1615,17 @@ def _known_actual(ref: str) -> bool:
         k = _norm_key(ref)
         if not k:
             return False
+        m_date = re.search(r"от\s*(\d{1,2})\.(\d{1,2})\.(\d{2,4})", full or ref)
         for it in _registry().values():
             if _norm_key(str(it.get("id") or "")) == k and str(it.get("status") or "") == "actual":
+                # номер совпал — проверяем дату и название, если они названы в «стало»
+                # (аудит Opus: «ПП № 881 „Методика расчёта дорожного движения“» проходило по номеру)
+                d = str(it.get("date") or "")
+                if m_date and d:
+                    dd, mm, yy = m_date.groups()
+                    yy = yy if len(yy) == 4 else "20" + yy
+                    if d != f"{int(dd):02d}.{int(mm):02d}.{yy}":
+                        return False
                 return True
             # документ-замена, названный в справочнике («№ 2409-р» в replaced_by у ПП-913)
             if re.search(r"№\s*" + re.escape(k) + r"(?![\d])", str(it.get("replaced_by") or "")):
@@ -1662,8 +1709,11 @@ def verify_corrected(out_path, plan: list[dict]) -> list[dict]:
         else:
             if cnt == 1:
                 status = "✓ заменено" if e["mode"] == "replace" else "✓ вставлено (старый текст не тронут)"
+                if e.get("defused"):
+                    status = "⚠ заменено, реквизиты заменены заглушками «____»"
                 note = ("заменён найденный фрагмент" if e["mode"] == "replace" else "вставлено после заголовка") + \
-                    (f" ({e.get('via')})" if e.get("via") else "")
+                    (f" ({e.get('via')})" if e.get("via") else "") + \
+                    (f"; {e['via_note']}" if e.get("via_note") else "")
                 new_refs = _new_refs(e.get("shall") or "", (e.get("was") or "") + " " + (e.get("basis") or ""))
                 if e["mode"] == "replace" and new_refs:
                     # замена аккуратна, но «стало» называет нормативы/реквизиты, которых нет ни в

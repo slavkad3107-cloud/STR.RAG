@@ -1192,6 +1192,44 @@ def test_v056_novelty_guard_claims_topic_and_safe_autoedits(tmp_path, monkeypatc
     assert all(r["note"] for r in rows.values() if r["status"] == "вручную")
 
 
+def test_v056_defuse_requisites_and_registry_date(tmp_path, monkeypatch):
+    # узел 3 (Opus, 27.09): неподтверждённые реквизиты и организации — заглушка «____ (уточнить)»
+    # вместо ухода в ручное; норматив сверяется по номеру И дате И названию
+    import json as _json
+    from pmoos.output import docx_writer as DW
+    assert DW._known_actual("№ 1043", "№ 1043 от 31.05.2023") and not DW._known_actual("№ 2398", "№ 2398 от 28.09.2015")
+    n = DW._novel_entities("ПП РФ № 881 от 29.05.2024 «Методика расчёта дорожного движения»; ПП № 1043 от 31.05.2023 "
+                           "«О ставках платы за негативное воздействие на окружающую среду и дополнительных коэффициентах»; "
+                           "договор № 04-12345 от 12.03.2023 с ООО «Бетон-Рециклинг»", "актуализировать ставки платы")
+    assert "название документа «Методика расчёта дорожного движения»" in n and "ООО «Бетон-Рециклинг»" in n
+    assert not any("О ставках платы" in x for x in n)
+    t, defused, remaining = DW._defuse_requisites("договор № 04-12345 от 12.03.2023 с ООО «Бетон-Рециклинг» по СП 2.1.6.279-2015", n + ["СП 2.1.6.279-2015"])
+    assert t.count("____ (уточнить)") == 2 and remaining == ["название документа «Методика расчёта дорожного движения»", "СП 2.1.6.279-2015"]
+    # сквозной: правка с выдуманной лицензией вносится с заглушкой и помечается в перечне
+    monkeypatch.setenv("PMOOS_DATA_DIR", str(tmp_path))
+    from docx import Document
+    from pmoos.paths import project_paths
+    d = Document()
+    d.add_paragraph("5.3. Обращение с отходами")
+    for _ in range(3):
+        d.add_paragraph("Текст раздела с описанием проектных решений и мероприятий, достаточно длинный для тела тома. ")
+    d.add_paragraph("Отходы передаются специализированной организации по договору.")
+    src = tmp_path / "Том 6.1.docx"
+    d.save(str(src))
+    pp = project_paths("Обезвр")
+    pp["answers"].write_text(_json.dumps({"answers": [
+        {"number": "1", "status": "accepted", "remark": "Указать организацию и договор на передачу отходов", "edit_location": "Том 6.1, п. 5.3",
+         "edit_was": "Отходы передаются специализированной организации по договору.",
+         "edit_shall": "Отходы передаются ООО «ЭкоТранс-Сервис» по договору № 77-О от 01.02.2025 (лицензия № Л020-00113-77/00512345).", "attachments": []},
+    ]}, ensure_ascii=False), encoding="utf-8")
+    outs, failed = DW.write_corrected_volumes("Обезвр", [str(src)])
+    paras = [p.text for p in Document(str(outs[0])).paragraphs]
+    body = "\n".join(paras).split("ТРЕБУЮЩИЕ РУЧНОГО РАЗМЕЩЕНИЯ")[0]
+    assert "ЭкоТранс-Сервис" not in body and "____ (уточнить)" in body
+    rows = {r["number"]: r for r in DW.last_report("Обезвр")["volumes"][0]["rows"]}
+    assert rows["1"]["status"].startswith("⚠ заменено, реквизиты заменены заглушками")
+
+
 def test_v056_duplicate_volumes(tmp_path, monkeypatch):
     # аудит Opus (25.09): том ПОС1 5.1.1.1 лежал в базе дважды (два экспорта одной редакции)
     import json as _json
