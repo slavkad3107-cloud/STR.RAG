@@ -457,6 +457,13 @@ def api_reask(q, body):
     «① Найти ответы» переспросит ТОЛЬКО их (готовые не трогаются)."""
     from pmoos.pipeline.block1_answers import load_answers, _save
     p = body["project"]
+    try:
+        from pmoos.index.indexer import is_running as _idx_running
+        if _idx_running(p):
+            # догруженные файлы ещё индексируются — переспрос без них бессмыслен (аудит Opus)
+            raise RuntimeError("идёт индексация догруженных документов — переспросите после её окончания")
+    except ImportError:
+        pass
     nums = {str(n) for n in (body.get("numbers") or [])}
     data = load_answers(p) or {}
     n = 0

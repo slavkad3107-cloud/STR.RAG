@@ -444,6 +444,8 @@ def test_apply_safety_rules(tmp_path, monkeypatch):
     # ДО применения; 6) «тома 6.1 и 6.2»; 7) чужой том в замечании не главнее
     # поля «Том ООС»; 8) многострочный заголовок — вставка после последней строки.
     monkeypatch.setenv("PMOOS_DATA_DIR", str(tmp_path))
+    import pmoos.output.docx_writer as _DWflag
+    monkeypatch.setattr(_DWflag, "INSERT_UNDER_HEADING", True)   # тест проверяет сами ветки вставки
     import json, zipfile
     from docx import Document
     from docx.oxml.ns import qn
@@ -1195,6 +1197,41 @@ def test_v056_foreign_pk_values_and_was_carryover():
     # составные единицы и списки таблиц — не выдуманные числа
     assert V.unsupported_numbers("плотность 7,85 т/м³, см. в таблицах 3.33, 3.34 и 3.35; скорость 60 км/ч",
                                  "плотность стали 7,85 т/м3; скорость 60 км/ч") == []
+
+
+def test_v056_all_insert_paths_off_and_volume_not_a_source(tmp_path, monkeypatch):
+    # аудит Opus (25.09): выключатель гасил только вставку под заголовок пункта — ветки
+    # «в раздел, названный в “где править”», «после цитаты замечания» и «по цитате по тому»
+    # вставляли (№14, №59); сам исправляемый том «подтверждал» новые ссылки («ст. 87»)
+    import json as _json
+    monkeypatch.setenv("PMOOS_DATA_DIR", str(tmp_path))
+    from docx import Document
+    from pmoos.paths import project_paths
+    from pmoos.output import docx_writer as DW
+    long_ = "Текст раздела с описанием проектных решений и мероприятий, достаточно длинный для тела тома. "
+    d = Document()
+    d.add_paragraph("НЕОРГАНИЗОВАННЫЙ ИСТОЧНИК ВЫБРОСОВ № 6501")
+    for _ in range(3):
+        d.add_paragraph(long_)
+    d.add_paragraph("Высоту источника выбросов № 6501 принять по разделу 2.2.2 методического пособия.")
+    d.add_paragraph("Категория земель принята по ст. 87 Земельного кодекса РФ.")
+    for _ in range(3):
+        d.add_paragraph(long_)
+    src = tmp_path / "Том 6.1.docx"
+    d.save(str(src))
+    pp = project_paths("Вст")
+    pp["answers"].write_text(_json.dumps({"answers": [
+        {"number": "14", "status": "accepted", "remark": "Высоту источника выбросов № 6501 принять по разделу 2.2.2 методического пособия.",
+         "edit_location": "Том 6.1, раздел «Неорганизованный источник выбросов № 6501»", "edit_was": "",
+         "edit_shall": "Высота источника выбросов № 6501 принята 2 м.", "attachments": []},
+        {"number": "52", "status": "accepted", "remark": "Уточнить категорию земель участка", "edit_location": "Том 6.1",
+         "edit_was": long_.strip(), "edit_shall": "Категория земель — земли населённых пунктов (ст. 87 ЗК РФ).", "attachments": []},
+    ]}, ensure_ascii=False), encoding="utf-8")
+    outs, failed = DW.write_corrected_volumes("Вст", [str(src)])
+    rows = {r["number"]: r for r in DW.last_report("Вст")["volumes"][0]["rows"]}
+    assert rows["14"]["status"] == "вручную" and "вручную" in rows["14"]["note"]
+    assert rows["52"]["status"] == "вручную" and "ст. 87" in rows["52"]["note"]
+    assert DW.last_report("Вст")["stats"]["insert"] == 0
 
 
 def test_strict_placement_reserved_appendix_and_final_check(tmp_path, monkeypatch):

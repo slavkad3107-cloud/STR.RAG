@@ -123,7 +123,8 @@ _USER_TMPL = (
     "НАЙДЕННЫЕ ФРАГМЕНТЫ ПРОЕКТНОЙ ДОКУМЕНТАЦИИ (источники; фрагменты с меткой "
     "{{ТОМ-АДРЕСАТ …}} — из самого тома, который правим; {{ОСНОВАНИЕ …}} — из тома, названного в "
     "замечании; {{ПО ТЕМЕ: …}} — прицельно найденные по теме замечания таблицы и ведомости: числа для "
-    "правки бери в первую очередь из них):\n{context}\n\n"
+    "правки бери в первую очередь из них; {{ДОЗАГРУЖЕНО для №N}} — документ, который эксперт добавил "
+    "специально по этому замечанию: используй его обязательно):\n{context}\n\n"
     "ПРАВИЛА (нарушение = брак):\n"
     "1) edit_was — ТОЛЬКО дословная копия фрагмента с меткой {{ТОМ-АДРЕСАТ}} (без "
     "пересказа и без текста замечания); если такого фрагмента нет — оставь edit_was "
@@ -203,7 +204,7 @@ def _format_context(hits: list[dict], limit: int = 8,
                                   (pl.get("match") or ""))
         tag = pl.get("_tag") or ""
         lines.append(f"[{i}] {('{' + tag + '} ') if tag else ''}(раздел: {sec}; файл: {file}; место: {loc})\n{snippet}")
-        srcs.append({"n": i, "file": file, "loc": loc, "section": sec,
+        srcs.append({"n": i, "file": file, "loc": loc, "section": sec, "tag": tag,
                      "score": round(float(h.get("rerank_score", h.get("rrf_score", h.get("score", 0.0)))), 4),
                      "snippet": snippet[:300]})
     return "\n\n".join(lines), srcs
@@ -634,6 +635,37 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                     hits_per[i] = hits_per[i][:nvol] + add + hits_per[i][nvol:]
         finally:
             retr3.close()
+
+    # ДОГРУЖЕННЫЕ ПО ЗАМЕЧАНИЮ ДОКУМЕНТЫ (аудит Opus, 25.09: приставка «ЗАМ№N_» была только в
+    # имени файла и на поиск не влияла) — файл, догруженный для замечания N, обязательно
+    # попадает в его подборку первым, с меткой {ДОЗАГРУЖЕНО}
+    try:
+        _uploaded: dict[str, list[str]] = {}
+        for _rel in _state_files(project):
+            _m = re.match(r"ЗАМ№([\w.]+)_", Path(_rel).name)
+            if _m:
+                _uploaded.setdefault(_m.group(1), []).append(Path(_rel).name)
+        if _uploaded:
+            retr5 = HybridRetriever(cfg)
+            try:
+                for _k, _r in enumerate(remarks):
+                    _files = _uploaded.get(str(_r.number))
+                    if not _files:
+                        continue
+                    try:
+                        _hs = retr5.batch_search(project, [_r.text], files=_files, top=3, candidates=24,
+                                                 use_expansion=False)[0]
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[block1] поиск по догруженным №{_r.number}: {e}", flush=True)
+                        _hs = []
+                    for h in _hs:
+                        h["payload"] = dict(h.get("payload") or {}, _tag=f"ДОЗАГРУЖЕНО для №{_r.number}")
+                    _seen = {str(h.get("id")) for h in hits_per[_k]}
+                    hits_per[_k] = [h for h in _hs if str(h.get("id")) not in _seen] + hits_per[_k]
+            finally:
+                retr5.close()
+    except Exception as e:  # noqa: BLE001
+        print(f"[block1] догруженные документы: {e}", flush=True)
 
     # ОБЯЗАТЕЛЬНЫЕ ИСТОЧНИКИ ПО ТЕМЕ ЗАМЕЧАНИЯ (тестировщики №2/№4: у расчётных замечаний
     # суть ответа 0,26 из 2 — общий поиск не приносит приложения тома и листы ТКР, где лежат

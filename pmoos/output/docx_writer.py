@@ -776,6 +776,9 @@ INSERT_UNDER_HEADING = False
 REPLACE_MIN_SCORE = 0.80
 
 
+_PLAN_PROJECT: dict = {}     # имя проекта для сверки новых ссылок со всей базой (ставит write/preview)
+
+
 def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
     """ПЛАН правок для одного тома: где и что менять. Общий для preview и записи.
     Элемент: {number, mode: replace|insert|manual|skip, idx, k, score,
@@ -835,8 +838,15 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
         e["suspect"] = bool(a.get("unsupported_requisites"))
         # перепроверка ответов (reverify) уже сверила «стало» со ВСЕЙ базой проекта — берём её
         # итог; иначе сверяем сами с «было», замечанием, источниками и томом
-        novel = (list(a.get("unsupported_entities_shall") or []) if "unsupported_entities_shall" in a
-                 else _novel_entities(shall, was + " " + e["basis"], ix))
+        if "unsupported_entities_shall" in a:
+            novel = list(a.get("unsupported_entities_shall") or [])
+        else:
+            try:
+                from ..pipeline.volumes import project_text_key
+                _pkey = project_text_key(_PLAN_PROJECT.get("name", "")) if _PLAN_PROJECT.get("name") else ""
+            except Exception:  # noqa: BLE001
+                _pkey = ""
+            novel = _novel_entities(shall, was + " " + e["basis"], None, extra_key=_pkey)
         if novel:
             e["suspect"] = True
             # СТОРОЖ НОВИЗНЫ (приёмка, рек. 1): нормативы, статьи, названия документов и
@@ -992,15 +1002,15 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
                     placed = False
                     if was:
                         i4, k4, s4 = ix.find(was, used, ti, tend)
-                        if s4 >= 0.40:
+                        if s4 >= REPLACE_MIN_SCORE or (insert_on and s4 >= 0.40):
                             used.update(range(i4, i4 + k4))
-                            e.update(mode="replace" if s4 >= 0.55 else "insert",
-                                     idx=i4 if s4 >= 0.55 else i4 + k4 - 1,
-                                     k=k4 if s4 >= 0.55 else 1, score=round(s4, 2),
+                            e.update(mode="replace" if s4 >= REPLACE_MIN_SCORE else "insert",
+                                     idx=i4 if s4 >= REPLACE_MIN_SCORE else i4 + k4 - 1,
+                                     k=k4 if s4 >= REPLACE_MIN_SCORE else 1, score=round(s4, 2),
                                      via=f"«было» в разделе «{ttitle[:40]}»",
                                      par_text=decode_garbled(" ".join(ix.text[i4:i4 + k4]))[:160])
                             placed = True
-                    if not placed and remark:
+                    if not placed and remark and insert_on:
                         i5, k5, s5 = ix.find(remark, used, ti, tend)
                         if s5 >= 0.40:
                             used.update(range(i5, i5 + k5))
@@ -1008,7 +1018,7 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
                                      via=f"цитата замечания в разделе «{ttitle[:40]}»",
                                      par_text=decode_garbled(" ".join(ix.text[i5:i5 + k5]))[:160])
                             placed = True
-                    if not placed and ti not in used and (explicit or not STRICT_PLACEMENT):
+                    if not placed and ti not in used and insert_on and (explicit or not STRICT_PLACEMENT):
                         # после заголовка раздела: если раздел НАЗВАН в «где
                         # править» — это явный якорь; угадывание «по теме» без
                         # подтверждения цитатой ОТКЛЮЧЕНО (08.09.2026: «опять
@@ -1020,9 +1030,10 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
                                       if explicit else f"в раздел «{ttitle[:40]}» (по теме)"),
                                  par_text=ttitle)
                     elif not placed:
-                        e["hint"] = f"вероятный раздел: «{ttitle[:60]}»"
+                        e["hint"] = (f"добавление в раздел «{ttitle[:60]}» — внести вручную (авто-вставка выключена)"
+                                     if explicit else f"вероятный раздел: «{ttitle[:60]}»")
             # 5) по ТЕКСТУ ЗАМЕЧАНИЯ по всему тому — только при высоком сходстве
-            if e["mode"] == "manual" and remark and not e.get("hint"):
+            if e["mode"] == "manual" and remark and not e.get("hint") and insert_on:
                 i3, k3, s3 = ix.find(remark, used)
                 if s3 >= 0.50:
                     last = ix.sentence_end(i3 + k3 - 1)
@@ -1125,10 +1136,9 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
     """Сущности «стало», которых нет в «было»/замечании/источниках и в самом томе:
     нормативы и статьи, НАЗВАНИЕ документа после номера, даты законов, организации."""
     base = _alnum_key(basis) + (extra_key or "")
-    if ix is not None:
-        if not hasattr(ix, "_all_key"):
-            ix._all_key = _alnum_key(" ".join(decode_garbled(t) for t in ix.text))
-        base += ix._all_key
+    # ix (сам исправляемый том) намеренно НЕ добавляется в основу: том может содержать ту
+    # же ошибку, что и «стало»; подтверждение — только замечание, «было», источники ответа
+    # и остальная база проекта (extra_key)
     out = [r for r in _new_refs(shall, basis) if _alnum_key(re.split(r"\s+от\s+", r)[0]) not in base]
     for m in _TITLE_AFTER_REF_RX.finditer(shall or ""):
         title = m.group(1).strip()
@@ -1893,6 +1903,7 @@ def _placed_text(e: dict) -> str:
 
 
 def preview_corrections(project: str, sources: list) -> dict:
+    _PLAN_PROJECT["name"] = project
     """DRY-RUN: тот же план, что и при записи — что и КУДА встанет, с цитатой
     заменяемого фрагмента (декодированной) и оценкой сходства."""
     from docx import Document
@@ -1928,6 +1939,7 @@ def preview_corrections(project: str, sources: list) -> dict:
 def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], list[str]]:
     """Откорректированные тома: план → применение → *_КОРР.docx."""
     from docx import Document
+    _PLAN_PROJECT["name"] = project
     data = _load_answers(project)
     answers = [a for a in data.get("answers", [])
                if a.get("status") in ("accepted", "edited")]
