@@ -194,6 +194,16 @@ def _write_task_txt(path: Path, project: str, rows: list[dict], extra: dict,
         "  вещества добавьте в справочник или внесите в УПРЗА вручную.",
     ]
     path.write_text("\n".join(lines), encoding="utf-8")
+    # разбивка по томам и периодам (v0.56)
+    groups = extra.get("groups") or {}
+    if groups:
+        with path.open("a", encoding="utf-8") as f:
+            f.write("\n\nВЫБРОСЫ ПО ТОМАМ (ПУСКОВЫМ КОМПЛЕКСАМ) И ПЕРИОДАМ\n")
+            f.write("Сводный файл uprza_vybrosy.csv объединяет все тома и периоды (максимум по веществу) — "
+                    "он только для ориентировки. Для расчёта рассеивания брать файл СВОЕГО тома и периода:\n")
+            for label, grp in groups.items():
+                safe = re.sub(r"[^\w.\-]+", "_", label.replace(" · ", "_")).strip("_")
+                f.write(f"  • {label}: {len(grp)} веществ → uprza_vybrosy_том-{safe}.csv\n")
 
 
 def build_uprza_export(project: str) -> dict[str, Path]:
@@ -216,6 +226,12 @@ def build_uprza_export(project: str) -> dict[str, Path]:
                [r for r in rows if r.get("code") not in known]
         extra["origin"] = (f"таблицы выбросов томов ООС в базе проекта: "
                            + "; ".join(f"{f} ({n} строк)" for f, n in (info.get("per_file") or {}).items()))
+        # ПО ТОМАМ (ПК) И ПЕРИОДАМ — отдельные файлы (сводный CSV — только для ориентировки)
+        try:
+            from .uprza_emissions import split_rows
+            extra["groups"] = {f"{tok} · {per}": grp for (tok, per), grp in split_rows(info.get("rows") or []).items()}
+        except Exception:  # noqa: BLE001
+            extra["groups"] = {}
     else:
         extra["origin"] = ("в базе проекта таблицы выбросов не найдены — только вещества из "
                            "текста ответов ИИ без значений" + (f" ({info['error']})" if info.get("error") else ""))
@@ -247,5 +263,15 @@ def build_uprza_export(project: str) -> dict[str, Path]:
     _write_sources_csv(src)
     _write_pollutants_csv(pol, rows)
     _write_task_txt(task, project, rows, extra, validation)
-
-    return {"istochniki": src, "vybrosy": pol, "zadanie": task, "backups": backups}
+    result: dict[str, Path] = {"istochniki": src, "vybrosy": pol, "zadanie": task, "backups": backups}
+    # ФАЙЛЫ ПО ТОМАМ И ПЕРИОДАМ: uprza_vybrosy_том-6.1_строительство.csv и т. п.
+    for label, grp in (extra.get("groups") or {}).items():
+        safe = re.sub(r"[^\w.\-]+", "_", label.replace(" · ", "_")).strip("_")
+        pth = out_dir / f"uprza_vybrosy_том-{safe}.csv"
+        _write_pollutants_csv(pth, [{"code": r["code"], "name": r["name"],
+                                     "g_s": f"{r['g_s']:.7f}".rstrip("0").rstrip("."),
+                                     "t_year": f"{r['t_year']:.7f}".rstrip("0").rstrip("."),
+                                     "class": r.get("class", ""), "criterion": r.get("criterion", ""),
+                                     "file": r.get("file", ""), "loc": r.get("loc", ""), "status": "ok"} for r in grp])
+        result[f"vybrosy_{safe}"] = pth
+    return result

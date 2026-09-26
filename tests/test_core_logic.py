@@ -512,6 +512,7 @@ def test_apply_safety_rules(tmp_path, monkeypatch):
         DW.write_corrected_volumes("БЕЗ", [str(src)])
     assert not any(k[0] == str(src) for k in DW._PLAN_CACHE)
     monkeypatch.undo()
+    monkeypatch.setattr(_DWflag, "INSERT_UNDER_HEADING", True)   # undo() снял флаг — ставим снова
     # 6) цепочка томов; 7) приоритет «Том ООС» над чужим томом из замечания
     assert DW._volume_tokens("тома 6.1 и 6.2") == {"6.1", "6.2"}
     assert DW._volume_tokens("Том 6.1, 6.2; том 6.3") == {"6.1", "6.2", "6.3"}
@@ -710,6 +711,16 @@ def test_uprza_emissions_from_oos_tables():
     assert "строительства" in by["0301"]["period"]
     m = merge_rows(rows + [dict(by["0301"], g_s=0.5, t_year=0.1)])
     assert {r["code"]: r["g_s"] for r in m}["0301"] == 0.5 and len(m) == 4
+    # v0.56 (аудит Opus): вещества разных томов (ПК) и периодов НЕ сливаются
+    from pmoos.output.uprza_emissions import split_rows, period_key
+    assert period_key("период эксплуатации") == "эксплуатация" and period_key("на период реконструкции") == "строительство"
+    r61 = [dict(r, file="Раздел ПД №6_ООС_том 6.1.pdf") for r in rows]
+    r62 = [dict(r, file="Раздел ПД №6_ООС_том 6.2.pdf", g_s=r["g_s"] * 2) for r in rows[:2]]
+    r62e = [dict(rows[0], file="Раздел ПД №6_ООС_том 6.2.pdf", period="период эксплуатации", g_s=0.01)]
+    g = split_rows(r61 + r62 + r62e)
+    assert set(g) == {("6.1", "строительство"), ("6.2", "строительство"), ("6.2", "эксплуатация")}
+    assert len(g[("6.1", "строительство")]) == 4 and len(g[("6.2", "строительство")]) == 2
+    assert g[("6.2", "эксплуатация")][0]["g_s"] == 0.01 and g[("6.2", "строительство")][0]["g_s"] == 0.3677651 * 2
 
 
 def test_missing_docs_and_reask(tmp_path, monkeypatch):

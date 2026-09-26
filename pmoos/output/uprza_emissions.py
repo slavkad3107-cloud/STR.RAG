@@ -26,7 +26,9 @@ _NUM_RX = re.compile(r"^\s*(\d+[.,]\d+(?:[eE][-+]?\d+)?|\d+[.,]\d+e-\d+)\s*$")
 _CRIT_RX = re.compile(r"(ПДК\s*(?:м/р|с/с|мр|сс)|ОБУВ)\s*([\d.,]+)?", re.I)
 _CLASS_RX = re.compile(r"^\s*([1-4])\s*$")
 _CAPTION_RX = re.compile(r"(период[а-я]*\s+(?:строительств|эксплуатац|реконструкц)[а-я]*|"
-                         r"строительн[а-я]+\s+период|эксплуатац[а-я]+\s+период)", re.I)
+                         r"строительн[а-я]+\s+период|эксплуатац[а-я]+\s+период|"
+                         r"при\s+(?:реконструкции|строительстве|эксплуатации)|"
+                         r"в\s+период\s+(?:реконструкции|строительства|эксплуатации))", re.I)
 
 
 def _num(s: str) -> float | None:
@@ -109,6 +111,14 @@ def parse_emission_rows(text: str) -> list[dict]:
     return rows
 
 
+def _page_no(pl: dict) -> int | None:
+    v = pl.get("page_number")
+    if isinstance(v, int):
+        return v
+    m = re.search(r"\d+", str(pl.get("loc") or ""))
+    return int(m.group(0)) if m else None
+
+
 def merge_rows(rows: list[dict]) -> list[dict]:
     """Одно вещество — одна строка: максимум г/с и сумма т/год по периодам
     (несколько таблиц одного тома дублируют вещество: строительство,
@@ -146,6 +156,8 @@ def collect_from_index(project: str, cfg=None, target: str = "OOS",
         client = store.client()
         coll = collection_name(project)
         offset = None
+        page_caps: dict[tuple[str, int], str] = {}      # (файл, стр.) → подпись периода
+        pending: list[dict] = []
         while True:
             pts, offset = client.scroll(collection_name=coll, with_payload=True,
                                         with_vectors=False, limit=512, offset=offset)
@@ -153,15 +165,54 @@ def collect_from_index(project: str, cfg=None, target: str = "OOS",
                 pl = p.payload or {}
                 if files and pl.get("file") not in files:
                     continue
-                got = parse_emission_rows(pl.get("text", "") or "")
+                text = pl.get("text", "") or ""
+                pg = _page_no(pl)
+                mcap = _CAPTION_RX.search(text)
+                if mcap and pg is not None:
+                    page_caps.setdefault((pl.get("file", ""), pg), mcap.group(0))
+                got = parse_emission_rows(text)
                 for r in got:
                     r["file"] = pl.get("file", "")
                     r["loc"] = pl.get("loc", "")
-                rows.extend(got)
+                    r["_page"] = pg
+                pending.extend(got)
                 if got:
                     per_file[pl.get("file", "")] = per_file.get(pl.get("file", ""), 0) + len(got)
             if offset is None:
                 break
+        # период строк без подписи в своём чанке — по подписи на той же или ближайшей
+        # предыдущей странице тома (подпись таблицы обычно в соседнем чанке)
+        for r in pending:
+            if not r.get("period") and r.get("_page") is not None:
+                for back in range(0, 3):
+                    cap = page_caps.get((r["file"], r["_page"] - back))
+                    if cap:
+                        r["period"] = cap
+                        break
+            r.pop("_page", None)
+        rows = pending
     finally:
         store.close()
-    return merge_rows(rows), {"per_file": per_file, "raw": len(rows)}
+    return merge_rows(rows), {"per_file": per_file, "raw": len(rows), "rows": rows}
+
+
+def period_key(period: str) -> str:
+    """«период строительства/реконструкции» → 'строительство'; «эксплуатации» → 'эксплуатация'."""
+    p = (period or "").lower()
+    if "эксплуатац" in p:
+        return "эксплуатация"
+    if "строительств" in p or "реконструкц" in p:
+        return "строительство"
+    return "период не указан"
+
+
+def split_rows(rows: list[dict]) -> dict[tuple[str, str], list[dict]]:
+    """Строки выбросов по (том, период) — вещества трёх пусковых комплексов и двух
+    периодов НЕ сливаются (аудит Opus 25.09: сводка «максимум по веществу» по всем
+    томам для расчёта рассеивания не годится). Внутри группы дубли схлопываются."""
+    from ..pipeline.volumes import volume_token
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for r in rows:
+        key = (volume_token(r.get("file", "")) or r.get("file", ""), period_key(r.get("period", "")))
+        groups.setdefault(key, []).append(r)
+    return {k: merge_rows(v) for k, v in sorted(groups.items())}

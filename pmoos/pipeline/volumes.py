@@ -320,7 +320,12 @@ def project_text_key(project: str) -> str:
         import pickle
         with fp.open("rb") as f:
             data = pickle.load(f)
-        key = _alnum_key(decode_garbled(" ".join(data.get("texts") or [])))
+        # тома самого раздела (неисправленные ООС) — НЕ источник подтверждения: в них могут
+        # быть те же ошибки, что и в «стало» (аудит Opus 25.09: «ст. 87» подтверждалась томом)
+        oos_files = set(oos_volumes(project, "OOS").values())
+        texts_ = [t for t, pl in zip(data.get("texts") or [], data.get("payloads") or [])
+                  if (pl or {}).get("file") not in oos_files]
+        key = _alnum_key(decode_garbled(" ".join(texts_)))
     except Exception:  # noqa: BLE001
         key = ""
     _PROJECT_KEYS.clear()
