@@ -992,6 +992,12 @@ async function pollStates() {
       $("idxMsg").textContent = `[${s.status||"—"}] файлов ${dn}/${t}` +
         (s.current_file ? ` · сейчас: ${s.current_file}` : "") +
         (s.message ? `\n${s.message}` : "");
+      const dups = s.duplicates || [];
+      let dbox = $("idxDups");
+      if (!dbox && $("idxMsg")) { dbox = document.createElement("div"); dbox.id = "idxDups"; $("idxMsg").after(dbox); }
+      if (dbox) dbox.innerHTML = dups.length ? `<div class="warn">⚠ Возможные дубли томов в базе (числа удваиваются в подборке): ` +
+        dups.map(d => `том ${esc(d.token)} (${esc(d.section)}): ${d.files.map(f => esc(f.name) + " — " + f.chunks + " фрагм.").join("; ")}`).join("<br>") +
+        `<br>Оставьте один файл: удалите лишний во вкладке ЗАГРУЗКА и нажмите «♻ Переиндексировать заново».</div>` : "";
     }
     const a = await api("answers_state");
     if ($("ansBar")) {

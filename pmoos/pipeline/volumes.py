@@ -57,6 +57,22 @@ def _state_files(project: str) -> dict[str, dict]:
         return {}
 
 
+def duplicate_volumes(project: str) -> list[dict]:
+    """Возможные ДУБЛИ томов в базе: один номер тома и один раздел у двух файлов (две редакции
+    или два экспорта одного тома — аудит Opus 25.09: ПОС1 5.1.1.1 лежал дважды, числа ПОС
+    удваивались в подборке). → [{token, section, files: [{name, chunks}]}]."""
+    by: dict[tuple[str, str], list[dict]] = {}
+    for rel, fi in _state_files(project).items():
+        name = Path(rel).name
+        tok = volume_token(name)
+        if not tok:
+            continue
+        sec = str((fi or {}).get("section") or "")
+        by.setdefault((tok, sec), []).append({"name": name, "chunks": int((fi or {}).get("chunks") or 0)})
+    return [{"token": tok, "section": sec, "files": files}
+            for (tok, sec), files in sorted(by.items()) if len(files) > 1]
+
+
 def oos_volumes(project: str, target: str = "OOS") -> dict[str, str]:
     """{'6.1': 'Раздел ПД №6_ООС_том 6.1.pdf', …} — тома целевого раздела в базе."""
     out: dict[str, str] = {}

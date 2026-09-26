@@ -206,8 +206,14 @@ def api_index_state(q, body):
     from pmoos.index.indexer import read_state, write_state
     p = q["project"]
     st = _stale_fix(read_state(p), lambda s: write_state(p, s), "Индексация")
-    return {k: st.get(k) for k in ("status", "message", "total_files", "done_files",
-                                   "total_chunks", "object_type", "current_file")}
+    out = {k: st.get(k) for k in ("status", "message", "total_files", "done_files",
+                                  "total_chunks", "object_type", "current_file")}
+    try:
+        from pmoos.pipeline.volumes import duplicate_volumes
+        out["duplicates"] = duplicate_volumes(p)
+    except Exception:  # noqa: BLE001
+        out["duplicates"] = []
+    return out
 
 
 def api_registry(q, body):

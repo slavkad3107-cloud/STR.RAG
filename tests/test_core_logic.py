@@ -1192,6 +1192,24 @@ def test_v056_novelty_guard_claims_topic_and_safe_autoedits(tmp_path, monkeypatc
     assert all(r["note"] for r in rows.values() if r["status"] == "вручную")
 
 
+def test_v056_duplicate_volumes(tmp_path, monkeypatch):
+    # аудит Opus (25.09): том ПОС1 5.1.1.1 лежал в базе дважды (два экспорта одной редакции)
+    import json as _json
+    monkeypatch.setenv("PMOOS_DATA_DIR", str(tmp_path))
+    from pmoos.paths import project_paths
+    from pmoos.projects import register_project
+    from pmoos.pipeline.volumes import duplicate_volumes
+    register_project("Дубль")
+    pp = project_paths("Дубль")
+    pp["index_state"].write_text(_json.dumps({"files": {
+        "Раздел ПД №5_ПОС1_том 5.1.1.1.pdf": {"section": "POS", "chunks": 1092},
+        "Том 5.1.1.1_717-14-15-П-1-ПОС1.pdf": {"section": "POS", "chunks": 1111},
+        "Раздел ПД №6_ООС_том 6.1.pdf": {"section": "OOS", "chunks": 1010},
+        "Раздел ПД №3_ТКР.АД_том 3.1.1.pdf": {"section": "TKR", "chunks": 945}}}, ensure_ascii=False), encoding="utf-8")
+    d = duplicate_volumes("Дубль")
+    assert len(d) == 1 and d[0]["token"] == "5.1.1.1" and d[0]["section"] == "POS" and len(d[0]["files"]) == 2
+
+
 def test_v056_foreign_pk_values_and_was_carryover():
     # приёмка Т6, рек. 6 и 8: в том ПК 2 уходили «82 чел.» (ПК 1) и «16,8 км» (весь объект);
     # подтверждённое «было» прошлого прогона подставлялось к несогласованному «стало»
