@@ -630,7 +630,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         for _k, tv in tv_by_idx.items():
             for tok in tv[:3]:
                 per_file.setdefault(oos_map[tok], []).append(_k)
-        retr2 = HybridRetriever(cfg)
+        retr2 = HybridRetriever(cfg, embedder=getattr(retr, 'embedder', None), reranker=getattr(retr, 'reranker', None))
         try:
             for fname, idxs in per_file.items():
                 tok = next(t for t, f in oos_map.items() if f == fname)
@@ -671,7 +671,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         for tok in toks:
             per_ref.setdefault(_all_files[tok], []).append(_k)
     if per_ref:
-        retr3 = HybridRetriever(cfg)
+        retr3 = HybridRetriever(cfg, embedder=getattr(retr, 'embedder', None), reranker=getattr(retr, 'reranker', None))
         try:
             for fname, idxs in per_ref.items():
                 tok = next(t for t, f in _all_files.items() if f == fname)
@@ -702,7 +702,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             if _m:
                 _uploaded.setdefault(_m.group(1), []).append(Path(_rel).name)
         if _uploaded:
-            retr5 = HybridRetriever(cfg)
+            retr5 = HybridRetriever(cfg, embedder=getattr(retr, 'embedder', None), reranker=getattr(retr, 'reranker', None))
             try:
                 for _k, _r in enumerate(remarks):
                     _files = _uploaded.get(str(_r.number))
@@ -743,7 +743,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                     if _use:
                         _topic_jobs.append((_k, _q, _label, _use, None))
         if _topic_jobs:
-            retr4 = HybridRetriever(cfg)
+            retr4 = HybridRetriever(cfg, embedder=getattr(retr, 'embedder', None), reranker=getattr(retr, 'reranker', None))
             try:
                 for _k, _q, _label, _use, _files in _topic_jobs[:120]:
                     try:

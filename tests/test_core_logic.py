@@ -830,7 +830,7 @@ def test_answer_pack_end_to_end_with_stubs(tmp_path, monkeypatch):
 
     class _Retr:
         calls = []
-        def __init__(self, cfg): pass
+        def __init__(self, cfg, **kw): pass     # общие embedder/reranker (v0.56)
         def batch_search(self, project, queries, **kw):
             _Retr.calls.append(kw)
             if kw.get("files"):
