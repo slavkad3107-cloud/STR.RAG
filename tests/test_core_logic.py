@@ -760,6 +760,13 @@ def test_missing_docs_and_reask(tmp_path, monkeypatch):
     assert (pp["uploads"] / "ЗАМ№3_spravka.pdf").exists()
     d = S.api_missing_docs({"project": "Доз"}, {})
     assert d["items"][0]["loaded"] == ["ЗАМ№3_spravka.pdf"] and d["loaded_total"] == 1
+    # ревью Opus 27.09: догруженный файл ещё не в индексе — переспрос отказывает с понятной причиной
+    import pytest as _pt
+    with _pt.raises(RuntimeError, match="не проиндексированы"):
+        S.api_reask({}, {"project": "Доз", "numbers": ["3"]})
+    st = _json.loads(pp["index_state"].read_text(encoding="utf-8")) if pp["index_state"].exists() else {}
+    st.setdefault("files", {})["ЗАМ№3_spravka.pdf"] = {"section": "OTHER", "chunks": 1, "status": "done"}
+    pp["index_state"].write_text(_json.dumps(st, ensure_ascii=False), encoding="utf-8")
     r = S.api_reask({}, {"project": "Доз", "numbers": ["3"]})
     assert r["marked"] == 1
     a = {x["number"]: x for x in _json.loads(pp["answers"].read_text(encoding="utf-8"))["answers"]}
@@ -1143,7 +1150,7 @@ def test_round5_safe_replace_and_no_auto_insert(tmp_path, monkeypatch):
     assert rows["6"]["status"] == "✓ заменено"
     assert all(rows[n]["status"] == "вручную" for n in ("1", "2", "3", "4", "5"))
     assert "выключена" in rows["1"]["note"] and "таблиц" in rows["2"]["note"]
-    assert "без источника" in rows["4"]["note"] and "заглушка" in rows["5"]["note"]
+    assert rows["4"]["status"] == "вручную" and "заглушка" in rows["5"]["note"]   # реквизиты → заглушки, без «было» — вручную
 
 
 def test_v056_novelty_guard_claims_topic_and_safe_autoedits(tmp_path, monkeypatch):
@@ -1241,6 +1248,48 @@ def test_v056_defuse_requisites_and_registry_date(tmp_path, monkeypatch):
     assert "ЭкоТранс-Сервис" not in body and "____ (уточнить)" in body
     rows = {r["number"]: r for r in DW.last_report("Обезвр")["volumes"][0]["rows"]}
     assert rows["1"]["status"].startswith("⚠ заменено, реквизиты заменены заглушками")
+
+
+def test_v056_reflag_volume_is_not_a_source_and_requisites_defused(tmp_path, monkeypatch):
+    # ревью Opus (27.09): перепроверка считала сам том ООС подтверждением («ст. 87» из
+    # неисправленного тома проходила); реквизиты из unsupported_requisites уходили вручную вместо заглушек
+    import json as _json
+    monkeypatch.setenv("PMOOS_DATA_DIR", str(tmp_path))
+    from pmoos.projects import register_project
+    from pmoos.pipeline import volumes as V
+    register_project("Рефл")
+    texts = {"6.1": "Категория земель принята по ст. 87 Земельного кодекса РФ. " * 3}
+    answers = [{"number": "52", "target_volumes": ["6.1"], "remark": "Уточнить категорию земель",
+                "edit_was": "Категория земель принята по ст. 87 Земельного кодекса РФ.",
+                "edit_shall": "Категория земель — земли населённых пунктов (ст. 87 ЗК РФ).", "sources": [], "retrieved_sources": []}]
+    V._reflag("Рефл", answers, texts)
+    assert answers[0].get("unsupported_entities_shall") == []          # «ст. 87» есть в «было» — не новая ссылка
+    answers[0]["edit_was"] = "Категория земель принята по ГОСТ."
+    V._reflag("Рефл", answers, texts)
+    assert "ст. 87" in (answers[0].get("unsupported_entities_shall") or [])   # тома в основе нет → ловится
+    # реквизиты из ответа обезвреживаются, а не блокируют правку
+    from docx import Document
+    from pmoos.paths import project_paths
+    from pmoos.output import docx_writer as DW
+    d = Document()
+    d.add_paragraph("5.3. Обращение с отходами")
+    for _ in range(3):
+        d.add_paragraph("Текст раздела с описанием проектных решений и мероприятий, достаточно длинный для тела тома. ")
+    d.add_paragraph("Отходы передаются специализированной организации по договору.")
+    src = tmp_path / "Том 6.1.docx"
+    d.save(str(src))
+    pp = project_paths("Рефл")
+    pp["answers"].write_text(_json.dumps({"answers": [
+        {"number": "1", "status": "accepted", "remark": "Указать организацию и договор", "edit_location": "Том 6.1, п. 5.3",
+         "edit_was": "Отходы передаются специализированной организации по договору.",
+         "edit_shall": "Отходы передаются ООО «Выдумка» по договору № 5 от 01.02.2025.",
+         "unsupported_requisites": ["ООО «Выдумка»", "№ 5 от 01.02.2025"], "attachments": []},
+    ]}, ensure_ascii=False), encoding="utf-8")
+    outs, failed = DW.write_corrected_volumes("Рефл", [str(src)])
+    rows = {r["number"]: r for r in DW.last_report("Рефл")["volumes"][0]["rows"]}
+    assert rows["1"]["status"].startswith("⚠ заменено, реквизиты заменены заглушками")
+    body = "\n".join(p.text for p in Document(str(outs[0])).paragraphs)
+    assert "Выдумка" not in body and "____ (уточнить)" in body
 
 
 def test_v056_duplicate_volumes(tmp_path, monkeypatch):

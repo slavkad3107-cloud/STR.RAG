@@ -26,7 +26,7 @@ _NUM_RX = re.compile(r"^\s*(\d+[.,]\d+(?:[eE][-+]?\d+)?|\d+[.,]\d+e-\d+)\s*$")
 _CRIT_RX = re.compile(r"(ПДК\s*(?:м/р|с/с|мр|сс)|ОБУВ)\s*([\d.,]+)?", re.I)
 _CLASS_RX = re.compile(r"^\s*([1-4])\s*$")
 _TABLE_CAP_RX = re.compile(r"Таблица\s*\d+(?:\.\d+)*\.?[^\n]{0,90}(?:\n[^\n]{3,90})?", re.I)   # подпись часто на двух строках
-_IZA_RX = re.compile(r"(?:ИЗА|источник\w*)\s*№?\s*(\d{4})|\b№\s*(\d{4})\b", re.I)
+_IZA_RX = re.compile(r"(?:ИЗА|ист\.|источник\w*(?:\s+выброс\w*)?)\s*№?\s*(\d{4})\b|(?<![\w.,])№\s*(\d{4})\b", re.I)
 _CAPTION_RX = re.compile(r"(период[а-я]*\s+(?:строительств|эксплуатац|реконструкц)[а-я]*|"
                          r"строительн[а-я]+\s+период|эксплуатац[а-я]+\s+период|"
                          r"при\s+(?:реконструкции|строительстве|эксплуатации)|"
@@ -235,7 +235,20 @@ def split_rows(rows: list[dict]) -> dict[tuple[str, str], list[dict]]:
     for r in rows:
         key = (volume_token(r.get("file", "")) or r.get("file", ""), period_key(r.get("period", "")))
         groups.setdefault(key, []).append(r)
-    return {k: v for k, v in sorted(groups.items())}
+    # дубли от перекрытия соседних чанков (одна строка попадает в два фрагмента): один код,
+    # одна страница, одни значения — одна строка
+    out: dict[tuple[str, str], list[dict]] = {}
+    for k, v in sorted(groups.items()):
+        seen: set[tuple] = set()
+        uniq: list[dict] = []
+        for r in v:
+            sig = (r.get("code"), r.get("page"), round(float(r.get("g_s") or 0), 9), round(float(r.get("t_year") or 0), 9))
+            if sig in seen:
+                continue
+            seen.add(sig)
+            uniq.append(r)
+        out[k] = uniq
+    return out
 
 
 def summary_check(group_rows: list[dict]) -> list[dict]:
@@ -257,9 +270,10 @@ def summary_check(group_rows: list[dict]) -> list[dict]:
         s = summary.get(r["code"])
         det = detail.get(r["code"]) or []
         if is_sum and det:
-            tot = sum(float(d.get("g_s") or 0) for d in det)
-            r2["status"] = "ok" if abs(tot - float(r.get("g_s") or 0)) <= 0.01 * max(float(r.get("g_s") or 0), 1e-9) \
-                else f"проверить: сумма построчных г/с {tot:.6g} ≠ сводной {float(r.get('g_s') or 0):.6g}"
+            # складываются т/год (г/с в сводной — максимум одновременного выброса, не сумма)
+            tot = sum(float(d.get("t_year") or 0) for d in det)
+            r2["status"] = "ok" if abs(tot - float(r.get("t_year") or 0)) <= 0.01 * max(float(r.get("t_year") or 0), 1e-9) \
+                else f"проверить: сумма построчных т/год {tot:.6g} ≠ сводной {float(r.get('t_year') or 0):.6g}"
         elif is_sum and not det:
             r2["status"] = "ok (только сводная)"
         elif not is_sum and s is None:

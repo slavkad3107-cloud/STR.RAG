@@ -416,6 +416,8 @@ def api_answers(q, body):
                "foreign_pk_values": a.get("foreign_pk_values") or [],
                "unsupported_entities": a.get("unsupported_entities") or [],
                "already_in_volume": bool(a.get("already_in_volume")),
+               "calc_task": a.get("calc_task") or "",
+               "calc_numbers": a.get("calc_numbers") or [],
                "was_kept_from_previous": bool(a.get("was_kept_from_previous")),
                "edit_was_candidates": a.get("edit_was_candidates") or [],
                "attachments": a.get("attachments") or [],
@@ -468,6 +470,13 @@ def api_reask(q, body):
         if _idx_running(p):
             # догруженные файлы ещё индексируются — переспрос без них бессмыслен (аудит Opus)
             raise RuntimeError("идёт индексация догруженных документов — переспросите после её окончания")
+        from pmoos.index.indexer import read_state as _rs
+        from pmoos.paths import project_paths as _pp
+        _known = {Path(k).name for k in (_rs(p).get("files") or {})}
+        _wait = [f.name for f in _pp(p)["root"].joinpath("tmp_uploads").glob("ЗАМ№*") if f.name not in _known]
+        if _wait:
+            raise RuntimeError("догруженные документы ещё не проиндексированы: " + "; ".join(_wait[:3])
+                               + " — нажмите «▶ Индексировать» во вкладке БАЗА, затем переспросите")
     except ImportError:
         pass
     nums = {str(n) for n in (body.get("numbers") or [])}

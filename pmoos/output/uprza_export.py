@@ -220,7 +220,7 @@ def _write_task_txt(path: Path, project: str, rows: list[dict], extra: dict,
                     "Группа «период не указан» — таблица без подписи периода (обычно приложение): период определить по тому.\n")
             for label, grp in groups.items():
                 safe = re.sub(r"[^\w.\-]+", "_", label.replace(" · ", "_")).strip("_")
-                f.write(f"  • {label}: {len(grp)} веществ → uprza_vybrosy_том-{safe}.csv\n")
+                f.write(f"  • {label}: {len(grp)} строк ({len({r['code'] for r in grp})} веществ) → uprza_vybrosy_том-{safe}.csv\n")
 
 
 def build_uprza_export(project: str) -> dict[str, Path]:

@@ -809,6 +809,7 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
              "sources": [f"{s.get('file', '')} {s.get('loc', '')}".strip()
                          for s in (a.get("sources") or [])[:4]],
              "is_table": _is_md_table(shall), "via": "", "remark": remark,
+             "calc_task": str(a.get("calc_task") or "").strip(),
              # текст, которым правка подтверждается: замечание + фрагменты-источники
              "basis": remark + " " + " ".join(str(s.get("snippet") or "") for s in (a.get("sources") or [])[:8]),
              # документы, которых не хватает, — под них резервируется место
@@ -875,9 +876,22 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
             plan.append(e)
             continue
         if a.get("unsupported_requisites"):
-            # реквизиты (№ … от …, организации), которых нет в источниках, — не вносить
-            reqs = "; ".join(str(x) for x in (a.get("unsupported_requisites") or [])[:5])
-            e["hint"] = f"в «стало» реквизиты без источника: {reqs} — проверить и внести вручную"
+            # реквизиты (№ … от …, организации), которых нет в источниках: обезвреживаем заглушкой
+            # (узел 3); что обезвредить нельзя — вручную
+            # то, что уже заменено заглушкой сторожем новизны, в текущем «стало» отсутствует
+            _left = [str(x) for x in a["unsupported_requisites"] if str(x).strip() in shall]
+            shall3, defused3, remaining3 = _defuse_requisites(shall, _left)
+            if defused3:
+                shall = shall3
+                e["shall"] = shall
+                e["defused"] = list(e.get("defused") or []) + defused3
+                e["via_note"] = "заглушки вместо неподтверждённых реквизитов: " + "; ".join((e.get("defused") or [])[:4])
+            if remaining3:
+                e["hint"] = "в «стало» реквизиты без источника: " + "; ".join(remaining3[:5]) + " — проверить и внести вручную"
+                plan.append(e)
+                continue
+        if e["calc_task"] and "____" in shall:
+            e["hint"] = "расчётная правка: шаблон с полями «____» — внести после расчёта (см. «Задание расчётчику»)"
             plan.append(e)
             continue
         if a.get("shall_unverified"):
@@ -946,14 +960,15 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
             # абзац (противоречия 66/82 чел. — тестировщик №3) → вручную с подсказкой
             i2, k2, s2 = near
             cand = decode_garbled(" ".join(ix.text[i2:i2 + k2])).strip()
-            e["hint"] = ("цитата «было» найдена в томе не дословно — сверьте место: "
-                         f"«{cand[:120]}»")
+            if not e.get("hint"):
+                e["hint"] = ("цитата «было» найдена в томе не дословно — сверьте место: "
+                             f"«{cand[:120]}»")
             # УЗЕЛ 1 (dex 7/7 = Opus): кандидат места — эксперт принимает его кнопкой «Принять
             # место», текст абзаца становится «было», и правка вносится заменой (все защиты
             # — таблица, список, потеря сведений, выдумки — остаются)
             if not e.get("suspect") and not a.get("shall_unverified") and not a.get("foreign_pk_values") \
-                    and not _unsafe_replace(ix, i2, k2, cand):
-                e["candidate"] = {"text": cand[:1500], "score": round(s2, 2)}
+                    and not a.get("location_mismatch") and not _unsafe_replace(ix, i2, k2, cand):
+                e["candidate"] = {"text": cand[:3000], "score": round(s2, 2)}
         elif was:
             # «было» есть, но в томе не найдено — под заголовок НЕ вставляем
             # (старый текст остался бы рядом с новым): в ручное размещение
@@ -985,7 +1000,8 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
                 e["hint"] = f"таблица {mt.group(1)} в томе уже есть — заменить её содержимое вручную"
             elif not insert_heads and table_hits:
                 e["hint"] = f"правка относится к таблице {table_hits[0]} — внести в таблицу вручную"
-            if not e.get("candidate") and insert_heads and not e.get("suspect") and not a.get("shall_unverified"):
+            if not e.get("candidate") and insert_heads and not e.get("suspect") and not a.get("shall_unverified") \
+                    and not a.get("location_mismatch"):
                 h0, hi0 = insert_heads[0]
                 i7, k7, s7 = ix.find(shall, used, hi0, min(len(ix.pars), hi0 + 400))
                 if 0.35 <= s7 < 0.85 and not _unsafe_replace(ix, i7, k7, shall):
@@ -1207,7 +1223,7 @@ def _defuse_requisites(shall: str, novel: list[str]) -> tuple[str, list[str], li
     t = shall or ""
     for ent in novel:
         e = ent.strip()
-        is_norm = bool(re.match(r"(?:ГОСТ|СП\b|СНиП|СанПиН|РД|ОДМ|ВСН|МУ|ГН|ст\.|стать|название документа|дата закона|\d+-ФЗ)", e, re.I))
+        is_norm = bool(re.match(r"(?:ГОСТ|СП\b|СНиП|СанПиН|РД\b|ОДМ|ВСН|МУ\b|ГН\b|ст\.|стать|название документа|дата закона|\d+-ФЗ)", e, re.I))
         if is_norm:
             remaining.append(e)
             continue
@@ -1550,6 +1566,10 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                 _std_run(rs)
                 rs.bold = True
             r3 = p.add_run(e["shall"])
+            if e.get("calc_task"):
+                r4 = p.add_run(f" ЗАДАНИЕ РАСЧЁТЧИКУ: {e['calc_task'][:900]}")
+                _std_run(r4)
+                r4.italic = True
             _std_run(r3)
             _yellow(r3)
     # ЗАРЕЗЕРВИРОВАННЫЕ ПРИЛОЖЕНИЯ: под каждый недостающий документ — отдельный
@@ -1614,7 +1634,10 @@ def _new_refs(shall: str, basis: str) -> list[str]:
         if len(digits) < 2 or "_" in ref:
             continue
         head = re.split(r"\s+от\s+", ref)[0]              # «№ 1043 от 31.05.2023» → «№ 1043»
-        if key(ref) in base or key(head) in base or ref in out:
+        kh = key(head)
+        # короткий номер (≤ 3 знака) подстрокой в тексте всего проекта найдётся всегда —
+        # подтверждаем его только целиком с датой либо по справочнику
+        if ref in out or key(ref) in base or (len(kh) >= 4 and kh in base):
             continue
         if _known_actual(head, ref):
             continue                                        # действующий норматив из справочника (номер + дата) программы
@@ -1756,7 +1779,7 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
             else:
                 status, note = "⚠ дубль", f"метка встречается {cnt} раз"
         rows.append({"number": num, "mode": e["mode"], "status": status, "note": note,
-                     "remark": (e.get("remark") or "")[:700],
+                     "remark": (e.get("remark") or "")[:700], "calc_task": (e.get("calc_task") or "")[:900],
                      "where": (e.get("par_text") or e.get("location") or "")[:120],
                      "location": e.get("location", ""),
                      "was": (e.get("was") or "")[:600], "shall": (e.get("shall") or "")[:1200],
@@ -1820,7 +1843,8 @@ def _write_report(project: str, report: dict) -> Path:
             c[3].text = _cut(r.get("was") or "—", 590)
             c[4].text = _cut(r.get("shall") or "—", 1190)
             c[5].text = "; ".join(_human_source(x) for x in (r.get("sources") or [])) or "—"
-            c[6].text = (way + (f"\n{r['note']}" if r.get("note") else "")).strip()
+            c[6].text = (way + (f"\n{r['note']}" if r.get("note") else "")
+                         + (f"\nЗАДАНИЕ РАСЧЁТЧИКУ: {r['calc_task']}" if r.get("calc_task") else "")).strip()
             c[7].text = "; ".join(r["attachments"])
     p = out_dir / f"{_REPORT_NAME}.docx"
     doc.save(str(p))
@@ -1888,7 +1912,9 @@ def _answers_key(answers: list[dict]) -> tuple:
     h = hashlib.sha1()
     for a in answers:
         for f in ("number", "status", "edit_shall", "correction", "edit_was",
-                  "edit_location", "remark", "user_answer", "oos_volume"):
+                  "edit_location", "remark", "user_answer", "oos_volume",
+                  "unsupported_entities_shall", "unsupported_requisites", "shall_unverified",
+                  "foreign_pk_values", "location_mismatch", "already_in_volume", "no_change", "placements"):
             h.update(str(a.get(f) or "").encode("utf-8", "replace"))
             h.update(b"\x1f")
         h.update(b"\x1e")
@@ -1928,6 +1954,15 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
     tok = _src_volume_token(src)
     out = []
     for a in mine:
+        # принятое экспертом место (узел 1) действует ТОЛЬКО для того тома, где принято
+        pl = (a.get("placements") or {}).get(tok) if tok else None
+        if isinstance(pl, dict) and (pl.get("was") or "").strip():
+            a = dict(a, edit_was=pl["was"], was_verified=True)
+        elif a.get("placements") and tok and tok not in (a.get("placements") or {}):
+            # принято для другого тома — здесь «было» из ответа остаётся прежним
+            _orig = (a.get("placements") or {}).get("_orig_was")
+            if _orig is not None:
+                a = dict(a, edit_was=_orig, was_verified=bool((a.get("placements") or {}).get("_orig_verified")))
         ve = (a.get("volume_edits") or {}).get(tok) if tok else None
         top_shall = (a.get("edit_shall") or "").strip()
         if isinstance(ve, dict) and (ve.get("edit_shall") or "").strip() \

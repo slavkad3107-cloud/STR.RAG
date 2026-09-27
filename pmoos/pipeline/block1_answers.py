@@ -274,7 +274,13 @@ def _classify_remark(text: str) -> str:
         return any(w in t for w in ws)
 
     if has("перерасч", "пересчит", "упрза", "рассеиван", "высот источник", "высоты источник",
-           "объем газовоздушн", "объём газовоздушн", "акустическ"):
+           "объем газовоздушн", "объём газовоздушн", "акустическ", "шумов", " шум", "уровн звук", "дба"):
+        return "Перерасчёт"
+    # ревью Opus 27.09: расчёт платы и количества отходов — тоже расчётные
+    if has("плат") and has("ставк", "расч", "исчисл", "коэффициент"):
+        return "Перерасчёт"
+    if has("количеств отход", "объем отход", "объём отход", "норматив образован", "образован отход") and \
+            has("расч", "уточн", "откоррект", "привести"):
         return "Перерасчёт"
     if has("расчёт", "расчет") and has("уточн", "выполн", "привести",
                                         "откоррект", "провести", "повтор"):
@@ -793,7 +799,14 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                         "ссылайся на сам источник, слов «паспорт проекта» и «справка» не пиши):\n"
                         + "\n".join(_pl) + "\n")
         _cat0 = getattr(r, "category", "") or _classify_remark(r.text)
-        _sheet = _data_sheet(hits, "")
+        _own_pk = None
+        if len(_tv) == 1:
+            from .volumes import pk_of as _pk_of3
+            _own_pk = _pk_of3(_tv[0])
+        _hits_sheet = [h for h in hits
+                       if not _own_pk or pk_of(volume_token((h.get("payload") or {}).get("file", ""))) in (None, _own_pk)]
+        _pl_lines = "\n".join(ln for ln in passport.splitlines() if not _own_pk or f"ПК {_own_pk} " in ln) if passport else ""
+        _sheet = _data_sheet(_hits_sheet, _pl_lines)
         if _sheet:
             _vb += ("ЛИСТ ИСХОДНЫХ ДАННЫХ (числа для «стало» — ТОЛЬКО отсюда и из фрагментов {ПО ТЕМЕ}; "
                     "числа другого пускового комплекса не брать):\n" + _sheet + "\n")
@@ -946,8 +959,11 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             # узел 4 (Opus): в расчётном ответе любое число с единицей — не результат расчёта,
             # а догадка ИИ → правка не вносится, число уходит в причину
             from .volumes import _num_unit_pairs as _nup
-            _, _pairs = _nup(data.get("edit_shall", ""))
-            calc_numbers = sorted({f"{c}" for c, f in _pairs if f not in ("", "pct")})
+            _all_shall = data.get("edit_shall", "") + " " + " ".join(
+                str(v.get("edit_shall") or "") for v in (data.get("volume_edits") or {}).values() if isinstance(v, dict))
+            _, _pairs = _nup(_all_shall)
+            calc_numbers = sorted({f"{c}" for c, f in _pairs if f})
+            calc_numbers += sorted({m.group(0) for m in re.finditer(r"\d+[.,]\d+\s*(?:доли|долей)?\s*ПДК", _all_shall, re.I)})
             if calc_numbers:
                 shall_unverified = True
                 unsupported_nums = list(dict.fromkeys(list(unsupported_nums) + [f"{x} (расчётное значение без расчёта)" for x in calc_numbers]))
@@ -987,7 +1003,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         except Exception:  # noqa: BLE001
             _claim = False
         answer_overclaims = bool(answer_text) and (bool(_DONE_RX.search(answer_text.replace("ё", "е"))) or _claim) and (
-            _placeholders or shall_unverified or no_change or _claim
+            _placeholders or shall_unverified or no_change or (_claim and not _complete)
             or (bool((data.get("missing_data") or "").strip()) and not _complete))
         if answer_overclaims:
             _need = (data.get("missing_data") or "").strip() or (
@@ -1310,11 +1326,15 @@ def accept_placement(project: str, number: str, volume: str, text: str) -> dict:
     text = (text or "").strip()
     if len(text) < 12:
         raise ValueError("слишком короткий фрагмент места")
+    pls = a.setdefault("placements", {})
+    if "_orig_was" not in pls:
+        pls["_orig_was"] = a.get("edit_was") or ""
+        pls["_orig_verified"] = bool(a.get("was_verified"))
     a["edit_was"] = text
     a["was_verified"] = True
     a["edit_was_unverified"] = ""
     a["edit_was_candidates"] = []
-    a.setdefault("placements", {})[str(volume or "")] = {"was": text,
+    pls[str(volume or "")] = {"was": text,
                                                          "accepted_at": datetime.now().isoformat(timespec="seconds")}
     ve = (a.get("volume_edits") or {}).get(str(volume or ""))
     if isinstance(ve, dict):

@@ -447,9 +447,12 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         # организации из «стало» и текста ответа, которых нет в замечании, источниках и томе
         try:
             from ..output.docx_writer import _novel_entities, _alnum_key
+            # основа подтверждения: замечание, «было», источники ответа (кроме фрагментов тома-адресата)
+            # и остальная база проекта (pkey, без ООС). Сам том ООС — НЕ источник (ревью Opus 27.09:
+            # «ст. 87» из неисправленного тома снова проходила)
             basis = (a.get("remark") or "") + " " + (a.get("edit_was") or "") + " " + \
-                " ".join(str(x.get("snippet") or "") for x in (a.get("sources") or []) + (a.get("retrieved_sources") or [])) + \
-                " " + " ".join(texts[t] for t in toks)
+                " ".join(str(x.get("snippet") or "") for x in (a.get("sources") or []) + (a.get("retrieved_sources") or [])
+                         if not str(x.get("tag") or "").startswith("ТОМ-АДРЕСАТ"))
             pkey = project_text_key(project)
             ents_shall = _novel_entities(shall, basis, extra_key=pkey)
             ents = ents_shall + [x for x in _novel_entities(
