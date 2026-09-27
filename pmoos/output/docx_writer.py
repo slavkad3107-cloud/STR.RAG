@@ -951,7 +951,8 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
             # УЗЕЛ 1 (dex 7/7 = Opus): кандидат места — эксперт принимает его кнопкой «Принять
             # место», текст абзаца становится «было», и правка вносится заменой (все защиты
             # — таблица, список, потеря сведений, выдумки — остаются)
-            if not e.get("suspect") and not a.get("shall_unverified") and not a.get("foreign_pk_values"):
+            if not e.get("suspect") and not a.get("shall_unverified") and not a.get("foreign_pk_values") \
+                    and not _unsafe_replace(ix, i2, k2, cand):
                 e["candidate"] = {"text": cand[:1500], "score": round(s2, 2)}
         elif was:
             # «было» есть, но в томе не найдено — под заголовок НЕ вставляем
@@ -984,6 +985,12 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
                 e["hint"] = f"таблица {mt.group(1)} в томе уже есть — заменить её содержимое вручную"
             elif not insert_heads and table_hits:
                 e["hint"] = f"правка относится к таблице {table_hits[0]} — внести в таблицу вручную"
+            if not e.get("candidate") and insert_heads and not e.get("suspect") and not a.get("shall_unverified"):
+                h0, hi0 = insert_heads[0]
+                i7, k7, s7 = ix.find(shall, used, hi0, min(len(ix.pars), hi0 + 400))
+                if 0.35 <= s7 < 0.85 and not _unsafe_replace(ix, i7, k7, shall):
+                    e["candidate"] = {"text": decode_garbled(" ".join(ix.text[i7:i7 + k7])).strip()[:1500],
+                                      "score": round(s7, 2), "note": f"похожее предложение в п. {h0}"}
             if not insert_on and insert_heads and not e.get("hint"):
                 e["hint"] = (f"добавление в п. {insert_heads[0][0]} — внести вручную (авто-вставка под заголовок "
                              f"выключена: оставляет старый текст пункта рядом с новым)")
@@ -1387,9 +1394,12 @@ def _std_run(run):
     run.font.size = Pt(12)
 
 
-def _apply_plan(doc, plan: list[dict], ix: "_Index") -> dict:
+def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
+    """aux_doc — отдельный документ для служебных разделов (ручные правки, место под
+    приложения): узел 2 (Opus) — в тело тома они не дописываются."""
     from docx.enum.text import WD_COLOR_INDEX
     from docx.shared import Pt
+    aux = aux_doc if aux_doc is not None else doc
     stats = {"replace": 0, "insert": 0, "manual": 0, "skip": 0}
     manual: list[dict] = []
 
@@ -1512,15 +1522,15 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index") -> dict:
 
     if manual:
         from docx.enum.text import WD_BREAK
-        doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
-        h = doc.add_paragraph()
+        aux.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+        h = aux.add_paragraph()
         hr = h.add_run("ПРАВКИ ПО ЗАМЕЧАНИЯМ, ТРЕБУЮЩИЕ РУЧНОГО РАЗМЕЩЕНИЯ "
                        "(подтверждённое место в томе не найдено — перенести в "
                        "указанный пункт и удалить этот раздел)")
         _std_run(hr)
         hr.bold = True
         for e in manual:
-            p = doc.add_paragraph()
+            p = aux.add_paragraph()
             r1 = p.add_run(f"№{e['number']}. ")
             _std_run(r1)
             r1.bold = True
@@ -1552,8 +1562,8 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index") -> dict:
         # (15.09: по 70 документов на том — отдельный лист под каждый раздувал
         # том на 70 страниц; юзеру нужно «пустое место, выделенное»)
         from docx.enum.text import WD_BREAK
-        doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
-        h = doc.add_paragraph()
+        aux.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+        h = aux.add_paragraph()
         hr = h.add_run("ПРИЛОЖЕНИЯ (ЗАРЕЗЕРВИРОВАНО) ПОД ДОКУМЕНТЫ ПО ЗАМЕЧАНИЯМ "
                        "(вложить после получения, заглушки удалить)")
         _std_run(hr)
@@ -1570,12 +1580,12 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index") -> dict:
                 seen[key].append(str(num))
         stats["reserved"] = len(order)
         for n, att in enumerate(order, start=1):
-            p = doc.add_paragraph()
+            p = aux.add_paragraph()
             r = p.add_run(f"Приложение (зарезервировано) {n}. {att} — по замечаниям № "
                           f"{', '.join(seen[att.strip().lower()])}")
             _std_run(r)
             r.bold = True
-            pe = doc.add_paragraph()
+            pe = aux.add_paragraph()
             re_ = pe.add_run("МЕСТО ДЛЯ ВСТАВКИ: " + "_" * 60)
             _std_run(re_)
             _yellow(re_)
@@ -1692,13 +1702,15 @@ def _stale_normative_nearby(texts: list[str], mark: str, shall: str, radius: int
     return ""
 
 
-def verify_corrected(out_path, plan: list[dict]) -> list[dict]:
+def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
     """ФИНАЛ-ПРОВЕРКА тома после записи (ТЗ 08.09): по каждому ответу — встала
     ли правка (метка «[изм. по замечанию №N]» ровно один раз), ушла ли в раздел
     ручного размещения, зарезервированы ли приложения."""
     from docx import Document
     d = Document(str(out_path))
     texts = [p.text for p in _all_paragraphs(d)]
+    if aux_path and Path(str(aux_path)).exists():
+        texts += [p.text for p in _all_paragraphs(Document(str(aux_path)))]
     full = "\n".join(texts)
     rows = []
     for e in plan:
@@ -2047,13 +2059,27 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
             except Exception as ex:  # noqa: BLE001
                 pdf_rep = {"error": str(ex)[:200]}
                 print(f"[m5] {src.name}: PDF-аннотации не удались: {ex}", flush=True)
-        stats = _apply_plan(doc, plan, ix)
+        from docx import Document as _Doc
+        aux = _Doc()
+        _h = aux.add_paragraph()
+        _hr = _h.add_run(f"СЛУЖЕБНЫЙ ДОКУМЕНТ К ТОМУ «{src.stem}»: правки для ручного размещения и место под "
+                         f"приложения. В сам том не входит — после внесения правок удалить.")
+        _std_run(_hr)
+        _hr.bold = True
+        stats = _apply_plan(doc, plan, ix, aux_doc=aux)
         fixes = repair_structure(doc)
         if fixes:
             print(f"[m5] {src.name}: структура починена ({fixes}) — ячейка/рамка "
                   f"заканчивалась таблицей, Word такой файл не открыл бы", flush=True)
-        out = out_dir / f"{src.stem}_КОРР.docx"
+        from_pdf = (src.parent / "_orig" / f"{src.stem}.pdf").exists()
+        # узел 2: из PDF получается конверсия без рамок и штампов — это РАБОЧАЯ КОПИЯ, а не
+        # исправленный том по форме (форму хранит _ПРАВКИ.pdf); из исходного .docx — _КОРР
+        out = out_dir / (f"{src.stem}_РАБОЧАЯ_КОПИЯ.docx" if from_pdf else f"{src.stem}_КОРР.docx")
         doc.save(str(out))
+        aux_path = None
+        if len(aux.paragraphs) > 1:
+            aux_path = out_dir / f"{src.stem}_РУЧНЫЕ_ПРАВКИ.docx"
+            aux.save(str(aux_path))
         # документ мутирован — из кэша вон, иначе повторная запись легла бы
         # поверх уже внесённых правок
         for k in [k for k in _PLAN_CACHE if k[0] == str(src)]:
@@ -2061,7 +2087,7 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
         outs.append(out)
         # ФИНАЛ-ПРОВЕРКА записанного тома (ТЗ 08.09)
         try:
-            rows = verify_corrected(out, plan)
+            rows = verify_corrected(out, plan, aux_path)
         except Exception as e:  # noqa: BLE001
             rows = [{"number": "—", "mode": "", "status": "⚠ проверка не выполнена",
                      "note": str(e)[:160], "where": "", "attachments": []}]
@@ -2070,7 +2096,8 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
                 report["stats"]["missing"] += 1
         for k in ("replace", "insert", "manual", "skip", "reserved"):
             report["stats"][k] += int(stats.get(k, 0))
-        vol_rep = {"volume": src.name, "output": out.name, "rows": rows, "stats": stats}
+        vol_rep = {"volume": src.name, "output": out.name, "rows": rows, "stats": stats,
+                   "aux": (aux_path.name if aux_path else ""), "from_pdf": from_pdf}
         # ПРАВКИ ПОВЕРХ ОРИГИНАЛЬНОГО PDF (v0.55): если том загружали как PDF,
         # оригинал лежит в _orig — кладём подсветки/выноски/закладки в его копию
         if pdf_rep is not None:

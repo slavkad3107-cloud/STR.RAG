@@ -44,6 +44,48 @@ _SYS_TMPL = (
 _SYS = _SYS_TMPL.format(target="Перечень мероприятий по охране окружающей среды (ПМООС)")
 
 
+_CALC_RULES = (
+    "\nЭТО РАСЧЁТНОЕ ЗАМЕЧАНИЕ (рассеивание, шум, отходы, плата, параметры источников). ИИ расчёт не "
+    "выполняет. ПРАВИЛА: (а) edit_shall — ШАБЛОН правки с полями «____» вместо всех расчётных значений, "
+    "БЕЗ чисел с единицами измерения; (б) обязательно заполни поле calc_task: что именно пересчитать, по "
+    "какой методике, какие исходные данные нужны и где они лежат (том, страница — из фрагментов); "
+    "(в) в answer не пиши «пересчитано/уточнено/внесено» — пиши «Требуется пересчёт: …».\n"
+    "Добавь в JSON поле \"calc_task\": \"текст задания расчётчику\".\n"
+)
+_NUM_UNIT_LINE_RX = re.compile(
+    r"([^.;\n]{0,90}?\d{1,3}(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?\s*"
+    r"(?:км/ч|км|м[²³23]?(?:/с|/ч|/сут)?|чел\w*|мес\w*|т/год|г/с|\bт\b|шт\w*|дБА?|га\b|%|руб\w*|л/с|мг/м[³3])"
+    r"[^.;\n]{0,50})", re.I)
+
+
+def _data_sheet(hits: list[dict], passport_lines: str, limit: int = 25) -> str:
+    """ЛИСТ ИСХОДНЫХ ДАННЫХ (узел 4, Opus): предложения с числом и единицей из фрагментов
+    проекта (кроме тома-адресата) с адресом источника — вместо сырых фрагментов как
+    единственный разрешённый источник чисел для «стало»."""
+    lines: list[str] = []
+    seen: set[str] = set()
+    for h in hits:
+        pl = h.get("payload") or {}
+        tag = str(pl.get("_tag") or "")
+        if tag.startswith("ТОМ-АДРЕСАТ"):
+            continue
+        src = f"[{pl.get('file', '')}, {pl.get('loc', '')}]"
+        for m in _NUM_UNIT_LINE_RX.finditer(h.get("text") or ""):
+            frag = re.sub(r"\s+", " ", m.group(1)).strip(" ,;:-–")
+            key = re.sub(r"\W+", "", frag.lower())[:60]
+            if len(frag) < 8 or key in seen:
+                continue
+            seen.add(key)
+            lines.append(f"- {frag} {src}")
+            if len(lines) >= limit:
+                break
+        if len(lines) >= limit:
+            break
+    if passport_lines:
+        lines.append("- показатели по пусковым комплексам: " + passport_lines.replace("\n", " | ")[:600])
+    return "\n".join(lines)
+
+
 _PASSPORT_TOPIC_RX = re.compile(
     r"численн|работающ|работник|рабочих|персонал|протяж[её]н|длин\w*\s+(?:трасс|участк|дорог)|"
     r"продолжительн|срок\w*\s+(?:строит|реконстр|производства)|площад\w*\s+(?:участк|отвод|землеотвод)|"
@@ -750,10 +792,17 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                 _vb += ("СЛУЖЕБНАЯ СПРАВКА ПО ПУСКОВЫМ КОМПЛЕКСАМ (значение · источник; в тексте ответа "
                         "ссылайся на сам источник, слов «паспорт проекта» и «справка» не пиши):\n"
                         + "\n".join(_pl) + "\n")
+        _cat0 = getattr(r, "category", "") or _classify_remark(r.text)
+        _sheet = _data_sheet(hits, "")
+        if _sheet:
+            _vb += ("ЛИСТ ИСХОДНЫХ ДАННЫХ (числа для «стало» — ТОЛЬКО отсюда и из фрагментов {ПО ТЕМЕ}; "
+                    "числа другого пускового комплекса не брать):\n" + _sheet + "\n")
         if _vb:
             _vb += "\n"
         user_msg = _USER_TMPL.format(num=r.number, remark=r.text, context=ctx or "(не найдено)",
                                      volumes_block=_vb)
+        if _cat0 == "Перерасчёт":
+            user_msg += _CALC_RULES
         if use_mem:
             try:
                 from ..memory import fewshot_block
@@ -890,6 +939,20 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         except Exception:  # noqa: BLE001 — проверка вторична
             foreign_pk = []
         shall_unverified = bool(unsupported_nums) and requires_docs
+        _cat_post = getattr(r, "category", "") or _classify_remark(r.text)
+        calc_task = str(data.get("calc_task") or "").strip()
+        calc_numbers: list[str] = []
+        if _cat_post == "Перерасчёт":
+            # узел 4 (Opus): в расчётном ответе любое число с единицей — не результат расчёта,
+            # а догадка ИИ → правка не вносится, число уходит в причину
+            from .volumes import _num_unit_pairs as _nup
+            _, _pairs = _nup(data.get("edit_shall", ""))
+            calc_numbers = sorted({f"{c}" for c, f in _pairs if f not in ("", "pct")})
+            if calc_numbers:
+                shall_unverified = True
+                unsupported_nums = list(dict.fromkeys(list(unsupported_nums) + [f"{x} (расчётное значение без расчёта)" for x in calc_numbers]))
+            if not calc_task:
+                calc_task = "Требуется расчёт по замечанию: " + (r.text or "")[:300]
         # флаги качества правки
         _shall = (data.get("edit_shall") or "").strip()
         shall_missing = bool(was_verified) and not _shall
@@ -918,8 +981,13 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         # это сделанная правка, даже если ИИ попутно перечислил «чего не хватает» (приёмка: №47, №74)
         _complete = bool(was_verified) and bool(_shall) and not _placeholders and not shall_unverified \
             and not no_change
-        answer_overclaims = bool(answer_text) and bool(_DONE_RX.search(answer_text.replace("ё", "е"))) and (
-            _placeholders or shall_unverified or no_change
+        try:
+            from ..output.docx_writer import _DONE_CLAIM_RX as _DCR
+            _claim = bool(_DCR.search(answer_text or "")) or bool(_DCR.search(_shall)) and "|" not in _shall
+        except Exception:  # noqa: BLE001
+            _claim = False
+        answer_overclaims = bool(answer_text) and (bool(_DONE_RX.search(answer_text.replace("ё", "е"))) or _claim) and (
+            _placeholders or shall_unverified or no_change or _claim
             or (bool((data.get("missing_data") or "").strip()) and not _complete))
         if answer_overclaims:
             _need = (data.get("missing_data") or "").strip() or (
@@ -1012,6 +1080,8 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             "shall_missing": shall_missing,
             "no_change": no_change,
             "answer_overclaims": answer_overclaims,
+            "calc_task": calc_task,
+            "calc_numbers": calc_numbers,
             "foreign_pk_values": foreign_pk,
             "requires_docs": requires_docs,
             "attachments": data.get("attachments", []),

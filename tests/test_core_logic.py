@@ -8,6 +8,19 @@ from __future__ import annotations
 
 
 # ─────────────────────── ЗВ: коды и алиасы ───────────────────────
+
+def _all_out_paras(out_path):
+    """Абзацы тома + служебного файла ручных правок (v0.56: служебные разделы вынесены из тома
+    в <том>_РУЧНЫЕ_ПРАВКИ.docx) — тесты читают оба."""
+    from pathlib import Path as _P
+    from docx import Document as _D
+    paras = list(_D(str(out_path)).paragraphs)
+    stem = _P(str(out_path)).stem.replace("_КОРР", "").replace("_РАБОЧАЯ_КОПИЯ", "")
+    aux = _P(str(out_path)).with_name(stem + "_РУЧНЫЕ_ПРАВКИ.docx")
+    if aux.exists():
+        paras += list(_D(str(aux)).paragraphs)
+    return paras
+
 def test_pollutant_bare_hydrocarbon_alias_removed():
     from pmoos.entities import find_pollutants
     # «непредельные углеводороды C1-C5» НЕ должны получить код предельных 2754
@@ -991,7 +1004,7 @@ def test_precise_replace_keeps_neighbour_text(tmp_path, monkeypatch):
          "edit_shall": "Значение 5 м³/с", "shall_unverified": True, "attachments": []},
     ]}, ensure_ascii=False), encoding="utf-8")
     outs, failed = DW.write_corrected_volumes("Точн", [str(src)])
-    paras = [p.text for p in Document(str(outs[0])).paragraphs]
+    paras = [p.text for p in _all_out_paras(outs[0])]
     joined = "\n".join(paras)
     assert "82 человека" in joined and "Продолжительность 10 месяцев." in joined, "хвост строки сохранён"
     assert "66 человек" not in joined.split("ТРЕБУЮЩИЕ")[0]
@@ -1058,7 +1071,7 @@ def test_round4_toc_headings_tables_and_meta(tmp_path, monkeypatch):
          "edit_was": "Экскаватор | 80 дБА", "edit_shall": "Экскаватор | 80 дБА.", "attachments": []},
     ]}, ensure_ascii=False), encoding="utf-8")
     outs, failed = DW.write_corrected_volumes("Р4", [str(src)])
-    paras = [p.text for p in Document(str(outs[0])).paragraphs]
+    paras = [p.text for p in _all_out_paras(outs[0])]
     toc_end = paras.index("6. Прочее ..............................")
     assert not any("изм. по замечанию" in t for t in paras[: toc_end + 1]), "в оглавление ничего не вставлено"
     i1 = next(i for i, t in enumerate(paras) if "кварталами 178" in t)
@@ -1121,7 +1134,7 @@ def test_round5_safe_replace_and_no_auto_insert(tmp_path, monkeypatch):
          "edit_shall": "Отходы бетона образуются при разборке покрытия в количестве 15,0 т и передаются на утилизацию.", "attachments": []},
     ]}, ensure_ascii=False), encoding="utf-8")
     outs, failed = DW.write_corrected_volumes("Р5", [str(src)])
-    paras = [p.text for p in Document(str(outs[0])).paragraphs]
+    paras = [p.text for p in _all_out_paras(outs[0])]
     body = "\n".join(paras).split("ТРЕБУЮЩИЕ РУЧНОГО РАЗМЕЩЕНИЯ")[0]
     assert "отходы грунта" not in body and "приказу № 123" not in body and "Паспорт проекта" not in body
     assert "13,4" in paras and "5,58" in paras, "ячейки таблицы не тронуты"
@@ -1179,7 +1192,7 @@ def test_v056_novelty_guard_claims_topic_and_safe_autoedits(tmp_path, monkeypatc
          "edit_shall": "Все работы согласованы с территориальным управлением Росрыболовства (письмо № <номер> от <дата>).", "attachments": []},
     ]}, ensure_ascii=False), encoding="utf-8")
     outs, failed = DW.write_corrected_volumes("Н56", [str(src)])
-    paras = [p.text for p in Document(str(outs[0])).paragraphs]
+    paras = [p.text for p in _all_out_paras(outs[0])]
     body = "\n".join(paras).split("ТРЕБУЮЩИЕ РУЧНОГО РАЗМЕЩЕНИЯ")[0]
     rows = {r["number"]: r for r in DW.last_report("Н56")["volumes"][0]["rows"]}
     assert rows["1"]["status"] == "вручную" and "ст. 87" in rows["1"]["note"] and "ст. 87" not in body
@@ -1223,7 +1236,7 @@ def test_v056_defuse_requisites_and_registry_date(tmp_path, monkeypatch):
          "edit_shall": "Отходы передаются ООО «ЭкоТранс-Сервис» по договору № 77-О от 01.02.2025 (лицензия № Л020-00113-77/00512345).", "attachments": []},
     ]}, ensure_ascii=False), encoding="utf-8")
     outs, failed = DW.write_corrected_volumes("Обезвр", [str(src)])
-    paras = [p.text for p in Document(str(outs[0])).paragraphs]
+    paras = [p.text for p in _all_out_paras(outs[0])]
     body = "\n".join(paras).split("ТРЕБУЮЩИЕ РУЧНОГО РАЗМЕЩЕНИЯ")[0]
     assert "ЭкоТранс-Сервис" not in body and "____ (уточнить)" in body
     rows = {r["number"]: r for r in DW.last_report("Обезвр")["volumes"][0]["rows"]}
@@ -1331,7 +1344,7 @@ def test_strict_placement_reserved_appendix_and_final_check(tmp_path, monkeypatc
     ]}, ensure_ascii=False), encoding="utf-8")
     outs, failed = DW.write_corrected_volumes("Стр", [str(src)])
     assert outs and not failed
-    txt = "\n".join(p.text for p in Document(str(outs[0])).paragraphs)
+    txt = "\n".join(p.text for p in _all_out_paras(outs[0]))
     assert "методике 2020 года" in txt and "[изм. по замечанию №1]" in txt
     # №2 без подтверждённого места — НЕ вставлен «по теме», а ушёл в ручной раздел
     assert "ТРЕБУЮЩИЕ РУЧНОГО РАЗМЕЩЕНИЯ" in txt and "№2. " in txt
@@ -1867,7 +1880,7 @@ def test_corrected_volume_replace_in_place(tmp_path, monkeypatch):
     assert any("ЗАМЕНА" in c["placed"] for c in prev["volumes"][0]["changes"])
     outs, failed = write_corrected_volumes("КОР", [str(src)])
     assert outs and not failed
-    txt = chr(10).join(par.text for par in Document(str(outs[0])).paragraphs)
+    txt = chr(10).join(par.text for par in _all_out_paras(outs[0]))
     assert "кварталами 178, 560" in txt               # «стало» вошло
     assert "изм. по замечанию №1" in txt              # пометка на месте замены
     assert "и земли сельскохозяйственного назначения отсутствуют." not in txt

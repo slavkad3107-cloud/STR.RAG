@@ -572,7 +572,11 @@ def api_corr_upload(q, body_bytes):
     orig = orig_dir / name
     orig.write_bytes(body_bytes)
     res = to_docx(orig, cdir)
-    return {"saved": res["path"].name, "method": res["method"], "note": res["note"]}
+    note = ("Исходник — PDF. Итог: «_ПРАВКИ.pdf» (форма тома сохранена, правки выносками) + «Перечень изменений»; "
+            "Word-файл «_РАБОЧАЯ_КОПИЯ.docx» — конверсия без рамок и штампов, только для работы с текстом. "
+            "Чтобы получить исправленный том в Word по форме, загрузите исходный .docx проектировщика. "
+            + (res["note"] or ""))
+    return {"saved": res["path"].name, "method": res["method"], "note": note.strip()}
 
 
 def api_corr_list(q, body):

@@ -25,6 +25,8 @@ _CODE_RX = re.compile(r"^\s*(\d{4})\s+([А-ЯЁA-Z][^\n]*)$")
 _NUM_RX = re.compile(r"^\s*(\d+[.,]\d+(?:[eE][-+]?\d+)?|\d+[.,]\d+e-\d+)\s*$")
 _CRIT_RX = re.compile(r"(ПДК\s*(?:м/р|с/с|мр|сс)|ОБУВ)\s*([\d.,]+)?", re.I)
 _CLASS_RX = re.compile(r"^\s*([1-4])\s*$")
+_TABLE_CAP_RX = re.compile(r"Таблица\s*\d+(?:\.\d+)*\.?[^\n]{0,90}(?:\n[^\n]{3,90})?", re.I)   # подпись часто на двух строках
+_IZA_RX = re.compile(r"(?:ИЗА|источник\w*)\s*№?\s*(\d{4})|\b№\s*(\d{4})\b", re.I)
 _CAPTION_RX = re.compile(r"(период[а-я]*\s+(?:строительств|эксплуатац|реконструкц)[а-я]*|"
                          r"строительн[а-я]+\s+период|эксплуатац[а-я]+\s+период|"
                          r"при\s+(?:реконструкции|строительстве|эксплуатации)|"
@@ -157,6 +159,8 @@ def collect_from_index(project: str, cfg=None, target: str = "OOS",
         coll = collection_name(project)
         offset = None
         page_caps: dict[tuple[str, int], str] = {}      # (файл, стр.) → подпись периода
+        table_caps: dict[tuple[str, int], str] = {}     # (файл, стр.) → подпись таблицы
+        iza_pages: dict[tuple[str, str], int] = {}      # (файл, № ИЗА) → стр.
         pending: list[dict] = []
         while True:
             pts, offset = client.scroll(collection_name=coll, with_payload=True,
@@ -170,11 +174,20 @@ def collect_from_index(project: str, cfg=None, target: str = "OOS",
                 mcap = _CAPTION_RX.search(text)
                 if mcap and pg is not None:
                     page_caps.setdefault((pl.get("file", ""), pg), mcap.group(0))
+                mtab = _TABLE_CAP_RX.search(text)
+                if mtab and pg is not None:
+                    table_caps.setdefault((pl.get("file", ""), pg), re.sub(r"\s+", " ", mtab.group(0)).strip())
+                izas = sorted({a or b for a, b in _IZA_RX.findall(text) if (a or b)})
                 got = parse_emission_rows(text)
                 for r in got:
                     r["file"] = pl.get("file", "")
                     r["loc"] = pl.get("loc", "")
                     r["_page"] = pg
+                    r["table"] = (re.sub(r"\s+", " ", mtab.group(0)).strip() if mtab else "")
+                    r["iza"] = ", ".join(izas[:6])
+                if izas and pg is not None:
+                    for z in izas:
+                        iza_pages.setdefault((pl.get("file", ""), z), pg)
                 pending.extend(got)
                 if got:
                     per_file[pl.get("file", "")] = per_file.get(pl.get("file", ""), 0) + len(got)
@@ -183,17 +196,24 @@ def collect_from_index(project: str, cfg=None, target: str = "OOS",
         # период строк без подписи в своём чанке — по подписи на той же или ближайшей
         # предыдущей странице тома (подпись таблицы обычно в соседнем чанке)
         for r in pending:
+            if not r.get("table") and r.get("_page") is not None:
+                for back in range(0, 2):
+                    cap = table_caps.get((r["file"], r["_page"] - back))
+                    if cap:
+                        r["table"] = cap
+                        break
             if not r.get("period") and r.get("_page") is not None:
                 for back in range(0, 3):
                     cap = page_caps.get((r["file"], r["_page"] - back))
                     if cap:
                         r["period"] = cap
                         break
-            r.pop("_page", None)
+            r["page"] = r.pop("_page", None)
         rows = pending
+        iza_list = [{"file": f, "iza": z, "page": pg} for (f, z), pg in sorted(iza_pages.items())]
     finally:
         store.close()
-    return merge_rows(rows), {"per_file": per_file, "raw": len(rows), "rows": rows}
+    return merge_rows(rows), {"per_file": per_file, "raw": len(rows), "rows": rows, "iza": iza_list}
 
 
 def period_key(period: str) -> str:
@@ -215,4 +235,36 @@ def split_rows(rows: list[dict]) -> dict[tuple[str, str], list[dict]]:
     for r in rows:
         key = (volume_token(r.get("file", "")) or r.get("file", ""), period_key(r.get("period", "")))
         groups.setdefault(key, []).append(r)
-    return {k: merge_rows(v) for k, v in sorted(groups.items())}
+    return {k: v for k, v in sorted(groups.items())}
+
+
+def summary_check(group_rows: list[dict]) -> list[dict]:
+    """Контроль по сводной таблице «Перечень загрязняющих веществ…» (узел 5, Opus): строки из
+    неё — «сводная»; остальные — «построчно»; если сумма построчных г/с по веществу отличается
+    от сводной более чем на 1 % (или сводной нет), статус «проверить»."""
+    out: list[dict] = []
+    summary: dict[str, dict] = {}
+    detail: dict[str, list[dict]] = {}
+    for r in group_rows:
+        if re.search(r"перечень\s+загрязняющих", r.get("table", "") or "", re.I):
+            summary.setdefault(r["code"], r)
+        else:
+            detail.setdefault(r["code"], []).append(r)
+    for r in group_rows:
+        r2 = dict(r)
+        is_sum = re.search(r"перечень\s+загрязняющих", r.get("table", "") or "", re.I) is not None
+        r2["kind"] = "сводная" if is_sum else "построчно"
+        s = summary.get(r["code"])
+        det = detail.get(r["code"]) or []
+        if is_sum and det:
+            tot = sum(float(d.get("g_s") or 0) for d in det)
+            r2["status"] = "ok" if abs(tot - float(r.get("g_s") or 0)) <= 0.01 * max(float(r.get("g_s") or 0), 1e-9) \
+                else f"проверить: сумма построчных г/с {tot:.6g} ≠ сводной {float(r.get('g_s') or 0):.6g}"
+        elif is_sum and not det:
+            r2["status"] = "ok (только сводная)"
+        elif not is_sum and s is None:
+            r2["status"] = "проверить: сводной строки для вещества нет"
+        else:
+            r2["status"] = "ok"
+        out.append(r2)
+    return out
