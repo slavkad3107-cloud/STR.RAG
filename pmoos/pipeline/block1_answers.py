@@ -763,7 +763,9 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                         _pk = _pk_of2(_tvk[0])
                     _hs = pk_filter(_hs, _pk, set(oos_map.values())) if _pk else _hs
                     for h in _hs:
-                        h["payload"] = dict(h.get("payload") or {}, _tag=f"ПО ТЕМЕ: {_label}")
+                        _in_oos = (h.get("payload") or {}).get("file", "") in set(oos_map.values())
+                        h["payload"] = dict(h.get("payload") or {},
+                                            _tag=f"ПО ТЕМЕ: {_label}" + (" (приложение тома ООС — только для «было»)" if _in_oos else ""))
                     _seen = {str(h.get("id")) for h in hits_per[_k]}
                     _add = [h for h in _hs if str(h.get("id")) not in _seen]
                     _n0 = sum(1 for h in hits_per[_k]
@@ -804,7 +806,8 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             from .volumes import pk_of as _pk_of3
             _own_pk = _pk_of3(_tv[0])
         _hits_sheet = [h for h in hits
-                       if not _own_pk or pk_of(volume_token((h.get("payload") or {}).get("file", ""))) in (None, _own_pk)]
+                       if (not _own_pk or pk_of(volume_token((h.get("payload") or {}).get("file", ""))) in (None, _own_pk))
+                       and (h.get("payload") or {}).get("file", "") not in set(oos_map.values())]
         _pl_lines = "\n".join(ln for ln in passport.splitlines() if not _own_pk or f"ПК {_own_pk} " in ln) if passport else ""
         _sheet = _data_sheet(_hits_sheet, _pl_lines)
         if _sheet:
@@ -925,8 +928,10 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         location_mismatch = bool(_loc_vols and _tv_set and not (_loc_vols & _tv_set))
         # контекст для проверки чисел/реквизитов «стало» — БЕЗ фрагментов исправляемого тома
         # (том не подтверждает «стало»; окрестность «было» проверяется отдельно в reverify)
+        _oos_files = set(oos_map.values())
         _ctx_full = "\n".join((h.get("text") or "") for h in hits
-                              if not str((h.get("payload") or {}).get("_tag", "")).startswith("ТОМ-АДРЕСАТ")) \
+                              if not str((h.get("payload") or {}).get("_tag", "")).startswith("ТОМ-АДРЕСАТ")
+                              and (h.get("payload") or {}).get("file", "") not in _oos_files) \
             + "\n" + passport
         unsupported = unsupported_requisites(
             " ".join([answer_text, data.get("edit_shall", ""), data.get("correction", "")]), _ctx_full)
