@@ -438,6 +438,201 @@ _FIO_RX = re.compile(r"(?:,?\s*(?:инженер|ГИП|исполнител\w+|
                      r"\s*(?:[А-ЯЁ][а-яё]{2,}\s+[А-ЯЁ]\.\s?[А-ЯЁ]\.|[А-ЯЁ]\.\s?[А-ЯЁ]\.\s?[А-ЯЁ][а-яё]{2,})")
 
 
+def pk_only_values(project: str) -> list[tuple[str, str, str, str]]:
+    """[(значение, единица, ПК, том)] — показатели, взятые из тома ОДНОГО пускового комплекса
+    (сам показатель и его варианты, у которых все источники из одного ПК): такие числа нельзя
+    выдавать за показатель всего объекта (приёмка Т5/Т6: «50,96 т/год», «200 455 м²» ПК 3
+    расходились по всем подразделам)."""
+    try:
+        from ..data import registry as R
+        from .volumes import pk_of, volume_token
+        inds = (R.load_registry(project).get("indicators") or {})
+    except Exception:  # noqa: BLE001
+        return []
+    out: list[tuple[str, str, str, str]] = []
+    seen: set[str] = set()
+    for key, rec in inds.items():
+        unit = str(rec.get("unit") or "")
+        cands = []
+        prov = rec.get("provenance") or {}
+        if str(rec.get("value") or "").strip() and prov.get("file"):
+            cands.append((str(rec["value"]), [prov.get("file", "")]))
+        for v in rec.get("variants") or []:
+            cands.append((str(v.get("value") or ""), [x.get("file", "") for x in (v.get("sources") or [])]))
+        for val, files in cands:
+            # ПК читается только из номеров томов разделов ППО/ТКР/ПОС/ООС (2.x, 3.x, 5.x, 6.x):
+            # у «Раздел 10, том 10.2» вторая цифра — не пусковой комплекс
+            toks = [volume_token(f) for f in files if f]
+            toks = [t for t in toks if t and t.split(".")[0] in ("2", "3", "5", "6")]
+            if len(toks) != len([f for f in files if f]):
+                continue
+            pks = {pk_of(t) for t in toks}
+            pks.discard(None)
+            if len(pks) != 1 or not val or val in seen:
+                continue
+            pk = next(iter(pks))
+            tok = next((volume_token(f) for f in files if f and pk_of(volume_token(f)) == pk), "")
+            seen.add(val)
+            out.append((val, unit, pk, tok))
+    return out
+
+
+_UNIT_ALIAS = {
+    "м²": r"м[²2]|кв\.?\s*м", "м": r"м(?![²2³3а-яё/])", "км": r"км", "га": r"га\b",
+    "т/год": r"т(?:/год|онн[а-яё]*)?(?![а-яё/])", "чел.": r"чел\w*|человек\w*|работ\w+", "мес.": r"мес\w*|месяц\w*",
+    "шт.": r"шт\w*", "дБА": r"дБА?", "г/с": r"г/с", "м³/сут": r"м[³3]/сут\w*",
+}
+
+
+def _value_rx(val: str, unit: str = ""):
+    """«200455»+«м²» → 200[ ]?455\s*м²; «50.96»+«т/год» → 50[.,]96\s*т(/год)?; «3.82705» → 3[.,]827\d*."""
+    v = str(val).replace(",", ".")
+    if "." in v:
+        ip, dp = v.split(".", 1)
+        dp = dp.rstrip("0")
+        if not dp:
+            return _value_rx(ip, unit)
+        core = re.escape(ip) + r"[.,]" + re.escape(dp[:3]) + (r"\d*" if len(dp) > 3 else "")
+    else:
+        groups = []
+        rest = v
+        while len(rest) > 3:
+            groups.insert(0, rest[-3:])
+            rest = rest[:-3]
+        groups.insert(0, rest)
+        core = r"[\s\u00a0\u202f]?".join(re.escape(g) for g in groups)
+    ua = _UNIT_ALIAS.get(unit or "")
+    if ua:
+        return re.compile(r"(?<![\d.,:])" + core + r"\s*(?:" + ua + r")", re.I)
+    return re.compile(r"(?<![\d.,:])" + core + r"(?![\d])")
+
+
+def _fmt_val(v: str) -> str:
+    v = str(v).replace(".", ",")
+    if "," not in v and len(v) > 3:
+        return f"{int(v):,}".replace(",", " ")
+    return v
+
+
+_ABBR = ("стр", "п", "пп", "т", "г", "тыс", "руб", "ул", "д", "обл", "рис", "табл", "ст", "см", "гл", "разд", "прил", "им",
+         "кв", "м", "км", "дер", "пос", "мес", "чел", "шт", "ед", "сут", "ч", "мин", "сек", "тел", "уч", "корп", "зд", "ок", "напр")
+
+
+def _split_sentences(line: str) -> list[str]:
+    """Границы предложений без разрыва на сокращениях («стр. 20», «п. 3.5», «т. ч.»)."""
+    parts: list[str] = []
+    start = 0
+    for m in re.finditer(r"[.!?]+\s+", line):
+        end = m.end()
+        before = line[start:m.start()]
+        last = re.findall(r"[А-Яа-яЁёA-Za-z]+$", before)
+        nxt = line[end:end + 1]
+        if (last and last[-1].lower() in _ABBR) or not nxt or not (nxt.isupper() or nxt in "«—-•("):
+            continue
+        parts.append(line[start:end].rstrip())
+        start = end
+    if start < len(line):
+        parts.append(line[start:])
+    return parts or [line]
+
+
+_PK_MENTION_RX = re.compile(r"ПК\s*\d|пусков\w*\s+комплекс|I{1,3}\s+пусков|\b(?:первого|второго|третьего)\s+(?:пусков|этап)", re.I)
+
+
+def _compile_pk_values(pk_values):
+    out = []
+    for v, u, pk, tok in pk_values:
+        digits = re.sub(r"\D", "", str(v))
+        if (u or "") not in _UNIT_ALIAS and len(digits) < 4:
+            continue                      # короткое число без известной единицы — слишком шумно
+        out.append((_value_rx(v, u), v, u, pk, tok))
+    return out
+
+
+def _pk_marks(sent: str, compiled) -> list[str]:
+    if _PK_MENTION_RX.search(sent):
+        return []
+    return [f"{_fmt_val(v)} {u}".strip() + f" — показатель только пускового комплекса {pk}" + (f" (том {tok})" if tok else "")
+            for rx, v, u, pk, tok in compiled if rx.search(sent)]
+
+
+def mark_pk_only_values(text: str, pk_values: list[tuple[str, str, str, str]]) -> str:
+    """Предложение с числом одного ПК (вместе с его единицей) без упоминания ПК получает
+    пометку «◈ ПРОВЕРИТЬ…»; в таблицах без ПК в шапке ячейка дополняется «(только ПК N)»."""
+    compiled = _compile_pk_values(pk_values)
+    if not text or not compiled:
+        return text
+    out_lines = []
+    in_table = header_pk = False
+    for line in text.split("\n"):
+        is_row = line.count("|") >= 2
+        if is_row and not in_table:
+            in_table, header_pk = True, bool(_PK_MENTION_RX.search(line))
+        elif not is_row:
+            in_table = header_pk = False
+        if is_row:
+            if not header_pk and not _PK_MENTION_RX.search(line):
+                cells = line.split("|")
+                for ci, cell in enumerate(cells):
+                    for rx, v, u, pk, tok in compiled:
+                        if rx.search(cell) and "(только ПК" not in cell:
+                            cells[ci] = f" {cell.strip()} (только ПК {pk}) "
+                            break
+                line = "|".join(cells)
+            out_lines.append(line)
+            continue
+        new_s = []
+        for sent in _split_sentences(line):
+            marks = _pk_marks(sent, compiled) if "◈ ПРОВЕРИТЬ" not in sent else []
+            if marks:
+                sent = sent.rstrip() + " ◈ ПРОВЕРИТЬ: " + "; ".join(dict.fromkeys(marks)) + ", не всего объекта."
+            new_s.append(sent)
+        out_lines.append(" ".join(new_s))
+    return "\n".join(out_lines)
+
+
+def remark_generated_docx(path, project: str) -> int:
+    """Постфактум: та же пометка в готовом docx (абзацы и ячейки таблиц без ПК в шапке). → число пометок."""
+    from docx import Document
+    from docx.enum.text import WD_COLOR_INDEX
+    compiled = _compile_pk_values(pk_only_values(project))
+    if not compiled:
+        return 0
+    doc = Document(str(path))
+    n = 0
+    for par in doc.paragraphs:
+        t = par.text or ""
+        if not t.strip() or "◈ ПРОВЕРИТЬ" in t:
+            continue
+        marks: list[str] = []
+        for sent in _split_sentences(t):
+            marks += _pk_marks(sent, compiled)
+        if marks:
+            r = par.add_run(" ◈ ПРОВЕРИТЬ: " + "; ".join(dict.fromkeys(marks)) + ", не всего объекта.")
+            r.font.highlight_color = WD_COLOR_INDEX.YELLOW
+            n += 1
+    for tb in doc.tables:
+        if not tb.rows or _PK_MENTION_RX.search(" ".join(c.text for c in tb.rows[0].cells)):
+            continue
+        for row in tb.rows:
+            if _PK_MENTION_RX.search(" ".join(c.text for c in row.cells)):
+                continue
+            for cell in row.cells:
+                for par in cell.paragraphs:
+                    t = par.text or ""
+                    if "(только ПК" in t:
+                        continue
+                    hit = next((pk for rx, v, u, pk, tok in compiled if rx.search(t)), None)
+                    if hit:
+                        r = par.add_run(f" (только ПК {hit})")
+                        r.font.highlight_color = WD_COLOR_INDEX.YELLOW
+                        n += 1
+                        break
+    if n:
+        doc.save(str(path))
+    return n
+
+
 def _strip_own_heading(text: str, n: str, chapter: str) -> str:
     """ИИ часто начинает текст строкой-заголовком подраздела — в docx он уже есть
     (тестировщик №5: заголовок продублирован в 11 подразделах)."""
@@ -519,6 +714,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
     # и при повторном запуске с теми же показателями берутся оттуда
     sig = _partial_sig(target, indicators, units)
     cached = _load_partial(project, sig)
+    pk_vals = pk_only_values(project)
     try:
         for k, u in enumerate(units, start=1):
             n, chapter = u["n"], u["title"]
@@ -598,6 +794,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             else:
                 text = _strip_own_heading(text.strip(), n, chapter)
                 text = _FIO_RX.sub("", text)
+                text = mark_pk_only_values(text, pk_vals)
                 text = re.sub(r"\s*\[(?:соответствующ\w+|указанн\w+)\s+источник\w*\]", "", text)
                 if res.get("from_target"):
                     text = ("◈ ПРОВЕРИТЬ: подраздел сформирован по СУЩЕСТВУЮЩЕМУ тому раздела (данных в других "
