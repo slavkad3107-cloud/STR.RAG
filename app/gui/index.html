@@ -82,7 +82,7 @@ const esc = s => String(s ?? "").replace(/[&<>"]/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 
 async function api(name, body, q) {
-  const qs = new URLSearchParams(Object.assign({}, q, name.match(/^(info|index_state|registry|answers|answers_state|uprza|corr_list|versions|gen_state|missing_docs)$/) ? {project: P} : {})).toString();
+  const qs = new URLSearchParams(Object.assign({}, q, name.match(/^(info|index_state|registry|answers|answers_state|uprza|corr_list|corr_report|versions|gen_state|missing_docs)$/) ? {project: P} : {})).toString();
   const r = await fetch(`/api/${name}${qs ? "?" + qs : ""}`,
     body === undefined ? {} : {method: "POST", body: JSON.stringify(body)});
   const d = await r.json();
@@ -562,7 +562,7 @@ async function renderAnswers() {
         <tr id="ansRow${i}" onclick="showAns(${i})" style="cursor:pointer">
           <td>${esc(a.number)}</td><td class="msg">${esc((a.remark||"").slice(0,110))}</td>
           <td class="msg">${esc((a.answer||"").slice(0,110))}</td>
-          <td><span class="badge ${a.status==="accepted"?"g":a.status==="proposed"?"w":""}">${(a.needs_ai || !(a.answer||"").trim()) ? "⚠ без ИИ" : (stRu[a.status]||"?")}</span></td>
+          <td><span class="badge ${a.answer_overclaims && a.status!=="rejected" ? "w" : a.status==="accepted"?"g":a.status==="proposed"?"w":""}">${(a.needs_ai || !(a.answer||"").trim()) ? "⚠ без ИИ" : (stRu[a.status]||"?") + (a.answer_overclaims && a.status!=="rejected" ? " · не завершена" : "")}</span></td>
           <td class="msg" id="ansPl${i}">${a.edit_shall ? (a.edit_location ? esc(a.edit_location.slice(0,40)) : "есть") : "—"}</td>
         </tr>`).join("") || "<tr><td colspan=5>ответов пока нет — загрузите файл замечаний и нажмите «① Найти ответы»</td></tr>"}
       </tbody></table>
@@ -574,10 +574,12 @@ async function renderAnswers() {
   window._ans = d.answers; window._ansSel = -1; window._placement = window._placement || {};
   pollStates();
 }
+const SEC_RU = {OOS: "ООС", POS: "ПОС", TKR: "ТКР", PPO: "ППО", PZ: "ПЗ", PZU: "ПЗУ", IOS: "ИОС", IEI: "ИЭИ", IGI: "ИГИ",
+  IGMI: "ИГМИ", IGDI: "ИГДИ", AR: "АР", KR: "КР", ODI: "ОДИ", PB: "ПБ", SM: "СМ", GOCHS: "ГОЧС", IRD: "ИРД", OTHER: "прочее"};
 function srcLine(s, unverified) {
   const img = `/api/page_scan?project=${encodeURIComponent(P)}&file=${encodeURIComponent(s.file||"")}&loc=${encodeURIComponent(s.loc||"")}`;
   return `<div style="margin:4px 0;padding:4px 6px;border-left:3px solid var(--line)">
-    <b>${esc(s.file||"—")}</b> ${esc(s.loc||"")}${s.section ? ` <span class="mut">(${esc(s.section)})</span>` : ""}
+    <b>${esc(s.file||"—")}</b> ${esc(s.loc||"")}${s.section ? ` <span class="mut">(${esc(SEC_RU[s.section] || s.section)})</span>` : ""}
     ${unverified ? ' <span class="badge w">найдено поиском, ИИ не подтвердил</span>' : ""}
     <button class="sec" data-scan="${esc(img)}" style="padding:1px 6px">🖼 лист</button>
     ${s.snippet ? `<div class="msg" style="white-space:pre-wrap">${esc(s.snippet)}</div>` : ""}
@@ -593,7 +595,7 @@ function showAns(i) {
   const ta = (id, v, rows) => `<textarea id="${id}" rows="${rows}" style="width:100%">${esc(v||"")}</textarea>`;
   $("ansDetail").innerHTML = `
     <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${a.oos_volume ? ` <span class="mut">· том: ${esc(a.oos_volume)}</span>` : ""}
-      <span class="badge ${a.status==="accepted"?"g":a.status==="proposed"?"w":""}">${esc(a.status)}</span></h3>
+      <span class="badge ${a.answer_overclaims && a.status!=="rejected" ? "w" : a.status==="accepted"?"g":a.status==="proposed"?"w":""}">${esc(({proposed:"новый", accepted:"принят", edited:"правка", rejected:"отклонён"})[a.status] || a.status)}${a.answer_overclaims && a.status!=="rejected" ? " · правка не завершена" : ""}</span></h3>
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>
     ${a.needs_ai && a.error ? `<div class="warn">ПРИЧИНА ОТКАЗА ИИ: ${esc(a.error)}</div>` : ""}
     ${a.low_support ? `<div class="warn">⚠ Поиск не нашёл опоры в ПД — ответ проверить особенно внимательно.</div>` : ""}
@@ -605,6 +607,8 @@ function showAns(i) {
     ${(a.unsupported_numbers||[]).length ? `<div class="warn">⚠ Числа в «стало», которых нет в источниках рядом с местом правки: ${esc(a.unsupported_numbers.join("; "))}${a.shall_unverified ? " — правка в том автоматически НЕ вносится" : ""}.</div>` : ""}
     ${(a.foreign_pk_values||[]).length ? `<div class="warn">⚠ Показатель другого пускового комплекса: ${esc(a.foreign_pk_values.join("; "))} — правка в том автоматически НЕ вносится.</div>` : ""}
     ${(a.unsupported_entities||[]).length ? `<div class="warn">⚠ Ссылки и организации, которых нет ни в замечании, ни в источниках, ни в томе (возможна выдумка ИИ): ${esc(a.unsupported_entities.join("; "))}.</div>` : ""}
+    ${(a.unsupported_entities_att||[]).length ? `<div class="warn">⚠ В «что приложить» организации и реквизиты, которых нет в источниках (в таблицу ответов уйдут как «____ (уточнить)»): ${esc(a.unsupported_entities_att.join("; "))}</div>` : ""}
+    ${Object.keys(a.unsupported_numbers_side||{}).length ? `<div class="warn">⚠ Числа без источника ${a.unsupported_numbers_side.calc_task ? "в задании расчётчику: " + esc(a.unsupported_numbers_side.calc_task.join("; ")) : ""}${a.unsupported_numbers_side.correction ? " в описании правки: " + esc(a.unsupported_numbers_side.correction.join("; ")) : ""} — проверить по тому/изысканиям.</div>` : ""}
     ${a.calc_task ? `<div class="warn">📐 Задание расчётчику (ИИ расчёт не выполняет, числа в «стало» заменены полями): ${esc(a.calc_task.slice(0, 600))}</div>` : ""}
     ${(a.calc_numbers||[]).length ? `<div class="warn">⚠ В расчётном ответе ИИ подставил числа без расчёта: ${esc(a.calc_numbers.join("; "))} — правка в том не вносится.</div>` : ""}
     ${a.no_change ? `<div class="warn">⚠ «Стало» совпадает с «было» — менять нечего, проверьте ответ.</div>` : ""}
@@ -613,18 +617,18 @@ function showAns(i) {
     ${a.location_mismatch ? `<div class="warn">⚠ «Где править» указывает на чужой том (не том-адресат) — уточните адрес правки в томе ООС.</div>` : ""}
     <h3>КАК БЫЛО ${a.was_verified ? '<span class="badge g">цитата подтверждена в томе</span>' : (a.edit_was ? '<span class="badge w">не проверено</span>' : "")}</h3>${ta("edWas", a.edit_was, 3)}
     ${a.edit_was_unverified ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${esc(a.edit_was_unverified.slice(0,300))}» — впишите дословную цитату из тома или оставьте пустым.</div>` : ""}
-    ${((window._placeCands||{})[String(a.number)]||[]).length ? `<div class="warn">Программа нашла в томе похожее место, но не дословно. Если это тот абзац — нажмите «Принять место»: он станет «было», и правка внесётся заменой при записи.</div>` +
+    ${((window._placeCands||{})[String(a.number)]||[]).length ? `<div class="warn">Программа предлагает место для этой правки — проверьте и подтвердите кнопкой. «Принять место»: найденный абзац тома станет «было» и при записи заменится текстом правки. «Вставить после заголовка»: текст правки встанет сразу после заголовка пункта, прежний текст пункта останется — проверьте, нет ли противоречия.</div>` +
       (window._placeCands[String(a.number)]).map((c, j) => `<div style="margin:2px 0;padding:4px 6px;border-left:3px solid #c90">
-        <button class="act" data-placecand="${j}" style="padding:1px 8px">✔ Принять место (том ${esc(c.volume)}, сходство ${Math.round(c.score*100)}%)</button>
-        <div class="mut" style="margin-top:3px"><b>В томе сейчас:</b> ${esc(c.text.slice(0, 500))}</div>
-        <div class="mut"><b>Станет:</b> ${esc((c.shall||"").slice(0, 300))}</div></div>`).join("") : ""}
+        <button class="act" data-placecand="${j}" style="padding:1px 8px">${c.mode === "insert" ? `✔ Вставить после заголовка п. ${esc(c.heading)} (том ${esc(c.volume)})` : `✔ Принять место (том ${esc(c.volume)}, сходство ${Math.round(c.score*100)}%)`}</button>
+        <div class="mut" style="margin-top:3px"><b>${c.mode === "insert" ? "Начало пункта в томе:" : "В томе сейчас:"}</b> ${esc(c.text.slice(0, 500))}</div>
+        <div class="mut"><b>${c.mode === "insert" ? "Будет вставлено после заголовка:" : "Станет:"}</b> ${esc((c.shall||"").slice(0, 600))}</div></div>`).join("") : ""}
     ${(a.edit_was_candidates||[]).length ? `<div class="mut">Похожие фрагменты тома (выберите дословное «было»):</div>` +
       a.edit_was_candidates.map((c, i) => `<div style="margin:2px 0;padding:3px 6px;border-left:3px solid var(--line)">
         <button class="sec" data-wascand="${i}" style="padding:1px 6px">✔ взять</button> <span class="mut">том ${esc(c.volume)} · ${Math.round(c.score*100)}%</span>
         <div class="msg">${esc(c.quote)}</div></div>`).join("") : ""}
     ${Object.keys(a.volume_edits||{}).length ? `<div class="mut">Правки по томам:</div>` + Object.entries(a.volume_edits).map(([t, e]) =>
       `<div style="margin:3px 0;padding:4px 6px;border-left:3px solid var(--b)"><b>том ${esc(t)}</b> ${e.was_verified ? '<span class="badge g">было подтверждено</span>' : (e.edit_was_unverified ? '<span class="badge w">было не найдено</span>' : "")}
-       <div class="msg">где: ${esc(e.edit_location||"—")}<br>было: ${esc(e.edit_was||e.edit_was_unverified||"—")}<br>стало: ${esc(e.edit_shall||"—")}</div></div>`).join("") : ""}
+       <div class="msg">где: ${esc(e.edit_location||"—")}<br>было: ${esc(e.edit_was||e.edit_was_unverified||"—")}<br>стало: ${esc((e.edit_shall||"—").replace(/\*\*/g, ""))}</div></div>`).join("") : ""}
     <div class="mut">где найдено «было»:</div>
     ${ws.file ? srcLine(ws, false) : "<div class='msg'>цитата в фрагментах контекста не найдена — проверьте текст «было» по тому</div>"}
     <label>ГДЕ ПРАВИТЬ (том, пункт, таблица): <input type="text" id="edLoc" value="${esc(a.edit_location)}" style="width:100%"></label>
@@ -646,8 +650,9 @@ function showAns(i) {
     const c = ((window._placeCands||{})[String(a.number)]||[])[+b.dataset.placecand];
     if (!c) return;
     try {
-      await api("corr_accept", {project: P, number: a.number, volume: c.volume, text: c.text});
-      toast("Место принято: абзац тома стал «было». Нажмите «🔎 Проверить размещение» ещё раз.");
+      await api("corr_accept", {project: P, number: a.number, volume: c.volume, text: c.text, mode: c.mode || "replace", heading: c.heading || ""});
+      toast(c.mode === "insert" ? `Вставка после п. ${c.heading} разрешена — правка внесётся при записи. Нажмите «🔎 Проверить размещение» ещё раз.`
+                                : "Место принято: абзац тома стал «было». Нажмите «🔎 Проверить размещение» ещё раз.");
       delete window._placeCands[String(a.number)];
       await renderAnswers();
     } catch (e) { err(e); }
@@ -677,7 +682,7 @@ async function checkPlacement() {
     const cands = {};
     for (const v of r.volumes) for (const c of v.changes) {
       map[String(c.number)] = `${v.volume}: ${c.placed}`;
-      if (c.candidate && c.candidate.text) (cands[String(c.number)] = cands[String(c.number)] || []).push({volume: c.volume_token || v.volume, text: c.candidate.text, score: c.candidate.score, shall: c.correction});
+      if (c.candidate && c.candidate.text) (cands[String(c.number)] = cands[String(c.number)] || []).push({volume: c.volume_token || v.volume, text: c.candidate.text, score: c.candidate.score, shall: c.correction, mode: c.candidate.mode || "replace", heading: c.candidate.heading || ""});
     }
     window._placement = map; window._placeCands = cands;
     (window._ans||[]).forEach((a, i) => { const el = $("ansPl"+i); if (el && map[String(a.number)]) el.textContent = map[String(a.number)].slice(0, 60); });
@@ -728,23 +733,28 @@ async function decideAll(status) {
 async function renderExport() {
   let cv = {volumes: []};
   try { cv = await api("corr_list"); } catch (e) {}
+  const lastRep = await api("corr_report").catch(() => null);
+  setTimeout(() => { const b = $("corrReport");
+    if (lastRep && (lastRep.volumes || []).length && b && !b.innerHTML.trim()) renderCorrReport(lastRep); }, 0);
   $("tab4").innerHTML = `
   <div class="card"><h3>📝 ОТКОРРЕКТИРОВАННЫЙ РАЗДЕЛ (том с внесёнными правками)</h3>
-    <div class="msg">Загрузите исходные тома раздела (.docx) — правки из ПРИНЯТЫХ
-      ответов будут внесены прямо в текст: найденное «БЫЛО» заменяется на «СТАЛО»
-      (жёлтая заливка + № замечания), остальное встаёт по якорям «п./табл./раздел».
-      Результат — файлы <b>*_КОРР.docx</b>.</div>
+    <div class="msg">Загрузите исходные тома раздела ООС (Word или PDF). В том вносятся только надёжные правки
+      из ПРИНЯТЫХ ответов: найденное дословно «БЫЛО» заменяется на «СТАЛО» (жёлтая заливка + № замечания).
+      Всё остальное программа в том не вносит, а собирает в отдельный файл «…_РУЧНЫЕ_ПРАВКИ.docx» — с причиной,
+      местом и страницей PDF.</div>
     <button class="sec" onclick="$('corrInp').click()">📄 Загрузить исходные тома (docx / doc / pdf / rtf / odt)…</button>
     <input type="file" id="corrInp" hidden multiple accept=".docx,.doc,.pdf,.rtf,.odt,.docm" onchange="corrUpload(this.files)">
     <table style="margin:6px 0"><tbody>${cv.volumes.map(v =>
       `<tr><td>${esc(v.name)}${v.note ? ` <span class="msg">· ${esc(v.note)}</span>` : ""}</td><td style="width:80px">${v.kb} КБ</td>
        <td style="width:60px"><button class="sec" data-cdel="${esc(v.name)}">✖</button></td></tr>`).join("") ||
       "<tr><td class='msg'>исходные тома не загружены</td></tr>"}</tbody></table>
-    <div class="msg">Куда встанет каждая правка — во вкладке ОТВЕТЫ («🔎 Проверить размещение правок»), там же правки редактируются.
-      Правка вносится в том только по дословно найденному «было» (сходство ≥ 0,80) или по месту, принятому кнопкой «Принять место»;
-      остальные — в отдельный файл «_РУЧНЫЕ_ПРАВКИ.docx» с причиной, «было», «стало» и страницей PDF. Из исходного .docx получается
-      «_КОРР.docx» (том по форме проектировщика); из PDF — «_РАБОЧАЯ_КОПИЯ.docx» без рамок и «_ПРАВКИ.pdf» поверх оригинала.
-      Место под недостающие документы — в том же служебном файле. После записи — финал-проверка.</div>
+    <div class="msg"><b>Что получится:</b><br>
+      • том загружен как Word (.docx) → «…_КОРР.docx» — тот же том с внесёнными заменами;<br>
+      • том загружен как PDF → «…_РАБОЧАЯ_КОПИЯ.docx» (текст тома без рамок и штампов — для работы) и «…_ПРАВКИ.pdf»
+        (оригинал с выносками: где и что править; сомнительные — с пометкой «⚠ ПРОВЕРИТЬ»);<br>
+      • всегда — «…_РУЧНЫЕ_ПРАВКИ.docx» (правки для ручного внесения и место под недостающие документы) и перечень
+        изменений «КОРР_финал-проверка».<br>
+      Куда встанет каждая правка — во вкладке ОТВЕТЫ («🔎 Проверить размещение правок»), там же правки редактируются.</div>
     <button class="act" onclick="corrWrite()" ${cv.volumes.length ? "" : "disabled"}>📝 Сформировать откорректированный раздел</button>
     <div id="corrBox" class="msg"></div>
     <div id="corrReport"></div>
@@ -868,7 +878,12 @@ async function renderUprza() {
   const exc = (d.exceedances || []).length;
   $("tab5").innerHTML = `
   <div class="card"><h3>УПРЗА «Эколог» / ИНТЕГРАЛ</h3>
-    <button class="act" onclick="doExport2()">📤 Сформировать выгрузку для УПРЗА</button>
+    <div class="msg">Программа выгружает из таблиц выбросов томов ООС вещества с г/с и т/год — отдельно по каждому тому
+      (пусковому комплексу) и периоду (строительство / эксплуатация), и номера источников выбросов (ИЗА), найденные в томах.
+      Выгрузка <b>справочная</b>: параметры источников (высота, диаметр, координаты, ГВС) расчётчик вносит в УПРЗА по
+      приложению тома. Файлы — в папке объекта (out), открываются в Excel; что в каком файле — в «ЗАДАНИЕ_УПРЗА.txt».<br>
+      «Импортировать результаты» — загрузить результаты расчёта рассеивания из УПРЗА (txt / csv / xlsx), чтобы увидеть превышения ПДК.</div>
+    <button class="act" id="uprBtn" onclick="doExport2()">📤 Сформировать выгрузку для УПРЗА</button>
     <button class="sec" onclick="$('uprInp').click()">📥 Импортировать результаты…</button>
     <input type="file" id="uprInp" hidden accept=".txt,.csv,.xlsx" onchange="upUprza(this.files[0])">
     <div class="msg" id="uprMsg">${d.file ? `загружено: ${esc(d.file)} · ${esc(d.imported_at||"")}` : ""}</div>
@@ -881,11 +896,20 @@ async function renderUprza() {
   </div>`;
 }
 async function doExport2() {
+  const b = $("uprBtn"), m = $("uprMsg");
+  if (b) { b.disabled = true; b.textContent = "⏳ Формирую выгрузку… (до минуты)"; }
   try {
     const r = await api("export", {project: P, kind: "uprza_out"});
+    const paths = r.paths || {};
+    const files = Object.entries(paths).filter(([k, v]) => typeof v === "string" && /\.(csv|txt)$/i.test(v));
+    const busy = [].concat(paths.busy || paths.locked || []);
+    if (m) m.innerHTML = `Готово: ${files.length} файлов — ` + files.map(([k, v]) => esc(v.split(/[\\/]/).pop())).join(", ") +
+      (busy.length ? `<div class="warn">⚠ Были открыты в другой программе (Excel) и записаны под новым именем: ${busy.map(x => esc(String(x).split(/[\\/]/).pop())).join(", ")}</div>` : "");
     toast("Выгрузка для УПРЗА готова.");
-    openPath(Object.values(r.paths)[0]);
-  } catch (e) { err(e); }
+    const task = files.find(([k, v]) => /ЗАДАНИЕ/i.test(v));
+    if (task) openPath(task[1]); else if (files.length) openPath(files[0][1]);
+  } catch (e) { err(e); if (m) m.textContent = "Не удалось: " + (e.message || e); }
+  finally { if (b) { b.disabled = false; b.textContent = "📤 Сформировать выгрузку для УПРЗА"; } }
 }
 async function upUprza(f) {
   if (!f) return;

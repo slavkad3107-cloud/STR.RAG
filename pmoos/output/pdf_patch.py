@@ -150,11 +150,23 @@ def find_location(doc, location: str, lines: list | None = None):
     for m in _LOC_TABLE_RX.finditer(loc):
         targets.append((f"таблица {m.group(1)}",
                         re.compile(r"^\s*табл(?:ица|\.)\s*№?\s*" + re.escape(m.group(1)) + r"(?!\d|\.\d)", re.I)))
+    # номер тома («Том 6.3») и раздела ПД («раздел 6» = ООС) — не номера пунктов внутри тома (приёмка Т7:
+    # 6.3 №57 «Том 6.3, раздел 6.3, таблица…» — выноска встала у «6.3 Животный мир»; №71 «раздел 6,
+    # пункт «Приложения»» — у главы 6 вместо приложений во всех трёх томах)
+    vol_toks = set(re.findall(r"том[аеу]?\s*№?\s*(\d+(?:\.\d+)*)", loc, re.I))
+    sec_nums = {t.split(".")[0] for t in vol_toks}
     for m in _LOC_ITEM_RX.finditer(loc):
         num = m.group(1).rstrip(".")
-        if "." not in num and not re.search(r"раздел", m.group(0), re.I):
-            continue                      # «п. 5» слишком общо — совпадёт с чем угодно
+        if num in vol_toks:
+            continue                      # «раздел 6.3» рядом с «Том 6.3» — это сам том
+        if "." not in num and (num in sec_nums or not re.search(r"раздел", m.group(0), re.I)):
+            continue                      # «п. 5» слишком общо; «раздел 6» — раздел ПД, а не глава тома
         targets.append((f"п. {num}", re.compile(r"^\s*" + re.escape(num) + r"\.?\s+[А-ЯЁA-Z«\"]")))
+    # место, названное в кавычках («Приложения», «Перечень мероприятий…»), — заголовок с таким текстом
+    for qn in re.findall(r"[«\"„]([^»\"“]{4,60})[»\"“]", loc):
+        if re.search(r"охран\w*\s+окружающ|\bп?мо+с\b|\bоос\b", qn, re.I):
+            continue                      # название самого раздела — есть на каждой странице
+        targets.append((f"«{qn[:30]}»", re.compile(r"^\s*" + re.escape(qn.strip()) + r"(?![а-яё])", re.I)))
     for label, rx in targets:
         for pno, pl in enumerate(lines):
             if pno in toc_pages:

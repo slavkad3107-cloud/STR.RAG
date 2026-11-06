@@ -213,11 +213,20 @@ def volume_texts(project: str) -> dict[str, str]:
         if not tok:
             continue
         try:
+            mt = f.stat().st_mtime
+            hit = _VOL_TEXTS.get(str(f))
+            if hit and hit[0] == mt:                 # кэш: перепроверка после каждой ручной правки
+                out[tok] = hit[1]
+                continue
             d = Document(str(f))
             out[tok] = "\n".join(p.text for p in _all_paragraphs(d))
+            _VOL_TEXTS[str(f)] = (mt, out[tok])
         except Exception:  # noqa: BLE001
             continue
     return out
+
+
+_VOL_TEXTS: dict[str, tuple[float, str]] = {}
 
 
 def _sliced(text: str, size: int = 4000, step: int = 3000) -> list[dict]:
@@ -315,20 +324,28 @@ def _num_head(label: str) -> str:
 
 
 _VOL_KEYS: dict[tuple[str, int], str] = {}
-_PROJECT_KEYS: dict[str, tuple[float, str]] = {}
+_PROJECT_KEYS: dict[str, tuple[float, dict]] = {}
 
 
-def project_text_key(project: str) -> str:
-    """Весь проиндексированный текст проекта без пробелов и знаков (из кэша поиска
-    bm25_corpus.pkl, без открытия векторной базы) — чтобы реальные реквизиты из любого
-    тома проекта (справки ЦГМС в ИЭИ, письма в ИРД) не считались выдумкой. Нет кэша — «»."""
+def tok_norm(t: str) -> str:
+    """Текст как последовательность слов через один пробел, с пробелами по краям: строчные,
+    ё→е, всё, кроме букв и цифр, — пробел. «Подстрока с пробелами по краям» = совпадение
+    по границам слов: «ст. 87» → « ст 87 » не находится внутри «ГОСТ 8736-2014»."""
+    t = (t or "").lower().replace("ё", "е")
+    t = re.sub(r"[^0-9a-zа-я]+", " ", t)
+    return " " + t.strip() + " "
+
+
+def _project_corpus(project: str) -> dict:
+    """Текст проекта БЕЗ томов самого раздела (ООС) из кэша поиска bm25_corpus.pkl (база не
+    открывается): ключ без пробелов, слова по границам и (лениво) числа с единицами."""
     from ..paths import project_paths
     from ..output.docx_writer import _alnum_key, decode_garbled
     fp = project_paths(project)["root"] / "bm25_corpus.pkl"
     try:
         mt = fp.stat().st_mtime
     except OSError:
-        return ""
+        return {"key": "", "tokens": "", "text": ""}
     hit = _PROJECT_KEYS.get(project)
     if hit and hit[0] == mt:
         return hit[1]
@@ -341,12 +358,56 @@ def project_text_key(project: str) -> str:
         oos_files = set(oos_volumes(project, "OOS").values())
         texts_ = [t for t, pl in zip(data.get("texts") or [], data.get("payloads") or [])
                   if (pl or {}).get("file") not in oos_files]
-        key = _alnum_key(decode_garbled(" ".join(texts_)))
+        text = decode_garbled(" ".join(texts_))
+        rec = {"key": _alnum_key(text), "tokens": tok_norm(text), "text": text}
     except Exception:  # noqa: BLE001
-        key = ""
+        rec = {"key": "", "tokens": "", "text": ""}
     _PROJECT_KEYS.clear()
-    _PROJECT_KEYS[project] = (mt, key)
-    return key
+    _PROJECT_KEYS[project] = (mt, rec)
+    return rec
+
+
+def project_text_key(project: str) -> str:
+    """Весь проиндексированный текст проекта без пробелов и знаков (без томов ООС) — чтобы
+    реальные реквизиты из любого тома проекта (справки ЦГМС в ИЭИ, письма в ИРД) не считались
+    выдумкой. Нет кэша — «». Для КОРОТКИХ ключей (номер, статья) годится только
+    project_text_tokens: подстрока «274» найдётся в любом длинном тексте."""
+    return _project_corpus(project)["key"]
+
+
+def project_text_tokens(project: str) -> str:
+    """Тот же текст проекта словами по границам (см. tok_norm)."""
+    return _project_corpus(project)["tokens"]
+
+
+def project_number_pairs(project: str) -> tuple[set[str], set[tuple[str, str]]]:
+    """ХАРАКТЕРНЫЕ числа (specific_number) и их пары «число + единица» во всём тексте проекта
+    (без томов ООС); кэш на процесс."""
+    rec = _project_corpus(project)
+    if "pairs" not in rec:
+        nums, pairs = _num_unit_pairs(rec.get("text") or "")
+        rec["nums"] = {c for c in nums if specific_number(c)}
+        rec["pairs"] = {(c, f) for c, f in pairs if specific_number(c)}
+    return rec["nums"], rec["pairs"]
+
+
+def project_volume_tokens(project: str) -> set[str]:
+    """Номера томов всех документов в базе объекта («5.1.1.1», «6.2», «3.1.2»…) — для проверки
+    ссылок «Том 8, стр. 38» в «стало» (приёмка Т7, №14: такого тома в проекте нет)."""
+    out: set[str] = set()
+    for f in _state_files(project):
+        # и одиночные номера («Раздел ПД №1_ПЗ_том 1.pdf»), которых volume_token не видит
+        for m in re.finditer(r"том[аеу]?\s*№?\s*(\d+(?:\.\d+)*)", Path(str(f)).stem, re.I):
+            out.add(m.group(1))
+    return out
+
+
+def specific_number(c: str) -> bool:
+    """«Характерное» число (≥ 4 значащих цифр: 134,8; 3827,05; 200455): случайно совпасть в
+    тексте всего проекта оно не может, поэтому подтверждается любым томом проекта. Короткие
+    («0,2», «5», «1,19») — только фрагментами по теме (иначе «0,2 м» нашлось бы в «слой 0,1-0,2 м»)."""
+    digits = re.sub(r"\D", "", c or "").lstrip("0")
+    return len(digits) >= 4
 
 
 def _vol_key(tok: str, texts: dict[str, str]) -> str:
@@ -357,6 +418,74 @@ def _vol_key(tok: str, texts: dict[str, str]) -> str:
         _VOL_KEYS.clear()
         _VOL_KEYS[k] = _alnum_key(texts.get(tok, ""))
     return _VOL_KEYS[k]
+
+
+_VOL_NUM_IDX: dict[tuple[str, int], dict[str, list[tuple[int, str]]]] = {}
+
+
+def _vol_num_index(tok: str, text: str) -> dict[str, list[tuple[int, str]]]:
+    """Числа тома: канон → [(позиция, семейство единицы)], кэш на процесс."""
+    k = (tok, len(text or ""))
+    if k not in _VOL_NUM_IDX:
+        if len(_VOL_NUM_IDX) > 8:
+            _VOL_NUM_IDX.clear()
+        idx: dict[str, list[tuple[int, str]]] = {}
+        for m in _NUM_TOK_RX.finditer(text or ""):
+            t = re.sub(r"\s", "", m.group(0)).replace(",", ".")
+            c = t.rstrip("0").rstrip(".") if "." in t else t
+            um = _UNIT_AFTER_RX.match(text[m.end(): m.end() + 14])
+            idx.setdefault(c, []).append((m.start(), (um.lastgroup or "") if um else ""))
+        _VOL_NUM_IDX[k] = idx
+    return _VOL_NUM_IDX[k]
+
+
+def _same_context_in_volume(canon: str, fam: str, raw: str, shall: str, toks: list[str],
+                            texts: dict[str, str]) -> bool:
+    """Короткое число с единицей есть в томе В ТОМ ЖЕ ОКРУЖЕНИИ, что и в «стало» (≥ 2 общих
+    значимых слова в ±120 знаках): «L норм. экв. на прилегающей территории (7‑23 ч)» скопировано
+    из тома, а «0,2 м» рядом с «слой 0,1-0,2 м» — другое окружение, не подтверждает."""
+    from ..output.docx_writer import _sig_words
+    near: set[str] = set()
+    for mm in list(re.finditer(re.escape(raw), shall))[:3]:
+        near |= _sig_words(shall[max(0, mm.start() - 120): mm.end() + 80])
+    if len(near) < 2:
+        return False
+    for t in toks:
+        text = texts.get(t) or ""
+        for pos, f in _vol_num_index(t, text).get(canon, [])[:300]:
+            if f != fam:
+                continue
+            if len(near & _sig_words(text[max(0, pos - 120): pos + 80])) >= 2:
+                return True
+    return False
+
+
+def _claims_done_without_edit(a: dict) -> bool:
+    """«Стало» совпало с томом (no_change / already_in_volume), а ответ или correction заявляет
+    «уточнено/внесено» — пометить «ПРАВКА НЕ ЗАВЕРШЕНА» (приёмка Т7, №7: no_change=True, но
+    «уточнены категория и ВРИ», а answer_overclaims=False — флаг ставился до перепроверки)."""
+    if a.get("answer_overclaims") or not (a.get("no_change") or a.get("already_in_volume")):
+        return False
+    try:
+        from .block1_answers import _DONE_RX
+    except Exception:  # noqa: BLE001
+        return False
+    ans = a.get("answer") or ""
+    if not (_DONE_RX.search(ans.replace("ё", "е")) or _DONE_RX.search((a.get("correction") or "").replace("ё", "е"))):
+        return False
+    a["answer_overclaims"] = True
+    if not ans.startswith("ПРАВКА НЕ ЗАВЕРШЕНА"):
+        a["answer"] = ("ПРАВКА НЕ ЗАВЕРШЕНА — «стало» совпадает с текстом тома: изменение не составлено, "
+                       "правку подготовить вручную или обосновать, что она не требуется.\nЧерновик ответа: " + ans)
+    if a.get("confidence") != "low":
+        a["confidence"] = "low"
+    return True
+
+
+def _is_oos_source(x: dict, oos_files: set[str]) -> bool:
+    """Фрагмент из тома самого раздела ООС (ТОМ-АДРЕСАТ или «ПО ТЕМЕ» из его приложений)."""
+    return (str(x.get("tag") or "").startswith("ТОМ-АДРЕСАТ") or str(x.get("section") or "") == "OOS"
+            or str(x.get("file") or "") in oos_files)
 
 
 def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
@@ -372,6 +501,11 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         passport_txt = passport_text(project, oos_volumes(project, "OOS"))
     except Exception:  # noqa: BLE001
         passport_txt = ""
+    try:
+        oos_files = set(oos_volumes(project, "OOS").values())
+    except Exception:  # noqa: BLE001
+        oos_files = set()
+    vol_tok_cache: dict[str, str] = {}
     changed = cleared = added = nochange = 0
     for a in answers:
         shall = (a.get("edit_shall") or "").strip()
@@ -388,14 +522,21 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             for t in toks:
                 for m in list(_rx.finditer(texts[t]))[:3]:
                     near_parts.append(texts[t][max(0, m.start() - 1500): m.end() + 1500])
+        # источники ответа без фрагментов томов ООС (ТОМ-АДРЕСАТ и «ПО ТЕМЕ» из их приложений):
+        # неисправленный том не подтверждает «стало» (ревью кода Т7, дефект 1: 68 фрагментов
+        # «ПО ТЕМЕ» из файлов томов ООС в 18 ответах подтверждали сущности)
+        ext_sources = [x for x in (a.get("sources") or []) + (a.get("retrieved_sources") or [])
+                       if not _is_oos_source(x, oos_files)]
         ctx = "\n".join(near_parts) + "\n" + (a.get("remark") or "") + "\n" + passport_txt + "\n" + \
-            "\n".join(str(x.get("snippet") or "") for x in (a.get("sources") or []) + (a.get("retrieved_sources") or []))
+            "\n".join(str(x.get("snippet") or "") for x in ext_sources)
         old = list(a.get("unsupported_numbers") or [])
-        new = unsupported_numbers(shall, ctx)
+        new = unsupported_numbers(shall, ctx, project=project)
         if new:
             # приёмка, рек. 7: 78 % флагов были ложными — число есть в томе, но дальше 1500
             # знаков. Окрестность обязательна только когда «стало» МЕНЯЕТ число из «было»
-            # (в «было» есть значение той же единицы); иначе подтверждает весь том-адресат
+            # (в «было» есть значение той же единицы); иначе том-адресат подтверждает число,
+            # но только ХАРАКТЕРНОЕ (≥ 4 значащих цифр): «0,2 м» или «5 м/с» в длинном томе
+            # найдутся всегда (приёмка Т7: «20 °C», «5 м/с», «0,2 м» не ловились)
             _, was_pairs = _num_unit_pairs(a.get("edit_was") or "")
             was_fams = {f for _, f in was_pairs}
             whole_nums, whole_pairs = _num_unit_pairs("\n".join(texts[t] for t in toks))
@@ -408,11 +549,33 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                 fam = (um.lastgroup or "") if um else ""
                 if fam and fam in was_fams:
                     kept.append(label)                      # меняет значение из «было» — строго
-                elif (fam and (canon, fam) in whole_pairs) or (not fam and canon in whole_nums):
-                    continue                                # есть в томе — не выдумка
+                elif (fam and specific_number(canon) and (canon, fam) in whole_pairs) or (not fam and canon in whole_nums):
+                    continue                                # есть в томе — не выдумка (с единицей — только характерное)
+                elif fam and (canon, fam) in whole_pairs and _nm and \
+                        _same_context_in_volume(canon, fam, _nm.group(0), shall, toks, texts):
+                    continue                                # скопировано из тома вместе с окружением («(7‑23 ч)»)
                 else:
                     kept.append(label)
             new = kept
+        # ЧИСЛА В ЗАДАНИИ РАСЧЁТЧИКУ И В ТЕКСТЕ ОТВЕТА (приёмка Т7, находка 14: запрет чисел в «стало»
+        # обходился — «0,2 м» уходило в calc_task и correction, где не проверялось): помечаем, не блокируем
+        _side = {}
+        for _k in ("calc_task", "correction"):
+            _t = (a.get(_k) or "").strip()
+            if _t:
+                _u = unsupported_numbers(_t, ctx, project=project)
+                if _u:
+                    _side[_k] = _u
+        if _side != (a.get("unsupported_numbers_side") or {}):
+            a["unsupported_numbers_side"] = _side
+            changed += 1
+        # РАСЧЁТНЫЕ ЧИСЛА (узел 4) перепроверкой не снимаются: в расчётном ответе любое число
+        # с единицей — догадка ИИ до расчёта (ревью кода Т7, дефект 4: _reflag стирал метку
+        # «(расчётное значение без расчёта)» у 8 из 9 ответов и снимал запрет внесения)
+        for x in a.get("calc_numbers") or []:
+            lab = f"{x} (расчётное значение без расчёта)"
+            if lab not in new:
+                new.append(lab)
         if sorted(_num_head(x) for x in old) != sorted(_num_head(x) for x in new):
             new_heads = {_num_head(x) for x in new}
             old_heads = {_num_head(x) for x in old}
@@ -424,6 +587,8 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         if nc and not a.get("no_change"):
             a["no_change"] = True
             nochange += 1
+            changed += 1
+        if _claims_done_without_edit(a):
             changed += 1
         # показатели чужого пускового комплекса (приёмка, рек. 6) — без ИИ, по паспорту ПК
         try:
@@ -451,16 +616,33 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             # и остальная база проекта (pkey, без ООС). Сам том ООС — НЕ источник (ревью Opus 27.09:
             # «ст. 87» из неисправленного тома снова проходила)
             basis = (a.get("remark") or "") + " " + (a.get("edit_was") or "") + " " + \
-                " ".join(str(x.get("snippet") or "") for x in (a.get("sources") or []) + (a.get("retrieved_sources") or [])
-                         if not str(x.get("tag") or "").startswith("ТОМ-АДРЕСАТ"))
+                " ".join(str(x.get("snippet") or "") for x in ext_sources)
             pkey = project_text_key(project)
-            ents_shall = _novel_entities(shall, basis, extra_key=pkey)
-            ents = ents_shall + [x for x in _novel_entities(
-                re.sub(r"^ПРАВКА НЕ ЗАВЕРШЕНА[^\n]*\n", "", a.get("answer") or ""), basis, extra_key=pkey)
-                if x not in ents_shall]
-            if ents != list(a.get("unsupported_entities") or []) or "unsupported_entities_shall" not in a:
+            ptok = project_text_tokens(project)
+            vols_known = project_volume_tokens(project)
+            vtoks = " ".join(vol_tok_cache.setdefault(t, tok_norm(texts[t])) for t in toks if t in texts)
+            _ne = lambda t: _novel_entities(t, basis, extra_key=pkey, extra_tokens=ptok,   # noqa: E731
+                                            known_volumes=vols_known, volume_tokens=vtoks)
+            ents_shall = _ne(shall)
+            # правки по томам тоже уходят в тома (приёмка Т7: «ЭкоПолигон» в volume_edits №20)
+            for _tok, _ed in (a.get("volume_edits") or {}).items():
+                if isinstance(_ed, dict) and (_ed.get("edit_shall") or "").strip():
+                    ents_shall += [x for x in _ne(_ed["edit_shall"]) if x not in ents_shall]
+            # и «Задание расчётчику»: оно уходит расчётчику как исходные данные (приёмка Т7, №14:
+            # «Том 8, стр. 38» — такого тома нет; №59/№66: выдуманные исходные числа)
+            ents = ents_shall + [x for x in _ne(re.sub(r"^ПРАВКА НЕ ЗАВЕРШЕНА[^\n]*\n", "", a.get("answer") or "")
+                                               + "\n" + (a.get("correction") or "") + "\n" + (a.get("calc_task") or ""))
+                                 if x not in ents_shall]
+            # «что приложить» печатается в таблице ответов (приёмка Т7, №20/24/42/65: «ЭкоПолигон»,
+            # «№ 12345», «Полигон‑IV» в перечне приложений без единой пометки)
+            ents_att: list[str] = []
+            for att in a.get("attachments") or []:
+                ents_att += [x for x in _ne(str(att)) if x not in ents_att]
+            if ents != list(a.get("unsupported_entities") or []) or "unsupported_entities_shall" not in a \
+                    or ents_att != list(a.get("unsupported_entities_att") or []):
                 a["unsupported_entities"] = ents
                 a["unsupported_entities_shall"] = ents_shall
+                a["unsupported_entities_att"] = ents_att
                 changed += 1
             if ents and a.get("confidence") != "low":
                 a["confidence"] = "low"
@@ -473,12 +655,16 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                 changed += 1
         except Exception:  # noqa: BLE001 — проверка вторична
             pass
-        su = bool(a.get("unsupported_numbers")) and bool(a.get("requires_docs"))
+        # «стало» с числами без источника при «Требуется…» — не вносить; РАСЧЁТНЫЕ числа — не
+        # вносить никогда (до расчёта это догадка ИИ)
+        su = (bool(a.get("unsupported_numbers")) and bool(a.get("requires_docs"))) or bool(a.get("calc_numbers"))
         if su != bool(a.get("shall_unverified")):
             a["shall_unverified"] = su
             changed += 1
         if (a.get("unsupported_numbers") or a.get("no_change")) and a.get("confidence") == "high":
             a["confidence"] = "medium" if not a.get("no_change") else "low"
+            changed += 1
+        if _claims_done_without_edit(a):          # «уже есть в томе» выясняется выше, в проверке сущностей
             changed += 1
     return {"changed": changed, "cleared": cleared, "added": added, "no_change": nochange}
 
@@ -525,7 +711,10 @@ def unsupported_requisites(text: str, context: str) -> list[str]:
 
 
 # ───────────── неподтверждённые ЧИСЛА в «стало» ─────────────
-_NUM_TOK_RX = re.compile(r"(?<![\d.,])\d{1,3}(?:[ \u00a0\u202f\u2009]\d{3})*(?:[.,]\d+)?(?![\d.,])")
+# \u0447\u0438\u0441\u043b\u043e: \u0441 \u0440\u0430\u0437\u0440\u044f\u0434\u0430\u043c\u0438 \u0447\u0435\u0440\u0435\u0437 \u043f\u0440\u043e\u0431\u0435\u043b (\u00ab3 827,05\u00bb) \u0418\u041b\u0418 \u0441\u043f\u043b\u043e\u0448\u043d\u043e\u0439 \u0437\u0430\u043f\u0438\u0441\u044c\u044e (\u00ab3827,05\u00bb, \u00ab2968\u00bb) \u2014 \u043f\u0440\u0438\u0451\u043c\u043a\u0430
+# \u04227: \u0441\u043f\u043b\u043e\u0448\u043d\u044b\u0435 \u0447\u0438\u0441\u043b\u0430 \u043e\u0442 1000 \u0434\u0435\u0442\u0435\u043a\u0442\u043e\u0440 \u043d\u0435 \u0432\u0438\u0434\u0435\u043b \u0432\u043e\u0432\u0441\u0435 (\u00ab3827,05 \u043c\u00bb \u0432 \u0422\u041a\u0420.\u0410\u0414 \u043d\u0435 \u043f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0430\u043b\u043e
+# \u00ab3 827,05 \u043c\u00bb \u0432 \u00ab\u0441\u0442\u0430\u043b\u043e\u00bb \u2014 \u043b\u043e\u0436\u043d\u0430\u044f \u0442\u0440\u0435\u0432\u043e\u0433\u0430; \u00ab2968 \u0430\u0432\u0442./\u0441\u0443\u0442\u00bb \u0432 \u00ab\u0441\u0442\u0430\u043b\u043e\u00bb \u043d\u0435 \u043f\u0440\u043e\u0432\u0435\u0440\u044f\u043b\u043e\u0441\u044c)
+_NUM_TOK_RX = re.compile(r"(?<![\d.,])(?:\d{1,3}(?:[ \u00a0\u202f\u2009]\d{3})+|\d+)(?:[.,]\d+)?(?![\d.,])")
 
 
 # не числа-значения: коды ФККО, даты, шифры, обозначения нормативов (тестировщик №4:
@@ -535,7 +724,7 @@ _NOT_VALUE_RXS = [
     re.compile(r"\b\d{1,2}\s+(?:январ|феврал|март|апрел|ма[яй]|июн|июл|август|сентябр|октябр|ноябр|декабр)"
                r"\w*(?:\s+\d{4})?(?:\s*г(?:ода|\.)?)?", re.I),                          # 31 мая 2023 г.
     re.compile(r"\b\d{1,2}\.\d{1,2}\.\d{2,4}\b"),                                      # 16.02.2008
-    re.compile(r"\b(?:ГОСТ(?:\s*Р)?|СП|СНиП|СанПиН|СН|РД|ОДМ|ВСН|МУ|МР|ГН|ФЗ|ПП(?:\s*РФ)?|ИТС)"
+    re.compile(r"\b(?:ГОСТ(?:\s*Р)?|СП|СНиП|СанПиН|СН|РД|ОДМ|ВСН|МУ|МР|ГН|ФЗ|ПП(?:\s*РФ)?|ИТС|ISO|ИСО|IEC|МЭК)(?:\s*/\s*(?:IEC|МЭК))?"
                r"\s*№?\s*[\d][\d./\-–‑]*\d(?:\s*-\s*\d{2,4})?(?:-р|-ФЗ)?", re.I),   # СанПиН 1.2.3685-21
     re.compile(r"(?:№|N)\s*[\w./\-–‑]+", re.I),                                          # № 2409-р, № 717/14/15-П-1
     re.compile(r"\b\d+(?:[/\-–‑]\d+)+(?:[/\-–‑][А-ЯA-Zа-яa-z\d.]+)+"),                   # 117-24/С
@@ -544,8 +733,15 @@ _NOT_VALUE_RXS = [
                r"(?:\s*(?:,|и|–|-|‑|—)\s*№?\s*\d+(?:\.\d+)*)*", re.I),
 ]
 _UNIT_FAMILIES = [
+    # интенсивность движения и расходы (приёмка Т7, №55: «2968 авт./сут», «255 авт./ч» проходили без проверки).
+    # Имена без «_»: семейства с общей основой до «_» считаются одной единицей («руб.» = «руб./т»),
+    # а «5 м/с» не должно подтверждаться «5 м», «т/сут» — «т»
+    ("avtday", r"авт\w*\.?\s*/\s*сут\w*"), ("avth", r"авт\w*\.?\s*/\s*ч\w*"), ("edh", r"ед\w*\.?\s*/\s*ч\w*"),
+    ("shth", r"шт\w*\.?\s*/\s*ч\w*"), ("tday", r"т/сут\w*"), ("m3year", r"м[³3]/год"),
+    ("mgl", r"мг/л\b"), ("mgkg", r"мг/кг\b"), ("kw", r"[кМм]Вт\b"),
     ("t_m3", r"т/м[³3]"), ("kg_m3", r"кг/м[³3]"), ("mg_m3", r"мг/м[³3]"), ("g_s", r"г/с\b"), ("t_year", r"т/год"),
     ("m3_s", r"м[³3]/с\b"), ("m3_h", r"м[³3]/ч\w*"), ("m3_day", r"м[³3]/сут\w*"), ("km_h", r"км/ч\w*"), ("l_s", r"л/с\b"),
+    ("ms", r"м/с(?:ек\w*)?\b"),        # скорость ветра/ГВС — не «метры» (было: «5 м/с» считалось «5 м»)
     ("rub_t", r"руб\w*\.?/т\b"),
     ("mes", r"мес\w*"), ("mm", r"мм\b"), ("mg", r"мг\b"), ("m3", r"м[³3]|куб\w*\.?\s*м\w*"),
     ("m2", r"м[²2]|кв\.?\s*м\w*"), ("km", r"км\b|километр\w*"), ("ha", r"га\b|гектар\w*"),
@@ -577,16 +773,26 @@ def _num_unit_pairs(s: str) -> tuple[set[str], set[tuple[str, str]]]:
     return nums, pairs
 
 
-def unsupported_numbers(text: str, context: str, *, strict_units: bool = True) -> list[str]:
+def unsupported_numbers(text: str, context: str, *, strict_units: bool = True,
+                        project: str | None = None) -> list[str]:
     """Числа из «стало», которых нет в источниках (фрагменты, паспорт, замечание):
     сочинённые значения. Годы, номера пунктов/таблиц/источников, коды ФККО, даты,
     шифры и обозначения нормативов не считаются. Число С ЕДИНИЦЕЙ («200 м»,
     «70 дБА») подтверждается только той же парой «число + единица» в источниках
-    (тестировщик №4: «СЗЗ 200 м» проходило, потому что «200» где-то встречалось)."""
+    (тестировщик №4: «СЗЗ 200 м» проходило, потому что «200» где-то встречалось).
+    project — характерные числа (specific_number) подтверждает и любой том проекта, кроме
+    томов ООС (приёмка Т7: «134,8 га» есть в ИЭИ стр. 12, но не во фрагментах ответа)."""
     def _canon(t: str) -> str:
         t = re.sub(r"\s", "", t).replace(",", ".")
         return t.rstrip("0").rstrip(".") if "." in t else t
     ctx_nums, ctx_pairs = _num_unit_pairs(context or "")
+    if project:
+        try:
+            p_nums, p_pairs = project_number_pairs(project)
+            ctx_nums = ctx_nums | p_nums
+            ctx_pairs = ctx_pairs | p_pairs
+        except Exception:  # noqa: BLE001 — нет кэша поиска: только фрагменты
+            pass
     masked = _mask_not_values(text or "")
     out: list[str] = []
     for m in _NUM_TOK_RX.finditer(masked):

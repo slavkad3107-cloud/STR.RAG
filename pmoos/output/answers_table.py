@@ -57,6 +57,33 @@ def _edit_block(a: dict) -> str:
     return ("\n\n" + "\n".join(parts)) if parts else ""
 
 
+def _mark_unconfirmed(body: str, a: dict) -> str:
+    """Выдумки — не в сдаточную таблицу (приёмка Т7, №41/42/65 и интерфейс: «ООО «Эко‑Тех»»,
+    «лицензия № 12345‑2023», «Полигон‑IV» печатались в колонке «СТАЛО/ПРИЛОЖИТЬ» как есть).
+    Реквизиты и организации, которых нет в источниках, → «____ (уточнить)»; нормативы и статьи
+    без источника остаются, но с пометкой «[⚠ нет в источниках]». Текст, который пользователь
+    отредактировал сам (статус «edited»), не трогается."""
+    if not body or a.get("status") == "edited":
+        return body
+    ents = [str(x) for x in (a.get("unsupported_entities") or []) + (a.get("unsupported_entities_att") or [])
+            + (a.get("unsupported_requisites") or []) if str(x).strip()]
+    if not ents:
+        return body
+    try:
+        from .docx_writer import _defuse_requisites
+    except Exception:  # noqa: BLE001
+        return body
+    ents = sorted(dict.fromkeys(ents), key=len, reverse=True)     # длинные раньше вложенных
+    out, _defused, remaining = _defuse_requisites(body, ents)
+    for e in remaining:
+        if e.startswith(("название документа", "дата закона")):
+            continue
+        i = out.find(e)
+        if i >= 0 and "[⚠ нет в источниках]" not in out[i + len(e): i + len(e) + 25]:
+            out = out[:i + len(e)] + " [⚠ нет в источниках]" + out[i + len(e):]
+    return out
+
+
 def _answers(project: str) -> dict[str, Any]:
     from ..pipeline.block1_answers import load_answers
     return load_answers(project)
@@ -130,6 +157,7 @@ def build_answers_table_docx(project: str, *, out_path: str | Path | None = None
         if corr and corr not in body:
             body = f"{body}\n\nПравка в ПМООС: {corr}" if ans else f"Правка в ПМООС: {corr}"
         body += _edit_block(a)   # ГДЕ / БЫЛО / СТАЛО / ПРИЛОЖИТЬ
+        body = _mark_unconfirmed(body, a)
         cell_text(cells[4], body, size=9)
         cell_text(cells[5], "\n".join(source_ref_lines(a)), size=8, color=(0x44, 0x44, 0x44))
         cell_text(cells[6], _STATUS_RU.get(a.get("status", ""), a.get("status", "")), size=9)
@@ -176,6 +204,7 @@ def build_answers_table_xlsx(project: str, *, out_path: str | Path | None = None
         if corr and corr not in body:
             body = f"{body}\n\nПравка в ПМООС: {corr}" if ans else f"Правка в ПМООС: {corr}"
         body += _edit_block(a)   # ГДЕ / БЫЛО / СТАЛО / ПРИЛОЖИТЬ
+        body = _mark_unconfirmed(body, a)
         values = [
             str(a.get("number", "")),
             a.get("category", "") or "",

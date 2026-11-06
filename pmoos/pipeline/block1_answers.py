@@ -49,7 +49,11 @@ _CALC_RULES = (
     "выполняет. ПРАВИЛА: (а) edit_shall — ШАБЛОН правки с полями «____» вместо всех расчётных значений, "
     "БЕЗ чисел с единицами измерения; (б) обязательно заполни поле calc_task: что именно пересчитать, по "
     "какой методике, какие исходные данные нужны и где они лежат (том, страница — из фрагментов); "
-    "(в) в answer не пиши «пересчитано/уточнено/внесено» — пиши «Требуется пересчёт: …».\n"
+    "(в) в answer и correction не пиши «пересчитано/уточнено/внесено» и не приводи чисел-результатов — пиши "
+    "«Требуется пересчёт: …»; (г) в calc_task исходное значение пиши ТОЛЬКО если оно есть во фрагментах, и сразу "
+    "с адресом (том, стр.); чего во фрагментах нет — «нет данных: …», значения не придумывай (приёмка: «высота "
+    "0,2 м», «Том 8, стр. 38» в задании были выдуманы); методикой называй только методический документ, а не "
+    "постановление о плате или о составе разделов.\n"
     "Добавь в JSON поле \"calc_task\": \"текст задания расчётчику\".\n"
 )
 _NUM_UNIT_LINE_RX = re.compile(
@@ -266,6 +270,14 @@ CATEGORIES = ["Перерасчёт", "Нормативы", "Доп. докум�
               "Правка по источникам"]
 
 
+_CALC_RX = re.compile(
+    r"(?:количеств\w*|объ[её]м\w*|масс\w*)\s+(?:[а-яё]+[,\s]+){0,5}?(?:отход|лом\w*\s)|"
+    r"образовани\w*\s+(?:[а-яё]+[,\s]+){0,5}?(?:отход|лом\w*\s)|"
+    r"\bотход\w*\s+от\s+(?:работ|вырубк|установк|уборк|эксплуатац|освещени|очистн)|вид\w*\s+и\s+количеств\w*|"
+    r"количеств\w*\s+(?:вырубаем\w*|деревьев|светильник\w*|ламп)|"
+    r"концентрац\w*[^.]{0,80}?сток|сток\w*[^.]{0,80}?концентрац|очистк\w*[^.]{0,160}?до\s+норматив", re.I)
+
+
 def _classify_remark(text: str) -> str:
     """Детерминированная классификация замечания по типу требуемого действия."""
     t = (text or "").lower()
@@ -281,6 +293,11 @@ def _classify_remark(text: str) -> str:
         return "Перерасчёт"
     if has("количеств отход", "объем отход", "объём отход", "норматив образован", "образован отход") and \
             has("расч", "уточн", "откоррект", "привести"):
+        return "Перерасчёт"
+    # по формам слов (приёмка Т7: «количество образования отходов», «учесть образование отходов»,
+    # «вид и количество отходов», концентрации поверхностного стока уходили в «Нормативы»/«Правку
+    # по источникам» без задания расчётчику — №2, 3, 17, 18, 22, 39, 40, 41, 45, 61, 63, 75)
+    if _CALC_RX.search(t) and not has("приложить", "представить", "предоставить"):
         return "Перерасчёт"
     if has("расчёт", "расчет") and has("уточн", "выполн", "привести",
                                         "откоррект", "провести", "повтор"):
@@ -306,6 +323,20 @@ _CONF_MAP = {"высокая": "high", "средняя": "medium", "низкая
              "high": "high", "medium": "medium", "med": "medium", "low": "low"}
 
 
+def _as_text(v) -> str:
+    """Поле ответа ИИ как текст: объект или список (ИИ иногда возвращает {'текст': …, 'отходы': …})
+    — значения через перевод строки, без Python-разметки (приёмка Т7, 6.1 №20: «стало» = repr словаря)."""
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v.strip()
+    if isinstance(v, dict):
+        return "\n".join(t for t in (_as_text(x) for x in v.values()) if t)
+    if isinstance(v, (list, tuple)):
+        return "\n".join(t for t in (_as_text(x) for x in v) if t)
+    return str(v).strip()
+
+
 def _normalize_answer(data: dict) -> dict:
     """Валидация/нормализация схемы ответа ИИ (устойчивость к вольностям модели):
     непустые строковые поля, confidence из фиксированного набора, used_sources → int."""
@@ -318,11 +349,11 @@ def _normalize_answer(data: dict) -> dict:
     for key in ("answer", "correction", "missing_data",
                 "edit_location", "edit_was", "edit_shall"):
         v = out.get(key)
-        out[key] = v.strip() if isinstance(v, str) else ("" if v is None else str(v))
+        out[key] = _as_text(v)
     att = out.get("attachments")
     if isinstance(att, str):
         att = [x.strip() for x in att.split(";") if x.strip()]
-    out["attachments"] = [str(x).strip() for x in att if str(x).strip()] \
+    out["attachments"] = [_as_text(x) for x in att if _as_text(x)] \
         if isinstance(att, list) else []
     c = str(out.get("confidence", "") or "").strip().lower()
     c = _CONF_MAP.get(c, c)
@@ -900,7 +931,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         for _tok, _ed in vol_edits.items():
             if not isinstance(_ed, dict):
                 continue
-            _e = {k: str(_ed.get(k) or "").strip() for k in ("edit_location", "edit_was", "edit_shall")}
+            _e = {k: _as_text(_ed.get(k)) for k in ("edit_location", "edit_was", "edit_shall")}
             if _e["edit_was"]:
                 _vw = verify_was(_e["edit_was"], _vh_all.get(str(_tok)) or _pool)
                 if _vw["verified"] and _vw["quote"]:
@@ -1007,7 +1038,11 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             _claim = bool(_DCR.search(answer_text or "")) or bool(_DCR.search(_shall)) and "|" not in _shall
         except Exception:  # noqa: BLE001
             _claim = False
-        answer_overclaims = bool(answer_text) and (bool(_DONE_RX.search(answer_text.replace("ё", "е"))) or _claim) and (
+        # заявление «внесено/добавлено/уточнено» может стоять только в поле correction (приёмка Т7, №10,
+        # №13, №21: «Добавлено обоснование…» при заглушках в «стало» — валидатор поля не смотрел)
+        _corr_claim = bool(_DONE_RX.search((data.get("correction") or "").replace("ё", "е")))
+        answer_overclaims = bool(answer_text) and (bool(_DONE_RX.search(answer_text.replace("ё", "е"))) or _claim
+                                                   or _corr_claim) and (
             _placeholders or shall_unverified or no_change or (_claim and not _complete)
             or (bool((data.get("missing_data") or "").strip()) and not _complete))
         if answer_overclaims:
@@ -1319,7 +1354,8 @@ _EDIT_FIELDS = ("answer", "correction", "edit_location", "edit_was", "edit_shall
                 "missing_data")
 
 
-def accept_placement(project: str, number: str, volume: str, text: str) -> dict:
+def accept_placement(project: str, number: str, volume: str, text: str, mode: str = "replace",
+                     heading: str = "") -> dict:
     """УЗЕЛ 1: эксперт принял найденное программой место — текст абзаца тома становится
     дословным «было» (и в правке по этому тому), правка при записи вносится заменой.
     Храним текст, а не номер абзаца: том могут перезагрузить."""
@@ -1329,9 +1365,23 @@ def accept_placement(project: str, number: str, volume: str, text: str) -> dict:
     if a is None:
         raise KeyError(f"замечание №{number} не найдено")
     text = (text or "").strip()
+    pls = a.setdefault("placements", {})
+    if mode == "insert":
+        # ДОБАВЛЕНИЕ: эксперт разрешил вставку после заголовка пункта (авто-вставка выключена) — «было» не меняется
+        if not (heading or "").strip():
+            raise ValueError("не указан пункт для вставки")
+        pls[str(volume or "")] = {"insert_after": heading.strip(),
+                                  "accepted_at": datetime.now().isoformat(timespec="seconds")}
+        if a.get("status") == "proposed":
+            a["status"] = "accepted"
+        _save(project, data)
+        dec = project_paths(project)["decisions"]
+        with dec.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(_audit_entry(data, str(number), "placement", f"том {volume}: вставка после п. {heading}"),
+                               ensure_ascii=False) + "\n")
+        return a
     if len(text) < 12:
         raise ValueError("слишком короткий фрагмент места")
-    pls = a.setdefault("placements", {})
     if "_orig_was" not in pls:
         pls["_orig_was"] = a.get("edit_was") or ""
         pls["_orig_verified"] = bool(a.get("was_verified"))
@@ -1377,6 +1427,18 @@ def edit_answer(project: str, number: str, fields: dict) -> dict:
     a["user_answer"] = a.get("answer", "")
     a["needs_ai"] = False
     a["edited_at"] = datetime.now().isoformat(timespec="seconds")
+    # ФЛАГИ ПО НОВОМУ ТЕКСТУ (ревью кода Т7: после ручной правки «стало» план брал старые
+    # unsupported_entities_shall/shall_unverified — удалённая экспертом выдумка всё равно уводила
+    # правку вручную, а новая не проверялась)
+    if any(k in fields for k in ("edit_shall", "edit_was", "answer", "attachments", "correction")):
+        try:
+            from .volumes import _reflag, volume_texts
+            _texts = volume_texts(project)
+            if _texts:
+                _reflag(project, [a], _texts)
+                a["flags_rechecked_at"] = datetime.now().isoformat(timespec="seconds")
+        except Exception:  # noqa: BLE001 — перепроверка вторична, правка сохраняется
+            a["flags_stale"] = True
     _save(project, data)
     dec = project_paths(project)["decisions"]
     with dec.open("a", encoding="utf-8") as f:

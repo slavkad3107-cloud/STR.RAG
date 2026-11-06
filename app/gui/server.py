@@ -497,7 +497,8 @@ def api_corr_accept(q, body):
     """УЗЕЛ 1: «Принять место» — найденный программой абзац тома становится «было»."""
     from pmoos.pipeline.block1_answers import accept_placement
     a = accept_placement(body["project"], str(body.get("number", "")), str(body.get("volume", "")),
-                         str(body.get("text", "")))
+                         str(body.get("text", "")), mode=str(body.get("mode") or "replace"),
+                         heading=str(body.get("heading") or ""))
     return {"ok": True, "status": a.get("status"), "edit_was": a.get("edit_was", "")}
 
 
@@ -547,7 +548,8 @@ def api_export(q, body):
         return {"path": str(build_section_draft(p, tgt))}
     elif kind == "uprza_out":
         from pmoos.output.uprza_export import build_uprza_export
-        return {"paths": {k: str(v) for k, v in build_uprza_export(p).items()}}
+        return {"paths": {k: ([str(x) for x in v] if isinstance(v, (list, tuple)) else str(v))
+                          for k, v in build_uprza_export(p).items()}}
     else:
         raise ValueError(f"неизвестная выгрузка: {kind}")
     return {"path": str(f(p))}
@@ -665,11 +667,25 @@ def api_corr_write(q, body):
     srcs = sorted(_corr_dir(p).glob("*.docx"))
     if not srcs:
         raise FileNotFoundError("сначала загрузите исходные тома (.docx)")
+    # как перед предпросмотром — перепроверка флагов по полному тексту томов (ревью кода Т7: запись
+    # без предпросмотра брала флаги до ручных правок)
+    try:
+        from pmoos.pipeline.volumes import reverify_answers
+        reverify_answers(p)
+    except Exception as e:  # noqa: BLE001
+        _log(f"corr_write: перепроверка не выполнена: {e}")
     outs, failed = write_corrected_volumes(p, [str(s) for s in srcs])
     from pmoos.output.docx_writer import last_report
     return {"outputs": [str(o) for o in outs],
             "names": [o.name for o in outs], "failed": failed,
             "report": last_report(p)}
+
+
+def api_corr_report(q, body):
+    """Последняя финал-проверка (перечень изменений) — вкладка ВЫГРУЗКА показывает её и после
+    перезагрузки страницы (интерфейс Т7: отчёт пропадал)."""
+    from pmoos.output.docx_writer import last_report
+    return last_report(q.get("project") or (body or {}).get("project", "")) or {}
 
 
 def api_corr_delete(q, body):
@@ -913,6 +929,7 @@ ROUTES_RAW = {"upload": api_upload, "remarks_upload": api_remarks_upload,
               "project_import": api_project_import}
 ROUTES_BIN = {"scan": api_scan, "page_scan": api_page_scan}
 ROUTES_JSON["answer_edit"] = api_answer_edit
+ROUTES_JSON["corr_report"] = api_corr_report
 ROUTES_JSON["corr_accept"] = api_corr_accept
 ROUTES_JSON["missing_docs"] = api_missing_docs
 ROUTES_JSON["reask"] = api_reask

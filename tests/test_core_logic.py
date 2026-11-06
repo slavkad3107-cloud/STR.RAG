@@ -2958,3 +2958,190 @@ def test_config_new_keys_present():
     assert int(c.get("reranker.max_length", 0)) >= 512
     assert c.get("retrieval.rrf_normalize_dense") is True
     assert "bm25_weight" in c.data.get("retrieval", {})
+
+
+# ───────────── v0.56 (06.11.2026): правки по приёмке Т7 ─────────────
+def test_v056b_detector_word_boundaries_and_doc_types():
+    # приёмка Т7: «ст. 87» подтверждалась подстрокой «гост87362014», «№ 274» — «м27422468»
+    from pmoos.output import docx_writer as DW
+    proj = DW._tok_norm("Щебень по ГОСТ 8736-2014, всего 4321 шт., шифр м43214468")
+    assert DW._novel_entities("земли населённых пунктов (ст. 87 Земельного кодекса РФ)", "замечание",
+                              extra_tokens=proj) == ["ст. 87"]
+    assert DW._novel_entities("согласно постановлению Правительства РФ от 01.03.2022 № 4321", "замечание",
+                              extra_tokens=proj) == ["№ 4321"]
+    proj2 = DW._tok_norm("категория земель (ст. 87 Земельного кодекса); постановлением Правительства РФ № 4321 от 01.03.2022")
+    assert DW._novel_entities("земли (ст. 87 ЗК РФ)", "замечание", extra_tokens=proj2) == []
+    assert DW._novel_entities("по постановлению № 4321", "замечание", extra_tokens=proj2) == []
+    assert DW._novel_entities("земли (ст. 87 Водного кодекса РФ)", "замечание", extra_tokens=proj2) == ["ст. 87"]
+    assert DW._novel_entities("Ответ по замечанию №20 подготовлен", "замечание") == []        # номер замечания
+
+
+def test_v056b_detector_new_kinds():
+    from pmoos.output import docx_writer as DW
+    shall = ("Отходы передаются на лицензированный полигон «Полигон‑IV» (ГРРО под номером 9876543210) "
+             "по договору Д‑001; справка ЦГМС от 12.03.2025; расчёт в УПРЗА «Эколог»; см. Том 8, стр. 38.")
+    ents = DW._novel_entities(shall, "замечание о полигоне", known_volumes={"6.1", "6.2", "5.1.1.1"})
+    for x in ("«Полигон‑IV»", "9876543210", "Д‑001", "12.03.2025", "Том 8"):
+        assert x in ents, (x, ents)
+    assert not any("Эколог" in e for e in ents)
+    # реквизит документа проекта, который цитирует сам том (скан ИЭИ: номер и дата порознь), — подтверждён
+    vol = DW._tok_norm("справка … многолетним данным 7794 угмс … от 04.12.2025")
+    assert DW._novel_entities("по данным справки ЦГМС № 7794 от 04.12.2025", "замечание", volume_tokens=vol) == []
+    # норматив томом не подтверждается
+    assert DW._novel_entities("по постановлению № 4321", "замечание",
+                              volume_tokens=DW._tok_norm("постановление № 4321")) == ["№ 4321"]
+    # вложенная сущность не дублируется и не уводит правку вручную при обезвреживании
+    t, defused, remaining = DW._defuse_requisites("Договор № Д‑001 от 20.04.2024 заключён",
+                                                  ["№ Д‑001 от 20.04.2024", "Д‑001", "20.04.2024"])
+    assert remaining == [] and "Д‑001" not in t
+    # номер НОРМАТИВА не заменяется «____», а остаётся причиной ручного размещения
+    t, defused, remaining = DW._defuse_requisites("в соответствии с постановлением Правительства РФ № 4321", ["№ 4321"])
+    assert remaining == ["№ 4321"] and defused == []
+
+
+def test_v056b_numbers_detector():
+    from pmoos.pipeline import volumes as V
+    assert V._num_unit_pairs("протяжённость 3827,05 м")[1] == {("3827.05", "m")}
+    assert V.unsupported_numbers("протяжённость 3 827,05 м", "по ТКР.АД 3827,05 м") == []
+    assert V.unsupported_numbers("интенсивность 2968 авт./сутки", "интенсивность 2968 авт./ч") == ["2968 авт./сутки"]
+    assert V.unsupported_numbers("скорость ветра 12 м/с", "глубина 12 м") == ["12 м/с"]
+    assert V.unsupported_numbers("лаборатория аккредитована по ISO 17025", "") == []
+    assert V.specific_number("134.8") and V.specific_number("200455") and not V.specific_number("0.2")
+
+
+def test_v056b_reflag_calc_block_oos_sources_and_side_numbers(tmp_path, monkeypatch):
+    monkeypatch.setenv("PMOOS_DATA_DIR", str(tmp_path))
+    from pmoos.pipeline import volumes as V
+    texts = {"6.1": "Раздел. Высота источника 6501 составляет 2 м. Прочий текст тома."}
+    src_oos = [{"file": "Раздел ПД №6_ООС_том 6.1.pdf", "section": "OOS", "tag": "ПО ТЕМЕ: отходы",
+                "snippet": "Отходы вывозит ООО «ЭкоТех» по договору."}]
+    a = {"number": "1", "edit_was": "", "edit_shall": "Высота источника принята ____ м.", "target_volumes": ["6.1"],
+         "calc_numbers": ["0.2"], "unsupported_numbers": ["0.2 (расчётное значение без расчёта)"],
+         "requires_docs": False, "shall_unverified": True, "remark": "Уточнить высоту источника",
+         "sources": src_oos, "answer": "Требуется пересчёт", "correction": "", "calc_task": ""}
+    V._reflag("Р56б", [a], texts)
+    # ревью кода Т7, дефект 4: перепроверка снимала запрет внесения расчётных чисел
+    assert a["shall_unverified"] is True and any("расчётное значение" in x for x in a["unsupported_numbers"])
+    b = dict(a, number="2", calc_numbers=[], edit_shall="Отходы вывозит ООО «ЭкоТех».", unsupported_numbers=[],
+             shall_unverified=False, calc_task="Высота 0,2 м по методике")
+    V._reflag("Р56б", [b], texts)
+    # «ПО ТЕМЕ» из тома ООС не подтверждает «стало» (дефект 1); числа задания расчётчику помечены (находка 14)
+    assert "ООО «ЭкоТех»" in b["unsupported_entities_shall"]
+    assert b["unsupported_numbers_side"].get("calc_task") == ["0,2 м"]
+    c = {"number": "3", "no_change": True, "answer": "Уточнены категория и ВРИ земель.", "correction": "",
+         "answer_overclaims": False}
+    assert V._claims_done_without_edit(c) and c["answer"].startswith("ПРАВКА НЕ ЗАВЕРШЕНА") and c["answer_overclaims"]
+
+
+def test_v056b_plan_guards_t7(monkeypatch):
+    # приёмка Т7: 6.3 №52 (окно с заголовком 2.1.4 и хвостом «транс-|порта.»), 6.2/6.3 №1 (потеря ООПТ и
+    # водного фонда), 6.3 №65 (перечень → абзац; «договоры заключены»), 6.2 №48 (указание исполнителю в томе)
+    from docx import Document
+    from pmoos.output import docx_writer as DW
+    monkeypatch.setattr(DW, "_PLAN_PROJECT", {"name": ""})
+    long_ = "Текст раздела с описанием проектных решений и мероприятий, достаточно длинный для тела тома. "
+    d = Document()
+    d.add_paragraph("2.1.3. Геологические условия")
+    for _ in range(3):
+        d.add_paragraph(long_)
+    d.add_paragraph("2.1.4. Характер землепользования района проектирования")
+    d.add_paragraph("Категория земель размещения трассы реконструкции – земли населенных пунктов, вид раз-")
+    d.add_paragraph("решенного использования – сооружения транспорта, связи, инженерной инфраструктуры, город-")
+    d.add_paragraph("ские магистрали, жилые улицы и проезды, площади, остановочные пункты общественного транс-")
+    d.add_paragraph("порта.")
+    d.add_paragraph("В основном прилегающая территория в настоящее время свободна от застройки и представляет собой равнину.")
+    d.add_paragraph("2.1.5. Почвенные условия")
+    d.add_paragraph("Трасса объекта проектирования не затрагивает земель сельскохозяйственного назначения,")
+    d.add_paragraph("лесного, водного фондов и особо охраняемых природных территорий.")
+    for _ in range(2):
+        d.add_paragraph(long_)
+    d.add_paragraph("5.7. Отходы эксплуатации")
+    d.add_paragraph("В период эксплуатации будут образовываться следующие виды отходов:")
+    d.add_paragraph("- отходы (мусор) от уборки полосы отвода (7 39 911 01 72 4);")
+    d.add_paragraph("- светодиодные лампы, утратившие потребительские свойства (4 82 415 01 52 4).")
+    d.add_paragraph("Эксплуатирующая организация ведёт учёт образующихся отходов и передаёт их специализированной организации.")
+    for _ in range(2):
+        d.add_paragraph(long_)
+    answers = [
+        {"number": "52", "status": "accepted", "remark": "Уточнить категорию", "edit_location": "Том 6.1, п. 2.1.4", "edit_was": "",
+         "edit_shall": "Категория земель размещения трассы реконструкции – земли населенных пунктов (по данным ЕГРН). "
+                       "Вид разрешенного использования – сооружения транспорта, связи, инженерной инфраструктуры, "
+                       "городские магистрали, жилые улицы и проезды, площади и остановочные пункты транспорта.", "attachments": []},
+        {"number": "1", "status": "accepted", "remark": "Уточнить сведения", "edit_location": "Том 6.1, п. 2.1.5",
+         "edit_was": "Трасса объекта проектирования не затрагивает земель сельскохозяйственного назначения, лесного, водного фондов и особо охраняемых природных территорий.",
+         "edit_shall": "В границах реконструкции трасса не затрагивает земель сельскохозяйственного назначения и земель лесного фонда.",
+         "attachments": []},
+        {"number": "65", "status": "accepted", "remark": "Уточнить отходы", "edit_location": "Том 6.1, п. 5.7",
+         "edit_was": "- отходы (мусор) от уборки полосы отвода (7 39 911 01 72 4); - светодиодные лампы, утратившие потребительские свойства (4 82 415 01 52 4).",
+         "edit_shall": "Отходы (мусор) от уборки полосы отвода (7 39 911 01 72 4) и светодиодные лампы (4 82 415 01 52 4) относятся к IV классу опасности.",
+         "attachments": []},
+        {"number": "48", "status": "accepted", "remark": "Уточнить учёт", "edit_location": "Том 6.1, п. 5.7",
+         "edit_was": "Эксплуатирующая организация ведёт учёт образующихся отходов и передаёт их специализированной организации.",
+         "edit_shall": "Эксплуатирующая организация ведёт учёт образующихся отходов и отчётность, отходы передаются специализированной "
+                       "организации. Пересчитать плату за размещение отходов; результат указать в таблице 7.5.", "attachments": []},
+        {"number": "66", "status": "accepted", "remark": "Уточнить передачу", "edit_location": "Том 6.1, п. 5.7",
+         "edit_was": "Эксплуатирующая организация ведёт учёт образующихся отходов и передаёт их специализированной организации.",
+         "edit_shall": "Договоры на передачу отходов заключены со специализированной организацией.", "attachments": []},
+    ]
+    plan, ix = DW.plan_corrections(d, answers)
+    by = {str(e["number"]): e for e in plan}
+    e52 = by["52"]
+    assert e52["mode"] == "replace", e52.get("hint")
+    lines = [ix.text[j] for j in range(e52["idx"], e52["idx"] + e52["k"])]
+    assert not any(l.startswith("2.1.4") for l in lines), "заголовок пункта в окне замены"
+    assert lines[-1].startswith("порта"), "хвост оборванного слова остался бы сиротой"
+    assert by["1"]["mode"] == "manual" and "стёрла бы сведения" in by["1"]["hint"] and "ООПТ" in by["1"]["hint"]
+    assert by["65"]["mode"] == "manual" and "перечень" in by["65"]["hint"]
+    assert by["48"]["mode"] == "replace" and by["48"].get("instr_removed") and "Пересчитать" not in by["48"]["shall"]
+    assert by["66"]["mode"] == "manual" and "утверждение о документах" in by["66"]["hint"]
+
+
+def test_v056b_answers_table_marks_fabrications():
+    from pmoos.output.answers_table import _mark_unconfirmed
+    a = {"status": "accepted", "unsupported_entities": ["ООО «ЭкоТех»", "ГОСТ 12.3.001-84"],
+         "unsupported_entities_att": ["№ 12345-2024"]}
+    out = _mark_unconfirmed("Вывоз ООО «ЭкоТех» по ГОСТ 12.3.001-84. ПРИЛОЖИТЬ: лицензия № 12345-2024", a)
+    assert "ЭкоТех" not in out and "____ (уточнить)" in out and "12345" not in out
+    assert "ГОСТ 12.3.001-84 [⚠ нет в источниках]" in out
+    assert _mark_unconfirmed("Вывоз ООО «ЭкоТех»", dict(a, status="edited")) == "Вывоз ООО «ЭкоТех»"
+
+
+def test_v056b_answer_fields_and_classifier():
+    from pmoos.pipeline.block1_answers import _as_text, _classify_remark, _normalize_answer
+    from pmoos.output.docx_writer import _repr_to_text, _meta_hint, _strip_instructions
+    assert _as_text({"text": "5.7.1. Размещение", "x": {"y": "Осадок"}}) == "5.7.1. Размещение\nОсадок"
+    assert _normalize_answer({"answer": "a", "edit_shall": {"текст": "абв"}})["edit_shall"] == "абв"
+    assert _repr_to_text("{'text': 'Строка 1', 'b': 'Строка 2'}") == "Строка 1\nСтрока 2"
+    assert _classify_remark("Уточнить количество образования отходов от вырубки деревьев. Том 6.1, п.5.1. "
+                            "Постановление Правительства РФ от 16 февраля 2008 г. № 87") == "Перерасчёт"
+    assert _classify_remark("Учесть образование отходов от работы локальных очистных сооружений. Постановление № 87") == "Перерасчёт"
+    assert _classify_remark("Представить договор на вывоз отходов от сноса") == "Доп. документы"
+    assert "поля для заполнения" in _meta_hint("<кол‑во деревьев>")
+    assert "было → стало" in _meta_hint("³ → 0")
+    # мероприятия в перечне — текст тома, не указание исполнителю
+    assert _strip_instructions("- выполнить рекультивацию нарушенных земель;\n- исключить сброс стоков.")[1] == []
+
+
+def test_v056b_accept_insert_after_heading(monkeypatch):
+    # «Принять место» для добавления: авто-вставка выключена, но эксперт разрешил вставку после заголовка
+    from docx import Document
+    from pmoos.output import docx_writer as DW
+    monkeypatch.setattr(DW, "_PLAN_PROJECT", {"name": ""})
+    long_ = "Текст раздела с описанием проектных решений и мероприятий, достаточно длинный для тела тома. "
+    d = Document()
+    d.add_paragraph("3.5.1. Шумовое воздействие на окружающую среду")
+    for _ in range(3):
+        d.add_paragraph(long_)
+    d.add_paragraph("3.5.2. Мероприятия по снижению шума")
+    for _ in range(3):
+        d.add_paragraph(long_)
+    a = {"number": "7", "status": "accepted", "remark": "Дополнить мероприятия", "edit_location": "Том 6.1, п. 3.5.2",
+         "edit_was": "", "edit_shall": "Работы с применением шумной техники выполняются только в дневное время суток.",
+         "attachments": []}
+    plan, ix = DW.plan_corrections(d, [a])
+    e = plan[0]
+    assert e["mode"] == "manual" and (e.get("candidate") or {}).get("mode") == "insert" and e["candidate"]["heading"] == "3.5.2"
+    plan2, ix2 = DW.plan_corrections(d, [dict(a, _insert_after="3.5.2")])
+    e2 = plan2[0]
+    assert e2["mode"] == "insert" and "принято экспертом" in e2["via"]
+    assert ix2.text[e2["idx"]].startswith("3.5.2")
