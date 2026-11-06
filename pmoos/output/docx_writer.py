@@ -1274,7 +1274,9 @@ _DATE_LAW_RX = re.compile(r"(?:кодекс\w*|закон\w*|ФЗ)[^.;\n]{0,40}?
 def _clean_shall(shall: str) -> str:
     """«Стало» перед внесением (приёмка, рек. 5 и 10б): без markdown-выделения; шаблонные
     поля реквизитов «№ <номер> от <дата>» — в вид «№ _____ от _____» (заполняет эксперт)."""
-    t = re.sub(r"\*\*|__|`", "", _repr_to_text(shall or ""))
+    # «__жирный__» — разметка, а «____» (3+ подчёркиваний) — поле для значения: не трогать (Т7, Б3: поля
+    # расчётного шаблона исчезали, «Высота ____ м» → «Высота  м», правка уходила заменой)
+    t = re.sub(r"\*\*|`|(?<!_)__(?!_)", "", _repr_to_text(shall or ""))
     t = re.sub(r"(?m)^\s*#+\s*", "", t)
     t = re.sub(r"(№|от|N)\s*<[^<>\n]{0,40}>", lambda m: m.group(1) + " _____", t)
     return t.strip()
@@ -2249,7 +2251,8 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                      "location": e.get("location", ""),
                      "was": (e.get("was") or "")[:600], "shall": (e.get("shall") or "")[:1200],
                      "sources": list(e.get("sources") or []),
-                     "attachments": list(e.get("attachments") or [])})
+                     "attachments": [(_defuse_requisites(x, e.get("att_ents") or [])[0] if e.get("att_ents") else x)
+                                     for x in (e.get("attachments") or [])]})
     return rows
 
 

@@ -22,14 +22,21 @@ def changes_rows(project: str) -> list[dict]:
         corr = (a.get("correction") or "").strip()
         if not (was or shall or corr):
             continue                      # ответ без правки текста — не в таблицу
+        # выдумки — не в сдаточную таблицу (приёмка Т7, Б5): реквизиты и организации без источника →
+        # «____ (уточнить)», нормативы — с пометкой; незавершённая правка — помечена
+        from .answers_table import _mark_unconfirmed, _status_ru
+        shall_txt = _mark_unconfirmed(shall or corr or "—", a)
+        if a.get("answer_overclaims") and shall_txt != "—":
+            shall_txt = "[ПРАВКА НЕ ЗАВЕРШЕНА] " + shall_txt
         rows.append({
             "number": str(a.get("number", "")),
             "location": (a.get("edit_location") or "").strip()
                         or (a.get("oos_volume") or "").strip() or "—",
             "was": was or "—",
-            "shall": shall or corr or "—",
-            "attachments": "; ".join(a.get("attachments") or []),
+            "shall": shall_txt,
+            "attachments": _mark_unconfirmed("; ".join(a.get("attachments") or []), a),
             "status": a.get("status", "proposed"),
+            "status_ru": _status_ru(a),
         })
     rows.sort(key=lambda r: (len(r["number"]), r["number"]))
     return rows
@@ -53,8 +60,9 @@ def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> P
     st_ru = {"proposed": "не проверен", "accepted": "принят",
              "edited": "правка", "rejected": "отклонён"}
     for r in rows:
-        ws.append([r["number"], r["location"], r["was"], r["shall"],
-                   r["attachments"], st_ru.get(r["status"], r["status"])])
+        ws.append([r["number"], r["location"], r["was"], r["shall"], r["attachments"],
+                   st_ru.get(r["status"], r["status"]) + (" · правка не завершена"
+                                                          if r.get("status_ru", "").endswith("не завершена") else "")])
     for col, width in zip("ABCDEF", (12, 30, 52, 52, 32, 12)):
         ws.column_dimensions[col].width = width
     for row in ws.iter_rows(min_row=2):

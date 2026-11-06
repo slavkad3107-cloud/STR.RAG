@@ -53,8 +53,10 @@ def collect_gaps(project: str) -> dict[str, Any]:
         md = (a.get("missing_data") or "").strip()
         if md:
             need.append(md)
+        # выдуманные организации/реквизиты в названиях документов — «____ (уточнить)» (приёмка Т7, Б5)
+        from .answers_table import _mark_unconfirmed
         for x in (a.get("attachments") or []):
-            x = str(x).strip()
+            x = _mark_unconfirmed(str(x).strip(), a)
             if x:
                 need.append(x)
         # ответ без опоры на источники — это тоже пробел: подтверждать нечем

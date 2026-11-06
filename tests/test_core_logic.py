@@ -3145,3 +3145,32 @@ def test_v056b_accept_insert_after_heading(monkeypatch):
     e2 = plan2[0]
     assert e2["mode"] == "insert" and "принято экспертом" in e2["via"]
     assert ix2.text[e2["idx"]].startswith("3.5.2")
+
+
+def test_v056b_deliverables_mark_fabrications_and_keep_fields(tmp_path, monkeypatch):
+    # приёмка Т7, Б3: «____» стирались вместе с markdown; Б5: выдумки и незавершённые правки в сдаточных документах
+    import json as _json
+    monkeypatch.setenv("PMOOS_DATA_DIR", str(tmp_path))
+    from pmoos.output.docx_writer import _clean_shall
+    assert _clean_shall("Высота источника ____ м, __жирный__") == "Высота источника ____ м, жирный"
+    from pmoos.paths import project_paths
+    from pmoos.output.changes_table import changes_rows
+    from pmoos.output.gaps import collect_gaps
+    from pmoos.output.answers_table import _corr_label, _status_ru
+    pp = project_paths("Б5")
+    pp["answers"].parent.mkdir(parents=True, exist_ok=True)
+    pp["answers"].write_text(_json.dumps({"answers": [
+        {"number": "65", "status": "accepted", "remark": "Представить лицензию полигона", "edit_location": "Том 6.3, п. 5.7",
+         "edit_was": "", "edit_shall": "Отходы передаются ООО «ЭкологТех» (лицензия № 12345-2024).",
+         "correction": "Добавлены реквизиты лицензии", "answer_overclaims": True,
+         "attachments": ["Договор с ООО «ЭкологТех»"],
+         "unsupported_entities": ["ООО «ЭкологТех»", "№ 12345-2024"], "unsupported_entities_att": ["ООО «ЭкологТех»"]},
+    ]}, ensure_ascii=False), encoding="utf-8")
+    r = changes_rows("Б5")[0]
+    assert "ЭкологТех" not in r["shall"] and "12345" not in r["shall"] and r["shall"].startswith("[ПРАВКА НЕ ЗАВЕРШЕНА]")
+    assert "ЭкологТех" not in r["attachments"]
+    g = collect_gaps("Б5")
+    needs = [str(x.get("need")) for x in g["rows"]]
+    assert any("Договор с" in x for x in needs) and not any("ЭкологТех" in x for x in needs)
+    a = {"status": "accepted", "answer_overclaims": True}
+    assert "НЕ ЗАВЕРШЕНА" in _corr_label(a) and _status_ru(a).endswith("правка не завершена")

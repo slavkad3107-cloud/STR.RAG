@@ -57,6 +57,19 @@ def _edit_block(a: dict) -> str:
     return ("\n\n" + "\n".join(parts)) if parts else ""
 
 
+def _corr_label(a: dict) -> str:
+    """«Правка в ПМООС» — с пометкой, если правка не завершена (Т7, Б5: заявление «добавлено/уточнено»
+    печаталось со статусом «принято» без пометки)."""
+    return "Правка в ПМООС (НЕ ЗАВЕРШЕНА — см. ответ)" if a.get("answer_overclaims") else "Правка в ПМООС"
+
+
+def _status_ru(a: dict) -> str:
+    st = _STATUS_RU.get(a.get("status", ""), a.get("status", ""))
+    if a.get("answer_overclaims") and a.get("status") != "rejected":
+        st += " · правка не завершена"
+    return st
+
+
 def _mark_unconfirmed(body: str, a: dict) -> str:
     """Выдумки — не в сдаточную таблицу (приёмка Т7, №41/42/65 и интерфейс: «ООО «Эко‑Тех»»,
     «лицензия № 12345‑2023», «Полигон‑IV» печатались в колонке «СТАЛО/ПРИЛОЖИТЬ» как есть).
@@ -155,12 +168,13 @@ def build_answers_table_docx(project: str, *, out_path: str | Path | None = None
         corr = (a.get("correction") or "").strip()
         body = ans if ans else "—"
         if corr and corr not in body:
-            body = f"{body}\n\nПравка в ПМООС: {corr}" if ans else f"Правка в ПМООС: {corr}"
+            _lab = _corr_label(a)
+            body = f"{body}\n\n{_lab}: {corr}" if ans else f"{_lab}: {corr}"
         body += _edit_block(a)   # ГДЕ / БЫЛО / СТАЛО / ПРИЛОЖИТЬ
         body = _mark_unconfirmed(body, a)
         cell_text(cells[4], body, size=9)
         cell_text(cells[5], "\n".join(source_ref_lines(a)), size=8, color=(0x44, 0x44, 0x44))
-        cell_text(cells[6], _STATUS_RU.get(a.get("status", ""), a.get("status", "")), size=9)
+        cell_text(cells[6], _status_ru(a), size=9)
 
     set_col_widths(table, _WIDTHS_IN)
 
@@ -202,7 +216,8 @@ def build_answers_table_xlsx(project: str, *, out_path: str | Path | None = None
         corr = (a.get("correction") or "").strip()
         body = ans if ans else ""
         if corr and corr not in body:
-            body = f"{body}\n\nПравка в ПМООС: {corr}" if ans else f"Правка в ПМООС: {corr}"
+            _lab = _corr_label(a)
+            body = f"{body}\n\n{_lab}: {corr}" if ans else f"{_lab}: {corr}"
         body += _edit_block(a)   # ГДЕ / БЫЛО / СТАЛО / ПРИЛОЖИТЬ
         body = _mark_unconfirmed(body, a)
         values = [
@@ -212,7 +227,7 @@ def build_answers_table_xlsx(project: str, *, out_path: str | Path | None = None
             a.get("remark", "") or "",
             body or "—",
             "\n".join(source_ref_lines(a)),
-            _STATUS_RU.get(a.get("status", ""), a.get("status", "")),
+            _status_ru(a),
         ]
         for c, v in enumerate(values, 1):
             cell = ws.cell(row=r, column=c, value=v)
