@@ -616,6 +616,8 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             # и остальная база проекта (pkey, без ООС). Сам том ООС — НЕ источник (ревью Opus 27.09:
             # «ст. 87» из неисправленного тома снова проходила)
             basis = (a.get("remark") or "") + " " + (a.get("edit_was") or "") + " " + \
+                " ".join(str(ed.get("edit_was") or "") for ed in (a.get("volume_edits") or {}).values()
+                         if isinstance(ed, dict)) + " " + \
                 " ".join(str(x.get("snippet") or "") for x in ext_sources)
             pkey = project_text_key(project)
             ptok = project_text_tokens(project)

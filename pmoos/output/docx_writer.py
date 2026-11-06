@@ -872,8 +872,11 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
         # перепроверка ответов (reverify) уже сверила «стало» со ВСЕЙ базой проекта — берём её
         # итог; иначе сверяем сами с «было», замечанием, источниками и томом
         if "unsupported_entities_shall" in a:
-            # список общий на ответ (с правками по томам) — берём только то, что есть в ЭТОМ «стало»
-            novel = [x for x in (a.get("unsupported_entities_shall") or []) if _entity_in(str(x), shall)]
+            # список общий на ответ (с правками по томам) — берём только то, что есть в ЭТОМ «стало» и чего нет
+            # в заменяемом «было» (проверка 06.11, 6.2 №43: реальные реквизиты из самого «было» тома — «№ 13-3005/178»,
+            # «№ 3209-85» — заменялись заглушками, потому что сверялись с «было» ответа, а не правки по тому)
+            novel = [x for x in (a.get("unsupported_entities_shall") or [])
+                     if _entity_in(str(x), shall) and not _entity_in(str(x), was)]
         else:
             _pname = _PLAN_PROJECT.get("name", "")
             try:
@@ -979,7 +982,8 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
             i, k, kept = _trim_window(ix, i, k, was, used)
             bad = _unsafe_replace(ix, i, k, was) or _off_topic(ix, i, k, was, remark) \
                 or _list_boundary(ix, i, k, was) or _loses_info(was, shall) or _loses_terms(was, shall) \
-                or _orphan_tail(ix, i, k, was) or _list_to_paragraph(ix, i, k, shall)
+                or _orphan_tail(ix, i, k, was) or _list_to_paragraph(ix, i, k, shall) or _loses_fkko(was, shall) \
+                or _dup_below(ix, i, k, shall) or _stale_near_window(ix, i, k, shall)
             if bad:
                 # замена небезопасна (фрагмент таблицы / окно заметно больше «было») —
                 # в ручной раздел с найденным местом
@@ -1029,7 +1033,8 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
                     found = decode_garbled(" ".join(ix.text[i6:i6 + k6]))
                     bad6 = _unsafe_replace(ix, i6, k6, found) or _off_topic(ix, i6, k6, found, remark) \
                         or _list_boundary(ix, i6, k6, found) or _loses_info(found, shall) or _loses_terms(found, shall) \
-                        or _orphan_tail(ix, i6, k6) or _list_to_paragraph(ix, i6, k6, shall)
+                        or _orphan_tail(ix, i6, k6) or _list_to_paragraph(ix, i6, k6, shall) or _loses_fkko(found, shall) \
+                        or _dup_below(ix, i6, k6, shall) or _stale_near_window(ix, i6, k6, shall)
                     if bad6:
                         e["hint"] = f"{bad6}; похожее место в п. {h}: «{found[:120]}»"
                         break
@@ -1162,6 +1167,9 @@ _META_RX = re.compile(r"см\.\s*поле|edit_shall|edit_was|<[^<>\n]{2,80}>|\{
 _DOCS_CLAIM_RX = re.compile(
     r"(?:договор\w*|лицензи\w*|документ\w*|соглашени\w*|разрешени\w*|выписк\w*)(?:[^.;\n]|\.(?=\s*[а-яё\d_№])){0,90}?"
     r"\b(?:заключ[её]н[ыао]?|прилага(?:ются|ется)|приложен[ыао]?|оформлен[ыао]?)(?![а-яё])|"
+    # «согласованы с … (письмо № ___ от ___)» — согласование заявлено, документа нет (проверка 06.11, 6.1 №73);
+    # «должны быть согласованы» — обычный текст тома, не ловится
+    r"(?<!быть\s)(?<!должны\s)\bсогласован[ыао]?(?![а-яё])[^.;\n]{0,160}?№\s*_{2,}|"
     r"\b(?:заключ[её]н[ыао]?|оформлен[ыао]?)\s+(?:договор\w*|лицензи\w*|соглашени\w*)", re.I)
 # указание исполнителю: предложение начинается с глагола ПРАВКИ в неопределённой форме («Пересчитать…»,
 # «Указать…», «Дополнить…») или содержит «результат указать/внести…» (Т7, 6.2 №48). Глаголы мероприятий
@@ -1662,6 +1670,71 @@ def _orphan_tail(ix: "_Index", i: int, k: int, was: str = "") -> str:
 
 
 _LIST_ITEM_RX = re.compile(r"^\s*(?:[-–—•]|\d{1,2}[.)]|[а-я]\))\s")
+
+
+_FKKO_RX = re.compile(r"(?<!\d)\d[\s  ]\d{2}[\s  ]\d{3}[\s  ]\d{2}[\s  ]\d{2}[\s  ]\d(?!\d)")
+
+
+def _loses_fkko(was: str, shall: str) -> str:
+    """Замена стёрла бы код ФККО (и с ним — название отхода) из «было» (проверка 06.11, 6.1 №16: строка
+    «Лом и отходы … (4 61 010 01 20 5)» пропала вместе с заменой абзаца о расчёте)."""
+    norm = lambda t: re.sub(r"[\s  ]+", " ", t)          # noqa: E731
+    lost = [c for c in (norm(m.group(0)) for m in _FKKO_RX.finditer(was or ""))
+            if c not in norm(shall or "")]
+    return ("замена стёрла бы код ФККО и название отхода: " + "; ".join(dict.fromkeys(lost))) if lost else ""
+
+
+def _dup_below(ix: "_Index", i: int, k: int, shall: str) -> str:
+    """«Стало» повторяет текст, который в томе уже стоит НИЖЕ места замены (до заголовка следующего пункта):
+    после замены он оказался бы в томе дважды (проверка 06.11: 6.1 №8 — климат и таблица 3.1, 6.3 №65 —
+    абзац «Согласно №89-ФЗ…»)."""
+    gs = _grams(_norm(shall))
+    if len(gs) < 30:
+        return ""
+    got: list[str] = []
+    for j in range(i + k, min(len(ix.text), i + k + 20)):
+        t = decode_garbled(ix.text[j]).strip()
+        if not t or j in ix.noise:
+            continue
+        # только настоящий заголовок останавливает (эвристика head_lines считает заголовком любую короткую
+        # строку после короткой — «Основные метеорологические характеристики…» в 6.1 №8)
+        if _HEAD_LINE_RX.match(t) or j in ix.caps_head_lines or re.match(r"^табл\w*\s*\d", t, re.I):
+            break
+        got.append(t)
+        if len(got) >= 5:
+            break
+    tail = " ".join(got)
+    gt = _grams(_norm(tail))
+    if len(gt) >= 20 and len(gt & gs) / len(gt) >= 0.6:
+        return (f"в «стало» повторяется текст, который в томе уже стоит ниже («{tail[:70]}…») — правка шире "
+                f"найденной цитаты, внести вручную")
+    return ""
+
+
+def _stale_near_window(ix: "_Index", i: int, k: int, shall: str, radius: int = 4) -> str:
+    """До внесения: «стало» называет замену устаревшего норматива, а соседние строки тома (±radius) ссылаются
+    на сам устаревший — после замены в томе было бы противоречие (проверка 06.11, 6.1 №25: строкой выше
+    осталось «…приложениях к постановлению … № 913»)."""
+    try:
+        from ..normatives.engine import _registry
+        from ..pipeline.volumes import _norm_key
+        reg = _registry()
+    except Exception:  # noqa: BLE001
+        return ""
+    around = " ".join(decode_garbled(ix.text[j]) for j in list(range(max(0, i - radius), i))
+                      + list(range(i + k, min(len(ix.text), i + k + radius))))
+    for item in reg.values():
+        if str(item.get("status") or "") not in ("replaced", "cancelled"):
+            continue
+        old_key = _norm_key(str(item.get("id") or ""))
+        new_keys = [x for x in re.findall(r"№\s*([\w\-]+)", str(item.get("replaced_by") or "")) if x]
+        if not old_key or not new_keys:
+            continue
+        if any(re.search(r"№\s*" + re.escape(x) + r"(?![\w])", shall) for x in new_keys) and \
+                re.search(r"№\s*" + re.escape(old_key) + r"(?![\d])", around):
+            return (f"рядом в томе остаётся устаревший {item.get('id')}, а «стало» называет его замену — "
+                    f"в томе было бы противоречие; заменить оба места вручную")
+    return ""
 
 
 def _list_to_paragraph(ix: "_Index", i: int, k: int, shall: str) -> str:
@@ -2212,6 +2285,32 @@ def _stale_normative_nearby(texts: list[str], mark: str, shall: str, radius: int
     return ""
 
 
+def _verify_new_refs(e: dict) -> list[str]:
+    """Ссылки «стало» без подтверждения — для статуса «⚠ проверить ссылки» в перечне. Сверка как в плане:
+    замечание, «было», источники и база проекта по границам слов; реквизиты документов проекта — и по
+    номеру с датой (проверка 06.11, 6.1 №8: настоящие справки ЦГМС № 7794/7795 шли «проверить ссылки»)."""
+    shall = e.get("shall") or ""
+    basis = (e.get("was") or "") + " " + (e.get("basis") or "")
+    refs = _new_refs(shall, basis)
+    if not refs:
+        return []
+    try:
+        from ..pipeline.volumes import project_text_tokens
+        ptok = project_text_tokens(_PLAN_PROJECT.get("name", "")) if _PLAN_PROJECT.get("name") else ""
+    except Exception:  # noqa: BLE001
+        ptok = ""
+    if not ptok:
+        return refs
+    out = []
+    for r in refs:
+        pos = shall.find(r)
+        tm = list(_DOC_TYPE_RX.finditer(shall[max(0, pos - 90): pos] if pos >= 0 else ""))
+        req = bool(tm) and tm[-1].group(1).lower() in _REQUISITE_TYPES
+        if not _ref_confirmed(r, shall, pos, (_tok_norm(basis), ptok), requisite=req):
+            out.append(r)
+    return out
+
+
 def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
     """ФИНАЛ-ПРОВЕРКА тома после записи (ТЗ 08.09): по каждому ответу — встала
     ли правка (метка «[изм. по замечанию №N]» ровно один раз), ушла ли в раздел
@@ -2246,7 +2345,7 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                     (f" ({e.get('via')})" if e.get("via") else "") + \
                     (f"; {e['via_note']}" if e.get("via_note") else "") + \
                     (f"; {e['instr_note']}" if e.get("instr_note") else "")
-                new_refs = _new_refs(e.get("shall") or "", (e.get("was") or "") + " " + (e.get("basis") or ""))
+                new_refs = _verify_new_refs(e)
                 if e["mode"] == "replace" and new_refs:
                     # замена аккуратна, но «стало» называет нормативы/реквизиты, которых нет ни в
                     # «было», ни в замечании, ни в источниках (приёмка: ПП № 881 с выдуманным

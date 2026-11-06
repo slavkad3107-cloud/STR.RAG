@@ -1207,9 +1207,10 @@ def test_v056_novelty_guard_claims_topic_and_safe_autoedits(tmp_path, monkeypatc
     assert rows["2"]["status"] == "вручную" and "заявление о сделанном" in rows["2"]["note"] and "пересчитана" not in body
     assert rows["3"]["status"] == "вручную" and "не по теме" in rows["3"]["note"] and "УПРЗА Эколог" in body
     assert rows["4"]["status"] == "вручную" and "списк" in rows["4"]["note"] and "на 2045 г." in body
-    # рек. 10: пустое «было», но в названном пункте есть почти такое же предложение → замена
-    assert rows["5"]["status"] == "✓ заменено" and "письмо № _____ от _____" in body
-    assert "согласованы с территориальным управлением Росрыболовства письмом." not in body
+    # рек. 10 + проверка 06.11: «согласованы … (письмо № ___ от ___)» — согласование заявлено, а письма нет:
+    # в том не вносится, уходит вручную с причиной (раньше вносилось заменой)
+    assert rows["5"]["status"] == "вручную" and "утверждение о документах" in rows["5"]["note"]
+    assert "письмо № _____ от _____" not in body
     assert all(r["note"] for r in rows.values() if r["status"] == "вручную")
 
 
@@ -3206,3 +3207,53 @@ def test_v056b_normatives_engine_exact_numbers_and_types(monkeypatch):
     assert DW._known_actual("№ 87", "№ 87 от 16.02.2008", doc_type="пп")
     assert not DW._known_actual("№ 87", "№ 87", doc_type="приказ")
     assert not DW._known_actual("№ 87", "№ 87 от 01.01.2020", doc_type="пп")
+
+
+def test_v056b_precheck_duplicates_fkko_stale_and_was_entities(monkeypatch):
+    # проверка 06.11 на ответах прогона 6: «стало» повторяет текст ниже (6.1 №8, 6.3 №65), теряется код ФККО
+    # (6.1 №16), рядом остаётся устаревший ПП № 913 (6.1 №25), реальные реквизиты из «было» шли в заглушки (6.2 №43)
+    from docx import Document
+    from pmoos.output import docx_writer as DW
+    monkeypatch.setattr(DW, "_PLAN_PROJECT", {"name": ""})
+    long_ = "Текст раздела с описанием проектных решений и мероприятий, достаточно длинный для тела тома. "
+    d = Document()
+    d.add_paragraph("3.1. Климатические условия района")
+    d.add_paragraph("Климат области умеренно-континентальный, формируется при воздействии атлантических масс.")
+    d.add_paragraph("Основные метеорологические характеристики района расположения объекта проектирования")
+    d.add_paragraph("представлены в таблице 3.1 по данным письма филиала Псковского ЦГМС.")
+    for _ in range(2):
+        d.add_paragraph(long_)
+    d.add_paragraph("5.1. Отходы строительства")
+    d.add_paragraph("Лом и отходы, содержащие незагрязненные черные металлы (4 61 010 01 20 5)")
+    d.add_paragraph("Количество отходов черных металлов рассчитано на основании ведомостей объемов работ.")
+    for _ in range(2):
+        d.add_paragraph(long_)
+    answers = [
+        {"number": "8", "status": "accepted", "remark": "Уточнить климат", "edit_location": "Том 6.1, п. 3.1",
+         "edit_was": "Климат области умеренно-континентальный, формируется при воздействии атлантических масс.",
+         "edit_shall": "Климат Псковской области умеренно-континентальный, формируется при воздействии атлантических масс. "
+                       "Основные метеорологические характеристики района расположения объекта проектирования представлены "
+                       "в таблице 3.1 по данным письма филиала Псковского ЦГМС.", "attachments": []},
+        {"number": "16", "status": "accepted", "remark": "Уточнить расчёт", "edit_location": "Том 6.1, п. 5.1",
+         "edit_was": "Лом и отходы, содержащие незагрязненные черные металлы (4 61 010 01 20 5) Количество отходов черных "
+                     "металлов рассчитано на основании ведомостей объемов работ.",
+         "edit_shall": "Количество отходов черных металлов рассчитано на основании ведомостей объемов работ по демонтажу.",
+         "attachments": []},
+    ]
+    plan, ix = DW.plan_corrections(d, answers)
+    by = {str(e["number"]): e for e in plan}
+    assert by["8"]["mode"] == "manual" and "повторяется текст" in by["8"]["hint"]
+    assert by["16"]["mode"] == "manual" and "ФККО" in by["16"]["hint"]
+    # реквизит, который есть в самом «было», — не выдумка, даже если перепроверка его отметила
+    a = {"number": "43", "status": "accepted", "remark": "Уточнить", "edit_location": "Том 6.1, п. 5.1",
+         "edit_was": "Количество отходов черных металлов рассчитано на основании ведомостей объемов работ.",
+         "edit_shall": "Количество отходов черных металлов рассчитано на основании ведомостей объемов работ (утв. № 13-3005/178).",
+         "unsupported_entities_shall": ["№ 13-3005/178"], "attachments": []}
+    a["edit_was"] = a["edit_was"][:-1] + " (утв. № 13-3005/178)."
+    d2 = Document()
+    d2.add_paragraph("5.1. Отходы строительства")
+    d2.add_paragraph(a["edit_was"])
+    for _ in range(3):
+        d2.add_paragraph(long_)
+    plan2, _ = DW.plan_corrections(d2, [a])
+    assert "13-3005" in plan2[0]["shall"] and not plan2[0].get("defused")
