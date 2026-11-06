@@ -51,6 +51,43 @@ def _key(s: str) -> str:
     return re.sub(r"\s+", "", (s or "").lower()).replace("№", "")
 
 
+_DOC_ALIASES = (
+    (r"^(?:постановлени\w*правительств\w*(?:рф|российскойфедерации)?|ппрф|пп)$", "пп"),
+    (r"^(?:распоряжени\w*правительств\w*(?:рф|российскойфедерации)?|рпрф)$", "распоряжение"),
+    # приказы — с ведомством: «приказ Минприроды № 74» и «приказ Минсельхоза № 74» — разные документы
+    (r"^приказ\w*минприроды\w*", "приказ минприроды"),
+)
+# обозначения, у которых хвост «-85», «.2020» — год редакции, а не часть номера
+_EDITION_DOCS = ("сп", "гост", "гостр", "санпин", "гн", "снип", "сн", "рд", "всн", "онд", "му", "мр", "одм")
+
+
+def _canon(ref: str) -> tuple[str, str, str]:
+    """(тип, номер без редакции, редакция): «СП 131.13330.2020» → ('сп', '131.13330', '2020');
+    «ГОСТ 17.4.3.04-85» → ('гост', '17.4.3.04', '85'); «ПП РФ № 87» и «Постановление Правительства
+    РФ № 87» → ('пп', '87', ''); «№ 2409-р» → тип по слову перед номером."""
+    k = re.sub(r"[\s№«»\"]+", "", (ref or "").lower().replace("ё", "е")).rstrip("*.,;:)")
+    m = re.match(r"^(\D*?)(\d.*)$", k)
+    if not m:
+        return k, "", ""
+    doc, num = m.group(1).strip("-–."), m.group(2)
+    for rx, name in _DOC_ALIASES:
+        if re.match(rx, doc):
+            doc = name
+            break
+    num = re.sub(r"[–—‑]", "-", num)
+    year = ""
+    if doc in _EDITION_DOCS:
+        m2 = re.match(r"^(.*\d)[\-.](\d{2}|\d{4})$", num)
+        if m2:
+            num, year = m2.group(1), m2.group(2)
+    return doc, num, year
+
+
+@lru_cache(maxsize=1)
+def _canon_index() -> dict[tuple[str, str, str], dict]:
+    return {_canon(str(it.get("id") or "")): it for it in _registry().values() if it.get("id")}
+
+
 def find_references(text: str) -> list[str]:
     """Возвращает уникальные обозначения нормативов, найденные в тексте."""
     refs = []
@@ -73,24 +110,26 @@ def check_text(text: str) -> dict[str, Any]:
       unknown: ссылки, которых нет в реестре (нужно проверить вручную).
     """
     reg = _registry()
+    idx = _canon_index()
     found = find_references(text)
     problems, unknown = [], []
     for ref in found:
         k = _key(ref)
-        # пытаемся найти точное или частичное совпадение по началу номера
-        item = reg.get(k)
+        # точное совпадение (с учётом формы записи: «ПП РФ № 87» = «Постановление Правительства РФ № 87»);
+        # иначе — тот же тип и ТОТ ЖЕ номер, другая редакция (год). Совпадение «по началу номера» убрано
+        # (проверка справочника 06.11: «ПП РФ № 878» срабатывало на каждое «ПП РФ № 87», ГОСТ 2.104 — на 2.105)
+        doc, base, year = _canon(ref)
+        item = reg.get(k) or idx.get((doc, base, year))
         edition_mismatch = ""
-        if item is None:
-            for rk, rv in reg.items():
-                if k.startswith(rk[: max(6, len(rk) - 4)]) or rk.startswith(k[: max(6, len(k) - 4)]):
-                    item = rv
-                    # СОВПАЛ ТОЛЬКО НОМЕР, а редакция другая: раньше это молча
-                    # подменялось реестровой записью и Блок 2 рапортовал «всё в
-                    # порядке» на несуществующую редакцию (находка аудита) —
-                    # ровно то замечание, которое экспертиза снимает первым.
-                    if k != rk:
-                        edition_mismatch = rk
-                    break
+        if item is None and base:
+            same = [rv for (d_, b_, y_), rv in idx.items() if d_ == doc and b_ == base]
+            if same:
+                item = same[0]
+                # СОВПАЛ ТОЛЬКО НОМЕР, а редакция другая: раньше это молча
+                # подменялось реестровой записью и Блок 2 рапортовал «всё в
+                # порядке» на несуществующую редакцию (находка аудита) —
+                # ровно то замечание, которое экспертиза снимает первым.
+                edition_mismatch = str(item.get("id") or "")
         if item is not None and edition_mismatch:
             problems.append({
                 "ref": ref,

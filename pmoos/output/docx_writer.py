@@ -2094,7 +2094,7 @@ def _new_refs_pos(shall: str, basis: str) -> list[tuple[str, int]]:
         if len(digits) < 2 or "_" in ref or ref in seen:
             continue
         head = re.split(r"\s+от\s+", ref)[0]              # «№ 1043 от 31.05.2023» → «№ 1043»
-        if _known_actual(head, ref):
+        if _known_actual(head, ref, doc_type=_doc_type_of((shall or "")[max(0, m.start() - 90): m.start()] + " " + head)):
             continue                                        # действующий норматив из справочника (номер + дата) программы
         if _ref_confirmed(ref, shall or "", m.start(), pools):
             continue
@@ -2108,7 +2108,22 @@ def _new_refs(shall: str, basis: str) -> list[str]:
     return [r for r, _ in _new_refs_pos(shall, basis)]
 
 
-def _known_actual(ref: str, full: str = "") -> bool:
+def _doc_type_of(text: str) -> str:
+    """Тип акта по ближайшему к номеру слову: «пп» / «распоряжение» / «приказ» / «фз» / «кодекс» / «»."""
+    best, pos = "", -1
+    for rx, name in ((r"постановлени|(?<![а-яё])пп(?![а-яё])", "пп"), (r"распоряжени|\d-р(?![а-яё])", "распоряжение"),
+                     (r"приказ", "приказ"), (r"-фз(?![а-яё])|закон", "фз"), (r"кодекс", "кодекс")):
+        for m in re.finditer(rx, (text or "").lower()):
+            if m.start() > pos:
+                best, pos = name, m.start()
+    return best
+
+
+def _known_actual(ref: str, full: str = "", doc_type: str = "") -> bool:
+    """Номер — действующий норматив из справочника: тот же номер, ТОТ ЖЕ тип акта (если он назван) и та же
+    дата (если названа). Перебор всех записей с этим номером (проверка справочника 06.11: под одним номером
+    бывают разные акты — 52-ФЗ и 52-ФЗ, ПП № 87 и приказ № 87, ПП № 384 и 384-ФЗ; раньше бралась первая
+    запись и при несовпадении даты сразу «нет»)."""
     try:
         from ..normatives.engine import _registry
         from ..pipeline.volumes import _norm_key
@@ -2118,18 +2133,27 @@ def _known_actual(ref: str, full: str = "") -> bool:
         if not k:
             return False
         m_date = re.search(r"от\s*(\d{1,2})\.(\d{1,2})\.(\d{2,4})", full or ref)
-        for it in _registry().values():
-            if _norm_key(str(it.get("id") or "")) == k and str(it.get("status") or "") == "actual":
-                # номер совпал — проверяем дату и название, если они названы в «стало»
-                # (аудит Opus: «ПП № 881 „Методика расчёта дорожного движения“» проходило по номеру)
-                d = str(it.get("date") or "")
-                if m_date and d:
-                    dd, mm, yy = m_date.groups()
-                    yy = yy if len(yy) == 4 else "20" + yy
-                    if d != f"{int(dd):02d}.{int(mm):02d}.{yy}":
-                        return False
-                return True
-            # документ-замена, названный в справочнике («№ 2409-р» в replaced_by у ПП-913)
+        items = list(_registry().values())
+        same_num = [it for it in items if _norm_key(str(it.get("id") or "")) == k]
+        for it in same_num:
+            if str(it.get("status") or "") != "actual":
+                continue
+            have = _doc_type_of(str(it.get("id") or "") + " " + str(it.get("title") or "")[:40])
+            if doc_type and have and have != doc_type:
+                continue                       # тот же номер, другой акт
+            # номер совпал — проверяем дату, если она названа в «стало»
+            # (аудит Opus: «ПП № 881 „Методика расчёта дорожного движения“» проходило по номеру)
+            d = str(it.get("date") or "")
+            if m_date and d:
+                dd, mm, yy = m_date.groups()
+                yy = yy if len(yy) == 4 else "20" + yy
+                if d != f"{int(dd):02d}.{int(mm):02d}.{yy}":
+                    continue
+            return True
+        if same_num:
+            return False                       # номер в справочнике есть, но тип/дата/статус не те
+        # документ-замена, названный в справочнике («№ 2409-р» в replaced_by у ПП-913) и своей записи не имеющий
+        for it in items:
             if re.search(r"№\s*" + re.escape(k) + r"(?![\d])", str(it.get("replaced_by") or "")):
                 return True
         return False

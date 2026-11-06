@@ -792,7 +792,7 @@ def test_unsupported_numbers_location_and_normatives(tmp_path, monkeypatch):
     assert V.location_from_remark("Уточнить… Том 6.1, п.3.5.2 (лист 61; табл.3.33, табл.3.34). Приложение 4.2.") == \
         "п. 3.5.2; табл. 3.33; табл. 3.34; приложение 4.2"
     nb = V.normatives_block()
-    assert "ПП РФ № 913" in nb and "1043" in nb and "ОНД-86" in nb
+    assert "ПП РФ № 913" in nb and "ОНД-86" in nb      # «1043» убран: такого ПП о ставках нет (справочник 06.11.2026)
     # реквизиты: дата норматива и обрезанный «№ пр» — не выдумка; номер письма с дефисами — ловится
     assert V.unsupported_requisites("по Постановлению Правительства РФ от 16.02.2008 № 87", "") == []
     assert V.unsupported_requisites("письмо № пр", "") == []
@@ -1164,8 +1164,9 @@ def test_v056_novelty_guard_claims_topic_and_safe_autoedits(tmp_path, monkeypatc
     from pmoos.output import docx_writer as DW
     assert DW._novel_entities("по ст. 87 ЗК РФ и СП 2.1.6.279-2015, согласовано с ФГАУ «Рыболовство»", "замечание про земли") == \
         ["ст. 87", "СП 2.1.6.279-2015", "ФГАУ «Рыболовство»"]
-    assert DW._novel_entities("ставки по № 1043 от 31.05.2023 «Методика расчёта дорожного движения»", "актуализировать ставки платы")[0].startswith("название документа")
-    assert DW._novel_entities("ставки по постановлению № 1043 от 31.05.2023", "актуализировать ставки платы") == []
+    # справочник 06.11.2026: 31.05.2023 — дата ПП № 881 (Правила исчисления платы); «ПП № 1043» о ставках не существует
+    assert DW._novel_entities("ставки по № 881 от 31.05.2023 «Методика расчёта дорожного движения»", "актуализировать ставки платы")[0].startswith("название документа")
+    assert DW._novel_entities("плата по постановлению № 881 от 31.05.2023", "актуализировать ставки платы") == []
     assert DW._clean_shall("**Письмо** № <номер> от <дата>") == "Письмо № _____ от _____"
     long_ = "Текст раздела с описанием проектных решений и мероприятий, достаточно длинный для тела тома. "
     d = Document()
@@ -1217,12 +1218,16 @@ def test_v056_defuse_requisites_and_registry_date(tmp_path, monkeypatch):
     # вместо ухода в ручное; норматив сверяется по номеру И дате И названию
     import json as _json
     from pmoos.output import docx_writer as DW
-    assert DW._known_actual("№ 1043", "№ 1043 от 31.05.2023") and not DW._known_actual("№ 2398", "№ 2398 от 28.09.2015")
-    n = DW._novel_entities("ПП РФ № 881 от 29.05.2024 «Методика расчёта дорожного движения»; ПП № 1043 от 31.05.2023 "
+    # справочник 06.11.2026: «ПП № 1043 от 31.05.2023 о ставках» не существует (31.05.2023 — дата ПП № 881)
+    assert DW._known_actual("№ 881", "№ 881 от 31.05.2023") and not DW._known_actual("№ 1043", "№ 1043 от 31.05.2023", doc_type="пп")
+    assert not DW._known_actual("№ 2398", "№ 2398 от 28.09.2015")
+    n = DW._novel_entities("ПП РФ № 881 от 29.05.2024 «Методика расчёта дорожного движения»; ПП № 913 от 13.09.2016 "
                            "«О ставках платы за негативное воздействие на окружающую среду и дополнительных коэффициентах»; "
                            "договор № 04-12345 от 12.03.2023 с ООО «Бетон-Рециклинг»", "актуализировать ставки платы")
     assert "название документа «Методика расчёта дорожного движения»" in n and "ООО «Бетон-Рециклинг»" in n
-    assert not any("О ставках платы" in x for x in n)
+    assert "№ 881 от 29.05.2024" in n                       # дата не та — выдумка
+    assert not any("О ставках платы" in x for x in n)      # название ПП № 913 верное
+    n = [x for x in n if "881" not in x and "913" not in x]
     t, defused, remaining = DW._defuse_requisites("договор № 04-12345 от 12.03.2023 с ООО «Бетон-Рециклинг» по СП 2.1.6.279-2015", n + ["СП 2.1.6.279-2015"])
     assert t.count("____ (уточнить)") == 2 and remaining == ["название документа «Методика расчёта дорожного движения»", "СП 2.1.6.279-2015"]
     # сквозной: правка с выдуманной лицензией вносится с заглушкой и помечается в перечне
@@ -3174,3 +3179,28 @@ def test_v056b_deliverables_mark_fabrications_and_keep_fields(tmp_path, monkeypa
     assert any("Договор с" in x for x in needs) and not any("ЭкологТех" in x for x in needs)
     a = {"status": "accepted", "answer_overclaims": True}
     assert "НЕ ЗАВЕРШЕНА" in _corr_label(a) and _status_ru(a).endswith("правка не завершена")
+
+
+def test_v056b_normatives_engine_exact_numbers_and_types(monkeypatch):
+    # проверка справочника 06.11: сравнение «по началу номера» давало ложное «проверьте редакцию»
+    # (ПП № 878 → ПП № 87, ГОСТ 2.104 → ГОСТ 2.105); подтверждение по номеру путало разные акты
+    from pmoos.normatives import engine as E
+    from pmoos.output import docx_writer as DW
+    reg = {"a": {"id": "Постановление Правительства РФ № 87", "status": "actual", "date": "16.02.2008"},
+           "b": {"id": "ГОСТ 2.105-95", "status": "actual"},
+           "c": {"id": "СП 131.13330.2018", "status": "replaced", "replaced_by": "СП 131.13330.2025"},
+           "d": {"id": "Приказ Минприроды России № 87", "status": "cancelled"}}
+    monkeypatch.setattr(E, "_registry", lambda: reg)
+    E._canon_index.cache_clear()
+    monkeypatch.setattr(E, "_canon_index", lambda: {E._canon(v["id"]): v for v in reg.values()})
+    r = E.check_text("По ПП РФ № 87, ПП РФ № 878, ГОСТ 2.104-2006, ГОСТ 2.105-2019 и СП 131.13330.2018.")
+    probs = {p["ref"]: p["status"] for p in r["problems"]}
+    assert probs.get("ГОСТ 2.105-2019") == "edition_mismatch" and probs.get("СП 131.13330.2018") == "replaced"
+    assert "ПП РФ № 87" not in probs and "ПП РФ № 878" not in probs and "ГОСТ 2.104-2006" not in probs
+    assert "ПП РФ № 878" in r["unknown"] and "ГОСТ 2.104-2006" in r["unknown"]
+    assert E._canon("ПП РФ № 87") == E._canon("Постановление Правительства РФ № 87") == ("пп", "87", "")
+    # подтверждение действующего: тот же номер, но другой акт (приказ) — не подтверждает
+    monkeypatch.setattr("pmoos.normatives.engine._registry", lambda: reg)
+    assert DW._known_actual("№ 87", "№ 87 от 16.02.2008", doc_type="пп")
+    assert not DW._known_actual("№ 87", "№ 87", doc_type="приказ")
+    assert not DW._known_actual("№ 87", "№ 87 от 01.01.2020", doc_type="пп")

@@ -847,7 +847,14 @@ def normatives_block(limit: int = 12, scope_text: str | None = None) -> str:
     except Exception:  # noqa: BLE001
         return ""
     lines = []
-    for item in reg.values():
+    items = list(reg.values())
+    if scope_text is None:
+        # без темы — сначала то, что чаще всего встречается в разделе ООС (справочник 06.11.2026 вырос до ~180
+        # записей, и «первые 12 по порядку файла» перестали содержать ПП № 913 и ОНД-86)
+        _pri = re.compile(r"плат|ставк|овос|воздейств|отход|выброс|атмосфер|рыбохоз|водн|вод\b|шум|санитарно-защит|"
+                          r"сзз|рекультив|почв|онд", re.I)
+        items.sort(key=lambda it: 0 if _pri.search(f"{it.get('id')} {it.get('title')}") else 1)
+    for item in items:
         st = str(item.get("status") or "")
         if st in ("replaced", "cancelled"):
             what = item.get("id", "")
