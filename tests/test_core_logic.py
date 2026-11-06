@@ -1450,7 +1450,9 @@ def test_section_gen_form_and_empty_subsections(tmp_path, monkeypatch):
     assert "ЗАРЕЗЕРВИРОВАНО" in txt and "Ситуационный план" in txt
     assert "что добавить, чтобы сформировать пустые подразделы" in txt
     # ИИ вызывался только там, где были фрагменты (3 подраздела), не на пустых
-    assert len(calls) == 3 and all("ЧТО ДОЛЖЕН СОДЕРЖАТЬ" in c for c in calls)
+    # v0.56 (приёмка Т7, находка 4): при «недостаточно» и найденных фрагментах — один повторный запрос
+    # («Климат»), поэтому вызовов ИИ 4, а не 3
+    assert len(calls) == 4 and all("ЧТО ДОЛЖЕН СОДЕРЖАТЬ" in c for c in calls) and sum("ПОВТОРНЫЙ ЗАПРОС" in c for c in calls) == 1
     st = G.read_state("Форма")
     assert st["status"] == "done" and st["done"] == st["total"] == len(G.form_units("OOS"))
 
