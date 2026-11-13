@@ -69,11 +69,19 @@ def test_b1_overclaims_expert_answer():
              answer_overclaims=True)
     recheck_overclaim(a)
     assert a["answer_overclaims"] is False and not a["answer"].startswith("ПРАВКА")
-    # эксперт оставил приставку — флаг остаётся
+    # эксперт оставил приставку программы — флаг остаётся, причина пересчитана по текущему состоянию
+    # (доработка 13.11: «стало» пустое — так и написано), черновик эксперта сохранён, копия идёт вслед
     t = "ПРАВКА НЕ ЗАВЕРШЕНА — требуется: значения.\nЧерновик ответа: Справки заменены."
     b = dict(base, answer=t, user_answer=t, answer_overclaims=False)
     recheck_overclaim(b)
-    assert b["answer_overclaims"] is True and b["answer"] == t
+    assert b["answer_overclaims"] is True and b["answer"].startswith("ПРАВКА НЕ ЗАВЕРШЕНА")
+    assert "«стало» пустое" in b["answer"] and b["answer"].endswith("Черновик ответа: Справки заменены.")
+    assert b["user_answer"] == b["answer"]
+    # приставку эксперт написал сам (не формат программы) — флаг по тексту, текст не трогаем
+    own = "ПРАВКА НЕ ЗАВЕРШЕНА: жду справку ЦГМС."
+    c = dict(base, answer=own, user_answer=own, answer_overclaims=False)
+    recheck_overclaim(c)
+    assert c["answer_overclaims"] is True and c["answer"] == own
 
 
 def test_b1_edit_answer_records_expert_fields_and_rechecks(tmp_path, monkeypatch):
@@ -487,3 +495,161 @@ def test_r3_legacy_edit_keeps_number_protection(tmp_path, monkeypatch):
 def test_r5_confirm_by_calculation_is_calc(text, calc):
     from pmoos.pipeline.block1_answers import _classify_remark
     assert (_classify_remark(text) == "Перерасчёт") is calc, _classify_remark(text)
+
+
+# ─────────────── доработка 13.11 (после перекрёстной проверки волны 1 и остаток приёмки Т8) ───────────────
+_PFX = "ПРАВКА НЕ ЗАВЕРШЕНА"
+
+
+def test_d13_program_prefix_in_expert_answer_follows_state():
+    """Т8, доработка 13.11, п.1: приставку ставила программа («…\\nЧерновик ответа: …»); эксперт правил ответ и
+    «стало», а приставку оставил — причины нет: программа снимает СВОЮ приставку (остаётся черновик эксперта)
+    и флаг; причина есть — текст причины обновляется; эксперт переписал ответ без приставки — его текст."""
+    from pmoos.pipeline.block1_answers import recheck_overclaim
+    a = {"number": "5", "answer": "Уточнено значение высоты источника.", "correction": "", "edit_was": "",
+         "edit_shall": "", "status": "accepted"}
+    recheck_overclaim(a)
+    assert a["answer"].startswith(_PFX) and "«стало» пустое" in a["answer"] and a["answer_overclaims"]
+    # эксперт поправил черновик под приставкой и заполнил «стало» (в списке — ответ и «стало»)
+    t = a["answer"].replace("источника.", "источника 6001.")
+    e = dict(a, status="edited", expert_fields=["answer", "edit_shall"], answer=t, user_answer=t,
+             edit_shall="Высота источника 6001 составляет 5 м (паспорт ДЭС, Том 5.1.2, стр. 40).")
+    assert recheck_overclaim(e)
+    assert e["answer"] == "Уточнено значение высоты источника 6001." and e["answer_overclaims"] is False
+    assert e["user_answer"] == e["answer"] and "overclaim_reason" not in e
+    # причина ещё действует, но другая (заглушка вместо пустого «стало») — текст причины обновлён
+    f = dict(e, answer=t, user_answer=t, edit_shall="Высота источника 6001 составляет ____ м.")
+    recheck_overclaim(f)
+    assert f["answer_overclaims"] and "заполнить поля" in f["answer"] and "«стало» пустое" not in f["answer"]
+    assert f["answer"].endswith("Черновик ответа: Уточнено значение высоты источника 6001.")
+    assert "заполнить поля" in f["overclaim_reason"]
+    # эксперт переписал ответ сам, без приставки, — текст не трогаем, флаг по тексту (снят)
+    g = dict(e, answer="Высота уточнена по паспорту.", user_answer="Высота уточнена по паспорту.", edit_shall="",
+             answer_overclaims=True)
+    recheck_overclaim(g)
+    assert g["answer"] == "Высота уточнена по паспорту." and g["answer_overclaims"] is False
+    # свой текст решения эксперта (user_answer ≠ answer, CLI «--edit»): ведётся приставка в НЁМ, ответ ИИ не трогаем
+    h = {"number": "8", "answer": "Справки заменены.", "status": "edited", "edit_shall": "", "edit_was": "",
+         "user_answer": "ПРАВКА НЕ ЗАВЕРШЕНА — требуется: x.\nЧерновик ответа: Справки ЦГМС заменены."}
+    recheck_overclaim(h)
+    assert h["answer"] == "Справки заменены." and h["answer_overclaims"]
+    assert "«стало» пустое" in h["user_answer"] and h["user_answer"].endswith("Справки ЦГМС заменены.")
+
+
+def test_d13_generic_words_for_specific_demand():
+    """п.2 (Б-Т8-1, №42): замечание требует КОНКРЕТНОЙ информации о местах, «стало» отвечает «направляются на
+    специализированные предприятия» без названия/адреса, ответ заявляет «представлена информация» → приставка."""
+    from pmoos.pipeline.block1_answers import overclaim_reason
+    remark = ("Указать адресное положение полигона ТБО. Представить конкретную информацию о местах повторного "
+              "использования, обезвреживания образующихся строительных отходов.")
+    shall = ("Полигон ТБО расположен по адресу: Псковская область, Себежский район, восточнее д. Новоселье. "
+             "Строительные отходы, содержащие компоненты, захоронение которых запрещается, направляются на "
+             "специализированные предприятия для повторного использования и обезвреживания.")
+    a = {"remark": remark, "edit_shall": shall, "edit_was": "Временное накопление отходов.", "was_verified": True,
+         "answer": "Уточнено адресное положение полигона. Также представлена информация о местах повторного "
+                   "использования и обезвреживания строительных отходов."}
+    r = overclaim_reason(a)
+    assert "конкретные места" in r and "специализированные предприятия" in r
+    # названо предприятие — правка конкретная
+    named = shall.replace("специализированные предприятия", "специализированное предприятие ООО «ЭкоТранс» (г. Псков)")
+    assert overclaim_reason(dict(a, edit_shall=named)) == ""
+    # замечание конкретики не требует — общие слова не причина (№6, 18, 40, 43 прогона 6)
+    assert overclaim_reason(dict(a, remark="Указать адресное положение полигона ТБО.")) == ""
+    # «стало» написал эксперт — его решение
+    assert overclaim_reason(dict(a, status="edited", expert_fields=["edit_shall"])) == ""
+
+
+def test_d13_pickets_are_values():
+    """п.5 (Б-Т8-5, №27): пикетаж — одно значение; «км 41+120» нет ни в контексте, ни в томе, ни в базе — пометка
+    (метка начинается с метров: пометка в сдаточных встаёт после всего пикета); «км 35+200» есть в томе."""
+    from pmoos.pipeline import volumes as V
+    shall = ("Согласно проектным решениям протяженность реконструируемого участка составляет 5,92 км "
+             "(участок км 35+200 – км 41+120), ширина обочины – 1,5 м.")
+    assert V.unsupported_numbers(shall, "участок км 35+200 – км 52+000; 5,92 км; 1,5 м") == ["120 (пикетаж км 41+120)"]
+    # запись с нулями и без пробелов — тот же пикет; ПК-пикеты без приставки у второго
+    assert V.unsupported_numbers("Участок ПК 136+50 – 170+47,06.", "ПК136+50,00 и ПК 170+47.06") == []
+    assert V.unsupported_numbers("Участок ПК 136+50 – 170+47,06.", "ПК 136+50") == ["47,06 (пикетаж 170+47,06)"]
+    # сумма в формуле — не пикет
+    assert not any("пикетаж" in x for x in V.unsupported_numbers("Итого 2+3 машины, 10 + 20", ""))
+    # перепроверка: том-адресат подтверждает «35+200», «41+120» остаётся с пометкой
+    texts = {"6.2": "Реконструкция автомобильной дороги на участке км 35+200 – км 52+000. Протяженность 6350 м, "
+                    "ширина обочины 1,5 м. Начало участка ПК 2 — км 42+264,5."}
+    a = {"number": "27", "target_volumes": ["6.2"], "remark": "Уточнить протяженность участка.",
+         "edit_was": "Протяженность 6350 м, ширина обочины 1,5 м.", "edit_shall": shall,
+         "answer": "Уточнена протяженность участка.", "correction": "", "status": "accepted", "sources": [],
+         "retrieved_sources": [], "requires_docs": True}
+    V._reflag("Т8d13pk", [a], texts)
+    assert [x for x in a["unsupported_numbers"] if "пикетаж" in x] == ["120 (пикетаж км 41+120)"]
+    b = dict(a, edit_shall=shall.replace("км 41+120", "км 42+264,5"), unsupported_numbers=[])
+    V._reflag("Т8d13pk", [b], texts)
+    assert not any("пикетаж" in x for x in b["unsupported_numbers"])
+
+
+def test_d13_single_digit_with_unit_or_label():
+    """п.5 (Б-Т8-5, №28): «служащие — 2 чел., МОП — 2 чел., смена — 50 чел.» при ПОС «3 / 1, смена 52» —
+    помечаются; подпись без единицы («служащих — 2», «МОП: 2.») — проверяется рядом с той же подписью; номера
+    списка, классы, отрицательные значения таблиц — не подпись."""
+    from pmoos.pipeline import volumes as V
+    pos = "рабочие — 63 чел., ИТР — 8 чел., служащие — 3 чел., МОП — 1 чел.; в наиболее многочисленную смену — 52 чел."
+    shall = ("Максимальное количество работающих 75 человек: рабочие — 63 чел., ИТР — 8 чел., служащие — 2 чел., "
+             "МОП — 2 чел. Количество рабочих в наиболее многочисленную смену — 50 чел.")
+    assert V.unsupported_numbers(shall, pos + " 75 человек") == ["2 чел", "50 чел"]
+    assert V.unsupported_numbers("Служащих — 2, МОП: 2.", pos) == ["2 (Служащих — 2)", "2 (МОП — 2)"]
+    assert V.unsupported_numbers("Служащих — 3, МОП: 1.", pos) == []
+    # «2» в контексте есть, но не у подписи — не подтверждает
+    assert V.unsupported_numbers("служащих — 2", "служащие — 3 чел.; таблица 2; ПК 2") == ["2 (служащих — 2)"]
+    assert V.unsupported_numbers("Виды отходов:\n1. Отходы грунта; класс опасности — 4; категория: 3; "
+                                 "dLсниж, дБА -2; ПК — 2", "") == []
+    # номер пункта в «Задании расчётчику» (реальные №10, №41) — не значение; скобка вокруг подписи — значение
+    assert V.unsupported_numbers("Для расчётов использовать: 1) Методика; требуется: 1. Определить объём", "") == []
+    assert V.unsupported_numbers("Численность (служащих — 2).", "") == ["2 (служащих — 2)"]
+    # перепроверка: том подтверждает число у той же подписи
+    texts = {"6.2": "Численность: служащие — 2 чел. (по штатному расписанию)."}
+    a = {"number": "28", "target_volumes": ["6.2"], "remark": "Уточнить количество строителей.", "edit_was": "",
+         "edit_shall": "Служащих — 2, ИТР — 8.", "answer": "Уточнено.", "correction": "", "status": "accepted",
+         "sources": [], "retrieved_sources": []}
+    V._reflag("Т8d13lb", [a], texts)
+    assert not any("Служащих" in x for x in a["unsupported_numbers"])
+    b = dict(a, edit_shall="МОП — 4, служащих — 2.", unsupported_numbers=[])
+    V._reflag("Т8d13lb", [b], texts)
+    assert "4 (МОП — 4)" in b["unsupported_numbers"]
+
+
+def test_d13_r3_cli_edit_without_list():
+    """п.4 (R3): правка без списка полей — экспертным считается только то, что можно определить: свой текст
+    решения (CLI «--edit»: user_answer ≠ answer) — ответ эксперта; «стало» — нет (защита от чисел ИИ остаётся)."""
+    from pmoos.pipeline import volumes as V
+    from pmoos.pipeline.block1_answers import _expert_answer
+    a = _calc_answer(status="edited", user_answer="Мой ответ: высота принята по паспорту.")
+    assert _expert_answer(a) and not V._expert_field(a, "edit_shall")
+    texts = {"6.1": "Таблица параметров источников. Высота источника 6001 составляет 5 м."}
+    V._reflag("Т8d13r3", [a], texts)
+    assert a["shall_unverified"] is True and a["user_answer"].startswith("Мой ответ")
+
+
+def test_d13_edit_answer_shall_only_drops_stale_prefix(tmp_path, monkeypatch):
+    """п.1 сквозной: форма присылает ВСЕ поля, эксперт изменил только «стало» (ответ с приставкой программы не
+    трогал) → после edit_answer приставка с устаревшей причиной «стало» пустое» снята, флаг снят, копия ответа
+    (user_answer, по ней печатаются сдаточные) — без приставки."""
+    monkeypatch.setenv("PMOOS_DATA_DIR", str(tmp_path))
+    from docx import Document
+    from pmoos.paths import project_paths
+    from pmoos.pipeline.block1_answers import edit_answer, recheck_overclaim
+    pp = project_paths("Т8d13ред")
+    (pp["root"] / "corr_sources").mkdir(parents=True, exist_ok=True)
+    d = Document()
+    d.add_paragraph("Раздел 5. Отходы вывозятся по договору. Прочий текст тома.")
+    d.save(str(pp["root"] / "corr_sources" / "Раздел ПД №6_ООС_том 6.1.docx"))
+    a = {"number": "15", "target_volumes": ["6.1"], "remark": "Уточнить сведения о вывозе отходов.",
+         "answer": "Уточнены сведения о вывозе отходов.", "correction": "", "edit_was": "", "edit_shall": "",
+         "edit_location": "Том 6.1, п. 5", "missing_data": "", "attachments": [], "status": "accepted",
+         "sources": [], "retrieved_sources": []}
+    recheck_overclaim(a)
+    assert a["answer"].startswith("ПРАВКА НЕ ЗАВЕРШЕНА") and "«стало» пустое" in a["answer"]
+    pp["answers"].write_text(json.dumps({"answers": [a]}, ensure_ascii=False), encoding="utf-8")
+    r = edit_answer("Т8d13ред", "15", {"answer": a["answer"], "edit_was": "", "edit_location": "Том 6.1, п. 5",
+                                       "missing_data": "", "attachments": "",
+                                       "edit_shall": "Отходы IV класса вывозятся ежедневно в закрытых контейнерах."})
+    assert r["expert_fields"] == ["edit_shall"]
+    assert r["answer"] == "Уточнены сведения о вывозе отходов." and r["answer_overclaims"] is False
+    assert r["user_answer"] == r["answer"]

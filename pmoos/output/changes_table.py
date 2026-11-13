@@ -14,7 +14,7 @@ from ..paths import project_paths
 def changes_rows(project: str) -> list[dict]:
     """Строки таблицы изменений из ответов Блока 1 (только где есть правка)."""
     from ..pipeline.block1_answers import load_answers
-    from .answers_table import _mark_unconfirmed, _status_ru, edit_incomplete, mark_text, review_flags
+    from .answers_table import _mark_unconfirmed, _status_ru, edit_incomplete, mark_text, review_flags, ru_sections
     rows: list[dict] = []
     for a in (load_answers(project) or {}).get("answers", []):
         if a.get("status") == "rejected":
@@ -30,7 +30,7 @@ def changes_rows(project: str) -> list[dict]:
         shall_txt = mark_text(shall or corr, a) if (shall or corr) else "—"
         if edit_incomplete(a) and shall_txt != "—":
             shall_txt = "[ПРАВКА НЕ ЗАВЕРШЕНА] " + shall_txt
-        loc = (a.get("edit_location") or "").strip()
+        loc = ru_sections((a.get("edit_location") or "").strip())     # «раздел OOS» → «раздел ООС» (Т8, приёмка)
         rows.append({
             "number": str(a.get("number", "")),
             "location": _mark_unconfirmed(loc, a) if loc else ((a.get("oos_volume") or "").strip() or "—"),

@@ -261,6 +261,32 @@ def _unbacked_refs(said: str, shall: str) -> str:
     return ""
 
 
+# ЗАМЕЧАНИЕ ТРЕБУЕТ КОНКРЕТНОГО, а «стало» отвечает общими словами (Т8, Б-Т8-1, №42: «Представить конкретную
+# информацию о местах повторного использования, обезвреживания…» — «направляются на специализированные
+# предприятия для повторного использования и обезвреживания», а ответ: «представлена информация о местах…»).
+# Общие слова — не правка, если в той же фразе нет ни названия, ни адреса, ни реквизита
+_SPECIFIC_DEMAND_RX = re.compile(r"\bконкретн\w*", re.I)
+_GENERIC_PLACE_RX = re.compile(
+    r"\b(?:специализированн|лицензированн|сторонн|соответствующ|специальн|профильн)\w*\s+(?:[а-я]+\s+)?"
+    r"(?:предприяти|организаци|объект|полигон|площадк|мест|пункт)\w*", re.I)
+_NAMED_RX = re.compile(
+    r"[«\"]|\b(?:ООО|АО|ПАО|ЗАО|ОАО|ИП|МУП|ГУП|ФГУП|ГБУ|ГКУ|ОГУП|ОГБУ|ИНН|ОГРН|ГРОРО)\b|№|"
+    r"\b(?:д|г|ул|пос|пгт|с|дер)\.\s*[А-ЯЁ]|\b(?:[Рр]айон|[Оо]бласт|[Дд]еревн|[Пп]осел)\w*")
+
+
+def _generic_for_specific(a: dict, shall: str) -> str:
+    """Замечание требует конкретного («конкретную информацию о местах…»), а в «стало» на это — общие слова
+    («специализированные предприятия») без названия/адреса/реквизита в той же фразе → эти слова; иначе «»."""
+    if not _SPECIFIC_DEMAND_RX.search(a.get("remark") or ""):
+        return ""
+    s = _yo(shall)
+    for m in _GENERIC_PLACE_RX.finditer(s):
+        st = max(s.rfind(".", 0, m.start()), s.rfind(";", 0, m.start()), s.rfind("\n", 0, m.start())) + 1
+        if not _NAMED_RX.search(s[st: m.start()] + _sentence_tail(s, m.start())):
+            return m.group(0)[:60]
+    return ""
+
+
 def _draft_answer(ans: str) -> str:
     """Ответ без приставки программы «ПРАВКА НЕ ЗАВЕРШЕНА — …\\nЧерновик ответа: …» (и без её повторов)."""
     s = ans or ""
@@ -423,6 +449,10 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
             str(x) for x in a["foreign_pk_values"][:2])
     if expert_shall:
         return ""
+    gen = _generic_for_specific(a, shall)
+    if gen:
+        return (f"указать в «стало» конкретные места/организации, которых требует замечание, — в «стало» только "
+                f"общие слова («{gen}»)")
     ents = _novel_in_shall(a)
     if ents:
         return "подтвердить источник ссылок/реквизитов в «стало»: " + "; ".join(ents[:4])
@@ -467,19 +497,42 @@ def _expert_answer(a: dict) -> bool:
 
 def recheck_overclaim(a: dict) -> bool:
     """Перепроверка «ПРАВКА НЕ ЗАВЕРШЕНА» без ИИ (Т8, B1(3) + B3); True — что-то изменилось.
-    Ответ ЭКСПЕРТА: флаг = есть ли приставка в его тексте (убрал приставку — флаг снят), новую приставку
-    не ставим. Ответ ИИ: правило overclaim_reason — приставка ставится (без повтора, с актуальной
-    причиной); уже стоящая снимается только с ГОТОВОЙ правки (например, «уже есть в томе» оказалось
-    ложным, Т8, B2), а у честного «Требуется… будет внесено» при заглушках остаётся."""
+    Ответ ЭКСПЕРТА: новую приставку в его текст не ставим; флаг = есть ли приставка в его тексте (убрал
+    приставку — флаг снят). Но приставку ПРОГРАММЫ (её формат «ПРАВКА НЕ ЗАВЕРШЕНА — …\\nЧерновик ответа: …»),
+    которую эксперт при правке оставил, программа ведёт сама (Т8, доработка 13.11): причины больше нет —
+    снимает, остаётся «Черновик ответа» эксперта; причина ещё есть — обновляет её текст (иначе «…«стало»
+    пустое» висело после того, как эксперт заполнил «стало», навсегда). Ответ ИИ: правило overclaim_reason —
+    приставка ставится (без повтора, с актуальной причиной); уже стоящая снимается только с ГОТОВОЙ правки
+    (например, «уже есть в томе» оказалось ложным, Т8, B2), а у честного «Требуется… будет внесено» при
+    заглушках остаётся."""
     if a.get("needs_ai"):
         return False
     ans = a.get("answer") or ""
     before = (bool(a.get("answer_overclaims")), ans, a.get("overclaim_reason"), a.get("confidence"),
               a.get("user_answer"))
     if _expert_answer(a):
-        a["answer_overclaims"] = str(a.get("user_answer") or ans).startswith(_PREFIX)
-        if not a["answer_overclaims"]:
-            a.pop("overclaim_reason", None)
+        ua = a.get("user_answer") or ""
+        own_ua = bool(_ws(ua)) and _ws(ua) != _ws(ans)          # свой текст решения эксперта (печатается он)
+        fld = "user_answer" if own_ua else "answer"
+        txt = str(a.get(fld) or "")
+        if txt.startswith(_PREFIX) and _DRAFT_MARK in txt:
+            b = dict(a, answer=txt)                             # правило — по тексту эксперта с его черновиком
+            reason = overclaim_reason(b) or ("" if _explanatory(b) else not_ready_reason(b))
+            new_txt = overclaim_text(b, reason) if reason else _draft_answer(txt)
+            a[fld] = new_txt
+            if not own_ua and ua and _ws(ua) == _ws(ans):
+                a["user_answer"] = new_txt                      # копия ответа — вслед за ответом
+            a["answer_overclaims"] = bool(reason)
+            if reason:
+                a["overclaim_reason"] = reason
+                if a.get("confidence") != "low":
+                    a["confidence"] = "low"
+            else:
+                a.pop("overclaim_reason", None)
+        else:
+            a["answer_overclaims"] = txt.startswith(_PREFIX)
+            if not a["answer_overclaims"]:
+                a.pop("overclaim_reason", None)
     else:
         reason = overclaim_reason(a)
         if not reason and ans.startswith(_PREFIX) and not _explanatory(a):

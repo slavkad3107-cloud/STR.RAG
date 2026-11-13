@@ -143,7 +143,8 @@ def test_c3_flags_not_status_drive_marks():
     assert _number_mark(dict(ok, status="proposed")) == " ⚠НЕ ПРОВЕРЕН"
     assert review_flags(dict(su, status="rejected")) == []
     calc = {"status": "accepted", "calc_task": "Пересчитать рассеивание", "foreign_pk_values": ["82 чел. — ПК 1"]}
-    assert set(review_flags(calc)) == {"нужен расчёт", "показатель другого ПК"}
+    # расчётное замечание без «стало» эксперта — правка не завершена (Т8, доработка 13.11: №2, 13, 21, 58)
+    assert set(review_flags(calc)) == {"правка не завершена", "нужен расчёт", "показатель другого ПК"}
     # эксперт убрал выдумку из текста — пометки «ссылки без источника» нет, хотя список не пересчитан
     gone = {"status": "edited", "edit_shall": "Вывоз по договору", "unsupported_entities": ["ООО «ЭкоТех»"]}
     assert review_flags(gone) == []
@@ -478,3 +479,146 @@ console.log(JSON.stringify(out));
     assert o["p"]["was"] == 'Абзац один.\n\nАбзац два.'          # «два.» = «два»: точка по краю не отличие
     assert o["n"]["shall"] == 'строка<span class="di">\nновая строка</span>'
     assert o["w"] == [{"t": "=", "a": "a\nb", "b": "a\nb"}]
+
+
+# ─────────────────────────── Доработка 13.11: остаток приёмки Т8 (интерфейс) ───────────────────────────
+def _js_const(name: str) -> str:
+    html = HTML.read_text(encoding="utf-8")
+    js = re.search(r"<script>\s*(.*?)\s*</script>", html, re.S).group(1)
+    return re.search(r"^const " + name + r" = .*?;\n", js, re.S | re.M).group(0)
+
+
+def test_t8_n19_card_fields_all_delivered_by_server(data_dir):
+    """Н19: предупреждения «⚠ В „что приложить“…» и «⚠ Числа без источника в задании расчётчику» не появлялись ни в
+    одной карточке — сервер отдавал поля по закрытому списку. Каждое поле ответа, которое читает карточка (showAns и
+    её помощники), сервер отдаёт, со значением из answers.json."""
+    import app.gui.server as S
+    _write_answers("Т8Н19", [
+        {"number": "10", "status": "accepted", "answer": "Ответ", "attachments": ["Справка ООО «ДорМониторинг»"],
+         "unsupported_entities_att": ["ООО «ДорМониторинг»"], "calc_task": "Пересчитать для расхода 30 л/с",
+         "unsupported_numbers_side": {"calc_task": ["30 л/с"], "correction": ["2,0 м"]}}])
+    row = S.api_answers({"project": "Т8Н19"}, None)["answers"][0]
+    assert row["unsupported_entities_att"] == ["ООО «ДорМониторинг»"]
+    assert row["unsupported_numbers_side"] == {"calc_task": ["30 л/с"], "correction": ["2,0 м"]}
+    html = HTML.read_text(encoding="utf-8")
+    js = re.search(r"<script>\s*(.*?)\s*</script>", html, re.S).group(1)
+    card = "".join(re.search(r"^function " + n + r"\(.*?^}\n", js, re.S | re.M).group(0)
+                   for n in ("showAns", "flagged", "flagCls", "flagShort", "answerUnconfirmed", "candAnswerWarn"))
+    used = set(re.findall(r"\ba\.([a-z_]+)\b", card)) - {"number"}
+    assert {"unsupported_entities_att", "unsupported_numbers_side", "calc_task"} <= used
+    assert used <= set(row), sorted(used - set(row))
+    assert "a.unsupported_entities_att" in card and "a.unsupported_numbers_side.calc_task" in card
+
+
+def test_t8_b3_candidate_buttons_show_score_and_unconfirmed_in_node(tmp_path):
+    """Б-Т8-3 (Н21): у кнопок «Принять место» / «Вставить после заголовка» — сходство (ниже 0,80 — «сверьте
+    место») и неподтверждённые числа/ссылки ответа; то же — в подтверждении при нажатии."""
+    html = HTML.read_text(encoding="utf-8")
+    assert "candScoreWarn(c)}${candBody(c)}" in html and "candAnswerWarn(a) +" in html
+    m = re.search(r'querySelectorAll\("\[data-placecand\]"\)\.forEach\(b => b\.onclick = async \(\) => \{.*?\n  \}\);',
+                  html, re.S)
+    assert m and "candLow(c)" in m.group(0) and "answerUnconfirmed(a)" in m.group(0) and "confirm(" in m.group(0)
+    assert 'note: c.candidate.note || ""' in html                    # пояснение кандидата доходит до кнопки
+    assert 'warn: c.candidate.warn || []' in html                    # и предупреждения сервера (docx_writer._candidate)
+    assert "candServerWarn(c)" in m.group(0)
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node не установлен — проверка кнопок на JS пропущена")
+    f = tmp_path / "cand.js"
+    f.write_text(_js_const("CAND_MIN_SCORE") + _js_functions("candPct", "candLow", "candServerWarn", "candScoreWarn",
+                                                             "answerUnconfirmed", "candAnswerWarn") + r"""
+const out = {};
+out.low = candScoreWarn({score: 0.58, mode: "replace", note: "похожее предложение в п. 3.2"});
+out.high = candScoreWarn({score: 0.93, mode: "replace"});
+out.edge = [candLow({score: 0.8}), candLow({score: 0.79}), candLow({}), candLow({mode: "insert", score: 1})];
+out.ins = candScoreWarn({score: 1, mode: "insert", heading: "3.1"});
+out.srv = candScoreWarn({score: 0.66, mode: "replace", note: "п. 3.1",
+                         warn: ["сходство 66 % — ниже 80 %: сверить место", "числа без подтверждения: 50 чел"]});
+out.u = answerUnconfirmed({unsupported_numbers: ["50 м", "2"], unsupported_numbers_side: {correction: ["2", "7 м"]},
+                           calc_numbers: ["0,2"], unsupported_entities: ["ООО «Х»"], unsupported_requisites: ["№ 12"],
+                           foreign_pk_values: ["82 чел. — ПК 1"]});
+out.clean = candAnswerWarn({});
+out.w = candAnswerWarn({unsupported_numbers: ["2 <м>"]});
+console.log(JSON.stringify(out));
+""", encoding="utf-8")
+    r = subprocess.run([node, str(f)], capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0, r.stderr[:400]
+    o = json.loads(r.stdout)
+    assert "⚠ сходство 58 % — сверьте место (похожее предложение в п. 3.2)" in o["low"] and 'class="warn"' in o["low"]
+    assert o["high"] == ""
+    assert o["edge"] == [False, True, True, False]
+    assert "%" not in o["ins"] and "сходство с томом не проверяется" in o["ins"]
+    # сервер сам предупредил о сходстве — своё «сверьте место» не дублируется, пояснение и числа видны
+    assert o["srv"].count("сходство") == 1 and "⚠ сходство 66 % — ниже 80 %: сверить место" in o["srv"]
+    assert "⚠ числа без подтверждения: 50 чел" in o["srv"] and "п. 3.1" in o["srv"]
+    assert o["u"] == ["числа без источника: 50 м; 2; 7 м", "расчётные числа без расчёта: 0,2",
+                      "ссылки/реквизиты без источника: ООО «Х»; № 12", "показатели другого ПК: 82 чел. — ПК 1"]
+    assert o["clean"] == "" and "2 &lt;м&gt;" in o["w"] and "сверьте по источникам" in o["w"]
+
+
+def test_t8_calc_answer_edit_incomplete_until_expert_shall(data_dir):
+    """Приёмка Т8: у расчётных №2, 13, 21, 58 бейдж был без «не завершена» — в «стало» ИИ описание («результаты
+    расчёта представлены…»), а расчёт не выполнен. Правка расчётного ответа не завершена, пока «стало» не внёс
+    эксперт (как block1_answers.not_ready_reason); в сдаточных — так же."""
+    from pmoos.output.answers_table import edit_incomplete, review_flags, _corr_label
+    from pmoos.output.changes_table import changes_rows
+    calc = {"number": "13", "status": "accepted", "calc_task": "Выполнить расчёт рассеивания с проездом по полосе",
+            "edit_shall": "В таблице 3.6 представлены результаты расчёта приземных концентраций",
+            "correction": "В расчёт включены выбросы от проезда"}
+    assert edit_incomplete(calc) and review_flags(calc)[0] == "правка не завершена"
+    assert "нужен расчёт" in review_flags(calc) and "НЕ ЗАВЕРШЕНА" in _corr_label(calc)
+    assert edit_incomplete(dict(calc, edit_shall="", correction=""))           # «стало» ещё нет — тем более
+    # эксперт внёс «стало» с результатами расчёта — правка завершена (пометка «нужен расчёт» остаётся)
+    done = dict(calc, status="edited", expert_fields=["answer", "edit_shall"], edit_shall="См = 0,12 ПДК")
+    assert not edit_incomplete(done) and "правка не завершена" not in review_flags(done)
+    # правленный до v0.56 (история неизвестна) — экспертным считается только текст ответа
+    assert edit_incomplete(dict(calc, status="edited"))
+    assert not edit_incomplete(dict(calc, status="rejected"))                 # отклонённому пометки не нужны
+    _write_answers("Т8calc", [calc, dict(done, number="58")])
+    rows = {r["number"]: r for r in changes_rows("Т8calc")}
+    assert rows["13"]["shall"].startswith("[ПРАВКА НЕ ЗАВЕРШЕНА] ") and not rows["58"]["shall"].startswith("[ПРАВКА")
+
+
+def test_t8_sections_shown_in_russian(data_dir, tmp_path):
+    """Приёмка Т8: «OOS» латиницей в поле «где» у №10, 30, 35, 36 — показывается по-русски, и в интерфейсе
+    (ruSec), и в сдаточных (ru_sections); марки и коды не трогаются."""
+    from pmoos.output.answers_table import ru_sections
+    from pmoos.output.changes_table import changes_rows
+    assert ru_sections("Том 6.2, раздел OOS, п. 3.3.1") == "Том 6.2, раздел ООС, п. 3.3.1"
+    assert ru_sections("разделы OOS/POS, (TKR)") == "разделы ООС/ПОС, (ТКР)"
+    assert ru_sections("KDE45SS3, IOS-1, OOSX, ГОСТ, AR, PMOOS") == "KDE45SS3, IOS-1, OOSX, ГОСТ, AR, ПМООС"
+    _write_answers("Т8sec", [{"number": "35", "status": "accepted", "edit_location": "Том 6.2, раздел OOS, п. 3.3.1",
+                              "edit_was": "а", "edit_shall": "б"}])
+    assert changes_rows("Т8sec")[0]["location"] == "Том 6.2, раздел ООС, п. 3.3.1"
+    # колонка ИСТОЧНИК таблицы ответов: «раздел: OOS» (139 раз на реальных ответах) → «раздел: ООС», файл — как есть
+    from pmoos.output.answers_table import _sources_ru
+    s = _sources_ru({"sources": [{"file": "OOS.pdf", "loc": "стр. 22", "section": "OOS"},
+                                 {"file": "Раздел ПД №6_ООС_том 6.2.pdf", "loc": "стр. 3", "section": "AR"},
+                                 {"file": "x.pdf", "section": "OTHER"}]})
+    assert s == ("раздел: ООС; файл: OOS.pdf; стр./место: стр. 22\nраздел: АР; файл: Раздел ПД №6_ООС_том 6.2.pdf; "
+                 "стр./место: стр. 3\nраздел: прочее; файл: x.pdf; стр./место: —")
+    assert _sources_ru({}) == "—"
+    html = HTML.read_text(encoding="utf-8")
+    assert "где: ${esc(ruSec(e.edit_location)" in html and "esc(ruSec(a.edit_location))" in html
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node не установлен")
+    f = tmp_path / "sec.js"
+    f.write_text(_js_const("SEC_RU") + _js_const("SEC_LAT_RX") + _js_functions("ruSec") + r"""
+console.log(JSON.stringify([ruSec("Том 6.2, раздел OOS, п. 3.3.1"), ruSec("разделы OOS/POS, (TKR)"),
+  ruSec("KDE45SS3, IOS-1, OOSX, ГОСТ, AR, PMOOS"), ruSec(null), ruSec("OOS")]));
+""", encoding="utf-8")
+    r = subprocess.run([node, str(f)], capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0, r.stderr[:400]
+    assert json.loads(r.stdout) == ["Том 6.2, раздел ООС, п. 3.3.1", "разделы ООС/ПОС, (ТКР)",
+                                    "KDE45SS3, IOS-1, OOSX, ГОСТ, AR, ПМООС", "", "ООС"]
+
+
+def test_t8_answers_list_header_not_over_first_row():
+    """Приёмка Т8 (вёрстка): шапка списка ответов налезала на первую строку — th прилипал на 46px ниже верха
+    рамки прокрутки (отступ под меню страницы). В рамке прокрутки — к самому верху, поверх бейджей строк."""
+    html = HTML.read_text(encoding="utf-8")
+    css = re.search(r"<style>(.*?)</style>", html, re.S).group(1)
+    assert re.search(r"\.tscroll th\{top:0;z-index:\d\}", css)
+    assert '<div class="l card tscroll" style="max-height:78vh;overflow:auto;' in html
+    assert '<td class="nowrap">${esc(it.number)}${it.requires' in html     # бейдж «Требуется» не под номером

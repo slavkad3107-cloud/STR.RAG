@@ -36,7 +36,6 @@ def test_a1_claim_detector_real_cases_and_volume_text():
     claims = [
         ("В разделе ПМООС (Том 6.2, п.5.7; п.5.8) добавлено описание обращения с отходами ЛОС.", False),   # 6.2 №45
         ("В расчете количества отходов (том 6.1, п.5.7, п.5.8) уточняются марка и количество светильников.", True),  # 6.1 №21
-        ("В приложение 6 включены актуальные письма/справки о зонах с особым режимом природопользования.", False),  # 6.3 №60
         ("В разделе ПМООС уточнено максимальное количество работающих на строительной площадке.", False),   # 6.3 №51
         ("В соответствии с постановлением № 206 проведена оценка ущерба водным биоресурсам. "
          "Расчет размера вреда выполнен согласно Методике.", False),                                    # 6.2 №46
@@ -57,6 +56,9 @@ def test_a1_claim_detector_real_cases_and_volume_text():
         ("Отчёт о производственном контроле будет представлен в Росприроднадзор ежегодно.", False),
         ("Исходные данные приняты с учётом проектных решений раздела 717/14/15-П-2/ПОС1.", False),
         ("Согласно данным раздела ПОС (Том 5.1.3, стр. 100), численность составляет 48 человек.", False),
+        # ссылка внутрь текста (приложение/таблица) — описание содержания тома (доработка 13.11; 6.3 №60 уходит
+        # вручную по «ПРАВКА НЕ ЗАВЕРШЕНА»)
+        ("В приложение 6 включены актуальные письма/справки о зонах с особым режимом природопользования.", False),
     ]
     for text, calc in volume_text:
         assert DW._claim_text(text, calc) == "", text
@@ -619,8 +621,6 @@ def test_rework_f1_r1_claim_detector_spares_volume_text():
                  "Для оценки существующего уровня загрязнения почв было произведено почвенно-экологическое обследование.",
                  "Мероприятия ПМООС включены в сводный сметный расчёт."):
         assert DW._claim_text(text, False) == "", text
-    # «в таблице N дополнены …» без результата — отчёт о правке, а не текст тома (том пишет «приведены»)
-    assert DW._claim_text("В таблице 3.2 дополнены значения фоновых концентраций.", False)
     # метод назван, но замечание расчётное или ссылка «в разделе ПМООС» — заявление, как «расчёт выполнен по программе»
     assert DW._claim_text("Оценка шумового воздействия выполнена в соответствии с СП 51.13330.2011.", True)
     assert DW._claim_text("В разделе ПМООС оценка шумового воздействия выполнена в соответствии с СП 51.13330.2011.", False)
@@ -629,8 +629,6 @@ def test_rework_f1_r1_claim_detector_spares_volume_text():
     # год документа — не результат расчёта (6.x №11/№14: «… НИИ Атмосфера, 2012 г.» прятал заявление)
     assert DW._claim_text("Расчет рассеивания выполнен по программе УПРЗА «Эколог» (НИИ Атмосфера, 2012 г.).", True)
     assert DW._claim_text("Расчет рассеивания выполнен по программе УПРЗА «Эколог»: 0,3 ПДК на границе СЗЗ.", True) == ""
-    # «в приложение N включены …» с одними датами документов (без результата) — заявление (6.3 №60)
-    assert DW._claim_text("В приложение 6 включены письма уполномоченных органов от 12.03.2025 г.", False)
 
 
 def test_rework_f2_nearest_document_type_decides():
@@ -738,3 +736,251 @@ def test_rework_r7_no_double_warning_sign_in_pdf(tmp_path):
     d2.close()
     assert texts and "ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: заменено — проверить числа: 27 км" in texts[0]
     assert texts[0].count("⚠") == 1
+
+
+# ═════════════ Доработка 13.11 (мелочи проверки волны 1, Б-Т8-3, Б-Т8-5) ═════════════
+def test_d13_claim_is_reference_to_document_itself_not_to_table():
+    from pmoos.output import docx_writer as DW
+    # ссылка на таблицу/пункт/приложение внутри текста + «включены/внесены/уточнена/дополнены» — обычный текст тома
+    for text in ("В таблицу 5.3 включены все источники выбросов.",
+                 "В таблице 3.2 дополнены значения фоновых концентраций.",
+                 "В приложение 6 включены письма уполномоченных органов от 12.03.2025 г.",
+                 "В п. 5.7 внесены сведения о порядке обращения с отходами.",
+                 "Площадь уточнена в п. 3.1."):
+        assert DW._claim_text(text, False) == "", text
+    # ссылка на САМ раздел/том/ПМООС, на проектную документацию как место правки, «по замечанию» — заявление
+    for text in ("В разделе ПМООС в таблицу 5.3 включены все источники выбросов.",
+                 "В томе 6.2 таблица 3.2 дополнена значениями фоновых концентраций.",
+                 "В проектную документацию внесены актуальные письма и справки.",
+                 "Таблица 5.3 дополнена по замечанию экспертизы."):
+        assert DW._claim_text(text, False), text
+    # обещание «будет представлен в таблице …» — по-прежнему заявление
+    assert DW._claim_text("Перечень отходов будет представлен в таблице 5.10 после получения ведомостей.", True)
+
+
+def test_d13_mark_falls_back_to_visible_label_without_comments_api(tmp_path, monkeypatch):
+    """python-docx 1.1 (requirements: >=1.1) не умеет примечания: правка помечается видимой меткой, как в прежних
+    версиях, а финал-проверка понимает и её (requirements.txt не меняется — install.bat не нужен)."""
+    import docx.document
+    from docx import Document
+    from pmoos.output import docx_writer as DW
+    monkeypatch.delattr(docx.document.Document, "add_comment", raising=False)
+    monkeypatch.delattr(docx.document.Document, "comments", raising=False)
+    src = tmp_path / "Том 6.1.docx"
+    _doc_57().save(str(src))
+    was = "Отходы от уборки полосы отвода передаются специализированной организации по договору."
+    _project(tmp_path, monkeypatch, "A15B", [_ans("3", was.replace("по договору", "по договору на вывоз и размещение"),
+                                                    edit_was=was)])
+    outs, failed = DW.write_corrected_volumes("A15B", [str(src)])
+    texts = [p.text for p in Document(str(outs[0])).paragraphs]
+    marked = [t for t in texts if "[изм. по замечанию №3]" in t]
+    assert len(marked) == 1 and "на вывоз и размещение" in marked[0]
+    assert DW.last_report("A15B")["volumes"][0]["rows"][0]["status"] == "✓ заменено"
+    assert DW._mark_positions(Document(str(outs[0]))) == {"3": [texts.index(marked[0])]}
+
+
+def _doc_climate():
+    from docx import Document
+    d = Document()
+    d.add_paragraph("3.1. Климатические характеристики района")
+    for _ in range(3):
+        d.add_paragraph(LONG)
+    d.add_paragraph("Климатические характеристики района приняты по данным справки Псковского ЦГМС от 2019 года.")
+    d.add_paragraph("Таблица 3.2 – Фоновые концентрации загрязняющих веществ")
+    d.add_paragraph("Значения фоновых концентраций приняты по письму ЦГМС и действуют до конца года.")
+    for _ in range(3):
+        d.add_paragraph(LONG)
+    return d
+
+
+def test_d13_candidate_threshold_and_no_captions_in_window(monkeypatch):
+    """Б-Т8-3: кандидат места — не ниже 0,60 и не через подпись таблицы/заголовок (6.2 №30: 58 %, подпись табл. 3.2);
+    сходство и предупреждение — в кандидате (preview → кнопка интерфейса)."""
+    from pmoos.output import docx_writer as DW
+    monkeypatch.setattr(DW, "_PLAN_PROJECT", {"name": ""})
+    shall = "Климатические характеристики района приняты по многолетним наблюдениям ближайшей метеостанции."
+    kw = dict(remark="Уточнить климатические характеристики района по актуальной справке ЦГМС",
+              edit_location="Том 6.1, п. 3.1")
+    cases = {
+        "1": "Климатические характеристики района приняты по данным письма ЦГМС за 2020 год и справки.",   # ~0,66
+        "2": "Климатические характеристики приняты по письму ЦГМС за 2020 год.",                          # ~0,55
+        "3": "Климатические характеристики района приняты по данным письма ЦГМС за 2020 год. "
+             "Таблица 3.2 – Фоновые концентрации",                                                        # ~0,75 + подпись
+    }
+    for n, was in cases.items():
+        ix = DW._Index(_doc_climate())
+        s_ = ix.find(was, set())[2]
+        assert (0.60 <= s_ < 0.80) if n != "2" else (0.50 <= s_ < 0.60), (n, s_)
+    plan, ix = DW.plan_corrections(_doc_climate(), [_ans(n, shall, edit_was=w, **kw) for n, w in cases.items()])
+    by = {str(e["number"]): e for e in plan}
+    assert all(e["mode"] == "manual" for e in plan)
+    c1 = by["1"].get("candidate")
+    assert c1 and 0.60 <= c1["score"] < 0.80 and any("ниже 80 %" in w for w in c1.get("warn", []))
+    assert not by["2"].get("candidate") and "не дословно" in by["2"]["hint"]          # ниже 0,60 — кнопки нет
+    assert not by["3"].get("candidate") and "подпись таблицы" in by["3"].get("candidate_blocked", "")
+    # preview отдаёт сходство кандидата интерфейсу
+    assert DW._window_service(ix, 4, 2, "") .startswith("подпись таблицы")
+    assert DW._window_service(ix, 4, 2, "Климатические … Таблица 3.2 – Фоновые концентрации загрязняющих веществ") == ""
+
+
+def test_d13_replace_never_eats_table_caption(monkeypatch):
+    """Б-Т8-3: замена (и по принятому месту) не стирает подпись таблицы/заголовок, которых нет в «стало»."""
+    from pmoos.output import docx_writer as DW
+    monkeypatch.setattr(DW, "_PLAN_PROJECT", {"name": ""})
+    was = ("Климатические характеристики района приняты по данным справки ЦГМС от 2020 года. "
+           "Таблица 3.2 – Фоновые концентрации веществ")
+    ix0 = DW._Index(_doc_climate())
+    assert ix0.find(was, set())[2] >= DW.REPLACE_MIN_SCORE
+    kw = dict(remark="Уточнить климатические характеристики района по справке ЦГМС", edit_location="Том 6.1, п. 3.1")
+    shall = "Климатические характеристики района приняты по многолетним наблюдениям ближайшей метеостанции."
+    plan, _ = DW.plan_corrections(_doc_climate(), [_ans("30", shall, edit_was=was, **kw)])
+    assert plan[0]["mode"] == "manual" and "подпись таблицы" in plan[0]["hint"], plan[0]
+    # «стало» сохраняет подпись — замена допустима
+    plan2, _ = DW.plan_corrections(_doc_climate(), [_ans("31", shall + "\nТаблица 3.2 – Фоновые концентрации загрязняющих "
+                                                            "веществ", edit_was=was, **kw)])
+    assert plan2[0]["mode"] == "replace", plan2[0].get("hint")
+
+
+def test_d13_accepted_place_keeps_warning_in_report_and_pdf(tmp_path, monkeypatch):
+    """Б-Т8-3: «Принять место» / «Вставить после заголовка» — решение о месте, а не проверка текста: статус
+    «⚠ … по месту, принятому экспертом — проверить текст», в PDF «⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ»."""
+    import fitz
+    from docx import Document
+    from pmoos.output import docx_writer as DW
+    sent = "Construction waste is taken to the landfill under the contract with the regional operator."
+    shall = "Construction waste is taken to the licensed landfill under the contract with the regional operator."
+    d = Document()
+    for _ in range(3):
+        d.add_paragraph(LONG)
+    d.add_paragraph(sent)
+    for _ in range(2):
+        d.add_paragraph(LONG)
+    (tmp_path / "_orig").mkdir()
+    src = tmp_path / "Том 6.1.docx"
+    d.save(str(src))
+    pdf = fitz.open()
+    pdf.new_page().insert_text((40, 80), sent, fontsize=9)
+    pdf.save(str(tmp_path / "_orig" / "Том 6.1.pdf"))
+    pdf.close()
+    kw = dict(remark="Specify construction waste landfill contract regional operator", edit_location="Том 6.1")
+    _project(tmp_path, monkeypatch, "B3", [
+        _ans("1", shall, edit_was="Waste goes somewhere.", placements={"6.1": {"was": sent}}, **kw),     # место принято
+        _ans("2", shall, edit_was=sent, **kw)])                                                          # контроль
+    outs, failed = DW.write_corrected_volumes("B3", [str(src)])
+    assert not failed
+    rows = {r["number"]: r for r in DW.last_report("B3")["volumes"][0]["rows"]}
+    assert rows["1"]["status"] == "⚠ заменено по месту, принятому экспертом — проверить текст", rows["1"]
+    assert "место принято экспертом" in rows["1"]["note"]
+    p = DW.project_paths("B3")["out"] / "Том 6.1_ПРАВКИ.pdf"
+    d2 = fitz.open(str(p))
+    notes = [a.info.get("content", "") for pg in d2 for a in pg.annots() if a.type[1] == "Text"]
+    d2.close()
+    n1 = [t for t in notes if t.startswith("ПРАВКА ПО ЗАМЕЧАНИЮ №1")]
+    assert n1 and "⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: заменено по месту, принятому экспертом" in n1[0]
+
+
+def test_d13_accepted_insert_after_heading_is_warned(tmp_path, monkeypatch):
+    from pmoos.output import docx_writer as DW
+    src = tmp_path / "Том 6.1.docx"
+    _doc_57().save(str(src))
+    clean = "Светильники наружного освещения после замены сдаются на демеркуризацию в лицензированную организацию."
+    _project(tmp_path, monkeypatch, "B3I", [_ans("1", clean, placements={"6.1": {"insert_after": "5.7"}})])
+    outs, failed = DW.write_corrected_volumes("B3I", [str(src)])
+    row = DW.last_report("B3I")["volumes"][0]["rows"][0]
+    assert row["mode"] == "insert" and row["status"] == "⚠ вставлено по месту, принятому экспертом — проверить текст"
+    # место без решения эксперта и без авто-вставки — по-прежнему вручную с кандидатом «Вставить после заголовка»
+    plan, _ = DW.plan_corrections(_doc_57(), [_ans("2", clean)])
+    assert plan[0]["mode"] == "manual" and plan[0]["candidate"]["mode"] == "insert"
+
+
+def test_d13_novelty_method_code_registry_conflict_km_and_department():
+    """Б-Т8-5: №70 «методика МРОПР-2006 (утв. Минприроды России 17.08.2003 № 87)» — код методики не из справочника
+    и реквизиты, расходящиеся со справочником (№ 87 там — ПП РФ от 16.02.2008 и приказ Минприроды от 13.04.2009);
+    №27 «км 35+200 – км 41+120»; 6.1 №10 «отделом дорожного мониторинга»."""
+    from pmoos.output import docx_writer as DW
+    t70 = "Расчёт выполнен по методике МРОПР-2006 (утв. Минприроды России 17.08.2003 № 87) с использованием программы."
+    ents = DW._novel_entities(t70, "замечание")
+    assert "МРОПР-2006" in ents and "Минприроды России 17.08.2003 № 87" in ents, ents
+    # справочные коды и реквизиты, совпадающие со справочником, — не выдумки
+    for ok in ("Расчёт рассеивания выполнен по МРР-2017.", "ОНД-86 отменена.",
+               "Состав разделов — по постановлению Правительства РФ от 16.02.2008 № 87.",
+               "Вред водным объектам — по приказу Минприроды России от 13.04.2009 № 87.",
+               "Источник ИЗА-6001 и ПК-2020 не коды методик.",
+               # номер и дата — как у приказа Росрыболовства в справочнике, расходится только имя ведомства (том 6.2 №46)
+               "Методика утверждена Приказом Минсельхоза РФ от 06.05.2020 № 238."):
+        assert DW._novel_entities(ok, "замечание") == [], ok
+    # МПР России — прежнее имя Минприроды: не «реквизиты расходятся» (заменённый приказ № 536 без источника — как раньше)
+    assert DW._novel_entities("Класс опасности — по приказу МПР России № 536.", "замечание") == ["№ 536"]
+    # реквизиты норматива, повторённые в источниках (номер с той же датой), — подтверждены
+    assert DW._novel_entities(t70, "утверждена Минприроды 17.08.2003 № 87; МРОПР-2006") == []
+    # (в) протокол и приказ Минтранса не подтверждаются — как и раньше, сущности «№ … от …»
+    assert DW._novel_entities("(Протокол № 0456/23‑01 от 15.06.2023)", "замечание") == ["№ 0456/23‑01 от 15.06.2023"]
+    assert DW._novel_entities("(Приказ Минтранса РФ № 123 от 12.03.2022)", "замечание") == ["№ 123 от 12.03.2022"]
+    # километраж: начало дороги реально, конец выдуман — весь участок одной сущностью
+    base = "на участке км 35+200 – км 52+000 в Себежском районе"
+    kw = dict(extra_tokens=DW._tok_norm(base), extra_text=base)
+    assert DW._novel_entities("участок км 35+200 – км 41+120", "замечание", **kw) == ["км 35+200 – км 41+120"]
+    assert DW._novel_entities("на участке км 35+200 – 52+000", "замечание", **kw) == []
+    # отдел ведомства без кавычек
+    assert "отделом дорожного мониторинга" in DW._novel_entities("выдан отделом дорожного мониторинга Псковской "
+                                                                  "области", "замечание")
+    # заглушкой не заменяются — остаются причиной ручного внесения
+    t, defused, remaining = DW._defuse_requisites(t70 + " Участок км 35+200 – км 41+120.",
+                                                  ["МРОПР-2006", "Минприроды России 17.08.2003 № 87", "км 35+200 – км 41+120"])
+    assert defused == [] and len(remaining) == 3 and "____" not in t
+    assert "расходятся со справочником" in DW._ent_note("Минприроды России 17.08.2003 № 87")
+
+
+def test_d13_marks_in_manual_file_report_and_pdf(tmp_path, monkeypatch):
+    """Б-Т8-5: пометка у самого значения — в «_РУЧНЫЕ_ПРАВКИ» (СТАЛО, задание расчётчику, заготовки приложений), в
+    перечне финал-проверки и в тексте выноски PDF."""
+    import re
+    import fitz
+    from docx import Document
+    from pmoos.output import docx_writer as DW
+    src = tmp_path / "Том 6.1.docx"
+    _doc_57().save(str(src))
+    (tmp_path / "_orig").mkdir()
+    pdf = fitz.open()
+    pdf.new_page().insert_text((40, 80), "Title page", fontsize=9)
+    pdf.save(str(tmp_path / "_orig" / "Том 6.1.pdf"))
+    pdf.close()
+    ents70 = ["МРОПР-2006", "Минприроды России 17.08.2003 № 87"]
+    shall70 = ("Расчёт выбросов выполнен по методике МРОПР-2006 (утв. Минприроды России 17.08.2003 № 87). "
+               "Численность работающих — 50 чел., в смену — 2 чел.")
+    att = "Методика прогнозирования интенсивности движения (Приказ Минтранса РФ № 123 от 12.03.2022)"
+    _project(tmp_path, monkeypatch, "B5", [
+        _ans("70", shall70, calc_task="Пересчитать выбросы по методике МРОПР-2006 для каждого ПК",
+             unsupported_entities=ents70, unsupported_entities_shall=ents70, unsupported_numbers=["50 чел"]),
+        _ans("10", "Светильники наружного освещения после замены сдаются на демеркуризацию в лицензированную организацию.",
+             attachments=[att], unsupported_entities_att=["№ 123 от 12.03.2022"])])
+    outs, failed = DW.write_corrected_volumes("B5", [str(src)])
+    out = DW.project_paths("B5")["out"]
+    aux = "\n".join(p.text for p in Document(str(out / "Том 6.1_РУЧНЫЕ_ПРАВКИ.docx")).paragraphs)
+    MARK_ENT, MARK_NUM = "[⚠ нет в источниках]", "[⚠ число не подтверждено]"
+    assert f"МРОПР-2006 {MARK_ENT}" in aux and f"17.08.2003 № 87 {MARK_ENT}" in aux, aux
+    assert re.search(r"50 чел\.? " + re.escape(MARK_NUM), aux) and "2 чел. [⚠" not in aux    # 2 чел. — не в флагах
+    assert re.search(r"ЗАДАНИЕ РАСЧЁТЧИКУ: [^\n]*МРОПР-2006 " + re.escape(MARK_ENT), aux)
+    assert f"№ 123 от 12.03.2022 {MARK_ENT}" in aux                         # заготовка приложения
+    rows = {r["number"]: r for r in DW.last_report("B5")["volumes"][0]["rows"]}
+    assert f"МРОПР-2006 {MARK_ENT}" in rows["70"]["shall"] and MARK_ENT in rows["70"]["calc_task"]
+    assert any(MARK_ENT in x for x in rows["10"]["attachments"])
+    d2 = fitz.open(str(out / "Том 6.1_ПРАВКИ.pdf"))
+    notes = [a.info.get("content", "") for pg in d2 for a in pg.annots() if a.type[1] == "Text"]
+    d2.close()
+    n70 = [t for t in notes if t.startswith("ПРАВКА ПО ЗАМЕЧАНИЮ №70")]
+    assert n70 and f"МРОПР-2006 {MARK_ENT}" in n70[0] and MARK_NUM in n70[0]
+    # в сам том пометки не попадают
+    vol = "\n".join(p.text for p in Document(str(outs[0])).paragraphs)
+    assert "[⚠" not in vol
+
+
+def test_d13_stamp_reason_same_in_list_and_pdf(monkeypatch):
+    """Проверка волны 1 (R3): причина №71 в перечне/ручном файле и в сводке PDF — одна и та же строка."""
+    from pmoos.output import docx_writer as DW
+    monkeypatch.setattr(DW, "_PLAN_PROJECT", {"name": ""})
+    stamp = ("717/14/15-П-1/ООС Лист 11 Изм Кол.уч Лист № док. Подп. Дата . . . . 11 Приложение А Список сокращений "
+             "ЗВ - загрязняющее вещество ПДК - предельно допустимая концентрация")
+    plan, ix = DW.plan_corrections(_doc_57(), [_ans("71", stamp, edit_location="Том 6.1, стр. 13")])
+    it = DW._pdf_items(plan, ix)[0]
+    assert it["place_why"] == plan[0]["hint"] and it["place_why"].startswith("в «стало» штамп")

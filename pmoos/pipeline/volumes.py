@@ -684,6 +684,18 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             pk_ans = pk_of(str(_tv[0])) if len(_tv) == 1 else None
             kept = []
             for label in new:
+                # пикет — в томе-адресате или в базе своего ПК; число с подписью — рядом с той же подписью
+                # в томе или в базе своего ПК (Т8, Б-Т8-5: №27, №28)
+                if _PICKET_LABEL_RX.search(label):
+                    if not _picket_confirmed(label, toks, texts, project, pk_ans):
+                        kept.append(label)
+                    continue
+                _lt = _LABELLED_TAG.match(label)
+                if _lt:
+                    if not (any(_labelled_near(_lt.group(1), _lt.group(2), texts.get(t) or "") for t in toks)
+                            or _labelled_in_project(project, _lt.group(1), _lt.group(2), pk_ans)):
+                        kept.append(label)
+                    continue
                 head = _num_head(label)
                 canon = head.rstrip("0").rstrip(".") if "." in head else head
                 _nm = _NUM_TOK_RX.match(label)
@@ -1015,6 +1027,137 @@ def _table_num_in_volume(canon: str, raw: str, shall: str, toks: list[str], text
     return False
 
 
+# ПИКЕТАЖ — одно значение, а не два числа (Т8, Б-Т8-5: №27 «участок км 35+200 – км 41+120» — второй пикет
+# выдуман, ПК 2 — км 42+264,5 – 48+187; «41» и «120» по отдельности находились в любом контексте). С приставкой
+# «км»/«ПК» — и с пробелами вокруг «+»; без приставки — только слитно и с 2–3 цифрами метров («2+3» — не пикет)
+_PICKET_RX = re.compile(
+    r"(?<![А-Яа-яЁёA-Za-z])(?P<pre>км|пк)\.?\s*(?P<k>\d{1,4})\s*\+\s*(?P<m>\d{1,3}(?:[.,]\d+)?)(?![\d+]|[.,]\d)|"
+    r"(?<![\d.,+])(?P<k2>\d{1,4})\+(?P<m2>\d{2,3}(?:[.,]\d+)?)(?![\d+]|[.,]\d)", re.I)
+_PICKET_TAG = "пикетаж"
+_VOL_PICKETS: dict[tuple[str, int], set[str]] = {}
+_PICKET_LABEL_RX = re.compile(r"\(" + _PICKET_TAG + r"\s+(?:км\s+|ПК\s+)?(\d{1,4})\+([\d.,]+)\)$")
+
+
+def _picket_key(k: str, m: str) -> str:
+    """«35+200,0» → «35+200», «ПК 136+50,00» → «136+50» (одна запись при любом числе нулей)."""
+    m = m.replace(",", ".")
+    if "." in m:
+        m = m.rstrip("0").rstrip(".")
+    return f"{int(k)}+{m}"
+
+
+def _picket_keys(text: str) -> set[str]:
+    out: set[str] = set()
+    for pm in _PICKET_RX.finditer(text or ""):
+        out.add(_picket_key(pm.group("k") or pm.group("k2"), pm.group("m") or pm.group("m2")))
+    return out
+
+
+def _picket_confirmed(label: str, toks: list[str], texts: dict[str, str], project: str | None,
+                      pk: str | None) -> bool:
+    """Пикет из метки детектора есть в томе-адресате или в базе проекта (документ своего ПК или без ПК)."""
+    lm = _PICKET_LABEL_RX.search(label or "")
+    if not lm:
+        return False
+    key = _picket_key(lm.group(1), lm.group(2))
+    for t in toks:
+        ck = (t, len(texts.get(t) or ""))
+        if ck not in _VOL_PICKETS:                # пикеты тома — один проход, кэш на процесс
+            if len(_VOL_PICKETS) > 8:
+                _VOL_PICKETS.clear()
+            _VOL_PICKETS[ck] = _picket_keys(texts.get(t) or "")
+        if key in _VOL_PICKETS[ck]:
+            return True
+    if not project:
+        return False
+    rec = _project_corpus(project)
+    text, starts, pks = rec.get("text") or "", rec.get("starts") or [], rec.get("pks") or []
+    if not text or not starts:
+        return False
+    if "picket_idx" not in rec:                  # все пикеты базы — один проход, кэш на процесс
+        idx: dict[str, list[int]] = {}
+        for pm in _PICKET_RX.finditer(text):
+            idx.setdefault(_picket_key(pm.group("k") or pm.group("k2"), pm.group("m") or pm.group("m2")),
+                           []).append(pm.start())
+        rec["picket_idx"] = idx
+    import bisect
+    for p in rec["picket_idx"].get(key, [])[:3000]:
+        ci = bisect.bisect_right(starts, p) - 1
+        cpk = pks[ci] if 0 <= ci < len(pks) else None
+        if not (pk and cpk and cpk != pk):
+            return True
+    return False
+
+
+# ОДНОЗНАЧНОЕ ЧИСЛО С ПОДПИСЬЮ без единицы (Т8, Б-Т8-5, №28: «служащих — 2», «МОП: 2»): проверяется, как
+# «2 чел.», но подтверждается только тем же числом РЯДОМ с той же подписью (в контексте любое «2» есть
+# всегда). Подпись — слово перед « — »/«: » в той же строке; номер списка («отходов:\n1.»), отрицательное
+# число таблицы («дБА -2»), единица вместо подписи, классы/категории/ПК/этапы — не подпись
+_LABEL_BEFORE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])([А-Яа-яЁёA-Za-z]{3,})[»\")]?(?:[ \t]+[—–-][ \t]+|[ \t]*:[ \t]*)\Z")
+# слова-«номера», а не количества: «класс опасности — 4», «категория — 3», «этап — 2» (в подписи и перед ней)
+_LABEL_NOT_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:класс|категор|групп|степен|опасн|этап|очеред|пусков|комплекс|"
+                           r"вариант|тип|разряд|уровн|позици|номер|пункт|раздел|прил|табл|рис|стр|лист|том|итог|всег|"
+                           r"ПК(?![А-Яа-яЁё]))", re.I)
+_LABELLED_TAG = re.compile(r"^(\d) \(([А-Яа-яЁёA-Za-z]{3,}) — \1\)$")
+
+
+def _num_label(text: str, start: int, end: int) -> str:
+    """Подпись однозначного числа без единицы («служащих» у «служащих — 2») или «»."""
+    nxt = text[end: end + 1]
+    if nxt == "+":
+        return ""                                # «2+3» — не значение с подписью
+    win = text[max(0, start - 40): start]
+    lm = _LABEL_BEFORE_RX.search(win)
+    if not lm:
+        return ""
+    # номер пункта списка, а не значение: «использовать: 1) Методика…», «требуется: 1. Определить…» (реальные
+    # «Задания расчётчику» №10, №41); «(служащих — 2)» — скобка закрывает открытую перед подписью
+    if nxt == ")" and win.rfind("(") <= win.rfind(")"):
+        return ""
+    if nxt == "." and ":" in lm.group(0) and text[start:end] == "1":
+        return ""
+    w = lm.group(1)
+    if _LABEL_NOT_RX.search(text[max(0, start - 30): start]) or _UNIT_AFTER_RX.match(w + " "):
+        return ""
+    return w
+
+
+def _labelled_hits(c: str, word: str, low: str):
+    """Позиции слов той же основы, что и подпись (первые 4 буквы), у которых ВПЛОТНУЮ стоит число c: до 12 знаков
+    перед словом («3 служащих») или до 15 после его конца («служащие — 3», «| Служащие | 3 |»). Шире нельзя:
+    «служащие — 3 чел.; таблица 2» подтверждало бы «служащих — 2»."""
+    stem = word.lower().replace("ё", "е")[:4]
+    nrx = re.compile(r"(?<![\d.,])" + re.escape(c) + r"(?!\d|[.,]\d)")
+    for sm in re.finditer(r"(?<![а-яa-z])" + re.escape(stem) + r"[а-яa-z]*", low):
+        if nrx.search(low[max(0, sm.start() - 12): sm.start()]) or nrx.search(low[sm.end(): sm.end() + 15]):
+            yield sm.start()
+
+
+def _labelled_near(c: str, word: str, text: str) -> bool:
+    """То же число c у слова той же основы, что и подпись (_labelled_hits)."""
+    return next(_labelled_hits(c, word, (text or "").lower().replace("ё", "е")), None) is not None
+
+
+def _labelled_in_project(project: str | None, c: str, word: str, pk: str | None) -> bool:
+    """Число с подписью — в базе проекта (без томов ООС) рядом с той же подписью, в документе своего ПК или без
+    ПК (ПОС ПК 1 не подтверждает «служащих — 2» тома ПК 2)."""
+    if not project:
+        return False
+    rec = _project_corpus(project)
+    text, starts, pks = rec.get("text") or "", rec.get("starts") or [], rec.get("pks") or []
+    if not text or not starts:
+        return False
+    if "low" not in rec:
+        rec["low"] = text.lower().replace("ё", "е")
+    import bisect
+    for p in _labelled_hits(c, word, rec["low"]):
+        ci = bisect.bisect_right(starts, p) - 1
+        cpk = pks[ci] if 0 <= ci < len(pks) else None
+        if not (pk and cpk and cpk != pk):
+            return True
+    return False
+
+
 def unsupported_numbers(text: str, context: str, *, strict_units: bool = True,
                         project: str | None = None) -> list[str]:
     """Числа из «стало», которых нет в источниках (фрагменты, паспорт, замечание):
@@ -1048,6 +1191,29 @@ def unsupported_numbers(text: str, context: str, *, strict_units: bool = True,
         return ctx_pos.get(c, [])
     masked = _mask_not_values(text or "")
     out: list[str] = []
+    # пикетаж — одним значением (Т8, Б-Т8-5, №27); метка начинается с метров — пометка в сдаточных встаёт
+    # после всего пикета («км 41+120 [⚠]»), а не между «41» и «+120»
+    ctx_pk: set[str] | None = None
+    for pm in _PICKET_RX.finditer(masked):
+        k, mt = pm.group("k") or pm.group("k2"), pm.group("m") or pm.group("m2")
+        if ctx_pk is None:
+            ctx_pk = _picket_keys(context or "")
+        if _picket_key(k, mt) not in ctx_pk:
+            pre = (pm.group("pre") or "").lower()
+            label = f"{mt} ({_PICKET_TAG} {'ПК ' if pre == 'пк' else 'км ' if pre else ''}{k}+{mt})"
+            if label not in out:
+                out.append(label)
+    masked = _PICKET_RX.sub(lambda mm: " " * len(mm.group(0)), masked)
+    # однозначное число с подписью без единицы («служащих — 2», «МОП: 2», в том числе перед точкой/запятой,
+    # которых _NUM_TOK_RX не видит) — подтверждается только рядом с той же подписью (Т8, Б-Т8-5, №28)
+    for m in re.finditer(r"(?<![\d.,])\d(?!\d|[.,]\d)", masked):
+        if _UNIT_AFTER_RX.match(masked[m.end(): m.end() + 14]):
+            continue                              # «2 чел.» — общий порядок ниже
+        word = _num_label(masked, m.start(), m.end())
+        if word and not _labelled_near(m.group(0), word, context or ""):
+            label = f"{m.group(0)} ({word} — {m.group(0)})"
+            if label not in out:
+                out.append(label)
     for m in _NUM_TOK_RX.finditer(masked):
         raw = m.group(0)
         tok = re.sub(r"\s", "", raw).replace(",", ".")

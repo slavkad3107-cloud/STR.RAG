@@ -33,6 +33,10 @@ input[type=text],textarea,select.inp{font:inherit;padding:6px 8px;border:1px sol
 table{border-collapse:collapse;width:100%;font-size:13.5px;background:#fff}
 th,td{border:1px solid var(--line);padding:5px 7px;text-align:left;vertical-align:top}
 th{background:#eef2f7;position:sticky;top:46px}
+/* таблица в своей прокрутке (список ответов): шапка прилипает к верху рамки, а не на 46px ниже — иначе она
+   сдвигалась на первую строку (Т8, приёмка: «шапка налезает на первую строку»); z-index — бейджи строк под шапкой */
+.tscroll th{top:0;z-index:2}
+.nowrap{white-space:nowrap}
 tr:hover td{background:#f7fafd}
 .bar{height:16px;background:#e7ecf3;border-radius:8px;overflow:hidden;margin:6px 0}
 .bar i{display:block;height:100%;background:var(--ok);width:0;transition:width .5s}
@@ -292,7 +296,7 @@ async function loadMissingDocs() {
   box.innerHTML = `<div class="mut">Замечаний с недостающими документами: ${d.total}; догружено файлов: ${d.loaded_total}</div>
     <table><thead><tr><th>№</th><th>Замечание</th><th>Что нужно</th><th>Догружено</th><th style="width:150px"></th></tr></thead>
     <tbody>${d.items.map((it, i) => `<tr>
-      <td>${esc(it.number)}${it.requires ? ' <span class="badge w">Требуется</span>' : ""}</td>
+      <td class="nowrap">${esc(it.number)}${it.requires ? ' <span class="badge w">Требуется</span>' : ""}</td>
       <td class="msg">${esc(it.remark)}</td>
       <td class="msg">${esc([...it.attachments, it.missing_data].filter(Boolean).join("; "))}</td>
       <td class="msg">${esc(it.loaded.join(", ")) || "—"}</td>
@@ -562,14 +566,14 @@ async function renderAnswers() {
     </details>
   </div>
   <div class="split">
-    <div class="l card" style="max-height:78vh;overflow:auto;flex:1">
+    <div class="l card tscroll" style="max-height:78vh;overflow:auto;flex:1;padding-top:0">
       <table><thead><tr><th>№</th><th>Замечание</th><th>Ответ</th><th style="width:86px">Статус</th><th style="width:110px">Правка</th></tr></thead>
       <tbody>${d.answers.map((a,i) => `
         <tr id="ansRow${i}" onclick="showAns(${i})" style="cursor:pointer">
           <td>${esc(a.number)}</td><td class="msg">${esc((a.remark||"").slice(0,110))}</td>
           <td class="msg">${esc((a.answer||"").slice(0,110))}</td>
           <td><span class="badge ${flagCls(a)}" title="${flagged(a) ? esc(a.review_flags.join("; ")) : ""}">${(a.needs_ai || !(a.answer||"").trim()) ? "⚠ без ИИ" : (stRu[a.status]||"?") + flagShort(a)}</span></td>
-          <td class="msg" id="ansPl${i}">${a.edit_shall ? (a.edit_location ? esc(a.edit_location.slice(0,40)) : "есть") : "—"}</td>
+          <td class="msg" id="ansPl${i}">${a.edit_shall ? (a.edit_location ? esc(ruSec(a.edit_location).slice(0,40)) : "есть") : "—"}</td>
         </tr>`).join("") || "<tr><td colspan=5>ответов пока нет — загрузите файл замечаний и нажмите «① Найти ответы»</td></tr>"}
       </tbody></table>
     </div>
@@ -700,6 +704,51 @@ function candBody(c) {
 }
 const SEC_RU = {OOS: "ООС", POS: "ПОС", TKR: "ТКР", PPO: "ППО", PZ: "ПЗ", PZU: "ПЗУ", IOS: "ИОС", IEI: "ИЭИ", IGI: "ИГИ",
   IGMI: "ИГМИ", IGDI: "ИГДИ", AR: "АР", KR: "КР", ODI: "ОДИ", PB: "ПБ", SM: "СМ", GOCHS: "ГОЧС", IRD: "ИРД", OTHER: "прочее"};
+/* коды разделов латиницей в тексте «где» («Том 6.2, раздел OOS, п. 3.1») → по-русски (Т8, приёмка: «OOS» у №10, 30,
+   35, 36). Только коды из 3+ букв целым словом (как answers_table.ru_sections): «AR», «KR», «PB» бывают в марках */
+const SEC_LAT_RX = /(^|[^0-9A-Za-z_\-])(PMOOS|OOS|POS|TKR|PPO|PZU|IOS|IEI|IGMI|IGDI|IGI|ODI|GOCHS|IRD)(?![0-9A-Za-z_\-])/g;
+function ruSec(t) {
+  return String(t || "").replace(SEC_LAT_RX, (m, pre, code) => pre + (code === "PMOOS" ? "ПМООС" : SEC_RU[code] || code));
+}
+/* КНОПКИ «Принять место» / «Вставить после заголовка» (Т8, Б-Т8-3; Н21: №30 «Принять место (сходство 58 %)»
+   затирал 9 строк, а у №28 и №51 предупреждение о числах было только выше в карточке): у кнопки — сходство
+   (ниже 0,80 — «сверьте место») и неподтверждённые числа/ссылки ответа; то же — в подтверждении при нажатии */
+const CAND_MIN_SCORE = 0.8;
+function candPct(c) { const s = Number(c && c.score); return isFinite(s) ? Math.round(s * 100) : "?"; }
+function candLow(c) {
+  if (!c || c.mode === "insert") return false;            // вставка после заголовка: абзац не заменяется
+  const s = Number(c.score);
+  return !isFinite(s) || s < CAND_MIN_SCORE;
+}
+/* предупреждения кандидата от сервера (docx_writer._candidate: «сходство N % — ниже 80 %…», «числа без
+   подтверждения: …») — показываются как есть; своё «сверьте место» — только если сервер о сходстве молчит */
+function candServerWarn(c) { return ((c && c.warn) || []).map(String).filter(Boolean); }
+function candScoreWarn(c) {
+  const sw = candServerWarn(c), note = c.note ? esc(c.note) : "";
+  let h = "";
+  if (c.mode === "insert")
+    h = `<div class="mut">Вставка после заголовка: текст «стало» добавляется целиком, прежний текст пункта остаётся; сходство с томом не проверяется — сверьте пункт.</div>`;
+  else if (candLow(c) && !sw.some(w => w.includes("сходство")))
+    h = `<div class="warn">⚠ сходство ${candPct(c)} % — сверьте место${note ? ` (${note})` : ""}: найденный абзац тома будет заменён целиком.</div>`;
+  else if (note)
+    h = `<div class="mut">${note}</div>`;
+  return h + sw.map(w => `<div class="warn">⚠ ${esc(w)}</div>`).join("");
+}
+/* неподтверждённое в ответе — то, что кнопка внесёт в том вместе с правкой */
+function answerUnconfirmed(a) {
+  const out = [], uniq = xs => [...new Set(xs.map(String))];
+  const nums = uniq([...(a.unsupported_numbers || []), ...((a.unsupported_numbers_side || {}).correction || [])]);
+  if (nums.length) out.push("числа без источника: " + nums.join("; "));
+  if ((a.calc_numbers || []).length) out.push("расчётные числа без расчёта: " + uniq(a.calc_numbers).join("; "));
+  const ents = uniq([...(a.unsupported_entities || []), ...(a.unsupported_requisites || [])]);
+  if (ents.length) out.push("ссылки/реквизиты без источника: " + ents.join("; "));
+  if ((a.foreign_pk_values || []).length) out.push("показатели другого ПК: " + uniq(a.foreign_pk_values).join("; "));
+  return out;
+}
+function candAnswerWarn(a) {
+  const u = answerUnconfirmed(a);
+  return u.length ? `<div class="warn">⚠ Перед нажатием: в ответе ${esc(u.join("; "))} — кнопка внесёт их в том как есть, сверьте по источникам.</div>` : "";
+}
 function srcLine(s, unverified) {
   const img = `/api/page_scan?project=${encodeURIComponent(P)}&file=${encodeURIComponent(s.file||"")}&loc=${encodeURIComponent(s.loc||"")}`;
   return `<div style="margin:4px 0;padding:4px 6px;border-left:3px solid var(--line)">
@@ -743,19 +792,20 @@ function showAns(i) {
     <h3>КАК БЫЛО ${a.was_verified ? '<span class="badge g">цитата подтверждена в томе</span>' : (a.edit_was ? '<span class="badge w">не проверено</span>' : "")}</h3>${ta("edWas", a.edit_was, 3)}
     ${a.edit_was_unverified ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${esc(a.edit_was_unverified.slice(0,300))}» — впишите дословную цитату из тома или оставьте пустым.</div>` : ""}
     ${((window._placeCands||{})[String(a.number)]||[]).length ? `<div class="warn">Программа предлагает место для этой правки — проверьте и подтвердите кнопкой. «Принять место»: найденный абзац тома станет «было» и при записи заменится текстом правки. «Вставить после заголовка»: текст правки встанет сразу после заголовка пункта, прежний текст пункта останется — проверьте, нет ли противоречия.</div>` +
+      candAnswerWarn(a) +
       (window._placeCands[String(a.number)]).map((c, j) => `<div style="margin:2px 0;padding:4px 6px;border-left:3px solid #c90">
-        <button class="act" data-placecand="${j}" style="padding:1px 8px">${c.mode === "insert" ? `✔ Вставить после заголовка п. ${esc(c.heading)} (том ${esc(c.volume)})` : `✔ Принять место (том ${esc(c.volume)}, сходство ${Math.round(c.score*100)}%)`}</button>
-        ${candBody(c)}</div>`).join("") : ""}
+        <button class="act" data-placecand="${j}" style="padding:1px 8px">${c.mode === "insert" ? `✔ Вставить после заголовка п. ${esc(c.heading)} (том ${esc(c.volume)})` : `✔ Принять место (том ${esc(c.volume)}, сходство ${candPct(c)} %)`}</button>
+        ${candScoreWarn(c)}${candBody(c)}</div>`).join("") : ""}
     ${(a.edit_was_candidates||[]).length ? `<div class="mut">Похожие фрагменты тома (выберите дословное «было»):</div>` +
       a.edit_was_candidates.map((c, i) => `<div style="margin:2px 0;padding:3px 6px;border-left:3px solid var(--line)">
         <button class="sec" data-wascand="${i}" style="padding:1px 6px">✔ взять</button> <span class="mut">том ${esc(c.volume)} · ${Math.round(c.score*100)}%</span>
         <div class="msg">${esc(c.quote)}</div></div>`).join("") : ""}
     ${Object.keys(a.volume_edits||{}).length ? `<div class="mut">Правки по томам:</div>` + Object.entries(a.volume_edits).map(([t, e]) =>
       `<div style="margin:3px 0;padding:4px 6px;border-left:3px solid var(--b)"><b>том ${esc(t)}</b> ${e.was_verified ? '<span class="badge g">было подтверждено</span>' : (e.edit_was_unverified ? '<span class="badge w">было не найдено</span>' : "")}
-       <div class="msg">где: ${esc(e.edit_location||"—")}<br>было: ${esc(e.edit_was||e.edit_was_unverified||"—")}<br>стало: ${esc((e.edit_shall||"—").replace(/\*\*/g, ""))}</div></div>`).join("") : ""}
+       <div class="msg">где: ${esc(ruSec(e.edit_location)||"—")}<br>было: ${esc(e.edit_was||e.edit_was_unverified||"—")}<br>стало: ${esc((e.edit_shall||"—").replace(/\*\*/g, ""))}</div></div>`).join("") : ""}
     <div class="mut">где найдено «было»:</div>
     ${ws.file ? srcLine(ws, false) : "<div class='msg'>цитата в фрагментах контекста не найдена — проверьте текст «было» по тому</div>"}
-    <label>ГДЕ ПРАВИТЬ (том, пункт, таблица): <input type="text" id="edLoc" value="${esc(a.edit_location)}" style="width:100%"></label>
+    <label>ГДЕ ПРАВИТЬ (том, пункт, таблица): <input type="text" id="edLoc" value="${esc(ruSec(a.edit_location))}" style="width:100%"></label>
     <h3>КАК ДОЛЖНО БЫТЬ</h3>${ta("edShall", a.edit_shall, 5)}
     <div class="mut">встанет в том: ${pl ? esc(pl) : "нажмите «🔎 Проверить размещение правок» (нужны загруженные тома во ВЫГРУЗКЕ)"}</div>
     ${((window._previewCh||{})[String(a.number)]||[]).length ? `<div class="mut" style="margin-top:4px"><b>ПРЕДПРОСМОТР ПРАВКИ</b> — было → станет (удалённое зачёркнуто красным, добавленное — зелёным; куда и как — в строке над текстом):</div>` +
@@ -775,8 +825,15 @@ function showAns(i) {
   $("ansDetail").querySelectorAll("[data-placecand]").forEach(b => b.onclick = async () => {
     const c = ((window._placeCands||{})[String(a.number)]||[])[+b.dataset.placecand];
     if (!c) return;
-    // «Принять место» принимает и сам ответ — у ответа с пометками только осознанно (Т8, C3)
-    if (flagged(a) && !confirm(`У ответа №${a.number} есть пометки проверки: ${a.review_flags.join("; ")}.\n` +
+    // «Принять место» принимает и сам ответ — у ответа с пометками только осознанно (Т8, C3); низкое сходство и
+    // неподтверждённые числа/ссылки — тоже в подтверждении (Т8, Б-Т8-3)
+    const why = [];
+    if (flagged(a)) why.push(`пометки проверки: ${a.review_flags.join("; ")}`);
+    const sw = candServerWarn(c);
+    if (candLow(c) && !sw.some(w => w.includes("сходство")))
+      why.push(`сходство ${candPct(c)} % — найденный абзац тома будет заменён целиком, сверьте место`);
+    why.push(...sw, ...answerUnconfirmed(a));
+    if (why.length && !confirm(`Ответ №${a.number}:\n— ${why.join("\n— ")}\n\n` +
         "Принять место и ответ? Пометки останутся в сдаточных документах, пока их причина не исправлена в ответе.")) return;
     try {
       await api("corr_accept", {project: P, number: a.number, volume: c.volume, text: c.text, mode: c.mode || "replace", heading: c.heading || ""});
@@ -817,7 +874,7 @@ async function checkPlacement() {
       const shall = c.shall_full || c.correction || "", was = c.was_full || c.was || "";
       (chs[String(c.number)] = chs[String(c.number)] || []).push({volume: c.volume_token || v.volume, placed: c.placed, hint: c.hint || "",
                                                                   blocked: c.candidate_blocked || "", was, shall});
-      if (c.candidate && c.candidate.text) (cands[String(c.number)] = cands[String(c.number)] || []).push({volume: c.volume_token || v.volume, text: c.candidate.text, score: c.candidate.score, shall, mode: c.candidate.mode || "replace", heading: c.candidate.heading || ""});
+      if (c.candidate && c.candidate.text) (cands[String(c.number)] = cands[String(c.number)] || []).push({volume: c.volume_token || v.volume, text: c.candidate.text, score: c.candidate.score, shall, mode: c.candidate.mode || "replace", heading: c.candidate.heading || "", note: c.candidate.note || "", warn: c.candidate.warn || []});
     }
     window._placement = map; window._placeCands = cands; window._previewCh = chs;
     (window._ans||[]).forEach((a, i) => { const el = $("ansPl"+i); if (el && map[String(a.number)]) el.textContent = map[String(a.number)].slice(0, 60); });

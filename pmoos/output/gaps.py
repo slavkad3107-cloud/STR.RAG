@@ -47,7 +47,7 @@ def _kind(text: str) -> tuple[str, str]:
 def collect_gaps(project: str) -> dict[str, Any]:
     """Собрать реестр пробелов из ответов Блока 1."""
     from ..pipeline.block1_answers import load_answers
-    from .answers_table import mark_text, review_flags
+    from .answers_table import mark_text, review_flags, ru_sections
     rows: list[dict] = []
     for a in (load_answers(project) or {}).get("answers", []):
         need: list[str] = []
@@ -73,7 +73,8 @@ def collect_gaps(project: str) -> dict[str, Any]:
                 "kind_human": human,
                 "need": item,
                 "volume": a.get("oos_volume", "") or "",
-                "location": mark_text(a.get("edit_location", "") or "", a, numbers=False),
+                # «раздел OOS» → «раздел ООС» (Т8, приёмка)
+                "location": mark_text(ru_sections(a.get("edit_location", "") or ""), a, numbers=False),
                 "category": a.get("category", "") or "",
                 "remark": (a.get("remark") or "")[:400],
                 "status": a.get("status", "proposed"),

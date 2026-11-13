@@ -47,6 +47,29 @@ MARK_CALC = "[⚠ расчётное — до расчёта]"
 _CALC_SUFFIX = "(расчётное значение без расчёта)"
 # поля для заполнения в «стало» (как в block1_answers: «<объём ГВС>», «____», «ХХ»)
 _PLACEHOLDER_RX = re.compile(r"<[^<>\n]{2,80}>|_{3,}|\bХХ+\b|\bXX+\b")
+# коды разделов ПД латиницей (служебное поле section; ИИ пишет «раздел OOS» в «где») → по-русски, как в интерфейсе
+# (Т8, приёмка: «OOS» в поле «где» у №10, 30, 35, 36). Только коды из 3+ букв целым словом: «AR», «KR», «PB»
+# бывают частью марок и обозначений
+_SEC_RU = {"PMOOS": "ПМООС", "OOS": "ООС", "POS": "ПОС", "TKR": "ТКР", "PPO": "ППО", "PZU": "ПЗУ", "IOS": "ИОС",
+           "IEI": "ИЭИ", "IGI": "ИГИ", "IGMI": "ИГМИ", "IGDI": "ИГДИ", "ODI": "ОДИ", "GOCHS": "ГОЧС", "IRD": "ИРД"}
+_SEC_LAT_RX = re.compile(r"(?<![0-9A-Za-z_\-])(" + "|".join(sorted(_SEC_RU, key=len, reverse=True))
+                         + r")(?![0-9A-Za-z_\-])")
+
+
+def ru_sections(t: str) -> str:
+    """«Том 6.1, раздел OOS, п. 3.5.1» → «Том 6.1, раздел ООС, п. 3.5.1» — для печати «где» (Т8, приёмка)."""
+    return _SEC_LAT_RX.sub(lambda m: _SEC_RU[m.group(1)], str(t or ""))
+
+
+# колонка ИСТОЧНИК: «раздел: OOS; файл: …» (common.source_ref_lines пишет код раздела как есть) — после «раздел:»
+# код однозначен, поэтому по-русски и двухбуквенные; имя файла не трогается
+_SEC_RU_ALL = {**_SEC_RU, "PZ": "ПЗ", "AR": "АР", "KR": "КР", "PB": "ПБ", "SM": "СМ", "OTHER": "прочее"}
+_SRC_SEC_RX = re.compile(r"(раздел:?\s+)([A-Z]{2,6})(?=[;,\s)]|$)")
+
+
+def _sources_ru(a: dict) -> str:
+    return "\n".join(_SRC_SEC_RX.sub(lambda m: m.group(1) + _SEC_RU_ALL.get(m.group(2), m.group(2)), x)
+                     for x in source_ref_lines(a))
 # узкий/неразрывный пробел и неразрывный дефис → обычные: ИИ пишет «№ 0456/23-01» то с узким пробелом, то с обычным,
 # и сущность из «стало» не находилась в «не хватает данных» (Т8, №10). Замена знак в знак — длина не меняется
 _ODD_CHARS = str.maketrans({"\u00a0": " ", "\u202f": " ", "\u2009": " ", "\u2007": " ", "\u2011": "-"})
@@ -389,12 +412,20 @@ def edit_incomplete(a: dict, *, any_status: bool = False) -> bool:
     """Правка не завершена (Т8, C3: раньше — только при answer_overclaims): ИИ заявил «внесено», а правка не
     сделана; в «стало» числа без источника при «Требуется…» или расчётные числа до расчёта (shall_unverified —
     в том правка автоматически не вносится); в «стало»/описании правки остались поля для заполнения.
-    any_status — и у отклонённого ответа (см. review_flags)."""
+    any_status — и у отклонённого ответа (см. review_flags).
+    Расчётное замечание (calc_task) — правка не завершена, пока «стало» не внёс эксперт: программа расчёт не
+    выполняет, «стало» ИИ — описание без результатов (Т8, приёмка: у №2, 13, 21, 58 бейдж был без
+    «не завершена», хотя в «стало» — «результаты расчёта представлены…»/«дополнительно учтены»). То же
+    правило — block1_answers.not_ready_reason («выполнить расчёт по „Заданию расчётчику“»)."""
     if a.get("status") == "rejected" and not any_status:
         return False
     if a.get("answer_overclaims"):
         return True
-    edit = " ".join([str(a.get("edit_shall") or ""), str(a.get("correction") or "")] +
+    if str(a.get("calc_task") or "").strip():
+        from ..pipeline.volumes import _expert_field
+        if not _expert_field(a, "edit_shall"):
+            return True
+    edit =" ".join([str(a.get("edit_shall") or ""), str(a.get("correction") or "")] +
                     [str(ed.get("edit_shall") or "") for ed in (a.get("volume_edits") or {}).values()
                      if isinstance(ed, dict)]).strip()
     if not edit:
@@ -444,7 +475,7 @@ def _edit_block(a: dict) -> str:
     Т8: пометки — в каждом поле отдельно; цитата «было» — текст тома, печатается дословно."""
     parts = []
     if a.get("edit_location"):
-        parts.append(f"ГДЕ ПРАВИТЬ: {_mark_unconfirmed(str(a['edit_location']), a)}")
+        parts.append(f"ГДЕ ПРАВИТЬ: {_mark_unconfirmed(ru_sections(a['edit_location']), a)}")
     if a.get("edit_was"):
         parts.append(f"БЫЛО: «{a['edit_was']}»")
     if a.get("edit_shall"):
@@ -576,7 +607,7 @@ def build_answers_table_docx(project: str, *, out_path: str | Path | None = None
         cell_text(cells[2], a.get("oos_volume", "") or "—", size=8)
         cell_text(cells[3], a.get("remark", "") or "—", size=9)
         cell_text(cells[4], _answer_body(a), size=9)   # ответ / правка / ГДЕ / БЫЛО / СТАЛО / ПРИЛОЖИТЬ
-        cell_text(cells[5], "\n".join(source_ref_lines(a)), size=8, color=(0x44, 0x44, 0x44))
+        cell_text(cells[5], _sources_ru(a), size=8, color=(0x44, 0x44, 0x44))
         cell_text(cells[6], _status_ru(a), size=9)
 
     set_col_widths(table, _WIDTHS_IN)
@@ -620,7 +651,7 @@ def build_answers_table_xlsx(project: str, *, out_path: str | Path | None = None
             a.get("oos_volume", "") or "",
             a.get("remark", "") or "",
             _answer_body(a),                 # ответ / правка / ГДЕ / БЫЛО / СТАЛО / ПРИЛОЖИТЬ — с пометками (Т8)
-            "\n".join(source_ref_lines(a)),
+            _sources_ru(a),
             _status_ru(a),
         ]
         for c, v in enumerate(values, 1):

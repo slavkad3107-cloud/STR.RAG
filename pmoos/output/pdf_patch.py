@@ -312,12 +312,15 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
             # статус финал-проверки уже начинается с «⚠» («⚠ заменено — проверить числа…»), а выноска сама пишет
             # «⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ:» — без второго значка (Т8, проверка R7: «…ВНЕСЕНИЕМ: ⚠ заменено…»)
             warn = re.sub(r"^\s*⚠\s*", "", str(it.get("warn") or ""))
+            # Т8, Б-Т8-5: в тексте выноски «стало» — с пометками у неподтверждённых значений («[⚠ нет в источниках]»,
+            # «[⚠ число не подтверждено]»); место ищется по чистому «стало»
+            shall_show = (it.get("edit_shall_marked") or "").strip() or shall
             if it.get("place_unreliable"):
                 # Т8, A12: программа сама сочла место не по теме замечания — выноска не к случайному совпадению
                 # (6.x №71: у «Списка сокращений» на стр. 13), а в сводку на первой странице. Своя причина (place_why) —
                 # у «стало» со штампом листа: там место не «не по теме», а текст правки надо очистить (проверка R3)
                 why = str(it.get("place_why") or "") or "место правки в томе не подтверждено (не по теме замечания)"
-                loose.append((num, it.get("edit_location") or "—", was, shall,
+                loose.append((num, it.get("edit_location") or "—", was, shall_show,
                               why + (f"; ⚠ {warn[:200]}" if warn else "")))
                 report.append({"number": num, "status": "сводка на стр. 1", "page": 1,
                                "note": f"{why} — см. сводку на первой странице"})
@@ -356,7 +359,7 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                             + (f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {warn[:300]}\n" if warn else "")
                             + f"ГДЕ: {it.get('edit_location') or '—'}\n"
                             + (f"БЫЛО (не найдено дословно): {was[:400]}\n" if was else "")
-                            + f"СТАЛО / ДОБАВИТЬ: {shall[:1200]}", icon="Insert")
+                            + f"СТАЛО / ДОБАВИТЬ: {shall_show[:1300]}", icon="Insert")
                         note.set_info(title=f"STR.RAG №{num}")
                         note.update()
                         toc.append([1, f"☆ ПРАВКА №{num} (у похожего текста"
@@ -382,7 +385,7 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                         +
                         f"ГДЕ: {it.get('edit_location') or '—'}\n"
                         + (f"БЫЛО (не найдено дословно): {was[:400]}\n" if was else "")
-                        + f"СТАЛО / ДОБАВИТЬ: {shall[:1200]}", icon="Insert")
+                        + f"СТАЛО / ДОБАВИТЬ: {shall_show[:1300]}", icon="Insert")
                     note.set_info(title=f"STR.RAG №{num}")
                     note.update()
                     toc.append([1, f"☆ ПРАВКА №{num} (у {label}) — стр. {pno + 1}", pno + 1])
@@ -390,7 +393,7 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                     report.append({"number": num, "status": "выноска у пункта", "page": pno + 1,
                                    "note": f"{why}; выноска у «{label}», стр. {pno + 1}"})
                 else:
-                    loose.append((num, it.get("edit_location") or "—", was, shall,
+                    loose.append((num, it.get("edit_location") or "—", was, shall_show,
                                   why + (f"; ⚠ {warn[:200]}" if warn else "")))
                     report.append({"number": num, "status": "сводка на стр. 1", "page": 1,
                                    "note": f"{why}; место в PDF не определено — см. сводку на первой странице"})
@@ -416,7 +419,7 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                                            + (f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {warn[:300]}\n" if warn else "")
                                            +
                                            f"ГДЕ: {it.get('edit_location') or '—'}\n"
-                                           f"БЫЛО: {was[:400]}\nСТАЛО: {shall[:1200]}",
+                                           f"БЫЛО: {was[:400]}\nСТАЛО: {shall_show[:1300]}",
                                            icon="Comment")
                 note.set_info(title=f"STR.RAG №{num}")
                 note.update()
@@ -436,7 +439,7 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
             note = doc[0].add_text_annot(
                 fitz.Point(8, 30 + 22 * (k % 34)),
                 f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — МЕСТО ОПРЕДЕЛИТЬ ВРУЧНУЮ ({why_l})\nГДЕ: {loc}\n"
-                + (f"БЫЛО: {was[:400]}\n" if was else "") + f"СТАЛО / ДОБАВИТЬ: {shall[:1200]}",
+                + (f"БЫЛО: {was[:400]}\n" if was else "") + f"СТАЛО / ДОБАВИТЬ: {shall[:1300]}",
                 icon="Help")
             note.set_info(title=f"STR.RAG №{num}")
             note.update()
