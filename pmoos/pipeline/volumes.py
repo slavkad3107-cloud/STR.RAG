@@ -356,10 +356,18 @@ def _project_corpus(project: str) -> dict:
         # тома самого раздела (неисправленные ООС) — НЕ источник подтверждения: в них могут
         # быть те же ошибки, что и в «стало» (аудит Opus 25.09: «ст. 87» подтверждалась томом)
         oos_files = set(oos_volumes(project, "OOS").values())
-        texts_ = [t for t, pl in zip(data.get("texts") or [], data.get("payloads") or [])
-                  if (pl or {}).get("file") not in oos_files]
-        text = decode_garbled(" ".join(texts_))
-        rec = {"key": _alnum_key(text), "tokens": tok_norm(text), "text": text}
+        kept_ = [(t or "", (pl or {}).get("file") or "") for t, pl in zip(data.get("texts") or [], data.get("payloads") or [])
+                 if (pl or {}).get("file") not in oos_files]
+        texts_ = [t for t, _f in kept_]
+        text = decode_garbled(" ".join(texts_))           # декодер посимвольный — смещения сохраняются
+        # начало каждого фрагмента и его пусковой комплекс — чтобы число подтверждалось документами
+        # своего ПК (Т8, B5: ПОС ПК 1 не подтверждает число тома ПК 2)
+        starts, pos_ = [], 0
+        for t in texts_:
+            starts.append(pos_)
+            pos_ += len(t) + 1
+        rec = {"key": _alnum_key(text), "tokens": tok_norm(text), "text": text, "starts": starts,
+               "pks": [pk_of(volume_token(f)) for _t, f in kept_]}
     except Exception:  # noqa: BLE001
         rec = {"key": "", "tokens": "", "text": ""}
     _PROJECT_KEYS.clear()
@@ -460,26 +468,147 @@ def _same_context_in_volume(canon: str, fam: str, raw: str, shall: str, toks: li
     return False
 
 
+def _project_context_confirms(project: str | None, canon: str, fam: str, raw: str, shall: str,
+                              pk: str | None) -> bool:
+    """Короткое число с единицей («8 чел.», «3 м», «27 км») есть в остальной базе проекта (без томов ООС)
+    В ТОМ ЖЕ ОКРУЖЕНИИ — ≥ 2 общих значимых слова в ±120 знаков, — и в документе своего ПК или без ПК
+    (Т8, B5: однозначные числа стали проверяться, и «ИТР — 8 чел.», «служащие — 1 чел.» из ПОС, «500 м»,
+    «27 км» из ИЭИ помечались как выдумка: фрагменты ответа таблицу ПОС не содержат). Число чужого ПК
+    (ПОС ПК 1 для тома ПК 2) не подтверждает."""
+    if not project or not canon or not fam:
+        return False
+    rec = _project_corpus(project)
+    text = rec.get("text") or ""
+    starts, pks = rec.get("starts") or [], rec.get("pks") or []
+    if not text or not starts:
+        return False
+    if "num_idx" not in rec:                     # все «число + единица» базы — один проход (~3 с), кэш на процесс
+        idx: dict[tuple[str, str], list[int]] = {}
+        for m in _NUM_TOK_RX.finditer(text):
+            um = _UNIT_AFTER_RX.match(text[m.end(): m.end() + 14])
+            if um:
+                t = re.sub(r"\s", "", m.group(0)).replace(",", ".")
+                idx.setdefault((t.rstrip("0").rstrip(".") if "." in t else t, um.lastgroup or ""), []).append(m.start())
+        rec["num_idx"] = idx
+    found = rec["num_idx"].get((canon, fam)) or []
+    if not found:
+        return False
+    from ..output.docx_writer import _sig_words
+    near: set[str] = set()
+    for mm in list(re.finditer(r"(?<![\d.,])" + re.escape(raw.strip()) + r"(?![\d])", shall))[:3]:
+        near |= _sig_words(shall[max(0, mm.start() - 120): mm.end() + 80])
+    if len(near) < 2:
+        return False
+    import bisect
+    for p in found[:3000]:
+        ci = bisect.bisect_right(starts, p) - 1
+        cpk = pks[ci] if 0 <= ci < len(pks) else None
+        if pk and cpk and cpk != pk:
+            continue
+        if len(near & _sig_words(text[max(0, p - 120): p + 80])) >= 2:
+            return True
+    return False
+
+
 def _claims_done_without_edit(a: dict) -> bool:
     """«Стало» совпало с томом (no_change / already_in_volume), а ответ или correction заявляет
     «уточнено/внесено» — пометить «ПРАВКА НЕ ЗАВЕРШЕНА» (приёмка Т7, №7: no_change=True, но
-    «уточнены категория и ВРИ», а answer_overclaims=False — флаг ставился до перепроверки)."""
+    «уточнены категория и ВРИ», а answer_overclaims=False — флаг ставился до перепроверки).
+    Т8, B3: частный случай общего правила block1_answers.overclaim_reason — оставлен для
+    совместимости; перепроверка зовёт recheck_overclaim (флаг там и ставится, и снимается)."""
     if a.get("answer_overclaims") or not (a.get("no_change") or a.get("already_in_volume")):
         return False
     try:
-        from .block1_answers import _DONE_RX
+        from .block1_answers import recheck_overclaim
     except Exception:  # noqa: BLE001
         return False
-    ans = a.get("answer") or ""
-    if not (_DONE_RX.search(ans.replace("ё", "е")) or _DONE_RX.search((a.get("correction") or "").replace("ё", "е"))):
+    recheck_overclaim(a)
+    return bool(a.get("answer_overclaims"))
+
+
+def _already_in_volume(shall: str, was_by_tok: dict[str, str], toks: list[str], texts: dict[str, str]) -> bool:
+    """«СТАЛО» УЖЕ ЕСТЬ В ТОМЕ (приёмка: №29, 44, 66 — «уточнены», а текст повторяет том) — но только
+    ВНЕ места самого «было» (Т8, B2: правка, удаляющая конец предложения, «…по мере накопления в
+    обязательном порядке не реже одного раза в сутки.» → «…по мере накопления.», давала «стало» —
+    подстроку тома, потому что оно входит в само «было»: already_in_volume, ответ переписан в
+    «ПРАВКА НЕ ЗАВЕРШЕНА», план — пропуск). Найденное в томе «было» вырезается из ключа тома; «было»
+    пустое или в томе не найдено — ищем по всему тому, как раньше."""
+    from ..output.docx_writer import _alnum_key
+    key = _alnum_key(shall)
+    if len(key) < 80:
         return False
-    a["answer_overclaims"] = True
-    if not ans.startswith("ПРАВКА НЕ ЗАВЕРШЕНА"):
-        a["answer"] = ("ПРАВКА НЕ ЗАВЕРШЕНА — «стало» совпадает с текстом тома: изменение не составлено, "
-                       "правку подготовить вручную или обосновать, что она не требуется.\nЧерновик ответа: " + ans)
-    if a.get("confidence") != "low":
-        a["confidence"] = "low"
-    return True
+    for t in toks:
+        vk = _vol_key(t, texts)
+        if key not in vk:
+            continue
+        wk = _alnum_key(was_by_tok.get(t) or "")
+        if len(wk) >= 12 and wk in vk:
+            vk = vk.replace(wk, "\x00")          # разделитель: текст до и после «было» не склеивается
+        if key in vk:
+            return True
+    return False
+
+
+def _expert_field(a: dict, field: str) -> bool:
+    """Поле ответа написал ЭКСПЕРТ (Т8, B1): edit_answer записывает, какие поля он действительно
+    изменил (expert_fields). У ответа, правленного до этого (status «edited» без списка), история правки
+    неизвестна (Т8, проверка R3): его ТЕКСТ ОТВЕТА считаем экспертным — программа его не переписывает, как
+    и раньше, — а «стало» и прочие поля — нет: защита от расчётных чисел ИИ и чисел без источника остаётся,
+    как была до v0.56, и снимается, когда эксперт сам поправит «стало» (edit_answer запишет поле)."""
+    if "expert_fields" in a:
+        return field in (a.get("expert_fields") or [])
+    return a.get("status") == "edited" and field == "answer"
+
+
+def _calc_still_present(calc: list, a: dict) -> list:
+    """Т8, B1(1): расчётные числа ИИ, которые ЕЩЁ стоят в «стало»/правках по томам. Эксперт заменил
+    «0,2 м» на «7 м» — «0,2» уже не догадка в правке, а «7» — число эксперта, не догадка ИИ: «стало»,
+    написанное экспертом, в счёт не идёт (правки по томам в форме не правятся — их числа остаются)."""
+    parts = [] if _expert_field(a, "edit_shall") else [a.get("edit_shall") or ""]
+    parts += [str(ed.get("edit_shall") or "") for ed in (a.get("volume_edits") or {}).values() if isinstance(ed, dict)]
+    txt = "\n".join(p for p in parts if p.strip())
+    if not txt:
+        return []
+    _, pairs = _num_unit_pairs(txt)
+    with_unit = {c for c, f in pairs if f}
+    flat = re.sub(r"\s+", " ", txt.replace(" ", " ").replace(" ", " ")).lower()
+    out = []
+    for x in calc or []:
+        sx = str(x)
+        if re.search(r"[^\d.,\s]", sx):              # «0,5 доли ПДК» — по тексту
+            if re.sub(r"\s+", " ", sx).lower() in flat:
+                out.append(x)
+        elif sx in with_unit:
+            out.append(x)
+    return out
+
+
+_TOP_REF_RX = re.compile(r"см\.\s*поле|edit_shall|см\.\s*(?:общ\w*|выше)", re.I)
+
+
+def foreign_pk_flags(a: dict, pp: dict[str, dict]) -> list[str]:
+    """Показатели чужого ПК по ответу (Т8, B6б): правка по тому — своим ПК; СВОДНОЕ «стало» ответа на
+    несколько томов проверяется для каждого тома, куда оно уйдёт (docx_writer._volume_answers: в том
+    без своей правки или со ссылкой «см. поле edit_shall») — №70: сводное «стало» с показателями всех
+    трёх ПК; правки по томам есть — в тома оно не идёт, флаг не нужен."""
+    tvs = [str(t) for t in (a.get("target_volumes") or [])]
+    shall = a.get("edit_shall") or ""
+    ve = a.get("volume_edits") or {}
+    out: list[str] = []
+    if len(tvs) == 1:
+        out += foreign_pk_values(shall, pk_of(tvs[0]), pp)
+    elif len(tvs) > 1 and shall.strip():
+        for t in tvs:
+            ed = ve.get(t)
+            own = (ed.get("edit_shall") or "").strip() if isinstance(ed, dict) else ""
+            if own and not (_TOP_REF_RX.search(own) and not _TOP_REF_RX.search(shall)):
+                continue                                  # у тома своя правка — сводное поле туда не идёт
+            # сводное поле по построению перечисляет все ПК — «своё значение рядом» его не оправдывает
+            out += [f"том {t}: {x}" for x in foreign_pk_values(shall, pk_of(t), pp, own_ok=False)]
+    for tok, ed in ve.items():
+        if isinstance(ed, dict):
+            out += [f"том {tok}: {x}" for x in foreign_pk_values(ed.get("edit_shall") or "", pk_of(str(tok)), pp)]
+    return list(dict.fromkeys(out))
 
 
 def _is_oos_source(x: dict, oos_files: set[str]) -> bool:
@@ -492,11 +621,18 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
     """ПЕРЕПРОВЕРКА ФЛАГОВ готовых ответов без ИИ (раунд 4, тестировщик №4): числа
     «стало» сверяются с ПОЛНЫМ текстом тома-адресата + фрагментами-источниками +
     замечанием. Ложные тревоги (даты, ФККО, шифры, число есть в томе) снимаются,
-    пропущенные выдумки «число + единица» добавляются; «стало» ≈ «было» → no_change."""
+    пропущенные выдумки «число + единица» добавляются; «стало» ≈ «было» → no_change.
+    Т8, B1: флаги считаются ЗАНОВО, а не только выставляются — расчётные числа, «стало» = «было»,
+    «уже есть в томе» и «ПРАВКА НЕ ЗАВЕРШЕНА» снимаются, когда причины больше нет (эксперт
+    поправил «стало» или ответ); пустое «стало» тоже перепроверяется (флаги старого текста уходят)."""
     try:
         from ..output.docx_writer import _same_text
     except Exception:  # noqa: BLE001
         _same_text = lambda a, b: False      # noqa: E731
+    try:
+        from .block1_answers import recheck_overclaim
+    except Exception:  # noqa: BLE001
+        recheck_overclaim = None
     try:
         passport_txt = passport_text(project, oos_volumes(project, "OOS"))
     except Exception:  # noqa: BLE001
@@ -505,12 +641,16 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         oos_files = set(oos_volumes(project, "OOS").values())
     except Exception:  # noqa: BLE001
         oos_files = set()
+    try:
+        pp_all = passport(project)
+    except Exception:  # noqa: BLE001
+        pp_all = None
     vol_tok_cache: dict[str, str] = {}
     changed = cleared = added = nochange = 0
     for a in answers:
         shall = (a.get("edit_shall") or "").strip()
-        if not shall:
-            continue
+        if not shall and a.get("needs_ai"):
+            continue                                        # заглушка «ИИ не ответил» — флагов нет
         toks = [t for t in (a.get("target_volumes") or []) if t in texts] or list(texts)
         # из тома — ТОЛЬКО окрестность места правки (±1500 знаков вокруг «было»): сверка по
         # всему тому подтверждала выдумки случайными совпадениями (тестировщик №5: «0,2 м»
@@ -530,7 +670,7 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         ctx = "\n".join(near_parts) + "\n" + (a.get("remark") or "") + "\n" + passport_txt + "\n" + \
             "\n".join(str(x.get("snippet") or "") for x in ext_sources)
         old = list(a.get("unsupported_numbers") or [])
-        new = unsupported_numbers(shall, ctx, project=project)
+        new = unsupported_numbers(shall, ctx, project=project) if shall else []
         if new:
             # приёмка, рек. 7: 78 % флагов были ложными — число есть в томе, но дальше 1500
             # знаков. Окрестность обязательна только когда «стало» МЕНЯЕТ число из «было»
@@ -540,6 +680,8 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             _, was_pairs = _num_unit_pairs(a.get("edit_was") or "")
             was_fams = {f for _, f in was_pairs}
             whole_nums, whole_pairs = _num_unit_pairs("\n".join(texts[t] for t in toks))
+            _tv = list(a.get("target_volumes") or [])
+            pk_ans = pk_of(str(_tv[0])) if len(_tv) == 1 else None
             kept = []
             for label in new:
                 head = _num_head(label)
@@ -547,10 +689,19 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                 _nm = _NUM_TOK_RX.match(label)
                 um = _UNIT_AFTER_RX.match(label[_nm.end():]) if _nm else None
                 fam = (um.lastgroup or "") if um else ""
+                if fam and _nm and not specific_number(canon) and \
+                        _project_context_confirms(project, canon, fam, _nm.group(0), shall, pk_ans):
+                    continue                                # в базе проекта (своего ПК) в том же окружении
                 if fam and fam in was_fams:
                     kept.append(label)                      # меняет значение из «было» — строго
-                elif (fam and specific_number(canon) and (canon, fam) in whole_pairs) or (not fam and canon in whole_nums):
+                elif fam and specific_number(canon) and (canon, fam) in whole_pairs:
                     continue                                # есть в томе — не выдумка (с единицей — только характерное)
+                elif not fam and canon in whole_nums:
+                    # число без единицы есть в томе; из строки таблицы — только рядом с подписью строки
+                    # или заголовком столбца (Т8, B5: «Высота источника | 0,2 | 5» подтверждалось любым «0,2»)
+                    if specific_number(canon) or _table_num_in_volume(canon, label, shall, toks, texts):
+                        continue
+                    kept.append(label)
                 elif fam and (canon, fam) in whole_pairs and _nm and \
                         _same_context_in_volume(canon, fam, _nm.group(0), shall, toks, texts):
                     continue                                # скопировано из тома вместе с окружением («(7‑23 ч)»)
@@ -569,10 +720,17 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         if _side != (a.get("unsupported_numbers_side") or {}):
             a["unsupported_numbers_side"] = _side
             changed += 1
-        # РАСЧЁТНЫЕ ЧИСЛА (узел 4) перепроверкой не снимаются: в расчётном ответе любое число
-        # с единицей — догадка ИИ до расчёта (ревью кода Т7, дефект 4: _reflag стирал метку
-        # «(расчётное значение без расчёта)» у 8 из 9 ответов и снимал запрет внесения)
-        for x in a.get("calc_numbers") or []:
+        # РАСЧЁТНЫЕ ЧИСЛА (узел 4) перепроверкой не снимаются, пока стоят в правке: в расчётном ответе
+        # любое число с единицей — догадка ИИ до расчёта (ревью кода Т7, дефект 4: _reflag стирал метку
+        # «(расчётное значение без расчёта)» у 8 из 9 ответов и снимал запрет внесения). Т8, B1(1): но
+        # число, которого в «стало»/правках по томам уже нет (эксперт заменил «0,2 м» на «7 м»), и
+        # «стало», написанное экспертом, — не догадка ИИ: метка и запрет по ним снимаются
+        calc_old = list(a.get("calc_numbers") or [])
+        calc_now = _calc_still_present(calc_old, a)
+        if calc_now != calc_old:
+            a["calc_numbers"] = calc_now
+            changed += 1
+        for x in calc_now:
             lab = f"{x} (расчётное значение без расчёта)"
             if lab not in new:
                 new.append(lab)
@@ -583,23 +741,14 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             added += len(new_heads - old_heads)
             a["unsupported_numbers"] = new
             changed += 1
-        nc = bool((a.get("edit_was") or "").strip()) and _same_text(shall, a.get("edit_was") or "")
-        if nc and not a.get("no_change"):
-            a["no_change"] = True
-            nochange += 1
-            changed += 1
-        if _claims_done_without_edit(a):
-            changed += 1
+        # «СТАЛО» = «БЫЛО» — считается заново (Т8, B1(2): флаг только ставился и не снимался)
+        _was = (a.get("edit_was") or "").strip()
+        nc = bool(shall) and bool(_was) and (normalize(shall) == normalize(_was) or _same_text(shall, _was))
         # показатели чужого пускового комплекса (приёмка, рек. 6) — без ИИ, по паспорту ПК
         try:
-            pp_all = passport(project)
-            tvs = list(a.get("target_volumes") or [])
-            fp: list[str] = []
-            if len(tvs) == 1:
-                fp = foreign_pk_values(shall, pk_of(tvs[0]), pp_all)
-            for tok, ed in (a.get("volume_edits") or {}).items():
-                if isinstance(ed, dict):
-                    fp += [f"том {tok}: {x}" for x in foreign_pk_values(ed.get("edit_shall") or "", pk_of(tok), pp_all)]
+            if pp_all is None:
+                raise ValueError("нет паспорта ПК")
+            fp = foreign_pk_flags(a, pp_all)
             if fp != list(a.get("foreign_pk_values") or []):
                 a["foreign_pk_values"] = fp
                 changed += 1
@@ -611,7 +760,7 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         # названием — детектор чисел их не видит): нормативы, статьи, названия документов и
         # организации из «стало» и текста ответа, которых нет в замечании, источниках и томе
         try:
-            from ..output.docx_writer import _novel_entities, _alnum_key
+            from ..output.docx_writer import _novel_entities
             # основа подтверждения: замечание, «было», источники ответа (кроме фрагментов тома-адресата)
             # и остальная база проекта (pkey, без ООС). Сам том ООС — НЕ источник (ревью Opus 27.09:
             # «ст. 87» из неисправленного тома снова проходила)
@@ -625,7 +774,7 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             vtoks = " ".join(vol_tok_cache.setdefault(t, tok_norm(texts[t])) for t in toks if t in texts)
             _ne = lambda t: _novel_entities(t, basis, extra_key=pkey, extra_tokens=ptok,   # noqa: E731
                                             known_volumes=vols_known, volume_tokens=vtoks)
-            ents_shall = _ne(shall)
+            ents_shall = _ne(shall) if shall else []
             # правки по томам тоже уходят в тома (приёмка Т7: «ЭкоПолигон» в volume_edits №20)
             for _tok, _ed in (a.get("volume_edits") or {}).items():
                 if isinstance(_ed, dict) and (_ed.get("edit_shall") or "").strip():
@@ -648,25 +797,37 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                 changed += 1
             if ents and a.get("confidence") != "low":
                 a["confidence"] = "low"
-            # «СТАЛО» УЖЕ ЕСТЬ В ТОМЕ (приёмка: №29, 44, 66 — «уточнены», а текст повторяет том)
-            key = _alnum_key(shall)
-            if len(key) >= 80 and not a.get("no_change") and any(key in _vol_key(t, texts) for t in toks):
-                a["no_change"] = True
-                a["already_in_volume"] = True
-                nochange += 1
-                changed += 1
         except Exception:  # noqa: BLE001 — проверка вторична
             pass
+        # «СТАЛО» УЖЕ ЕСТЬ В ТОМЕ — вне места самого «было» (Т8, B2) и тоже заново на каждой перепроверке
+        try:
+            _ve = a.get("volume_edits") or {}
+            was_by_tok = {t: ((_ve.get(t) or {}).get("edit_was") if isinstance(_ve.get(t), dict)
+                              and ((_ve.get(t) or {}).get("edit_was") or "").strip() else _was) for t in toks}
+            aiv = bool(shall) and _already_in_volume(shall, was_by_tok, toks, texts)
+        except Exception:  # noqa: BLE001 — проверка вторична
+            aiv = bool(a.get("already_in_volume"))
+        new_nc = nc or aiv
+        if new_nc != bool(a.get("no_change")) or aiv != bool(a.get("already_in_volume")):
+            if new_nc and not a.get("no_change"):
+                nochange += 1
+            a["no_change"] = new_nc
+            if aiv or "already_in_volume" in a:
+                a["already_in_volume"] = aiv
+            changed += 1
         # «стало» с числами без источника при «Требуется…» — не вносить; РАСЧЁТНЫЕ числа — не
-        # вносить никогда (до расчёта это догадка ИИ)
-        su = (bool(a.get("unsupported_numbers")) and bool(a.get("requires_docs"))) or bool(a.get("calc_numbers"))
+        # вносить никогда (до расчёта это догадка ИИ). Т8, B1(1): числа в «стало», которое написал
+        # эксперт, — его решение, а не выдумка ИИ: правку они не запрещают (в списке остаются)
+        su = (bool(a.get("unsupported_numbers")) and bool(a.get("requires_docs"))
+              and not _expert_field(a, "edit_shall")) or bool(calc_now)
         if su != bool(a.get("shall_unverified")):
             a["shall_unverified"] = su
             changed += 1
         if (a.get("unsupported_numbers") or a.get("no_change")) and a.get("confidence") == "high":
             a["confidence"] = "medium" if not a.get("no_change") else "low"
             changed += 1
-        if _claims_done_without_edit(a):          # «уже есть в томе» выясняется выше, в проверке сущностей
+        # «ПРАВКА НЕ ЗАВЕРШЕНА» — по общему правилу (Т8, B3) после всех флагов: ставится и снимается
+        if recheck_overclaim is not None and recheck_overclaim(a):
             changed += 1
     return {"changed": changed, "cleared": cleared, "added": added, "no_change": nochange}
 
@@ -749,7 +910,10 @@ _UNIT_FAMILIES = [
     ("m2", r"м[²2]|кв\.?\s*м\w*"), ("km", r"км\b|километр\w*"), ("ha", r"га\b|гектар\w*"),
     ("db", r"дб\s?а?\b"), ("kg", r"кг\b"), ("pct", r"%|процент\w*"), ("chel", r"чел\w*"),
     ("sht", r"шт\w*|штук\w*"), ("rub", r"руб\w*"), ("deg", r"°\s?[cс]|град\w*"),
-    ("t", r"т\b|тонн\w*"), ("m", r"м\b|метр\w*"), ("sut", r"сут\w*"), ("h", r"ч\b|час\w*"),
+    # «т» — не сокращения «т.е.», «т.д.», «т.п.», «т.к.», «т.ч.» (Т8, проверка F4: «5 т.е. по оси» давало
+    # «5 т»); «дней/дня/дн.» — те же сутки (Т8, проверка R4: «7 суток» проверялось, «5 дней» — нет)
+    ("t", r"т\b(?!\.\s?[а-яё]\.)|тонн\w*"), ("m", r"м\b|метр\w*"),
+    ("sut", r"сут\w*|дн(?:ей|я|и)\b|дн\.|день\b"), ("h", r"ч\b|час\w*"),
 ]
 _UNIT_AFTER_RX = re.compile(r"^\s{0,2}(?:" + "|".join(f"(?P<{k}>{v})" for k, v in _UNIT_FAMILIES) + ")", re.I)
 
@@ -775,6 +939,82 @@ def _num_unit_pairs(s: str) -> tuple[set[str], set[tuple[str, str]]]:
     return nums, pairs
 
 
+# ключи слов подписи строки таблицы: первые 4 буквы слов от 3 букв («Сумма La» ↔ «La сумм, дБА 49»,
+# «L норм. экв.» ↔ «L норм. экв.на…» — 5-буквенные основы _sig_words тут не совпадали: «сумма» ≠ «сумм»,
+# «жилая» ≠ «жилым»); общие слова шапок и единицы измерения рядом с любым числом — не ключи
+_KEY_STOP = {"для", "при", "или", "что", "как", "это", "все", "всег", "итог", "том", "тома", "лист", "стр", "табл",
+             "наим", "знач", "вели", "пока", "един", "изме", "номе", "прим", "данн", "пара", "коли", "дба", "чел",
+             "руб", "год", "года", "сут", "мес", "час", "тонн", "куб", "его", "так", "без", "над", "под", "про",
+             "чере", "согл", "соот", "разд", "пунк", "прил"}
+
+
+def _keys(text: str) -> set[str]:
+    out: set[str] = set()
+    for w in re.findall(r"[а-яa-z]{3,}", (text or "").lower().replace("ё", "е")):
+        k = w[:4]
+        if k not in _KEY_STOP and w not in _KEY_STOP:
+            out.add(k)
+    return out
+
+
+def _row_words(text: str, pos: int) -> set[str] | None:
+    """Число в позиции pos стоит в строке markdown-таблицы («Высота источника | 0,2 | 5») → ключи слов
+    подписи строки (первая ячейка с буквами) и заголовка его столбца; не в таблице — None (Т8, B5)."""
+    ls = text.rfind("\n", 0, pos) + 1
+    le = text.find("\n", pos)
+    line = text[ls: le if le >= 0 else len(text)]
+    if line.count("|") < 2:
+        return None
+    cells = line.split("|")
+    col = line[: pos - ls].count("|")
+    label = next((c for c in cells if re.search(r"[А-Яа-яЁёA-Za-z]{3,}", c)), "")
+    words = set(_keys(label))
+    block: list[str] = []                       # строки этой же таблицы выше текущей
+    for ln in reversed(text[:ls].split("\n")[:-1]):
+        if ln.count("|") < 2:
+            break
+        block.append(ln)
+    block.reverse()
+    head = ""
+    for i, ln in enumerate(block):
+        if i and re.fullmatch(r"[\s|:\-–—]+", ln):
+            head = block[i - 1]                 # заголовок — строка над «---|---»
+            break
+    if not head and block:
+        head = block[0]
+    hc = head.split("|") if head else []
+    if col < len(hc):
+        words |= _keys(hc[col])
+    return words
+
+
+def _words_near(canon: str, words: set[str], text: str, positions: list[int], radius: int = 120) -> bool:
+    """Рядом (±radius знаков) с одним из вхождений числа в text есть хоть один из ключей слов подписи."""
+    for p in positions[:300]:
+        if _keys(text[max(0, p - radius): p + radius]) & words:
+            return True
+    return False
+
+
+def _table_num_in_volume(canon: str, raw: str, shall: str, toks: list[str], texts: dict[str, str]) -> bool:
+    """Число без единицы из «стало» подтверждается томом (Т8, B5): не из таблицы — любым вхождением
+    (как раньше); из строки markdown-таблицы — только вхождением рядом с подписью строки/заголовком."""
+    rx = re.compile(r"(?<![\d.,])" + re.escape(raw.strip()) + r"(?![\d])")
+    words: set[str] = set()
+    for mm in list(rx.finditer(shall))[:3]:
+        w = _row_words(shall, mm.start())
+        if w is None:
+            return True
+        words |= w
+    if not words:
+        return True
+    for t in toks:
+        text = texts.get(t) or ""
+        if _words_near(canon, words, text, [p for p, _f in _vol_num_index(t, text).get(canon, [])]):
+            return True
+    return False
+
+
 def unsupported_numbers(text: str, context: str, *, strict_units: bool = True,
                         project: str | None = None) -> list[str]:
     """Числа из «стало», которых нет в источниках (фрагменты, паспорт, замечание):
@@ -783,7 +1023,10 @@ def unsupported_numbers(text: str, context: str, *, strict_units: bool = True,
     «70 дБА») подтверждается только той же парой «число + единица» в источниках
     (тестировщик №4: «СЗЗ 200 м» проходило, потому что «200» где-то встречалось).
     project — характерные числа (specific_number) подтверждает и любой том проекта, кроме
-    томов ООС (приёмка Т7: «134,8 га» есть в ИЭИ стр. 12, но не во фрагментах ответа)."""
+    томов ООС (приёмка Т7: «134,8 га» есть в ИЭИ стр. 12, но не во фрагментах ответа).
+    Т8, B5: однозначные числа проверяются, если у них есть единица («5 м/с», «8 ч», «2 м» раньше
+    не проверялись никогда); число без единицы из строки markdown-таблицы подтверждается только
+    вхождением рядом (±120 знаков) со значимым словом подписи строки или заголовка столбца."""
     def _canon(t: str) -> str:
         t = re.sub(r"\s", "", t).replace(",", ".")
         return t.rstrip("0").rstrip(".") if "." in t else t
@@ -795,15 +1038,25 @@ def unsupported_numbers(text: str, context: str, *, strict_units: bool = True,
             ctx_pairs = ctx_pairs | p_pairs
         except Exception:  # noqa: BLE001 — нет кэша поиска: только фрагменты
             pass
+    ctx_pos: dict[str, list[int]] = {}
+
+    def _positions(c: str) -> list[int]:
+        if not ctx_pos:
+            for mm in _NUM_TOK_RX.finditer(context or ""):
+                ctx_pos.setdefault(_canon(mm.group(0)), []).append(mm.start())
+            ctx_pos.setdefault("", [])
+        return ctx_pos.get(c, [])
     masked = _mask_not_values(text or "")
     out: list[str] = []
     for m in _NUM_TOK_RX.finditer(masked):
         raw = m.group(0)
         tok = re.sub(r"\s", "", raw).replace(",", ".")
-        if len(tok.replace(".", "")) < 2 or re.fullmatch(r"(?:19|20)\d{2}", tok):
+        if re.fullmatch(r"(?:19|20)\d{2}", tok):
             continue
-        c = _canon(raw)
         um = _UNIT_AFTER_RX.match(masked[m.end(): m.end() + 14])
+        if len(tok.replace(".", "")) < 2 and not (um and strict_units):
+            continue                          # однозначное без единицы — не значение («1 раз», «в 2 смены»)
+        c = _canon(raw)
         if um and strict_units:
             fam = um.lastgroup or ""
             # «663,2 руб.» подтверждается и «663,2 руб./т»: сравниваем основу единицы
@@ -813,7 +1066,9 @@ def unsupported_numbers(text: str, context: str, *, strict_units: bool = True,
             label = f"{raw} {um.group(0).strip()}"
         else:
             if c in ctx_nums:
-                continue
+                words = None if specific_number(c) else _row_words(text or "", m.start())
+                if not words or _words_near(c, words, context or "", _positions(c)):
+                    continue
             label = raw
         if label not in out:
             out.append(label)
@@ -924,39 +1179,144 @@ def passport(project: str) -> dict[str, dict]:
     return dict(sorted(out.items()))
 
 
-def foreign_pk_values(text: str, pk: str | None, pp: dict[str, dict]) -> list[str]:
+# СМЫСЛ ПОКАЗАТЕЛЯ ПК рядом с числом (Т8, B6а): №73 — «ручья … протяжённостью менее 10 км» считалось
+# протяжённостью тома 6.2; показатель ПК — только протяжённость трассы/участка, численность работающих,
+# продолжительность (срок) строительства; расстояния («в 10 км от…»), население, длины водотоков — нет
+def _word_rx(alts: str) -> re.Pattern:
+    """Слова с начала слова: «жител» не должно находиться внутри «продолжительность», «смен» — в «изменение»."""
+    return re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:" + alts + r")", re.I)
+
+
+_PK_MEANING = {
+    # (слова показателя, слова «чего» — для строгого смысла, слова другого смысла — исключают)
+    "length_route": (_word_rx(r"протяж[её]нн\w*|длин\w*"),
+                     _word_rx(r"трасс\w*|участ\w*|автодорог\w*|дорог\w*|реконструкц\w*|пусков\w*|ПК(?![А-Яа-яЁё])"),
+                     _word_rx(r"руч[ьеуя]\w*|рек[аиуе](?![а-яё])|водото\w*|канав\w*|озер\w*|пруд\w*|"
+                              r"расстояни\w*|удал[её]н\w*")),
+    "workers": (_word_rx(r"численност\w*|работающ\w*|рабоч\w*|строител\w*|персонал\w*|ИТР(?![А-Яа-яЁё])|"
+                         r"кадр\w*|смен\w*"), None,
+                _word_rx(r"населени\w*|жител\w*|прожива\w*")),
+    # срок накопления/хранения отходов, действия договора, эксплуатации — не срок строительства
+    "duration": (_word_rx(r"продолжительн\w*|срок\w*"),
+                 _word_rx(r"строител\w*|строительств\w*|реконструкц\w*|работ\w*|производств\w*"),
+                 _word_rx(r"накоплен\w*|хранени\w*|действи[яе]\w*|эксплуатац\w*|гаранти\w*|аренд\w*")),
+}
+# «в течение 12 месяцев» без слов «продолжительность/срок» (Т8, проверка F5) — срок, только если рядом
+# сказано, ЧЕГО: «Строительство ведётся в течение 12 месяцев»
+_DURATION_WEAK_RX = _word_rx(r"в\s+течени[еи]")
+# конец фразы — «;», перевод строки или точка с пробелом ПЕРЕД ЗАГЛАВНОЙ буквой: точка сокращения
+# («82 чел. (ПК 1) и 60 чел. (ПК 2)», Т8, проверка F5) фразу не обрывает
+_CLAUSE_END_RX = re.compile(r"[;\n]|\.(?!\d)\s+(?=[А-ЯЁA-Z])")
+# ЯВНАЯ МЕТКА ПК у числа (Т8, проверка F5): «60 чел. (ПК 2)», «82 чел. по ПК 1», «ПК 1 — 82 чел.»,
+# «(II пусковой комплекс)». После числа — без запятой: в «ПК 1 — 82 чел., ПК 2 — 75 чел.» метка после
+# запятой относится к следующему числу
+_PK_NUM = r"(\d{1,2}|[IVX]{1,4})(?![\dA-Za-zА-Яа-яЁё])"
+_PK_LABEL_AFTER_RX = re.compile(
+    r"^\.?\s{0,2}\(?\s{0,2}(?:по\s+|для\s+|на\s+)?(?:(?:ПК|пусков\w*\s+комплекс\w*)\s*[-№]?\s*" + _PK_NUM +
+    r"|" + _PK_NUM + r"[\s-]*(?:го|й|ой)?\s+пусков\w*\s+комплекс)", re.I)
+_PK_LABEL_BEFORE_RX = re.compile(
+    r"(?:ПК|пусков\w*\s+комплекс\w*)\s*[-№]?\s*" + _PK_NUM + r"\s*\)?\s*(?:[—–:-]\s*|\s)(?:[а-яё]+\s+){0,2}$", re.I)
+_ROMAN = {"I": "1", "II": "2", "III": "3", "IV": "4", "V": "5", "VI": "6", "VII": "7", "VIII": "8", "IX": "9", "X": "10"}
+
+
+def _pk_label(text: str, start: int, end: int) -> str | None:
+    """Номер ПК, явно названный у числа в [start, end) — сразу после единицы или перед числом; иначе None."""
+    m = _PK_LABEL_AFTER_RX.match(text[end: end + 40])
+    if not m:
+        m = _PK_LABEL_BEFORE_RX.search(text[max(0, start - 40): start])
+    if not m:
+        return None
+    g = next((x for x in m.groups() if x), "")
+    return _ROMAN.get(g.upper(), g) if g else None
+
+
+def _pk_meaning(text: str, start: int, end: int, key: str, strong: bool = False) -> bool:
+    """У числа в [start, end) — явный смысл показателя ПК key: слова показателя в той же фразе перед
+    числом (≤ 160 знаков) или сразу после единицы («82 чел. работающих»); слов другого смысла (ручей,
+    расстояние, население, накопление отходов) нет. strong — ещё и «чего» (протяжённость ТРАССЫ/УЧАСТКА,
+    срок СТРОИТЕЛЬСТВА); «в течение N мес.» — срок только со словом «чего»."""
+    need, what, other = _PK_MEANING[key]
+    left = text[max(0, start - 160): start]
+    cut = list(_CLAUSE_END_RX.finditer(left))
+    if cut:
+        left = left[cut[-1].end():]
+    right = text[end: end + 40]
+    _r = _CLAUSE_END_RX.search(right)
+    right = right[: _r.start()] if _r else right
+    win = left + " " + right
+    if other is not None and other.search(win):
+        return False
+    if not need.search(win):
+        return key == "duration" and bool(_DURATION_WEAK_RX.search(win)) and bool(what.search(win))
+    return not strong or what is None or bool(what.search(win))
+
+
+def foreign_pk_values(text: str, pk: str | None, pp: dict[str, dict], *, own_ok: bool = True) -> list[str]:
     """Показатели ДРУГОГО пускового комплекса в тексте правки для тома ПК `pk` (приёмка,
     рек. 6: в том 6.2 уходили «82 чел.» ПК 1 и «16,8 км» всего объекта): значение чужого
-    ПК с той же единицей стоит в тексте, а своего значения там нет."""
+    ПК с той же единицей стоит в тексте, а своего значения там нет.
+    Т8, B6а: число считается показателем ПК только при явном смысле (протяжённость трассы/участка,
+    численность работающих, продолжительность строительства) и совпадении с ДРУГИМ ПК, а не со
+    своим — своё значение включает и расхождение по другому разделу (alts: 3,397 км по ПОС у ПК 3 —
+    его собственное, №4); «ручей протяжённостью менее 10 км» (№73) — не протяжённость тома.
+    own_ok=False — для сводного «стало», которое уходит в несколько томов: своё значение рядом с
+    чужими его не оправдывает (сводное перечисляет все ПК).
+    Т8, проверка F5: число с явной меткой ПК («60 чел. (ПК 2)», «ПК 1 — 82 чел.») — для своего ПК это
+    своё значение, для чужого — обоснованное упоминание, не подмена (кроме сводного «стало», own_ok=False)."""
     if not pk or not text or pk not in pp:
         return []
-    _, pairs = _num_unit_pairs(text)
     fam_of = {"length_route": "km", "workers": "chel", "duration": "mes"}
     out: list[str] = []
 
     def canon(v: str) -> str:
         v = str(v).replace(",", ".")
         return v.rstrip("0").rstrip(".") if "." in v else v
+
+    def values(rec: dict | None) -> list[str]:
+        rec = rec or {}
+        vs = [canon(rec.get("value") or "")] + [canon(x.get("value") or "") for x in (rec.get("alts") or [])
+                                                if isinstance(x, dict)]
+        return [v for v in vs if v]
+    occ: list[tuple[str, str, int, int]] = []           # (число, семейство единицы, начало, конец)
+    own_labeled: set[int] = set()                         # начала чисел с меткой СВОЕГО ПК
+    for m in _NUM_TOK_RX.finditer(text):
+        um = _UNIT_AFTER_RX.match(text[m.end(): m.end() + 14])
+        if um and um.lastgroup in fam_of.values():
+            s_, e_ = m.start(), m.end() + len(um.group(0))
+            lab_ = _pk_label(text, s_, e_) if own_ok else None
+            if lab_ and lab_ != pk:
+                continue                                 # названо значением ДРУГОГО ПК — упоминание, не подмена
+            if lab_:
+                own_labeled.add(s_)
+            occ.append((canon(re.sub(r"\s", "", m.group(0))), um.lastgroup, s_, e_))
     for key, fam in fam_of.items():
-        own = canon((pp.get(pk, {}).get(key) or {}).get("value") or "")
-        if not own:
+        own_vals = values(pp.get(pk, {}).get(key))
+        if not own_vals:
             continue
-        own_present = any(f == fam and _close_num(c, own) for c, f in pairs)
+        meant = [c for c, f, s, e in occ if f == fam and (s in own_labeled or _pk_meaning(text, s, e, key))]
+        if own_ok and any(_close_num(c, o) for c in meant for o in own_vals):
+            continue
         for other, vals in pp.items():
             if other == pk:
                 continue
-            val = canon((vals.get(key) or {}).get("value") or "")
-            if val and not _close_num(val, own) and any(f == fam and _close_num(c, val) for c, f in pairs) \
-                    and not own_present:
-                out.append(f"{val} {(vals.get(key) or {}).get('unit', '')} — показатель ПК {other}, а том относится к ПК {pk} "
-                           f"(своё значение: {own})")
-    # «протяжённость … 16,8 км» — длина всего объекта в томе одного комплекса
-    own_len = canon((pp.get(pk, {}).get("length_route") or {}).get("value") or "")
+            rec = vals.get(key) or {}
+            for v in values(rec):
+                if any(_close_num(v, o) for o in own_vals) or not any(_close_num(c, v) for c in meant):
+                    continue
+                lab = f"{v} {rec.get('unit', '')} — показатель ПК {other}, а том относится к ПК {pk} (своё значение: {own_vals[0]})"
+                if lab not in out:
+                    out.append(lab)
+    # «протяжённость реконструируемого участка … 16,8 км» — длина всего объекта в томе одного комплекса:
+    # явная протяжённость ТРАССЫ/УЧАСТКА, не равная своей (ни основной, ни по другому разделу)
+    own_len = values(pp.get(pk, {}).get("length_route"))
     if own_len:
-        for m in re.finditer(r"(?:протяж[её]нност\w*|длин\w*)[^.;\n]{0,160}?(\d+(?:[.,]\d+)?)\s*км\b", text, re.I):
-            v = canon(m.group(1))
-            if not _close_num(v, own_len) and not any(v in x for x in out):
-                out.append(f"протяжённость {m.group(1)} км не совпадает с длиной ПК {pk} ({own_len} км по ТКР)")
+        for c, f, s, e in occ:
+            if f != "km" or not _pk_meaning(text, s, e, "length_route", strong=True):
+                continue
+            if any(_close_num(c, o) for o in own_len) or any(c in x for x in out):
+                continue
+            raw = text[s: e].split()[0] if text[s: e].split() else c
+            out.append(f"протяжённость {raw} км не совпадает с длиной ПК {pk} ({own_len[0]} км по ТКР)")
     return out
 
 

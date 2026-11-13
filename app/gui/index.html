@@ -53,6 +53,12 @@ tr.sel td{background:#e2ecfa!important}
       color:var(--mut);margin:8px 0}
 .drop.hov{border-color:var(--b);color:var(--b);background:#eef3fa}
 img.scan{max-width:100%;border:1px solid var(--line);border-radius:6px;margin-top:8px}
+/* предпросмотр правки (Т8): отличия «было/найдено» ↔ «станет» по словам */
+.dd{color:#b00020;background:#fde8e8;text-decoration:line-through}
+.di{color:#0a6b2d;background:#dcf2e3}
+.diffbox{white-space:pre-wrap;border:1px solid var(--line);border-radius:6px;padding:4px 6px;margin:2px 0;
+         background:#fff;font-size:13.5px}
+.diffbox.clip{max-height:10em;overflow:hidden}
 </style>
 </head>
 <body>
@@ -544,7 +550,7 @@ async function renderAnswers() {
     <button class="act" onclick="ansCtl('start')">① Найти ответы (фоном)</button>
     <button class="sec" onclick="ansCtl('stop')" title="после текущего пакета, всё готовое сохранится">⏹ Стоп</button>
     <button class="sec" onclick="ansCtl('stop', true)" title="немедленно: текущий пакет не сохранится">✋ Прервать</button>
-    <button class="sec" onclick="decideAll('accepted')">Принять все непустые</button>
+    <button class="sec" onclick="decideAll('accepted')" title="принимаются только ответы без пометок проверки; ответы с пометками — по одному, после просмотра">Принять все без пометок</button>
     <button class="sec" onclick="checkPlacement()" title="куда встанет каждая правка в загруженных томах (ВЫГРУЗКА)">🔎 Проверить размещение правок</button>
     ${noAi ? `<div class="warn">⚠ Без ответа ИИ: ${noAi} (показаны варианты-заглушки). Проверьте модель во вкладке СЕРВИС и нажмите
          <button class="act" onclick="ansCtl('start')">🔁 Дозаполнить ${noAi} ответов</button></div>` : ""}
@@ -562,7 +568,7 @@ async function renderAnswers() {
         <tr id="ansRow${i}" onclick="showAns(${i})" style="cursor:pointer">
           <td>${esc(a.number)}</td><td class="msg">${esc((a.remark||"").slice(0,110))}</td>
           <td class="msg">${esc((a.answer||"").slice(0,110))}</td>
-          <td><span class="badge ${a.answer_overclaims && a.status!=="rejected" ? "w" : a.status==="accepted"?"g":a.status==="proposed"?"w":""}">${(a.needs_ai || !(a.answer||"").trim()) ? "⚠ без ИИ" : (stRu[a.status]||"?") + (a.answer_overclaims && a.status!=="rejected" ? " · не завершена" : "")}</span></td>
+          <td><span class="badge ${flagCls(a)}" title="${flagged(a) ? esc(a.review_flags.join("; ")) : ""}">${(a.needs_ai || !(a.answer||"").trim()) ? "⚠ без ИИ" : (stRu[a.status]||"?") + flagShort(a)}</span></td>
           <td class="msg" id="ansPl${i}">${a.edit_shall ? (a.edit_location ? esc(a.edit_location.slice(0,40)) : "есть") : "—"}</td>
         </tr>`).join("") || "<tr><td colspan=5>ответов пока нет — загрузите файл замечаний и нажмите «① Найти ответы»</td></tr>"}
       </tbody></table>
@@ -573,6 +579,124 @@ async function renderAnswers() {
   </div>`;
   window._ans = d.answers; window._ansSel = -1; window._placement = window._placement || {};
   pollStates();
+}
+/* ПОМЕТКИ ПРОВЕРКИ ОТВЕТА (Т8, C3): бейдж — от флагов (review_flags с сервера, те же, что в сдаточных
+   документах), а не от статуса: «принят» с выдумкой или незавершённой правкой остаётся оранжевым.
+   Сервер отдаёт пометки и отклонённого ответа: бейдж отклонённого их не показывает (в документах их нет),
+   а принятие такого ответа спрашивает подтверждение (decideSel) */
+function flagged(a) { return (a.review_flags || []).length > 0 && a.status !== "rejected"; }
+function flagCls(a) { return flagged(a) ? "w" : a.status === "accepted" ? "g" : a.status === "proposed" ? "w" : ""; }
+function flagShort(a) {
+  const fl = a.review_flags || [];
+  return flagged(a) ? " · ⚠ " + fl[0] + (fl.length > 1 ? ` (+${fl.length - 1})` : "") : "";
+}
+/* ── ПОДСВЕТКА ОТЛИЧИЙ «было/найдено» ↔ «станет» (Т8, C6): LCS по словам, без библиотек ──
+   → [{t: "=", a: слово(а) «было», b: слово(а) «станет»} | {t: "-", a: …} | {t: "+", b: …}];
+   слова сравниваются без регистра, «ё/е» и знаков препинания по краям.
+   Перенос строки — отдельное «слово» "\n" (перекрёстная проверка Т8: строки таблицы «| 1 | a |» и абзацы
+   сливались в одну строку); при выводе пробел рядом с переносом не ставится (joinWords) */
+function diffTokens(t) {
+  // перенос слова по строкам из PDF («пред-\nставлены») — одно слово, иначе всё «изменено»
+  const s = String(t || "").replace(/\r\n?/g, "\n").replace(/([а-яёa-z])[-\u2011]\s*\n\s*([а-яёa-z])/g, "$1$2");
+  const out = [];
+  s.split("\n").forEach((line, i) => {
+    if (i) out.push("\n");
+    for (const w of line.split(/\s+/)) if (w) out.push(w);
+  });
+  return out;
+}
+function joinWords(prev, next) { return prev && !prev.endsWith("\n") && !next.startsWith("\n") ? " " : ""; }
+function diffWords(was, shall) {
+  const A = diffTokens(was), B = diffTokens(shall);
+  const key = w => w.toLowerCase().replace(/ё/g, "е").replace(/^[«"'(\[]+|[»"')\],.;:!?]+$/g, "");
+  const KA = A.map(key), KB = B.map(key);
+  let p = 0;
+  while (p < A.length && p < B.length && KA[p] === KB[p]) p++;
+  let s = 0;
+  while (s < A.length - p && s < B.length - p && KA[A.length - 1 - s] === KB[B.length - 1 - s]) s++;
+  const n = A.length - p - s, m = B.length - p - s, ops = [];
+  for (let i = 0; i < p; i++) ops.push({t: "=", a: A[i], b: B[i]});
+  if (n * m > 4e6) {                       // огромные тексты: середина целиком «удалено / добавлено»
+    for (let i = 0; i < n; i++) ops.push({t: "-", a: A[p + i]});
+    for (let j = 0; j < m; j++) ops.push({t: "+", b: B[p + j]});
+  } else {
+    const W = m + 1, L = new Uint16Array((n + 1) * (m + 1));
+    for (let i = n - 1; i >= 0; i--)
+      for (let j = m - 1; j >= 0; j--)
+        L[i * W + j] = KA[p + i] === KB[p + j] ? L[(i + 1) * W + j + 1] + 1 : Math.max(L[(i + 1) * W + j], L[i * W + j + 1]);
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (KA[p + i] === KB[p + j]) { ops.push({t: "=", a: A[p + i], b: B[p + j]}); i++; j++; }
+      else if (L[(i + 1) * W + j] >= L[i * W + j + 1]) { ops.push({t: "-", a: A[p + i]}); i++; }
+      else { ops.push({t: "+", b: B[p + j]}); j++; }
+    }
+    while (i < n) ops.push({t: "-", a: A[p + i++]});
+    while (j < m) ops.push({t: "+", b: B[p + j++]});
+  }
+  for (let k = 0; k < s; k++) ops.push({t: "=", a: A[A.length - s + k], b: B[B.length - s + k]});
+  const out = [];                          // подряд идущие одного вида — одним куском
+  for (const o of ops) {
+    const last = out[out.length - 1];
+    if (last && last.t === o.t) {
+      if (o.a !== undefined) last.a += joinWords(last.a, o.a) + o.a;
+      if (o.b !== undefined) last.b += joinWords(last.b, o.b) + o.b;
+    } else out.push(Object.assign({}, o));
+  }
+  return out;
+}
+/* «было» с зачёркнутым удалённым (красным) и «станет» с выделенным добавленным (зелёным); переносы строк
+   сохраняются (рамка .diffbox — white-space:pre-wrap) */
+function diffHtml(was, shall) {
+  const side = () => ({html: "", last: ""});
+  const w = side(), s = side();
+  const add = (x, txt, cls) => {
+    x.html += joinWords(x.last, txt) + (cls ? `<span class="${cls}">${esc(txt)}</span>` : esc(txt));
+    x.last = txt;
+  };
+  for (const o of diffWords(was, shall)) {
+    if (o.t === "=") { add(w, o.a); add(s, o.b); }
+    else if (o.t === "-") add(w, o.a, "dd");
+    else add(s, o.b, "di");
+  }
+  return {was: w.html, shall: s.html};
+}
+/* длинный текст — свёрнут до ~10 строк, кнопка разворачивает целиком */
+function clipBox(label, html, len) {
+  const long = len > 700;
+  return `<div class="mut" style="margin-top:3px"><b>${label}</b>${long ? ` (${len} знаков)` : ""}</div>` +
+    `<div class="diffbox${long ? " clip" : ""}">${html}</div>` +
+    (long ? `<button class="sec" style="padding:1px 8px" onclick="toggleClip(this)">▼ показать целиком</button>` : "");
+}
+function toggleClip(btn) {
+  const box = btn.previousElementSibling;
+  if (!box) return;
+  btn.textContent = box.classList.toggle("clip") ? "▼ показать целиком" : "▲ свернуть";
+}
+/* блок предпросмотра одной правки (по «🔎 Проверить размещение правок»): «станет» — целиком (shall_full) */
+function previewBlock(ch) {
+  const was = ch.was || "", shall = ch.shall || "";
+  // одной строкой: #ansDetail — white-space:pre-wrap, перенос в шаблоне дал бы пустую строку
+  let h = `<div style="margin:4px 0;padding:4px 6px;border-left:3px solid var(--b)">` +
+    `<div class="mut"><b>том ${esc(ch.volume)}</b> · ${esc(ch.placed || "")}${ch.hint ? ` <span class="warn">(${esc(ch.hint)})</span>` : ""}</div>` +
+    (ch.blocked ? `<div class="mut">Кнопка «Принять место» не предлагается: ${esc(ch.blocked)}</div>` : "");
+  if (was && shall) {
+    const d = diffHtml(was, shall);
+    h += clipBox("Было / найдено в томе (удалённое зачёркнуто):", d.was, was.length) +
+         clipBox("Станет (добавленное выделено):", d.shall, shall.length);
+  } else if (shall) {
+    h += clipBox("Станет (добавление — весь текст новый):", `<span class="di">${esc(shall)}</span>`, shall.length);
+  }
+  return h + "</div>";
+}
+/* кандидат «Принять место» / «Вставить после заголовка»: абзац тома ЦЕЛИКОМ с той же подсветкой */
+function candBody(c) {
+  const shall = c.shall || "";
+  if (c.mode === "insert")
+    return clipBox("Начало пункта в томе:", esc(c.text), c.text.length) +
+           clipBox("Будет вставлено после заголовка (весь текст — новый):", `<span class="di">${esc(shall)}</span>`, shall.length);
+  const d = diffHtml(c.text, shall);
+  return clipBox("В томе сейчас (абзац целиком; удалённое зачёркнуто):", d.was, c.text.length) +
+         clipBox("Станет (добавленное выделено):", d.shall, shall.length);
 }
 const SEC_RU = {OOS: "ООС", POS: "ПОС", TKR: "ТКР", PPO: "ППО", PZ: "ПЗ", PZU: "ПЗУ", IOS: "ИОС", IEI: "ИЭИ", IGI: "ИГИ",
   IGMI: "ИГМИ", IGDI: "ИГДИ", AR: "АР", KR: "КР", ODI: "ОДИ", PB: "ПБ", SM: "СМ", GOCHS: "ГОЧС", IRD: "ИРД", OTHER: "прочее"};
@@ -595,7 +719,8 @@ function showAns(i) {
   const ta = (id, v, rows) => `<textarea id="${id}" rows="${rows}" style="width:100%">${esc(v||"")}</textarea>`;
   $("ansDetail").innerHTML = `
     <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${a.oos_volume ? ` <span class="mut">· том: ${esc(a.oos_volume)}</span>` : ""}
-      <span class="badge ${a.answer_overclaims && a.status!=="rejected" ? "w" : a.status==="accepted"?"g":a.status==="proposed"?"w":""}">${esc(({proposed:"новый", accepted:"принят", edited:"правка", rejected:"отклонён"})[a.status] || a.status)}${a.answer_overclaims && a.status!=="rejected" ? " · правка не завершена" : ""}</span></h3>
+      <span class="badge ${flagCls(a)}">${esc(({proposed:"новый", accepted:"принят", edited:"правка", rejected:"отклонён"})[a.status] || a.status)}${flagged(a) ? " · ⚠ " + esc(a.review_flags.join(" · ")) : ""}</span></h3>
+    ${flagged(a) ? `<div class="warn">⚠ Пометки проверки (так же помечено в сдаточных документах; «Принять все» такой ответ не принимает): ${esc(a.review_flags.join("; "))}.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>
     ${a.needs_ai && a.error ? `<div class="warn">ПРИЧИНА ОТКАЗА ИИ: ${esc(a.error)}</div>` : ""}
     ${a.low_support ? `<div class="warn">⚠ Поиск не нашёл опоры в ПД — ответ проверить особенно внимательно.</div>` : ""}
@@ -604,10 +729,10 @@ function showAns(i) {
     ${(a.sources||[]).map(s => srcLine(s, a.sources_unverified)).join("") || "<div class='msg'>источники не указаны</div>"}
     ${(a.target_volumes||[]).length ? `<div class="mut">Тома-адресаты правки: <b>${esc(a.target_volumes.join(", "))}</b></div>` : ""}
     ${(a.unsupported_requisites||[]).length ? `<div class="warn">⚠ Реквизиты, которых нет в источниках (проверить/заменить плейсхолдером): ${esc(a.unsupported_requisites.join("; "))}</div>` : ""}
-    ${(a.unsupported_numbers||[]).length ? `<div class="warn">⚠ Числа в «стало», которых нет в источниках рядом с местом правки: ${esc(a.unsupported_numbers.join("; "))}${a.shall_unverified ? " — правка в том автоматически НЕ вносится" : ""}.</div>` : ""}
+    ${(a.unsupported_numbers||[]).length ? `<div class="warn">⚠ Числа в «стало», которых нет в источниках рядом с местом правки: ${esc(a.unsupported_numbers.join("; "))}${a.shall_unverified ? " — правка в том автоматически НЕ вносится" : ""}. В сдаточных документах такие числа помечены «[⚠ число не подтверждено]», расчётные — «[⚠ расчётное — до расчёта]».</div>` : ""}
     ${(a.foreign_pk_values||[]).length ? `<div class="warn">⚠ Показатель другого пускового комплекса: ${esc(a.foreign_pk_values.join("; "))} — правка в том автоматически НЕ вносится.</div>` : ""}
     ${(a.unsupported_entities||[]).length ? `<div class="warn">⚠ Ссылки и организации, которых нет ни в замечании, ни в источниках, ни в томе (возможна выдумка ИИ): ${esc(a.unsupported_entities.join("; "))}.</div>` : ""}
-    ${(a.unsupported_entities_att||[]).length ? `<div class="warn">⚠ В «что приложить» организации и реквизиты, которых нет в источниках (в таблицу ответов уйдут как «____ (уточнить)»): ${esc(a.unsupported_entities_att.join("; "))}</div>` : ""}
+    ${(a.unsupported_entities_att||[]).length ? `<div class="warn">⚠ В «что приложить» организации и реквизиты, которых нет в источниках (в сдаточные документы уйдут как «____ (уточнить)», в тексте, исправленном вручную, — с пометкой «[⚠ нет в источниках]»): ${esc(a.unsupported_entities_att.join("; "))}</div>` : ""}
     ${Object.keys(a.unsupported_numbers_side||{}).length ? `<div class="warn">⚠ Числа без источника ${a.unsupported_numbers_side.calc_task ? "в задании расчётчику: " + esc(a.unsupported_numbers_side.calc_task.join("; ")) : ""}${a.unsupported_numbers_side.correction ? " в описании правки: " + esc(a.unsupported_numbers_side.correction.join("; ")) : ""} — проверить по тому/изысканиям.</div>` : ""}
     ${a.calc_task ? `<div class="warn">📐 Задание расчётчику (ИИ расчёт не выполняет, числа в «стало» заменены полями): ${esc(a.calc_task.slice(0, 600))}</div>` : ""}
     ${(a.calc_numbers||[]).length ? `<div class="warn">⚠ В расчётном ответе ИИ подставил числа без расчёта: ${esc(a.calc_numbers.join("; "))} — правка в том не вносится.</div>` : ""}
@@ -620,8 +745,7 @@ function showAns(i) {
     ${((window._placeCands||{})[String(a.number)]||[]).length ? `<div class="warn">Программа предлагает место для этой правки — проверьте и подтвердите кнопкой. «Принять место»: найденный абзац тома станет «было» и при записи заменится текстом правки. «Вставить после заголовка»: текст правки встанет сразу после заголовка пункта, прежний текст пункта останется — проверьте, нет ли противоречия.</div>` +
       (window._placeCands[String(a.number)]).map((c, j) => `<div style="margin:2px 0;padding:4px 6px;border-left:3px solid #c90">
         <button class="act" data-placecand="${j}" style="padding:1px 8px">${c.mode === "insert" ? `✔ Вставить после заголовка п. ${esc(c.heading)} (том ${esc(c.volume)})` : `✔ Принять место (том ${esc(c.volume)}, сходство ${Math.round(c.score*100)}%)`}</button>
-        <div class="mut" style="margin-top:3px"><b>${c.mode === "insert" ? "Начало пункта в томе:" : "В томе сейчас:"}</b> ${esc(c.text.slice(0, 500))}</div>
-        <div class="mut"><b>${c.mode === "insert" ? "Будет вставлено после заголовка:" : "Станет:"}</b> ${esc((c.shall||"").slice(0, 600))}</div></div>`).join("") : ""}
+        ${candBody(c)}</div>`).join("") : ""}
     ${(a.edit_was_candidates||[]).length ? `<div class="mut">Похожие фрагменты тома (выберите дословное «было»):</div>` +
       a.edit_was_candidates.map((c, i) => `<div style="margin:2px 0;padding:3px 6px;border-left:3px solid var(--line)">
         <button class="sec" data-wascand="${i}" style="padding:1px 6px">✔ взять</button> <span class="mut">том ${esc(c.volume)} · ${Math.round(c.score*100)}%</span>
@@ -634,6 +758,8 @@ function showAns(i) {
     <label>ГДЕ ПРАВИТЬ (том, пункт, таблица): <input type="text" id="edLoc" value="${esc(a.edit_location)}" style="width:100%"></label>
     <h3>КАК ДОЛЖНО БЫТЬ</h3>${ta("edShall", a.edit_shall, 5)}
     <div class="mut">встанет в том: ${pl ? esc(pl) : "нажмите «🔎 Проверить размещение правок» (нужны загруженные тома во ВЫГРУЗКЕ)"}</div>
+    ${((window._previewCh||{})[String(a.number)]||[]).length ? `<div class="mut" style="margin-top:4px"><b>ПРЕДПРОСМОТР ПРАВКИ</b> — было → станет (удалённое зачёркнуто красным, добавленное — зелёным; куда и как — в строке над текстом):</div>` +
+      window._previewCh[String(a.number)].map(previewBlock).join("") : ""}
     <label>ПРИЛОЖИТЬ (документы через «;»): <input type="text" id="edAtt" value="${esc((a.attachments||[]).join("; "))}" style="width:100%"></label>
     <label>НЕ ХВАТАЕТ ДАННЫХ: <input type="text" id="edMiss" value="${esc(a.missing_data)}" style="width:100%"></label>
     <div style="margin-top:8px">
@@ -649,11 +775,15 @@ function showAns(i) {
   $("ansDetail").querySelectorAll("[data-placecand]").forEach(b => b.onclick = async () => {
     const c = ((window._placeCands||{})[String(a.number)]||[])[+b.dataset.placecand];
     if (!c) return;
+    // «Принять место» принимает и сам ответ — у ответа с пометками только осознанно (Т8, C3)
+    if (flagged(a) && !confirm(`У ответа №${a.number} есть пометки проверки: ${a.review_flags.join("; ")}.\n` +
+        "Принять место и ответ? Пометки останутся в сдаточных документах, пока их причина не исправлена в ответе.")) return;
     try {
       await api("corr_accept", {project: P, number: a.number, volume: c.volume, text: c.text, mode: c.mode || "replace", heading: c.heading || ""});
       toast(c.mode === "insert" ? `Вставка после п. ${c.heading} разрешена — правка внесётся при записи. Нажмите «🔎 Проверить размещение» ещё раз.`
                                 : "Место принято: абзац тома стал «было». Нажмите «🔎 Проверить размещение» ещё раз.");
       delete window._placeCands[String(a.number)];
+      if (window._previewCh) delete window._previewCh[String(a.number)];   // предпросмотр устарел
       await renderAnswers();
     } catch (e) { err(e); }
   });
@@ -680,11 +810,16 @@ async function checkPlacement() {
     const r = await api("corr_preview", {project: P});
     const map = {};
     const cands = {};
+    const chs = {};
     for (const v of r.volumes) for (const c of v.changes) {
       map[String(c.number)] = `${v.volume}: ${c.placed}`;
-      if (c.candidate && c.candidate.text) (cands[String(c.number)] = cands[String(c.number)] || []).push({volume: c.volume_token || v.volume, text: c.candidate.text, score: c.candidate.score, shall: c.correction, mode: c.candidate.mode || "replace", heading: c.candidate.heading || ""});
+      // «станет» и «было» — ЦЕЛИКОМ (Т8, C6: сервер резал «станет» до 300 знаков); старый сервер — как было
+      const shall = c.shall_full || c.correction || "", was = c.was_full || c.was || "";
+      (chs[String(c.number)] = chs[String(c.number)] || []).push({volume: c.volume_token || v.volume, placed: c.placed, hint: c.hint || "",
+                                                                  blocked: c.candidate_blocked || "", was, shall});
+      if (c.candidate && c.candidate.text) (cands[String(c.number)] = cands[String(c.number)] || []).push({volume: c.volume_token || v.volume, text: c.candidate.text, score: c.candidate.score, shall, mode: c.candidate.mode || "replace", heading: c.candidate.heading || ""});
     }
-    window._placement = map; window._placeCands = cands;
+    window._placement = map; window._placeCands = cands; window._previewCh = chs;
     (window._ans||[]).forEach((a, i) => { const el = $("ansPl"+i); if (el && map[String(a.number)]) el.textContent = map[String(a.number)].slice(0, 60); });
     toast(`Размещение: по месту ${(r.stats.replace||0)+(r.stats.insert||0)}, вручную ${r.stats.manual||0}. Только ПРИНЯТЫЕ ответы.`);
     if (window._ansSel >= 0) showAns(window._ansSel);
@@ -715,18 +850,30 @@ async function saveTask() {
 async function decideSel(status) {
   if (window._ansSel < 0) return toast("Сначала выберите замечание.", true);
   const a = window._ans[window._ansSel];
+  // принять ответ с пометками можно только осознанно: пометки остаются в сдаточных документах (Т8, C3);
+  // и отклонённый — его пометки появятся в документах после принятия (перекрёстная проверка Т8)
+  if (status === "accepted" && (a.review_flags||[]).length && !confirm(`У ответа №${a.number} есть пометки проверки: ${a.review_flags.join("; ")}.\n` +
+      "Принять после просмотра? Пометки останутся в сдаточных документах, пока их причина не исправлена в ответе.")) return;
   try {
     await api("decide", {project: P, numbers: [a.number], status});
     const sel = window._ansSel; await renderAnswers(); showAns(sel);
   } catch (e) { err(e); }
 }
 async function decideAll(status) {
-  const nums = (window._ans||[]).filter(a => (a.answer||"").trim() && a.status === "proposed" && !a.needs_ai)
-                                .map(a => a.number);
-  if (!nums.length) return toast("Непустых непринятых ответов нет.");
-  if (!confirm(`Принять ${nums.length} ответов?`)) return;
-  try { await api("decide", {project: P, numbers: nums, status}); renderAnswers(); }
-  catch (e) { err(e); }
+  // «Принять все» — только ответы БЕЗ пометок проверки (Т8, C3: раньше принимались и с выдумками/незавершёнными
+  // правками, и «⚠НЕ ПРОВЕРЕН» пропадал из таблицы). Сервер (bulk) повторяет то же правило.
+  const cand = (window._ans||[]).filter(a => (a.answer||"").trim() && a.status === "proposed" && !a.needs_ai);
+  const clean = cand.filter(a => !(a.review_flags||[]).length), marked = cand.length - clean.length;
+  if (!clean.length) return toast(marked ? `Принять без просмотра нечего: у всех ${marked} непринятых ответов есть пометки — проверьте и примите их по одному.`
+                                         : "Непустых непринятых ответов нет.");
+  if (!confirm(`Принять ${clean.length} ответов без пометок?` +
+      (marked ? `\nОтветы с пометками (${marked}) останутся на проверке — их принимают по одному после просмотра.` : ""))) return;
+  try {
+    const r = await api("decide", {project: P, numbers: clean.map(a => a.number), status, bulk: true});
+    const left = marked + (r.kept_count || 0);      // сервер перепроверяет пометки по свежим ответам
+    toast(`принято ${r.count}` + (left ? `, оставлено на проверку ${left} (есть пометки)` : ""));
+    renderAnswers();
+  } catch (e) { err(e); }
 }
 
 /* ── ВЫГРУЗКА ── */
@@ -774,6 +921,7 @@ async function renderExport() {
     <button class="act" onclick="doExport('answers_xlsx')">📋 Таблица ответов (xlsx)</button>
     <button class="act" onclick="doExport('changes')">📋 Таблица изменений «что на что» (xlsx)</button>
     <button class="act" onclick="doExport('gaps')">📋 Ведомость недостающих данных (xlsx)</button>
+    <button class="act" onclick="doExport('deliverables')" title="таблица ответов (docx и xlsx), таблица изменений и ведомость — заново, по текущим ответам и пометкам">📋 Все сдаточные документы заново</button>
     <button class="act" onclick="doExport('draft')">🏗 Каркас раздела из базы (docx)</button>
     <div class="msg" id="expMsg"></div>
   </div>`;

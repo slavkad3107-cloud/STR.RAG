@@ -387,6 +387,7 @@ def api_answers_state(q, body):
 
 def api_answers(q, body):
     from pmoos.pipeline.block1_answers import load_answers
+    from pmoos.output.answers_table import review_flags
     out = []
     for a in (load_answers(q["project"]) or {}).get("answers", []):
         srcs = a.get("sources") or []
@@ -415,6 +416,13 @@ def api_answers(q, body):
                "answer_overclaims": bool(a.get("answer_overclaims")),
                "foreign_pk_values": a.get("foreign_pk_values") or [],
                "unsupported_entities": a.get("unsupported_entities") or [],
+               # интерфейс их показывает (карточка ответа), но сервер не отдавал — предупреждения молчали
+               "unsupported_entities_att": a.get("unsupported_entities_att") or [],
+               "unsupported_numbers_side": a.get("unsupported_numbers_side") or {},
+               # пометки проверки — те же, что в сдаточных документах (Т8, C3): бейджи и «Принять все» от них.
+               # У отклонённого — тоже (any_status): бейдж их не показывает, но «✅ Принять» отклонённого ответа
+               # с пометками спрашивает подтверждение (перекрёстная проверка Т8)
+               "review_flags": review_flags(a, any_status=True),
                "already_in_volume": bool(a.get("already_in_volume")),
                "calc_task": a.get("calc_task") or "",
                "calc_numbers": a.get("calc_numbers") or [],
@@ -523,13 +531,51 @@ def api_page_scan(q, body):
 
 
 def api_decide(q, body):
+    """Решение по ответам. ПАКЕТНОЕ ПРИНЯТИЕ («Принять все», bulk или несколько номеров) принимает только
+    непустые ответы БЕЗ пометок проверки (Т8, C3: «Принять все» принимало и ответы с выдумками, числами без
+    источника и незавершёнными правками — в таблице пропадал «⚠НЕ ПРОВЕРЕН»). Остальные остаются на проверке:
+    их эксперт принимает по одному кнопкой «✅ Принять» после просмотра. Правило — здесь, а не только в
+    интерфейсе: любой пакетный вызов его соблюдает.
+    Т8, перекрёстная проверка: пакет берёт только НЕРЕШЁННЫЕ ответы («предложен») — отклонённый, принятый и
+    исправленный экспертом не трогаются (было: отклонённый ответ с флагами принимался — у отклонённого
+    review_flags пуст); пометки считаются без скидки на статус (any_status)."""
     from pmoos.pipeline.block1_answers import set_decisions
     nums = [str(n) for n in body.get("numbers") or []]
     st = str(body.get("status", "accepted"))
     ua = body.get("user_answer") or None
-    set_decisions(body["project"],
-                  [{"number": n, "status": st, "user_answer": ua} for n in nums])
-    return {"ok": True, "count": len(nums)}
+    kept: list[str] = []
+    skipped: list[str] = []
+    decided: list[str] = []
+    if st == "accepted" and (body.get("bulk") or len(nums) > 1):
+        from pmoos.pipeline.block1_answers import load_answers
+        from pmoos.output.answers_table import review_flags
+        by = {str(a.get("number")): a for a in (load_answers(body["project"]) or {}).get("answers", [])}
+        ok: list[str] = []
+        for n in nums:
+            a = by.get(n)
+            if a is None:
+                continue
+            if str(a.get("status") or "proposed") != "proposed":
+                decided.append(n)                # уже решён экспертом — пакет решение не меняет
+            elif review_flags(a, any_status=True):
+                kept.append(n)                   # есть пометки — только поштучно, после просмотра
+            elif a.get("needs_ai") or not str(a.get("answer") or "").strip():
+                skipped.append(n)                # без ответа ИИ — принимать нечего
+            else:
+                ok.append(n)
+        nums = ok
+    if nums:
+        set_decisions(body["project"],
+                      [{"number": n, "status": st, "user_answer": ua} for n in nums])
+    msg = f"принято {len(nums)}" if st == "accepted" else f"решений: {len(nums)}"
+    if kept:
+        msg += f", оставлено на проверку {len(kept)} (есть пометки)"
+    if skipped:
+        msg += f", без ответа ИИ — {len(skipped)}"
+    if decided:
+        msg += f", уже решены экспертом (не тронуты) — {len(decided)}"
+    return {"ok": True, "count": len(nums), "kept": kept, "kept_count": len(kept),
+            "skipped": skipped, "decided": decided, "message": msg}
 
 
 def api_export(q, body):
@@ -542,6 +588,10 @@ def api_export(q, body):
         from pmoos.output.changes_table import build_changes_xlsx as f
     elif kind == "gaps":
         from pmoos.output.gaps import build_gaps_xlsx as f
+    elif kind == "deliverables":
+        # все сдаточные документы разом — перевыпуск после правок ответов (Т8, C8)
+        from pmoos.output.answers_table import build_deliverables
+        return {"paths": {k: str(v) for k, v in build_deliverables(p).items()}}
     elif kind == "draft":
         from pmoos.output.section_draft import build_section_draft
         tgt = str(_cfg().get("target_section", "OOS") or "OOS")

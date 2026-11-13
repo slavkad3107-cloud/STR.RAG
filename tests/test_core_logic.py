@@ -1080,7 +1080,9 @@ def test_round4_toc_headings_tables_and_meta(tmp_path, monkeypatch):
     outs, failed = DW.write_corrected_volumes("Р4", [str(src)])
     paras = [p.text for p in _all_out_paras(outs[0])]
     toc_end = paras.index("6. Прочее ..............................")
-    assert not any("изм. по замечанию" in t for t in paras[: toc_end + 1]), "в оглавление ничего не вставлено"
+    # Т8, A15: метка правки — примечание Word «изм. по замечанию №N», а не текст в абзаце
+    marked = {i for v in DW._mark_positions(Document(str(outs[0]))).values() for i in v}
+    assert not any(i <= toc_end for i in marked), "в оглавление ничего не вставлено"
     i1 = next(i for i, t in enumerate(paras) if "кварталами 178" in t)
     assert paras[i1 - 1] == "период эксплуатации" and paras[i1 - 2].startswith("2.2.2."), "заголовок не разорван"
     # правка к таблице 3.6 не понижается до «п. 3.6» и не вставляется текстом между
@@ -1088,7 +1090,7 @@ def test_round4_toc_headings_tables_and_meta(tmp_path, monkeypatch):
     i2 = next(i for i, t in enumerate(paras) if "бульдозер" in t)
     assert "таблице 3.6" in paras[i2] and "№2. " in paras[i2]
     i36 = paras.index("3.6. Мероприятия по уменьшению шума", toc_end + 1)
-    assert "изм. по замечанию" not in paras[i36 + 1]
+    assert (i36 + 1) not in marked
     assert "3.3.1. Воздействие на атмосферный воздух в период реконструкции" in paras, "заголовок пункта сохранён"
     i3 = next(i for i, t in enumerate(paras) if "всего 14 источников" in t)
     assert not paras[i3].startswith("3.3.1")
@@ -1400,10 +1402,11 @@ def test_strict_placement_reserved_appendix_and_final_check(tmp_path, monkeypatc
     outs, failed = DW.write_corrected_volumes("Стр", [str(src)])
     assert outs and not failed
     txt = "\n".join(p.text for p in _all_out_paras(outs[0]))
-    assert "методике 2020 года" in txt and "[изм. по замечанию №1]" in txt
+    notes = [c.text for c in Document(str(outs[0])).comments]       # Т8, A15: метка правки — примечание Word
+    assert "методике 2020 года" in txt and "изм. по замечанию №1" in notes
     # №2 без подтверждённого места — НЕ вставлен «по теме», а ушёл в ручной раздел
     assert "ТРЕБУЮЩИЕ РУЧНОГО РАЗМЕЩЕНИЯ" in txt and "№2. " in txt
-    assert txt.count("[изм. по замечанию №2]") == 0
+    assert "изм. по замечанию №2" not in notes
     assert "ЗАРЕЗЕРВИРОВАНО" in txt and "Справка о фоновых концентрациях" in txt and "Расчёт шума" in txt
     rep = DW.last_report("Стр")
     rows = {r["number"]: r for r in rep["volumes"][0]["rows"]}
@@ -1955,7 +1958,7 @@ def test_corrected_volume_replace_in_place(tmp_path, monkeypatch):
     assert outs and not failed
     txt = chr(10).join(par.text for par in _all_out_paras(outs[0]))
     assert "кварталами 178, 560" in txt               # «стало» вошло
-    assert "изм. по замечанию №1" in txt              # пометка на месте замены
+    assert "изм. по замечанию №1" in [c.text for c in Document(str(outs[0])).comments]  # пометка (примечание Word, Т8 A15)
     assert "и земли сельскохозяйственного назначения отсутствуют." not in txt
     assert "НЕ ДОЛЖНО ПОПАСТЬ" not in txt             # отклонённое — вне тома
     assert "Прочий текст раздела без изменений." in txt   # чужой текст цел
@@ -3023,7 +3026,8 @@ def test_v056b_reflag_calc_block_oos_sources_and_side_numbers(tmp_path, monkeypa
     texts = {"6.1": "Раздел. Высота источника 6501 составляет 2 м. Прочий текст тома."}
     src_oos = [{"file": "Раздел ПД №6_ООС_том 6.1.pdf", "section": "OOS", "tag": "ПО ТЕМЕ: отходы",
                 "snippet": "Отходы вывозит ООО «ЭкоТех» по договору."}]
-    a = {"number": "1", "edit_was": "", "edit_shall": "Высота источника принята ____ м.", "target_volumes": ["6.1"],
+    # Т8, B1(1): расчётное число держит запрет, пока стоит в «стало» (раньше здесь было «____ м» без 0,2)
+    a = {"number": "1", "edit_was": "", "edit_shall": "Высота источника принята 0,2 м.", "target_volumes": ["6.1"],
          "calc_numbers": ["0.2"], "unsupported_numbers": ["0.2 (расчётное значение без расчёта)"],
          "requires_docs": False, "shall_unverified": True, "remark": "Уточнить высоту источника",
          "sources": src_oos, "answer": "Требуется пересчёт", "correction": "", "calc_task": ""}
@@ -3111,7 +3115,8 @@ def test_v056b_answers_table_marks_fabrications():
     out = _mark_unconfirmed("Вывоз ООО «ЭкоТех» по ГОСТ 12.3.001-84. ПРИЛОЖИТЬ: лицензия № 12345-2024", a)
     assert "ЭкоТех" not in out and "____ (уточнить)" in out and "12345" not in out
     assert "ГОСТ 12.3.001-84 [⚠ нет в источниках]" in out
-    assert _mark_unconfirmed("Вывоз ООО «ЭкоТех»", dict(a, status="edited")) == "Вывоз ООО «ЭкоТех»"
+    # Т8, C1: у текста эксперта («edited») пометка тоже ставится — сущность не стирается, а помечается
+    assert _mark_unconfirmed("Вывоз ООО «ЭкоТех»", dict(a, status="edited")) == "Вывоз ООО «ЭкоТех» [⚠ нет в источниках]"
 
 
 def test_v056b_answer_fields_and_classifier():

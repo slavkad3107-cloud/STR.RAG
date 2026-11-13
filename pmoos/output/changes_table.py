@@ -14,6 +14,7 @@ from ..paths import project_paths
 def changes_rows(project: str) -> list[dict]:
     """Строки таблицы изменений из ответов Блока 1 (только где есть правка)."""
     from ..pipeline.block1_answers import load_answers
+    from .answers_table import _mark_unconfirmed, _status_ru, edit_incomplete, mark_text, review_flags
     rows: list[dict] = []
     for a in (load_answers(project) or {}).get("answers", []):
         if a.get("status") == "rejected":
@@ -23,20 +24,25 @@ def changes_rows(project: str) -> list[dict]:
         if not (was or shall or corr):
             continue                      # ответ без правки текста — не в таблицу
         # выдумки — не в сдаточную таблицу (приёмка Т7, Б5): реквизиты и организации без источника →
-        # «____ (уточнить)», нормативы — с пометкой; незавершённая правка — помечена
-        from .answers_table import _mark_unconfirmed, _status_ru
-        shall_txt = _mark_unconfirmed(shall or corr or "—", a)
-        if a.get("answer_overclaims") and shall_txt != "—":
+        # «____ (уточнить)», нормативы — с пометкой; незавершённая правка — помечена.
+        # Т8, C5 — так же, как в таблице ответов: пометки независимо от статуса (и у «правки» эксперта),
+        # неподтверждённые и расчётные числа, «[ПРАВКА НЕ ЗАВЕРШЕНА]» не только при answer_overclaims
+        shall_txt = mark_text(shall or corr, a) if (shall or corr) else "—"
+        if edit_incomplete(a) and shall_txt != "—":
             shall_txt = "[ПРАВКА НЕ ЗАВЕРШЕНА] " + shall_txt
+        loc = (a.get("edit_location") or "").strip()
         rows.append({
             "number": str(a.get("number", "")),
-            "location": (a.get("edit_location") or "").strip()
-                        or (a.get("oos_volume") or "").strip() or "—",
-            "was": was or "—",
+            "location": _mark_unconfirmed(loc, a) if loc else ((a.get("oos_volume") or "").strip() or "—"),
+            "was": was or "—",                # цитата тома — дословно
             "shall": shall_txt,
-            "attachments": _mark_unconfirmed("; ".join(a.get("attachments") or []), a),
+            "attachments": "; ".join(mark_text(str(x), a) for x in (a.get("attachments") or [])),
             "status": a.get("status", "proposed"),
             "status_ru": _status_ru(a),
+            "flags": review_flags(a),
+            # «стало» расчётного ответа — шаблон с полями: что считать, видно только из задания расчётчику;
+            # числа в нём — с пометками (Т8, C2: «… в задании расчётчику»)
+            "calc_task": mark_text(str(a.get("calc_task") or "").strip(), a),
         })
     rows.sort(key=lambda r: (len(r["number"]), r["number"]))
     return rows
@@ -50,7 +56,7 @@ def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> P
     ws = wb.active
     ws.title = "Таблица изменений"
     headers = ["№ замечания", "ГДЕ (том, пункт, таблица)", "БЫЛО (как сейчас)",
-               "СТАЛО (новая редакция)", "Приложить", "Статус"]
+               "СТАЛО (новая редакция)", "Приложить", "Статус", "Задание расчётчику"]
     ws.append(headers)
     head_fill = PatternFill("solid", fgColor="1F4E79")
     for c in ws[1]:
@@ -59,11 +65,15 @@ def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> P
         c.alignment = Alignment(vertical="center", wrap_text=True)
     st_ru = {"proposed": "не проверен", "accepted": "принят",
              "edited": "правка", "rejected": "отклонён"}
+    warn_fill = PatternFill("solid", fgColor="FDE3D6")
     for r in rows:
+        # статус и пометки проверки — те же, что в таблице ответов (Т8, C5)
         ws.append([r["number"], r["location"], r["was"], r["shall"], r["attachments"],
-                   st_ru.get(r["status"], r["status"]) + (" · правка не завершена"
-                                                          if r.get("status_ru", "").endswith("не завершена") else "")])
-    for col, width in zip("ABCDEF", (12, 30, 52, 52, 32, 12)):
+                   " · ".join([st_ru.get(r["status"], r["status"])] + list(r.get("flags") or [])),
+                   r.get("calc_task") or ""])
+        if r.get("flags") or r["status"] == "proposed":
+            ws.cell(row=ws.max_row, column=6).fill = warn_fill
+    for col, width in zip("ABCDEFG", (12, 30, 52, 52, 32, 22, 40)):
         ws.column_dimensions[col].width = width
     for row in ws.iter_rows(min_row=2):
         for c in row:

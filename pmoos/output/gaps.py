@@ -47,16 +47,18 @@ def _kind(text: str) -> tuple[str, str]:
 def collect_gaps(project: str) -> dict[str, Any]:
     """Собрать реестр пробелов из ответов Блока 1."""
     from ..pipeline.block1_answers import load_answers
+    from .answers_table import mark_text, review_flags
     rows: list[dict] = []
     for a in (load_answers(project) or {}).get("answers", []):
         need: list[str] = []
+        # выдуманные организации/реквизиты в названиях документов — «____ (уточнить)» (приёмка Т7, Б5);
+        # Т8, C4: и в «не хватает данных» — там печатались как есть («данные из Протокола № 0456/23-01» при
+        # выдуманном протоколе): те же списки ответа, короткие формы «№ … от …» → «№ …», числа без источника
         md = (a.get("missing_data") or "").strip()
         if md:
-            need.append(md)
-        # выдуманные организации/реквизиты в названиях документов — «____ (уточнить)» (приёмка Т7, Б5)
-        from .answers_table import _mark_unconfirmed
+            need.append(mark_text(md, a))
         for x in (a.get("attachments") or []):
-            x = _mark_unconfirmed(str(x).strip(), a)
+            x = mark_text(str(x).strip(), a)
             if x:
                 need.append(x)
         # ответ без опоры на источники — это тоже пробел: подтверждать нечем
@@ -71,10 +73,11 @@ def collect_gaps(project: str) -> dict[str, Any]:
                 "kind_human": human,
                 "need": item,
                 "volume": a.get("oos_volume", "") or "",
-                "location": a.get("edit_location", "") or "",
+                "location": mark_text(a.get("edit_location", "") or "", a, numbers=False),
                 "category": a.get("category", "") or "",
                 "remark": (a.get("remark") or "")[:400],
                 "status": a.get("status", "proposed"),
+                "flags": review_flags(a),          # пометки проверки ответа — как в таблице ответов (Т8)
             })
     by_kind: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
@@ -125,8 +128,8 @@ def build_gaps_xlsx(project: str, *, out_path: str | Path | None = None) -> Path
     for r in sorted(g["rows"], key=lambda x: (x["kind_human"], len(x["number"]), x["number"])):
         ws.append([r["number"], r["kind_human"], r["need"], r["volume"],
                    r["location"], r["category"],
-                   ST_RU.get(r["status"], r["status"]), r["remark"]])
-    for col, width in zip("ABCDEFGH", (12, 26, 60, 26, 26, 20, 14, 60)):
+                   " · ".join([ST_RU.get(r["status"], r["status"])] + list(r.get("flags") or [])), r["remark"]])
+    for col, width in zip("ABCDEFGH", (12, 26, 60, 26, 26, 20, 22, 60)):
         ws.column_dimensions[col].width = width
     for row in ws.iter_rows(min_row=2):
         for c in row:

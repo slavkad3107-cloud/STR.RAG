@@ -50,9 +50,27 @@ def find_quote(doc, was: str, *, max_miss: float = 0.10, pages: list[int] | None
                cache: list | None = None):
     """Где в PDF встречается цитата «было»: (номер страницы 0-based, [bbox…], доля совпадений).
     Предпочитается ТОЧНОЕ совпадение; при нескольких неточных — лучшее."""
+    exact, best = _scan_quote(doc, was, max_miss=max_miss, pages=pages, cache=cache, first_only=True)
+    if exact:
+        return exact[0][:3]
+    return best[:3] if best else None
+
+
+def find_quote_all(doc, was: str, *, max_miss: float = 0.10, pages: list[int] | None = None,
+                   cache: list | None = None) -> list[tuple]:
+    """ВСЕ точные вхождения цитаты (без перекрытий) — Т8, A11: одна и та же фраза «было» стоит в томе в
+    нескольких местах (6.1 №7: п. 1 и п. 2.1.4). Точных нет — [лучшее неточное] или [].
+    Элемент: (pno, [bbox…], score, before_tokens, after_tokens) — слова вокруг места для выбора нужного."""
+    exact, best = _scan_quote(doc, was, max_miss=max_miss, pages=pages, cache=cache, first_only=False)
+    return exact or ([best] if best else [])
+
+
+def _scan_quote(doc, was: str, *, max_miss: float = 0.10, pages: list[int] | None = None,
+                cache: list | None = None, first_only: bool = True):
+    """→ (точные вхождения, лучшее неточное); вхождение — (pno, [bbox…], score, before, after)."""
     q = _norm_tokens(was)
     if len(q) < 3:
-        return None
+        return [], None
     q_digits = {t for t in q if t.isdigit()}
     rng = list(pages) if pages is not None else list(range(doc.page_count))
     flats: dict[int, tuple[list, list]] = {}
@@ -69,10 +87,10 @@ def find_quote(doc, was: str, *, max_miss: float = 0.10, pages: list[int] | None
 
     n = len(q)
 
-    def _match_at(flat: list, start: int) -> tuple[int, set[int], set[str]]:
+    def _match_at(flat: list, start: int) -> tuple[int, set[int], set[str], int, int]:
         """Сопоставить цитату с токенами страницы от позиции start.
         Слово, разорванное переносом («представле» + «ны»), склеивается;
-        допускается пропуск одного токена цитаты. → (совпало, индексы слов, токены)."""
+        допускается пропуск одного токена цитаты. → (совпало, индексы слов, токены, пропуски, конец)."""
         matched, qi, k, gaps = 0, 0, start, 0
         used: set[int] = set()
         seen: set[str] = set()
@@ -92,26 +110,46 @@ def find_quote(doc, was: str, *, max_miss: float = 0.10, pages: list[int] | None
                 k += 1; gaps += 1
                 if k - start > n + 3:
                     break
-        return matched, used, seen, gaps
+        return matched, used, seen, gaps, k
+
+    def _around(pno: int, flat: list, start: int, end: int) -> tuple[list[str], list[str]]:
+        """Слова до и после места (по 25; в начале страницы — с конца предыдущей)."""
+        before = [t for t, _ in flat[max(0, start - 25): start]]
+        if len(before) < 25 and pno > 0 and (pno - 1) in rng:
+            prev = _flat(pno - 1)[1]
+            before = [t for t, _ in prev[-(25 - len(before)):]] + before
+        after = [t for t, _ in flat[end: end + 25]]
+        return before, after
 
     # 1) ТОЧНОЕ совпадение (с учётом переносов) — приоритет: иначе похожая
     #    фраза с другими номерами таблиц на соседней странице выигрывала
     best = None
+    exact: list[tuple] = []
     for pno in rng:
         words, flat = _flat(pno)
         if len(flat) < n * 0.7:
             continue
-        for start in range(0, max(1, len(flat) - int(n * 0.7))):
+        start = 0
+        stop = max(1, len(flat) - int(n * 0.7))
+        while start < stop:
             if flat[start][0] != q[0] and not q[0].startswith(flat[start][0]):
+                start += 1
                 continue
-            matched, used, seen, gaps = _match_at(flat, start)
+            matched, used, seen, gaps, end = _match_at(flat, start)
             if matched == n and gaps == 0:
-                return (pno, [words[i][1] for i in sorted(used)], 1.0)
+                b_, a_ = _around(pno, flat, start, end)
+                exact.append((pno, [words[i][1] for i in sorted(used)], 1.0, b_, a_))
+                if first_only:
+                    return exact, best
+                start = max(end, start + 1)          # следующее вхождение — без перекрытия
+                continue
             score = matched / n
             if gaps <= 2 and score >= 1 - max_miss and q_digits <= seen and (best is None or score > best[2]):
-                best = (pno, [words[i][1] for i in sorted(used)], round(score - 0.01 * gaps, 2))
+                b_, a_ = _around(pno, flat, start, end)
+                best = (pno, [words[i][1] for i in sorted(used)], round(score - 0.01 * gaps, 2), b_, a_)
+            start += 1
     # 2) точного нет — лучшее неточное, у которого совпали ВСЕ числа цитаты
-    return best
+    return exact, best
 
 
 _LOC_PAGE_RX = re.compile(r"стр\.?\s*(\d{1,4})", re.I)
@@ -201,10 +239,60 @@ def _merge_line_rects(rects: list) -> list[tuple[float, float, float, float]]:
     return [tuple(x) for x in out]
 
 
+def _ctx_score(hit: tuple, ctx: dict) -> int:
+    """Совпадение слов вокруг места в PDF со словами вокруг окна правки в томе (docx)."""
+    if not ctx or len(hit) < 5:
+        return 0
+    b = set(_norm_tokens(ctx.get("before") or "")[-25:])
+    a = set(_norm_tokens(ctx.get("after") or "")[:25])
+    return len(b & set(hit[3])) + len(a & set(hit[4]))
+
+
+def _choose_hits(hits: list[tuple], n_occ: int, contexts: list[dict]) -> list[tuple]:
+    """Т8, A11: какие из найденных мест аннотировать. Точных мест не больше, чем заменено в томе, — все;
+    больше — по словам вокруг окна правки (контекст из docx), без контекста — первые по порядку."""
+    if not hits:
+        return []
+    if hits[0][2] < 1.0:
+        return hits[:1]                                   # неточное — одно лучшее
+    if len(hits) <= n_occ:
+        return hits
+    if contexts:
+        free = list(range(len(hits)))
+        got: list[int] = []
+        for ctx in contexts[:n_occ]:
+            if not free:
+                break
+            j = max(free, key=lambda q: (_ctx_score(hits[q], ctx), -q))
+            got.append(j)
+            free.remove(j)
+        return [hits[j] for j in sorted(got)]
+    return hits[:n_occ]
+
+
+def _shall_anchor(doc, shall: str, cache: list) -> list[tuple]:
+    """Т8, A12: начало «стало» уже стоит в томе ДОСЛОВНО — правка дописывает/уточняет это предложение (6.2 №36:
+    «Расчет рассеивания … проводился на высоте 2 м» — на стр. 29 и 35 (строительство и эксплуатация), а выноска
+    стояла у заголовка п. 3.1 «Климат» на стр. 25). Берём 14…8 первых слов первой фразы (не меньше 8). Таких мест
+    1–3 — выноска у каждого (выбирает эксперт; угадывать по теме ненадёжно); больше — фраза общая, не годится."""
+    first = re.split(r"(?<=[.!?])\s+(?=[А-ЯЁA-Z«])|\n", (shall or "").strip())[0]
+    toks = _norm_tokens(first)
+    if len(toks) < 8:
+        return []
+    for n_ in (14, 12, 10, 8):
+        if len(toks) < n_:
+            continue
+        hits = [h for h in find_quote_all(doc, " ".join(toks[:n_]), max_miss=0.0, cache=cache) if h[2] >= 1.0]
+        if hits:
+            return hits if len(hits) <= 3 else []
+    return []
+
+
 def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) -> dict:
-    """items: [{number, edit_was, edit_shall, edit_location}] → копия PDF с
-    подсветкой/выносками/закладками. Возвращает отчёт по каждому пункту."""
+    """items: [{number, edit_was, edit_shall, edit_location, warn?, location_mismatch?, place_unreliable?, place_why?,
+    occurrences?, contexts?}] → копия PDF с подсветкой/выносками/закладками. Возвращает отчёт по каждому пункту."""
     import fitz  # PyMuPDF
+    from .docx_writer import _stamp_text
     src_pdf, out_pdf = Path(src_pdf), Path(out_pdf)
     doc = fitz.open(str(src_pdf))
     report: list[dict] = []
@@ -221,26 +309,75 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
             if not shall:
                 report.append({"number": num, "status": "пропуск", "note": "нет текста «стало»"})
                 continue
-            hit = find_quote(doc, was, cache=cache) if was else None
-            if not hit:
-                # ДОБАВЛЕНИЕ без «было» либо цитата не найдена: выноска у заголовка
-                # пункта/таблицы из «где править»; нет и его — в сводку на 1-й странице
-                # (тестировщик №3: в PDF попадало 28 правок из 91)
+            # статус финал-проверки уже начинается с «⚠» («⚠ заменено — проверить числа…»), а выноска сама пишет
+            # «⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ:» — без второго значка (Т8, проверка R7: «…ВНЕСЕНИЕМ: ⚠ заменено…»)
+            warn = re.sub(r"^\s*⚠\s*", "", str(it.get("warn") or ""))
+            if it.get("place_unreliable"):
+                # Т8, A12: программа сама сочла место не по теме замечания — выноска не к случайному совпадению
+                # (6.x №71: у «Списка сокращений» на стр. 13), а в сводку на первой странице. Своя причина (place_why) —
+                # у «стало» со штампом листа: там место не «не по теме», а текст правки надо очистить (проверка R3)
+                why = str(it.get("place_why") or "") or "место правки в томе не подтверждено (не по теме замечания)"
+                loose.append((num, it.get("edit_location") or "—", was, shall,
+                              why + (f"; ⚠ {warn[:200]}" if warn else "")))
+                report.append({"number": num, "status": "сводка на стр. 1", "page": 1,
+                               "note": f"{why} — см. сводку на первой странице"})
+                continue
+            n_occ = max(1, int(it.get("occurrences") or 1))
+            hits = _choose_hits(find_quote_all(doc, was, cache=cache) if was else [], n_occ, it.get("contexts") or [])
+            if not hits:
+                # ДОБАВЛЕНИЕ без «было» либо цитата не найдена: выноска у того же текста тома, с которого
+                # начинается «стало» (Т8, A12), иначе у заголовка пункта/таблицы из «где править»; нет и его —
+                # в сводку на 1-й странице (тестировщик №3: в PDF попадало 28 правок из 91)
+                why = "цитата «было» в PDF не найдена" if was else "добавление (без «было»)"
+                if it.get("location_mismatch"):
+                    why += "; место в ответе не соответствует замечанию"
                 if lines is None:
                     lines = page_lines(doc)
                 # место из ответа не сходится с замечанием — у пункта не ставим
                 where = None if it.get("location_mismatch") else \
                     find_location(doc, it.get("edit_location") or "", lines)
-                why = "цитата «было» в PDF не найдена" if was else "добавление (без «было»)"
-                if it.get("location_mismatch"):
-                    why += "; место в ответе не соответствует замечанию"
+                anchors: list[tuple] = []
+                # подпись таблицы и название в кавычках из «где править» точнее; «п. N» и «стр. N» из ответа ИИ —
+                # нет (6.2 №36: «пункт 3.1 (описание расчётов)» — это «Климат»): сначала похожий текст тома
+                if not (where and (where[2].startswith("таблица") or where[2].startswith("«"))) \
+                        and not it.get("location_mismatch") and "|" not in shall and not _stamp_text(shall):
+                    anchors = _shall_anchor(doc, shall, cache)
+                if anchors:
+                    pages_a: list[int] = []
+                    for a_no, anchor in enumerate(anchors):
+                        pno, rects = anchor[0], anchor[1]
+                        r0 = fitz.Rect(*rects[0])
+                        alt = (f" — МЕСТО {a_no + 1} ИЗ {len(anchors)} (такое начало фразы в томе встречается "
+                               f"{len(anchors)} раза — выбрать нужное)") if len(anchors) > 1 else ""
+                        note = doc[pno].add_text_annot(
+                            fitz.Point(max(r0.x0 - 18, 5), r0.y0),
+                            f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — У ПОХОЖЕГО ТЕКСТА ТОМА (начало «стало» дословно совпадает "
+                            f"с этим местом; место не подтверждено программой){alt}\n"
+                            + (f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {warn[:300]}\n" if warn else "")
+                            + f"ГДЕ: {it.get('edit_location') or '—'}\n"
+                            + (f"БЫЛО (не найдено дословно): {was[:400]}\n" if was else "")
+                            + f"СТАЛО / ДОБАВИТЬ: {shall[:1200]}", icon="Insert")
+                        note.set_info(title=f"STR.RAG №{num}")
+                        note.update()
+                        toc.append([1, f"☆ ПРАВКА №{num} (у похожего текста"
+                                    + (f", {a_no + 1}/{len(anchors)}" if len(anchors) > 1 else "")
+                                    + f") — стр. {pno + 1}", pno + 1])
+                        pages_a.append(pno + 1)
+                    at_heading += 1
+                    row = {"number": num, "status": "выноска у похожего текста", "page": pages_a[0],
+                           "note": f"{why}; начало «стало» совпадает с текстом тома — выноска там, стр. "
+                                   + ", ".join(map(str, pages_a))}
+                    if len(pages_a) > 1:
+                        row["pages"] = pages_a
+                    report.append(row)
+                    continue
                 if where:
                     pno, bbox, label = where
                     r0 = fitz.Rect(*bbox)
                     note = doc[pno].add_text_annot(
                         fitz.Point(max(r0.x0 - 18, 5), r0.y0),
                         (f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — НЕ ПОДТВЕРЖДЕНА ПРОГРАММОЙ\n"
-                         f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {it['warn'][:300]}\n" if it.get("warn")
+                         f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {warn[:300]}\n" if warn
                          else f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — РАЗМЕСТИТЬ В ЭТОМ ПУНКТЕ\n")
                         +
                         f"ГДЕ: {it.get('edit_location') or '—'}\n"
@@ -254,35 +391,46 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                                    "note": f"{why}; выноска у «{label}», стр. {pno + 1}"})
                 else:
                     loose.append((num, it.get("edit_location") or "—", was, shall,
-                                  why + (f"; ⚠ {it['warn'][:200]}" if it.get("warn") else "")))
+                                  why + (f"; ⚠ {warn[:200]}" if warn else "")))
                     report.append({"number": num, "status": "сводка на стр. 1", "page": 1,
                                    "note": f"{why}; место в PDF не определено — см. сводку на первой странице"})
                 continue
-            pno, rects, score = hit
-            page = doc[pno]
-            try:
-                # одна подсветка на правку: слова склеены в строки (тестировщик №4:
-                # ~1370 отдельных подсветок «по слову» в трёх томах)
-                quads = [fitz.Rect(*r).quad for r in _merge_line_rects(rects)]
-                a = page.add_highlight_annot(quads=quads)
-                a.set_info(title=f"STR.RAG №{num}")
-                a.update()
-            except Exception:  # noqa: BLE001
-                pass
-            r0 = fitz.Rect(*rects[0])
-            note = page.add_text_annot(fitz.Point(max(r0.x0 - 18, 5), r0.y0),
-                                       f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num}\n"
-                                       + (f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {it['warn'][:300]}\n" if it.get("warn") else "")
-                                       +
-                                       f"ГДЕ: {it.get('edit_location') or '—'}\n"
-                                       f"БЫЛО: {was[:400]}\nСТАЛО: {shall[:1200]}",
-                                       icon="Comment")
-            note.set_info(title=f"STR.RAG №{num}")
-            note.update()
-            toc.append([1, f"★ ПРАВКА №{num} — стр. {pno + 1}", pno + 1])
+            pages_: list[int] = []
+            for h_no, hit in enumerate(hits):
+                pno, rects = hit[0], hit[1]
+                page = doc[pno]
+                try:
+                    # одна подсветка на правку: слова склеены в строки (тестировщик №4:
+                    # ~1370 отдельных подсветок «по слову» в трёх томах)
+                    quads = [fitz.Rect(*r).quad for r in _merge_line_rects(rects)]
+                    a = page.add_highlight_annot(quads=quads)
+                    a.set_info(title=f"STR.RAG №{num}")
+                    a.update()
+                except Exception:  # noqa: BLE001
+                    pass
+                multi = (f" — МЕСТО {h_no + 1} ИЗ {len(hits)} (та же фраза стоит в томе в нескольких местах — "
+                         f"правка во всех)") if len(hits) > 1 else ""
+                r0 = fitz.Rect(*rects[0])
+                note = page.add_text_annot(fitz.Point(max(r0.x0 - 18, 5), r0.y0),
+                                           f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num}{multi}\n"
+                                           + (f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {warn[:300]}\n" if warn else "")
+                                           +
+                                           f"ГДЕ: {it.get('edit_location') or '—'}\n"
+                                           f"БЫЛО: {was[:400]}\nСТАЛО: {shall[:1200]}",
+                                           icon="Comment")
+                note.set_info(title=f"STR.RAG №{num}")
+                note.update()
+                toc.append([1, f"★ ПРАВКА №{num}" + (f" ({h_no + 1}/{len(hits)})" if len(hits) > 1 else "")
+                            + f" — стр. {pno + 1}", pno + 1])
+                pages_.append(pno + 1)
             placed += 1
-            report.append({"number": num, "status": "аннотация", "page": pno + 1,
-                           "score": score, "note": f"подсветка «было» + выноска со «стало», стр. {pno + 1}"})
+            row = {"number": num, "status": "аннотация", "page": pages_[0], "score": hits[0][2],
+                   "note": f"подсветка «было» + выноска со «стало», стр. {', '.join(map(str, pages_))}"}
+            if len(pages_) > 1 or n_occ > 1:
+                row["pages"] = pages_
+                if len(pages_) < n_occ:
+                    row["note"] += f"; в PDF найдено мест: {len(pages_)} из {n_occ}"
+            report.append(row)
         # сводка правок без определённого места — выноски столбиком на 1-й странице
         for k, (num, loc, was, shall, why_l) in enumerate(loose):
             note = doc[0].add_text_annot(
