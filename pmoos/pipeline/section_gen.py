@@ -321,9 +321,33 @@ def _pages_by_file(sources: list[str] | None, limit: int = 12) -> str:
     return "; ".join(out)
 
 
+def _empty_reason(raw: str, trunc: str = "") -> str:
+    """Почему подраздел пуст, по ответу ИИ последнего прохода (Т10, Т10-Н9: «Введение» прогона 8 — ИИ вернул один
+    заголовок, программа распознала обрыв и повторила запрос, а заглушка и журнал говорили «ИИ счёл фрагменты
+    недостаточными» / «данных не хватает»). «» — ИИ ответил «НЕДОСТАТОЧНО» (прежняя формулировка верна)."""
+    if not (raw or "").strip():
+        return ""
+    ok, _need, body = _parse_status(raw)
+    if not ok:
+        return ""
+    if not body.strip():
+        return "ИИ вернул пустой ответ"
+    content = [ln for ln in body.splitlines() if ln.strip() and "◈" not in ln and _heading_of(ln) is None
+               and not re.match(r"^\s*#", ln)]
+    if content:
+        what = "в ответе ИИ нет связного текста подраздела"
+    elif any("◈" in ln for ln in body.splitlines()):
+        what = "ИИ вернул только пометки «◈ ВНЕСТИ» без текста"
+    else:
+        what = "ИИ вернул только заголовок без текста"
+    if trunc:
+        return f"ответ ИИ оборван — {what}; повтор с большим лимитом и продолжение текста не помогли (признак: {trunc})"
+    return what
+
+
 def placeholder_text(unit: dict, extra_need: str = "", hits: int = 0,
                      sources: list[str] | None = None, *, target_sources: list[str] | None = None,
-                     retried: bool = False, retry_error: str = "", pass2_error: str = "") -> str:
+                     retried: bool = False, retry_error: str = "", pass2_error: str = "", ai_reason: str = "") -> str:
     need = _tidy(unit.get("_needs") or unit.get("needs", ""))
     if hits == 0:
         return ("◈ ПОДРАЗДЕЛ НЕ СФОРМИРОВАН: в базе проекта не найдено фрагментов по теме подраздела.\n"
@@ -341,8 +365,12 @@ def placeholder_text(unit: dict, extra_need: str = "", hits: int = 0,
     if pass2_error:
         tail += f"; второй заход по тому раздела не выполнен — ИИ был недоступен ({_clip(pass2_error, 100)})" + \
             ("" if retry_error else again)
-    lines = [f"◈ ПОДРАЗДЕЛ НЕ СФОРМИРОВАН: ИИ счёл найденные фрагменты ({hits}) недостаточными для текста "
-             "подраздела (просмотренные страницы — ниже)" + tail + "."]
+    if ai_reason:                           # Т10: ИИ не отказался, а ответ оборван / без текста
+        lines = [f"◈ ПОДРАЗДЕЛ НЕ СФОРМИРОВАН: {ai_reason} (найдено фрагментов: {hits}, просмотренные страницы — "
+                 "ниже)" + tail.replace("тоже не дал текста", "не дал текста") + "."]
+    else:
+        lines = [f"◈ ПОДРАЗДЕЛ НЕ СФОРМИРОВАН: ИИ счёл найденные фрагменты ({hits}) недостаточными для текста "
+                 "подраздела (просмотренные страницы — ниже)" + tail + "."]
     extra = _tidy(extra_need)
     if extra:
         lines.append(f"Чего не хватает (по ответу ИИ): {extra}.")
@@ -2538,7 +2566,7 @@ def _line_scopes(lines: list[str], valid: set[str] | None = None) -> list[str | 
     out: list[str | None] = []
     head: str | None = None
     lst: str | None = None
-    for ln in lines:
+    for li, ln in enumerate(lines):
         st = ln.strip()
         if not st or ln.count("|") >= 2 or st.startswith("◈") or _ref_only(st):
             out.append(lst or head)
@@ -2552,10 +2580,38 @@ def _line_scopes(lines: list[str], valid: set[str] | None = None) -> list[str | 
             lst = next(iter(pks))
             out.append(lst)
             continue
+        # Т10 (Т10-Н7, 9.3): абзац-подпись прямо над таблицей «Для пускового комплекса 3 в период эксплуатации будут
+        # образовываться отходы…» (кончается точкой, а не «:») — таблица под ним относится к этому ПК; иначе 16 верных
+        # значений получали «значение только ПК N … в тексте ПК не назван»
+        if len(pks) == 1 and _lead_caption(st):
+            nxt = next((x for x in lines[li + 1:] if x.strip()), "")
+            if nxt.count("|") >= 2:
+                lst = next(iter(pks))
+                out.append(lst)
+                continue
         if lst and not re.match(r"^(?:[—–\-•*]|\d{1,2}[.)])\s", st):
             lst = None
         out.append(lst or head)
     return out
+
+
+def _lead_caption(line: str) -> bool:
+    """Абзац прямо над таблицей ИИ — её подпись, если он короткий (≤ 40 слов), не пометка и называет таблицу («Для
+    пускового комплекса 1 (том 6.1) перечень отходов представлен в таблице 5.10 [ссылка].») или один пусковой комплекс
+    («Для пускового комплекса 3 в период эксплуатации будут образовываться отходы 4-го класса опасности.»). Т10
+    (Б-Т10-3, Т10-Н7): подпись с точкой в конце не считалась подписью — у таблицы 9.1 ПК 3 не было ни ссылки, ни ПК, и
+    строка пней со значениями ПК 2 не сверялась ни с чем."""
+    st = (line or "").strip()
+    if not st or st.count("|") >= 2 or st.startswith("◈"):
+        return False
+    bare = _REF_RX.sub(" ", st)
+    if len(re.findall(r"[А-Яа-яЁё]+", bare)) > 40:
+        return False
+    if next(_vs_numbers(bare, table=False), None) is not None:
+        return False                          # предложение с данными («…в ПК 3 – 50,96 т/год [ссылка].»), а не подпись
+    if re.search(r"(?<![А-Яа-яЁё])таблиц", bare, re.I):
+        return True
+    return len({pk for _, pk in _pk_mentions(st, None)}) == 1
 
 
 def _pg(p) -> str:
@@ -2693,6 +2749,33 @@ class _Src:
             if any(abs((_sci_value(m) or 0) - v) <= abs(v) * 1e-3 for tt in texts for m in _SCI_RX.finditer(tt)):
                 out.append((f, p))
         return list(dict.fromkeys(out))
+
+    def sci_periods(self, v: float, pk: str | None = None) -> list[tuple[str, str, str, int]]:
+        """Периоды мест числа в записи «2,3779000E-08» в корпусе (в документах ПК pk, если задан) — [(период, год,
+        файл, страница)], как occ_periods у обычных чисел (Т10): страницы — по мантиссе в индексе чисел корпуса, место —
+        запись с тем же значением (до 0,1 %)."""
+        key = ("sci", v, pk)
+        if key in self._operiods:
+            return self._operiods[key]
+        out: list[tuple[str, str, str, int]] = []
+        mant = f"{v:.6e}".split("e")[0].rstrip("0").rstrip(".")
+        if self.pages:
+            places = sorted({(f, int(p)) for f, p in _corpus_hits(self.pages, mant) if str(p).isdigit()})
+        else:
+            places = sorted({(f, p) for f, p, _t in self.frags if p is not None})
+        for f, p in places[:40]:
+            if pk is not None and self.pk(f) != pk:
+                continue
+            pt = self.page_text(f, p)
+            for m in list(_SCI_RX.finditer(pt))[:200]:
+                x = _sci_value(m)
+                if x is not None and abs(x - v) <= abs(v) * 1e-3:
+                    per, yr = self.period_at(f, p, m.start())
+                    if per:
+                        out.append((per, yr, f, p))
+                    break
+        self._operiods[key] = out
+        return out
 
     def spans(self, text: str, c: str) -> list[tuple[int, int]]:
         """Места значения c в тексте: дословно; нет — округлением (от 3 значащих цифр, в источнике знаков больше):
@@ -2960,6 +3043,14 @@ def _value_checks(raw: str, c: str, fam: str | None, refs: list[tuple[str, list[
         if not conf:
             cited = {src.pk(f) for f, _ in known}
             want = pk or (next(iter(cited)) if len(cited) == 1 else None)
+            # число на странице ссылки есть, но т/год вместо мг/м³ (Т8, Н8); короткое «4,4» совпадает с «4,40 м3»
+            # соседней строки случайно. Т10 (Б-Т10-1): проверяется ПЕРВЫМ — точнее, чем «на стр. 30, 105, а не 32» (то же
+            # число в другом блоке тома: 0,000000924 т/год бенз(а)пирена стоит в томе 6.3 в каждом блоке работ)
+            if table and _sig_digits(c) >= 3:
+                for f, p in known:
+                    why = src.other_unit(f, p, c, col)
+                    if why:
+                        return why
             # Т9 (Б-Т9-2в): страница ссылки неверна, а значение стоит на другой странице ТОГО ЖЕ документа
             # («77 675 м² [ИПИ 10.3.3, стр. 257]» — на стр. 14 и 37; «55 м² [ИПИ 10.3.2, стр. 70]» — на стр. 20) —
             # раньше «значения другого ПК»: короткое «55» нашлось бы и в томе ИПИ другого ПК
@@ -2978,11 +3069,6 @@ def _value_checks(raw: str, c: str, fam: str | None, refs: list[tuple[str, list[
             if where:
                 f, p = where[0]
                 return f"нет на указанной странице — есть: {at(f, p)}"
-            if table and _sig_digits(c) >= 3:    # короткое «4,4» совпадает с «4,40 м3» соседней строки случайно
-                for f, p in known:            # число на странице есть, но т/год вместо мг/м³ (Т8, Н8)
-                    why = src.other_unit(f, p, c, col)
-                    if why:
-                        return why
             # по распознанному тексту базы: число в формуле-картинке PDF сторож не видит (ревью Т8fix: 85 дБА в 8.2)
             return "нет на указанной странице (по тексту базы)"
     if src.pk_on:
@@ -3102,9 +3188,110 @@ def _vs_row(line: str, header: list[str], cap_refs: list, scope: str | None, src
                     f, p = hits[0]
                     msgs.append(f"значение ПК {src.pk(f)} ({src.label(f)}{_pg(p)})")
                     break
+        # Т10 (Б-Т10-1): запись «E-08» проходит и проверку периода, как обычные числа — 2,3779000E-08 / 7,498900E-07
+        # бенз(а)пирена ПК 2 (эксплуатация, 2045 г.) стояли под подписью «строительство, 2024 г.» без пометки
+        if not msgs and tper in ("строительства", "эксплуатации"):
+            for m in _SCI_RX.finditer(_norm_chars(cell)):
+                v = _sci_value(m)
+                occ = src.sci_periods(v, pk if (pk and src.pk_on) else None) if v else []
+                if occ and not any(per == tper for per, *_ in occ):
+                    per, yr, f, p = occ[0]
+                    msgs.append(f"значение другого периода — в источнике период {per}{', ' + yr + ' г.' if yr else ''} "
+                                f"({src.label(f)}, стр. {p})")
+                    break
         if msgs:
             cells[ci] = f" {cell.strip()} ◈ {'; '.join(dict.fromkeys(msgs))} "
     return "|".join(cells)
+
+
+# ───────────── Т10 (Б-Т10-1): величина, пересчитанная ИИ из другой графы той же строки ─────────────
+# 5.4.3 прогона 8: в графу т/год ИИ вписал г/с тома × ≈ 31,5 (74,05208 при 2,350065 …) — 11 чисел, которых нет нигде, с
+# пометкой «нет на указанной странице», а не «вычислено ИИ». Множители перевода единиц: г/с → т/год (31,536), г/с → кг/ч
+# (3,6), г/с → кг/сут (86,4) — со степенями 10 (ИИ путает разряд: 3,1536); иначе — одно и то же отношение в ≥ 3 строках.
+_CONV_F = sorted({b * 10.0 ** k for b in (31.536, 3.6, 86.4) for k in range(-6, 7)}
+                 | {1 / (b * 10.0 ** k) for b in (31.536, 3.6, 86.4) for k in range(-6, 7)})
+_RECALC_PAIR = {("t_year", "g_s"), ("g_s", "t_year"), ("kg_year", "g_s"), ("t_year", "mg_s"), ("kg_year", "mg_s")}
+_NOWHERE_MSG = "нет на указанной странице (по тексту базы)"
+
+
+def _cell_num(core: str) -> tuple[str, float, float] | None:
+    """Одно число ячейки (без записи «E-08»): (канон, значение, погрешность записи) или None."""
+    s = _gmask(_norm_chars(core))
+    if _SCI_RX.search(s):
+        return None
+    ms = list(_GNUM_T.finditer(s))
+    if len(ms) != 1:
+        return None
+    c = _gcanon(ms[0].group(0))
+    x = _num_f(c)
+    if x is None or x == 0:
+        return None
+    dec = len(c.split(".")[1]) if "." in c else 0
+    return c, x, 0.5 * 10 ** (-dec)
+
+
+def _recalc_marks(out: list[str], lines: list[str], tb: dict, src: _Src) -> None:
+    """Значение ячейки, которого нет ни на странице ссылки, ни во фрагментах, ни в корпусе, и которое ≈ кратно значению
+    другой графы той же строки (множитель перевода единиц или одно отношение в ≥ 3 строках), — «◈ вычислено ИИ — в
+    источниках нет (≈ графа «г/с» × 31,5)» вместо «нет на указанной странице» (Т10, Б-Т10-1). out меняется на месте."""
+    header = tb["header"]
+    if len(header) > 40:
+        return                                # таблица в сотни граф (ответ ИИ зациклился) — пары граф не перебираем
+    rows = _tbl_rows(lines, tb)
+    skip = {ci for ci, h in enumerate(header) if _NUMCOL_SKIP_RX.search(h or "") or _COL_RATIO_RX.search(h or "")}
+    fams = {ci: _col_family(h) for ci, h in enumerate(header)}
+    grid: dict[int, list[str]] = {k: out[k].split("|") for k in rows}
+    cand: dict[tuple[int, int], tuple[str, float, float]] = {}    # (строка, графа) → число без источника
+    nums: dict[tuple[int, int], tuple[str, float, float]] = {}
+    for k, cells in grid.items():
+        for ci, cell in enumerate(cells):
+            if ci in skip or not cell.strip():
+                continue
+            core, _sep, mark = cell.partition("◈")
+            cn = _cell_num(core)
+            if cn is None:
+                continue
+            nums[(k, ci)] = cn
+            if mark.strip() not in ("", _NOWHERE_MSG) or _sig_digits(cn[0]) < 2:
+                continue
+            if (src.pages and _corpus_hits(src.pages, cn[0])) or src.where(cn[0], None, True):
+                continue
+            cand[(k, ci)] = cn
+    if not cand:
+        return
+    cols = sorted({ci for _k, ci in cand})
+    done: dict[tuple[int, int], tuple[int, float]] = {}
+    for ci in cols:
+        others = sorted({cj for (_k, cj) in nums if cj != ci},
+                        key=lambda cj: (0 if (fams.get(ci), fams.get(cj)) in _RECALC_PAIR else 1, cj))
+        for cj in others:
+            ratios = []
+            for (k, c2), (_c, v, dv) in cand.items():
+                if c2 != ci or (k, ci) in done or (k, cj) not in nums or (k, cj) in cand:
+                    continue
+                _cu, u, du = nums[(k, cj)]
+                r = v / u
+                tol = 0.01 + dv / abs(v) + du / abs(u)
+                ratios.append((k, r, tol))
+            if not ratios:
+                continue
+            ok = {k for k, r, tol in ratios
+                  if any(abs(r / f - 1) <= tol for f in _CONV_F[bisect.bisect_left(_CONV_F, r * 0.9):
+                                                                 bisect.bisect_right(_CONV_F, r * 1.1)])}
+            srt = sorted(r for _k, r, _t in ratios)
+            med = srt[len(srt) // 2]
+            near = {k for k, r, tol in ratios if abs(r / med - 1) <= 0.02 + tol}
+            if len(near) >= 3:
+                ok |= near
+            for k, r, _t in ratios:
+                if k in ok:
+                    done[(k, ci)] = (cj, r)
+    for (k, ci), (cj, r) in done.items():
+        lab = _FAM_LABEL.get(fams.get(cj) or "") or _clip(re.sub(r"\s+", " ", header[cj] if cj < len(header) else ""), 25)
+        core = grid[k][ci].split("◈")[0].strip()
+        grid[k][ci] = f" {core} ◈ вычислено ИИ — в источниках нет (≈ графа «{lab}» × {_fmt_val(_gcanon(f'{r:.3g}'))}) "
+    for k in {k for k, _ci in done}:
+        out[k] = "|".join(grid[k])
 
 
 def _vs_sentence(sent: str, scope: str | None, para_refs: list, src: _Src) -> str:
@@ -3128,6 +3315,67 @@ def _vs_sentence(sent: str, scope: str | None, para_refs: list, src: _Src) -> st
     if msgs:
         sent = sent.rstrip() + " ◈ ПРОВЕРИТЬ: " + "; ".join(dict.fromkeys(msgs)) + "."
     return sent
+
+
+# ───────────── Т10: шапка таблицы ИИ в несколько строк ─────────────
+_UNIT_DIGITS_RX = re.compile(r"м\s?[²³23](?![\d,.])|10\s*[⁻\-−–]\s*\d+|[³²]")
+
+
+def _subheader_row(line: str) -> bool:
+    """Строка-подшапка таблицы ИИ («| | | | | г/с | т/год |», «|  |  | м³ | т |»): в ячейках нет чисел (цифры единиц
+    «м3», «м²» не в счёт), есть единица хотя бы в одной ячейке. Т10 (Б-Т10-1): у таблицы 5.4.3 прогона 8 шапка была в
+    две строки — «… | Выброс загрязняющего вещества |», разделитель, «| | | | | г/с | т/год |»; единица графы бралась
+    только из первой строки, графы г/с и т/год остались без единицы — т/год тома в графе г/с без пометки (в прогоне 7
+    шапка была в одну строку, и пометка стояла у всех 10 значений)."""
+    cells = [c.strip() for c in line.split("|")]
+    texts = [c for c in cells if c]
+    if not texts or any(re.search(r"\d", _UNIT_DIGITS_RX.sub("", c)) for c in texts):
+        return False
+    return any(_col_family(c) for c in texts)
+
+
+def _header_rows(lines: list[str], i: int, j: int) -> list[int]:
+    """Строки шапки таблицы lines[i:j]: все строки до разделителя |---| (шапка из нескольких строк markdown) и строки-
+    подшапки сразу под разделителем (_subheader_row)."""
+    sep = next((k for k in range(i, j) if _is_sep_row(lines[k])), None)
+    if sep is None:
+        return [i]
+    out = list(range(i, sep))
+    k = sep + 1
+    while k < j and _subheader_row(lines[k]):
+        out.append(k)
+        k += 1
+    return out or [i]
+
+
+def _merged_header(lines: list[str], rows: list[int], prv: str = "") -> list[str]:
+    """Шапка таблицы — ячейки всех строк шапки по номеру графы через пробел («Выброс загрязняющего вещества» +
+    «г/с»). Графы правее последней непустой ячейки верхней строки наследуют её подпись (объединённая ячейка «Выброс
+    … | г/с | т/год»). Подпись над таблицей вида «Выброс, г/с | т/год» (одна «|», единицы в частях) даёт единицы
+    последним графам без единицы — по порядку."""
+    parts = [lines[k].split("|") for k in rows]
+    width = max(len(p) for p in parts)
+    top = parts[0]
+    last = max((ci for ci, c in enumerate(top) if c.strip()), default=-1)
+    out = []
+    for ci in range(width):
+        bits = []
+        for n, p in enumerate(parts):
+            c = p[ci].strip() if ci < len(p) else ""
+            if n == 0 and not c and 0 <= last < ci and len(parts) > 1 and \
+                    any(ci < len(q) and q[ci].strip() for q in parts[1:]):
+                c = top[last].strip()           # объединённая ячейка верхней строки
+            if c:
+                bits.append(c)
+        out.append(" ".join(bits))
+    cap = (prv or "").strip()
+    if cap.count("|") == 1 and not _REF_RX.search(cap):
+        fams = [_col_family(x) for x in cap.split("|")]
+        if all(fams) and not re.search(r"\d", _UNIT_DIGITS_RX.sub("", cap)):
+            free = [ci for ci in range(1, width - 1) if out[ci].strip() and not _col_family(out[ci])]
+            for ci, x in zip(free[-len(fams):] if len(free) >= len(fams) else [], cap.split("|")):
+                out[ci] = f"{out[ci]} {x.strip()}"
+    return out
 
 
 # ───────────── Т9: таблицы ИИ целиком — строка источника, период, одинаковые таблицы ПК, полнота ─────────────
@@ -3155,7 +3403,8 @@ def _table_blocks(lines: list[str], scopes: list[str | None], chapter: str = "")
         k_p = next((k for k in range(i - 1, -1, -1) if lines[k].strip()), None)
         nxt = lines[k_n] if k_n is not None else ""
         prv = lines[k_p] if k_p is not None else ""
-        is_cap = bool(prv) and (_ref_only(prv) or prv.rstrip().endswith(":") or bool(re.match(r"^\s*#*\s*Таблица", prv)))
+        is_cap = bool(prv) and (_ref_only(prv) or prv.rstrip().endswith(":") or bool(re.match(r"^\s*#*\s*Таблица", prv))
+                                or _lead_caption(prv))
         cap = _line_refs(nxt) if _ref_only(nxt) else (_line_refs(prv) if is_cap else [])
         per = ""
         cap_txt = prv if is_cap and not _ref_only(prv) else ""
@@ -3164,7 +3413,9 @@ def _table_blocks(lines: list[str], scopes: list[str | None], chapter: str = "")
             if p in ("строительства", "эксплуатации"):
                 per = p
         per = per or head_per or (base if base in ("строительства", "эксплуатации") else "")
-        out.append({"i": i, "j": j, "header": lines[i].split("|"), "cap": cap, "scope": scopes[i] if i < len(scopes) else None,
+        hrows = _header_rows(lines, i, j)
+        out.append({"i": i, "j": j, "header": _merged_header(lines, hrows, prv), "hdr_rows": set(hrows), "cap": cap,
+                    "scope": scopes[i] if i < len(scopes) else None,
                     "per": per, "cap_text": cap_txt, "ref_line": k_n if (k_n is not None and _ref_only(nxt)) else None,
                     "named_period": bool(_text_period(cap_txt) in ("строительства", "эксплуатации", "оба"))})
         i = j
@@ -3318,11 +3569,13 @@ def _src_runs(src: _Src, f: str, p: int | None, t: str) -> list[dict]:
     return src._runs[key]
 
 
-def _row_check(vals: list[str], src: _Src, cands: list, explicit: bool, transposed: Callable[[], bool]) -> str:
+def _row_check(vals: list[str], src: _Src, cands: list, explicit: bool, transposed: Callable[[], bool],
+               hit: list | None = None) -> str:
     """Т9 (Б-Т9-2а): числа одной строки таблицы ИИ должны стоять вместе в ОДНОЙ строке источника (порядок не важен).
     Роза ветров 2.2 «10 9 8 14 22 16 13 13 6» = «10 9 8 14 22 16 12 9 4» ИЭИ стр. 38 + «13 13 6» строки «год»
     другой таблицы — «строка собрана из разных строк источника»; ряда нет вовсе (ссылка на страницу есть, числа на ней
-    есть, но порознь) — «нет такой строки на указанной странице»."""
+    есть, но порознь) — «нет такой строки на указанной странице». hit — сюда кладётся (файл, страница, текст, ряд)
+    строки источника, с которой строка ИИ совпала целиком (Т10: проверка двух таблиц с одинаковыми графами)."""
     k = len(vals)
     if k < 3 or not cands:
         return ""
@@ -3335,6 +3588,8 @@ def _row_check(vals: list[str], src: _Src, cands: list, explicit: bool, transpos
             if n > best:
                 best, best_at = n, (f, p, r)
             if n == k:
+                if hit is not None:
+                    hit.append((f, p, t, r))
                 return ""
     if best_at is None:
         return ""
@@ -3364,7 +3619,7 @@ def _table_row_checks(lines: list[str], tb: dict, src: _Src) -> dict[int, str]:
     header = tb["header"]
     if _header_pks(header):
         return {}                             # столбцы «ПК 1 | ПК 2» — числа строки из разных томов законно
-    rows = [(k, _row_values(lines[k], header)) for k in range(tb["i"] + 1, tb["j"]) if not _is_sep_row(lines[k])]
+    rows = [(k, _row_values(lines[k], header)) for k in _tbl_rows(lines, tb)]
 
     def numeric_cells(line: str) -> int:        # ячейки с числами, кроме подписи строки («Ручей 1», «0,0-0,2 …»)
         cells = [c for c in line.split("|")[1:-1]]
@@ -3403,10 +3658,147 @@ def _table_row_checks(lines: list[str], tb: dict, src: _Src) -> dict[int, str]:
                 return memo["t"]
             cache[key] = (cands, trans)
         cands, trans = cache[key]
-        msg = _row_check(vals, src, cands, bool(refs), trans)
+        hit: list = []
+        msg = _row_check(vals, src, cands, bool(refs), trans, hit)
+        if not msg and hit:
+            # Т10 (Б-Т10-2): строка совпала со строкой источника — а нет ли на тех же страницах другой таблицы с теми же
+            # графами и другими значениями (роза ветров по станции Идрица и по справке ЦГМС)
+            try:
+                if "named" not in tb:
+                    tb["named"] = _named_source(lines, tb["i"])
+                msg = _twin_table_note(vals, lines, tb, src, *hit[0])
+            except Exception as e:  # noqa: BLE001 — проверка вторична
+                print(f"[gen] сверка двух таблиц: {type(e).__name__}: {e}", flush=True)
         if msg:
             out[k] = msg
     return out
+
+
+# ───────────── Т10 (Б-Т10-2): на странице ссылки две таблицы с одинаковыми графами ─────────────
+# 2.2 прогона 8: роза ветров 11 / 6 / 9 / 15 / 15 / 18 / 13 / 13 / 6 — строка «год» табл. 3.1.12 «Повторяемость направления
+# ветра и штилей (%), Идрица» (ИЭИ стр. 37), а текст ссылается на справку ЦГМС — табл. 3.1.15 на стр. 38: 10 / 9 / 8 / 14 /
+# 22 / 16 / 12 / 9 / 4. Строка ИИ совпадала со строкой источника целиком, и сверка строк её пропускала.
+_TBL_CAP_RX = re.compile(r"(?<![А-Яа-яЁё])Таблица\s+(\d+(?:\.\d+)*(?:-\d+)?)\.?\s*[-–—.]?\s*", re.I)
+_NAMED_SRC_RX = re.compile(r"(?:по\s+данн\w+|согласно)\s+(?P<s>(?:справк|метеостанц|станци|ЦГМС|УГМС|наблюдени)"
+                           r"[^.;:\[\]]{0,90})", re.I)
+_ABBR_STOP = {"ФГБУ", "ФГУ", "ГБУ", "ООО", "ОАО", "ПАО", "ГОСТ", "СНИП", "ИЭИ", "ИГМИ", "ИГИ", "ООС", "ПДК"}
+
+
+def _named_source(lines: list[str], i: int) -> dict | None:
+    """Документ, на который ссылается текст ИИ над таблицей (до заголовка, ≤ 12 строк): «по данным справки Псковского
+    ЦГМС – филиала ФГБУ «Северо-Западное УГМС»» → {text, keys: аббревиатуры (ЦГМС, УГМС), «справк», название станции}."""
+    for k in range(i - 1, max(-1, i - 13), -1):
+        ln = lines[k]
+        if ln.strip() and not _REF_RX.search(ln) and _heading_of(ln) is not None:
+            break
+        ms = list(_NAMED_SRC_RX.finditer(_REF_RX.sub(" ", _norm_chars(ln))))
+        if not ms:
+            continue
+        txt = ms[-1].group("s").strip(" ,–-«»\"")
+        keys = {a for a in re.findall(r"(?<![А-Яа-яЁёA-Za-z])[А-ЯЁA-Z]{3,}(?![А-Яа-яЁёA-Za-z])", txt)
+                if a.upper() not in _ABBR_STOP}
+        if re.search(r"справк", txt, re.I):
+            keys.add("справк")
+        st = re.search(r"станци\w*\s+([А-ЯЁ][а-яё]+(?:\s+[А-ЯЁ][а-яё]+)?)", txt)
+        if st:
+            keys.add(st.group(1))
+        return {"text": txt, "keys": keys} if keys else None
+    return None
+
+
+def _col_labels(header: list[str]) -> list[str]:
+    """Подписи граф шапки таблицы ИИ без первой (подпись строки): короткие, без чисел («С», «СВ», …, «Штиль»;
+    «I» … «XII», «Год»); длинные подписи («Выброс загрязняющего вещества») — не судим."""
+    cells = [re.split(r"[,;(]", c)[0].strip() for c in header if c.strip()]
+    labs = cells[1:]
+    if len(labs) < 3 or any(not re.fullmatch(r"[А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z .\-/]{0,24}", x) for x in labs):
+        return []
+    return labs
+
+
+def _stems(s: str) -> set[str]:
+    return {w[:5] for w in re.findall(r"[а-яё]{5,}", (s or "").lower().replace("ё", "е"))}
+
+
+def _twin_table_note(vals: list[str], lines: list[str], tb: dict, src: _Src, f: str, p: int | None, t: str,
+                     run: dict) -> str:
+    """Строка ИИ совпала с рядом run источника (страница p ±1, текст t). На тех же страницах есть ДРУГАЯ таблица с теми
+    же подписями граф (шапка таблицы ИИ), рядом той же длины и с другими значениями, — «◈ на стр. N две таблицы с
+    разными значениями (табл. A: …; табл. B: …) — проверьте, какая нужна». Текст над таблицей ссылается на документ
+    («по данным справки … ЦГМС»), а назван он у другой таблицы, — «◈ значения не из «справки…», а из табл. A …».
+    Таблица источника — подписи граф и ряды за ними до следующей шапки, подписи «Таблица N» или границы куска; повторы
+    той же таблицы в перекрывающихся кусках (ряд ИИ или её ряды) — та же таблица. Другая таблица должна быть о том же
+    (≥ 2 общих основ слов с шапкой, подписью и строками таблицы ИИ): иначе это разные величины по тем же месяцам."""
+    labs = _col_labels(tb["header"])
+    k = len(vals)
+    if not labs or p is None:
+        return ""
+    rx = re.compile(r"(?<![А-Яа-яЁёA-Za-z])" + r"[\s|]+".join(re.escape(x) for x in labs) + r"(?![А-Яа-яЁёA-Za-z])",
+                    re.I)
+    heads = list(rx.finditer(t))
+    if len(heads) < 2:
+        return ""
+    runs = _src_runs(src, f, p, t)
+    tables = []
+    for hi, h in enumerate(heads):
+        end = min(heads[hi + 1].start() if hi + 1 < len(heads) else len(t), h.end() + 800)
+        cut = t.find(" … ", h.end(), end)
+        if cut != -1:
+            end = cut
+        cm = _TBL_CAP_RX.search(t, h.end(), end)
+        if cm:
+            end = cm.start()
+        rows = [r for r in runs if h.end() <= r["a"] < end and len(r["toks"]) == k]
+        if not rows:
+            continue
+        a0 = t.rfind(" … ", 0, h.start())
+        a0 = 0 if a0 == -1 else a0 + 3
+        before = t[max(a0, h.start() - 500):h.start()]
+        caps = list(_TBL_CAP_RX.finditer(before))
+        cap = ""
+        if caps:
+            c = caps[-1]
+            title = re.split(r"\s(?:Период|Измеряем\w*|Показател\w*|Месяц\w*)\s", before[c.end():] + " ")[0].strip()
+            cap = f"табл. {c.group(1)} «{_clip(title, 60)}»" if title else f"табл. {c.group(1)}"
+        tables.append({"rows": rows, "cap": cap, "ctx": before + " " + t[h.start():end],
+                       "own": any(r is run or sum(_cover(vals, r)) == k for r in rows)})
+    own = [x for x in tables if x["own"]]
+    if not own:
+        return ""
+    own_rows = {tuple(c for c, _x in r["toks"]) for x in own for r in x["rows"]}
+    topic = _stems(" ".join(tb["header"]) + " " + (tb.get("cap_text") or "")
+                   + " " + " ".join(lines[kk] for kk in _tbl_rows(lines, tb)))
+    twins = []
+    for x in tables:
+        if x["own"]:
+            continue
+        rows = [r for r in x["rows"] if tuple(c for c, _x in r["toks"]) not in own_rows and sum(_cover(vals, r)) < k]
+        if rows and len(topic & _stems(x["ctx"])) >= 2:
+            twins.append((x, rows[0]))
+    if not twins:
+        return ""
+    lab = src.label(f)
+    a_tab = next((x for x in own if x["cap"]), own[0])
+    pa = src.page_at(f, p, t, run["a"])
+    b_tab, b_row = next(((x, r) for x, r in twins if x["cap"]), twins[0])
+    pb = src.page_at(f, p, t, b_row["a"])
+    va = "; ".join(_fmt_val(v) for v in vals[:10])
+    vb = "; ".join(_fmt_val(c) for c, _x in b_row["toks"][:10])
+    cap_a = a_tab["cap"] or "таблица"
+    cap_b = b_tab["cap"] or "другая таблица"
+    named = tb.get("named")
+    if named:
+        def score(x: dict) -> int:
+            return sum(2 if kk.isupper() else 1 for kk in named["keys"] if kk.lower() in x["ctx"].lower())
+        s_own, s_twin = max(score(x) for x in own), max(score(x) for x, _r in twins)
+        if not s_own and score(b_tab) > 0:
+            return (f"значения не из «{_clip(named['text'], 50)}», а из {cap_a} ({lab}, стр. {pa}); в {cap_b} "
+                    f"(стр. {pb}): {vb} — проверьте, какая нужна")
+        if s_own and not s_twin:
+            return ""                         # текст назвал документ, и значения — из его таблицы: выбор ИИ верен
+    pages = f"{min(pa, pb)}–{max(pa, pb)}" if pa != pb else f"{pa}"
+    return (f"на стр. {pages} две таблицы с разными значениями ({cap_a}: {va}; {cap_b}: {vb}) — проверьте, какая "
+            f"нужна ({lab})")
 
 
 def _append_row_mark(line: str, msg: str) -> str:
@@ -3456,6 +3848,10 @@ def _item_period(line: str, src: _Src) -> tuple[str, str, str, int] | None:
 
 
 _LIST_ITEM_RX = re.compile(r"^\s*(?:[—–\-•*]|\d{1,2}[.)])\s")
+# пункт перечня называет работы своего периода (не «строительная климатология», не «СП … строительные нормы»)
+_ITEM_PER_RX = re.compile(r"(?P<c>строительн\w+\s+(?:техник|работ|машин|площадк|отход)|земляны\w+\s+работ|"
+                          r"(?:период\w*|при)\s+(?:строительств|реконструкц))|(?P<o>(?:период\w*|при)\s+эксплуатац)",
+                          re.I)
 
 
 def _list_period_marks(lines: list[str], out: list[str], src: _Src, chapter: str = "") -> None:
@@ -3479,13 +3875,20 @@ def _list_period_marks(lines: list[str], out: list[str], src: _Src, chapter: str
         label = lines[i - 1] if i > 0 else ""
         own = _text_period(label) if _text_period(label) in ("строительства", "эксплуатации") else (head or base)
         items = []
+        textp: set[str] = set()
         for k in range(i, j):
             if _text_period(lines[k]):
+                # Т10 (мелочь Т10, 5.4): пункт сам называет работы периода («Учтены источники: земляные работы, проезд
+                # строительной техники…») — это период перечня; площадка «480×530» из расчёта эксплуатации в том же
+                # перечне ПК 3 была без пометки (другие пункты с числами периода не имели)
+                m = _ITEM_PER_RX.search(_REF_STRIP_RX.sub(" ", lines[k]))
+                if m:
+                    textp.add("строительства" if m.group("c") else "эксплуатации")
                 continue
             ip = _item_period(lines[k], src)
             if ip:
                 items.append((k, ip))
-        pers = {ip[0] for _k, ip in items}
+        pers = {ip[0] for _k, ip in items} | (textp if len(textp) == 1 else set())
         for k, (per, yr, f, q) in items:
             where = f"{', ' + yr + ' г.' if yr else ''} ({src.label(f)}, стр. {q})"
             if own and per != own:
@@ -3524,9 +3927,12 @@ def mark_value_sources(text: str, context: str, *, pages: dict | None = None,
             j = tb["j"] if tb else i + 1
             if tb:
                 header = tb["header"]
-                for k in range(i + 1, j):
-                    if not _is_sep_row(lines[k]):
-                        out[k] = _vs_row(lines[k], header, tb["cap"], scope, src, tb["per"])
+                for k in _tbl_rows(lines, tb):
+                    out[k] = _vs_row(lines[k], header, tb["cap"], scope, src, tb["per"])
+                try:                          # пересчёт ИИ из другой графы (Т10) — вторичен: сбой не роняет подраздел
+                    _recalc_marks(out, lines, tb, src)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[gen] пересчёт ИИ в таблице: {type(e).__name__}: {e}", flush=True)
                 try:                          # сверка строк вторична: сбой не роняет подраздел
                     for k, msg in _table_row_checks(lines, tb, src).items():
                         out[k] = _append_row_mark(out[k], msg)
@@ -3556,7 +3962,9 @@ def mark_value_sources(text: str, context: str, *, pages: dict | None = None,
 
 
 def _tbl_rows(lines: list[str], tb: dict) -> list[int]:
-    return [k for k in range(tb["i"] + 1, tb["j"]) if not _is_sep_row(lines[k])]
+    """Строки данных таблицы: без разделителя и строк шапки (Т10: шапка в несколько строк)."""
+    hdr = tb.get("hdr_rows") or ()
+    return [k for k in range(tb["i"] + 1, tb["j"]) if not _is_sep_row(lines[k]) and k not in hdr]
 
 
 _TOTAL_ROW_RX = re.compile(r"(?<![А-Яа-яЁё])(?:итог\w*|всего)(?![а-яё])", re.I)
@@ -3628,18 +4036,25 @@ def _src_row_title(t: str, a: int, b: int, kind: str) -> str:
     # прогон 6, 9.1: у строки в начале чанка («размещение) 8 22 201 01 21 5 …») название бралось из конца соседнего
     # чанка — «ИТОГО отхода на объекте» вместо «Лом бетонных изделий…»
     head = t[max(0, a - 300):a].split(" … ")[-1]
-    return re.sub(r"(?<=[а-яё])-\s+(?=[а-яё])", "", _row_name(head) or "")
+    # первая строка перечня: перед ней шапка и подпись таблицы («…Псковской области № п.п . Наименование … м3 т 1 Мусор
+    # от офисных…») — название с номера строки (Т10: «ском районе Псковской области № п.п .…» вместо «Мусор…»)
+    nm = list(re.finditer(r"(?<![\d,.])\d{1,2}\s+(?=[А-ЯЁ][а-яё])", head))
+    cut = bool(nm) and bool(re.search(r"Наименован|Код\s+по", head[:nm[-1].start()]))
+    if cut:
+        head = head[nm[-1].end():]
+    return re.sub(r"(?<=[а-яё])-\s+(?=[а-яё])", "", _row_name(head) or (head.strip(" –-:;,|") if cut else ""))
 
 
-def _table_completeness(lines: list[str], tb: dict, src: "_Src") -> list[str]:
-    """Т9 (Б-Т9-3б): таблица-перечень ИИ (отходы с кодом ФККО, вещества с кодом) короче таблицы источника, на которую
-    ссылается, — «◈ таблица неполная: в источнике N строк, здесь M — допишите: …»; итог источника не перенесён —
-    «◈ нет строки итогов». Источник — страницы ссылки-подписи или строк (±1); без ссылки (только для отходов) —
-    страница фрагмента, где стоят значения таблицы. Из окон страниц (_page_windows) берётся то, где больше общих с
-    таблицей ИИ кодов, а при равенстве — меньшее (ревью Т9fix: вещества соседней таблицы не считаются строками)."""
-    kind, codes, has_total = _tbl_codes(lines, tb)
+def _table_source(lines: list[str], tb: dict, src: "_Src") -> dict | None:
+    """Таблица источника для таблицы-перечня ИИ (отходы с кодом ФККО, вещества с кодом): страницы ссылки-подписи или
+    строк (±1); без ссылки (только для отходов) — страница фрагмента, где стоят значения таблицы. Из окон страниц
+    (_page_windows) берётся то, где больше общих с таблицей ИИ кодов, а при равенстве — меньшее (ревью Т9fix: вещества
+    соседней таблицы не считаются строками). Т10 (Б-Т10-3): у таблицы своего ПК — только тома этого ПК (и общие); ссылка
+    ИИ — на том чужого ПК, — страница тома своего ПК, где стоят коды таблицы. → {kind, codes, f, p, t, sc, rows, spans,
+    vals, map} или None."""
+    kind, codes, _has_total = _tbl_codes(lines, tb)
     if not kind or len(set(codes)) < 2:
-        return []
+        return None
     refs = list(tb["cap"])
     for k in _tbl_rows(lines, tb):
         refs += _line_refs(lines[k])
@@ -3651,22 +4066,28 @@ def _table_completeness(lines: list[str], tb: dict, src: "_Src") -> list[str]:
             if (f, p) not in seen and src.near_ctx(f, p) is not None:
                 seen.add((f, p))
                 cands.append((f, p, src.near_text(f, p)))
+    vals = _tbl_values(lines, tb)
+    pk = tb["scope"] if (tb.get("scope") and src.pk_on) else None
+    if pk and kind == "fkko" and cands:
+        own = [x for x in cands if src.pk(x[0]) in (None, pk)]
+        if not own:
+            own = _own_pk_code_pages(src, pk, set(codes))
+        cands = own or cands
     if not cands:
         if kind != "fkko":
-            return []                         # вещества без ссылки: блоков с теми же кодами в томе много — не судим
-        vals = _tbl_values(lines, tb)
+            return None                       # вещества без ссылки: блоков с теми же кодами в томе много — не судим
         for f, p, t in src.frags:
-            if (f, p) in seen or p is None:
+            if (f, p) in seen or p is None or (pk and src.pk(f) not in (None, pk)):
                 continue
             seen.add((f, p))
             tt = src.near_text(f, p) if src.pages else t
             if vals and sum(1 for v in set(vals) if src.spans(tt, v)) >= 0.6 * len(set(vals)):
                 cands.append((f, p, tt))
     ai = set(codes)
-    vals = set(_tbl_values(lines, tb))
+    vset = set(vals)
     best = None
     for f, p, t0 in cands:
-        for qs, t, spans in _page_windows(src, f, p, t0):
+        for _qs, t, spans in _page_windows(src, f, p, t0):
             rows = _src_code_rows(t, kind)
             sc = {c for c, _a, _b in rows}
             inter = len(ai & sc)
@@ -3674,27 +4095,310 @@ def _table_completeness(lines: list[str], tb: dict, src: "_Src") -> list[str]:
                 continue
             # больше общих кодов → меньше страниц (соседняя страница с теми же кодами — другая таблица) → больше
             # значений таблицы ИИ → продолжение вперёд → больше строк источника
-            nv = sum(1 for v in vals if src.spans(t, v)) if vals else 0
+            nv = sum(1 for v in vset if src.spans(t, v)) if vset else 0
             score = (inter, -len(spans), nv, p is not None and spans[-1][2] == p + 1, len(sc))
             if best is None or score > best[0]:
                 best = (score, f, p, t, sc, rows, spans)
     if best is None:
-        return []
+        return None
     _n, f, p, t, sc, rows, spans = best
+    return {"kind": kind, "codes": codes, "f": f, "p": p, "t": t, "sc": sc, "rows": rows, "spans": spans,
+            "vals": vset, "map": _code_map(codes, sc) if kind == "fkko" else {c: (c, 0) for c in ai & sc}}
+
+
+def _own_pk_code_pages(src: "_Src", pk: str, codes: set[str]) -> list[tuple[str, int | None, str]]:
+    """Страницы томов своего ПК, где стоит не меньше 60 % кодов ФККО таблицы ИИ (ссылка ИИ — на том чужого ПК)."""
+    out = []
+    for (f, p) in list(src.pages):
+        if not str(p).isdigit() or src.pk(f) != pk:
+            continue
+        txt = src.page_text(f, int(p))
+        if not txt or not _FKKO_SRC_RX.search(txt):
+            continue
+        got = {c for c, _a, _b in _src_code_rows(txt, "fkko")}
+        if len(got & codes) >= max(2, 0.6 * len(codes)):
+            out.append((f, int(p), src.near_text(f, int(p))))
+    return out[:4]
+
+
+def _code_map(codes: list[str], sc: set[str]) -> dict[str, tuple[str, int]]:
+    """Код ФККО таблицы ИИ → код таблицы тома: тот же (0) или отличающийся 1–2 цифрами (Т10, Б-Т10-3: у сучьев ПК 3
+    ИИ написал «1 52 111 01 21» вместо «1 52 110 01 21»). Коды тома, совпавшие дословно, другим строкам не отдаются;
+    два одинаково близких кода тома — не судим."""
+    out: dict[str, tuple[str, int]] = {c: (c, 0) for c in dict.fromkeys(codes) if c in sc}
+    free = sorted(sc - set(out))
+    for c in dict.fromkeys(codes):
+        if c in out or len(c) != 10:
+            continue
+        near = sorted((sum(1 for x, y in zip(c, s2) if x != y), s2) for s2 in free if len(s2) == 10)
+        if near and near[0][0] <= 2 and (len(near) == 1 or near[1][0] > near[0][0]):
+            out[c] = (near[0][1], near[0][0])
+            free.remove(near[0][1])
+    return out
+
+
+def _src_row_nums(t: str, b: int) -> list[str]:
+    """Числа строки перечня тома после кода (до первого слова, «…», «|»): «1 52 110 02 21 5 5 9,6 16,0» → ['9,6',
+    '16,0'] (как в томе); ведущие однозначные целые — графы класса опасности."""
+    tail = re.split(r"[А-Яа-яЁё]{2,}|…|\|", t[b:b + 90])[0].split()
+    while tail and re.fullmatch(r"\d", tail[0]):
+        tail.pop(0)                           # графы класса «5 5» — до разбора чисел: «5 350,4» не «5350,4»
+    toks = [m.group(0) for m in _GNUM_C.finditer(" ".join(tail))]
+    out = []
+    for x in toks:
+        if re.fullmatch(r"\d{1,2}", x) and out:
+            break                             # номер следующей строки перечня «… 0,84 3 Отходы» — стоп
+        out.append(x)
+    return out
+
+
+def _code_fmt(t: str, a: int, b: int) -> str:
+    """Код ФККО тома без цифры класса опасности: «1 52 110 01 21 5» → «1 52 110 01 21»."""
+    d = re.sub(r"\D", "", t[a:b])[:10]
+    return f"{d[0]} {d[1:3]} {d[3:6]} {d[6:8]} {d[8:10]}" if len(d) == 10 else re.sub(r"\s+", " ", t[a:b]).strip()
+
+
+def _in_vol(src: "_Src", f: str) -> str:
+    lab = src.label(f)
+    return f"в томе {lab[4:]}" if lab.startswith("том ") else f"в «{lab}»"
+
+
+def _row_code(cells: list[str], ccols: list[int]) -> str:
+    """Код ФККО строки таблицы ИИ (10 первых цифр) из граф «Код…»; нет — «»."""
+    for ci in ccols:
+        if ci < len(cells):
+            d = re.sub(r"\D", "", cells[ci].split("◈")[0])
+            if len(d) >= 10:
+                return d[:10]
+    return ""
+
+
+def _row_vals(cells: list[str], skip: set[int]) -> tuple[int | None, list[str]]:
+    """(графа названия, числа строки таблицы ИИ без граф кода, класса, «№» и однозначных целых)."""
+    lab = next((ci for ci, c in enumerate(cells) if re.search(r"[А-Яа-яЁё]{3,}", c.split("◈")[0])), None)
+    vals = []
+    for ci, cell in enumerate(cells):
+        if ci in skip or ci == lab:
+            continue
+        for m in _GNUM_T.finditer(_gmask(_norm_chars(cell.split("◈")[0]))):
+            if not re.fullmatch(r"\d", m.group(0)):
+                vals.append(_gcanon(m.group(0)))
+    return lab, vals
+
+
+def _src_row_score(t: str, b: int) -> int:
+    """Строка перечня тома: «… 5 5 9,6 16,0» — сколько дробных чисел сразу после кода (то же место строки повторяется в
+    перекрывающихся чанках корпуса — берём то, где у строки есть числа)."""
+    tail = re.split(r"[А-Яа-яЁё]{2,}|…", t[b:b + 80])[0]
+    return len(re.findall(r"\d[.,]\d", tail))
+
+
+_WASTE_KIND_RX = re.compile(r"\(\s*вид\s+обращ[^)]*\)?", re.I)
+
+
+def _name_stems(s: str) -> set[str]:
+    """Основы слов названия отхода (от 4 букв, первые 5) без «(вид обращения – размещение)»."""
+    s = _WASTE_KIND_RX.sub(" ", re.sub(r"(?<=[а-яё])-\s+(?=[а-яё])", "", s or ""))
+    return {w[:5] for w in re.findall(r"[а-яё]{4,}", s.lower().replace("ё", "е"))}
+
+
+def _name_rows(lines: list[str], tb: dict, ts: dict) -> dict[int, tuple[str, str]]:
+    """Т10 (Б-Т10-3а, находка проверяющего волны 5): строка таблицы отходов ИИ БЕЗ кода ФККО (или с кодом, которого в
+    таблице тома нет и близкого нет) сверяется со строкой тома ТОГО ЖЕ наименования: строка тома, не занятая кодом
+    другой строки ИИ, у которой основы слов названия почти те же (общих ≥ 2, это ≥ 75 % основ названия ИИ и ≥ 50 %
+    основ названия тома), и такая строка одна. Строка ИИ без чисел (пустая «Лом кирпичной кладки…» ПК 1 прогона 8) — не
+    в счёт: её по-прежнему просят дописать. → {номер строки: (код строки тома, код ИИ или «»)}; кэш в ts["nmap"]."""
+    if "nmap" in ts:
+        return ts["nmap"]
+    ts["nmap"] = out = {}
+    if ts.get("kind") != "fkko":
+        return out
+    t, rows, cmap = ts["t"], ts["rows"], ts["map"]
+    header = tb["header"]
+    ccols = [ci for ci, h in enumerate(header) if re.search(r"(?<![а-яё])код", h or "", re.I)]
+    skip = set(ccols) | {ci for ci, h in enumerate(header) if re.search(r"класс|№|п/п", h or "", re.I)}
+    taken = {sc_code for sc_code, _d in cmap.values()}
+    cands: dict[str, set[str]] = {}
+    for c in dict.fromkeys(c for c, _a, _b in rows):
+        if c in taken:
+            continue
+        occ = [(a, b, _src_row_title(t, a, b, "fkko")) for cc, a, b in rows if cc == c]
+        _a, _b, name = max(occ, key=lambda x: (_src_row_score(t, x[1]), bool(x[2])))
+        st = _name_stems(name)
+        if len(st) >= 2:
+            cands[c] = st
+    if not cands:
+        return out
+    for k in _tbl_rows(lines, tb):
+        cells = lines[k].split("|")
+        code = _row_code(cells, ccols)
+        if code and code in cmap:
+            continue                          # строка с кодом тома — сверка по коду (_code_row_checks)
+        lab, vals = _row_vals(cells, skip)
+        if lab is None or not vals or _TOTAL_ROW_RX.search(cells[lab].split("◈")[0]):
+            continue
+        a_st = _name_stems(cells[lab].split("◈")[0])
+        if len(a_st) < 2:
+            continue
+        fit = []
+        for c, b_st in cands.items():
+            n = len(a_st & b_st)
+            if n >= 2 and n >= 0.75 * len(a_st) and n >= 0.5 * len(b_st):
+                fit.append((n / len(a_st | b_st), c))
+        fit.sort(reverse=True)
+        if fit and (len(fit) == 1 or fit[1][0] < fit[0][0]) and fit[0][1] not in {x for x, _y in out.values()}:
+            out[k] = (fit[0][1], code)
+    return out
+
+
+def _code_row_checks(lines: list[str], tb: dict, src: "_Src", ts: dict) -> dict[int, list[tuple[str, str]]]:
+    """Т10 (Б-Т10-3): строка таблицы отходов ИИ сверяется со строкой ТОГО ЖЕ кода ФККО в таблице тома своего ПК:
+    (а) числа строки ИИ должны стоять в строке этого кода — иначе «◈ в томе 6.3 у «Отходы корчевания пней» (код 1 52 110
+    02 21) другие значения: 9,6; 16,0 (стр. 78)» (прогон 8: у пней ПК 3 значения ПК 2 — 59,212 / 53,29); (б) код ИИ,
+    которого в таблице тома нет, но есть отличающийся 1–2 цифрами, — «◈ код ФККО не совпадает с томом: в томе «1 52 110
+    01 21»». Строка без кода (или с чужим кодом) — со строкой тома того же наименования (_name_rows).
+    → {номер строки: [(«code» | «vals», текст пометки)]}."""
+    if ts.get("kind") != "fkko":
+        return {}
+    header = tb["header"]
+    f, p, t, rows, spans = ts["f"], ts["p"], ts["t"], ts["rows"], ts["spans"]
+    cmap = ts["map"]
+    ccols = [ci for ci, h in enumerate(header) if re.search(r"(?<![а-яё])код", h or "", re.I)]
+    skip = set(ccols) | {ci for ci, h in enumerate(header) if re.search(r"класс|№|п/п", h or "", re.I)}
+    nmap = _name_rows(lines, tb, ts)
+
+    def page_of(pos: int) -> int | None:
+        return next((q for a, b, q in spans if a <= pos < b + 3), p)
+    out: dict[int, list[tuple[str, str]]] = {}
+    for k in _tbl_rows(lines, tb):
+        cells = lines[k].split("|")
+        code = _row_code(cells, ccols)
+        if code and code in cmap:
+            sc_code, dist = cmap[code]
+        elif k in nmap:                        # по наименованию: код ИИ (если есть) не совпадает с кодом этой строки
+            sc_code, dist = nmap[k][0], (1 if code else 0)
+        else:
+            continue
+        occ = [(a, b) for cc, a, b in rows if cc == sc_code]
+        if not occ:
+            continue
+        if dist:
+            a, b = occ[0]
+            out.setdefault(k, []).append(("code", f"код ФККО не совпадает с томом: в томе «{_code_fmt(t, a, b)}» "
+                                                  f"({src.label(f)}, стр. {page_of(a)})"))
+        _lab, vals = _row_vals(cells, skip)
+        if not vals:
+            continue
+        best = None
+        for a, b in occ:
+            nums = _src_row_nums(t, b)
+            if not nums:
+                continue
+            got = sum(1 for v in vals if any(_num_match(v, _gcanon(c), _num_f(c)) for c in nums))
+            sc_ = (got == len(vals), got, len(nums))
+            if best is None or sc_ > best[0]:
+                best = (sc_, a, b, nums)
+        if best is None or best[0][0]:
+            continue
+        _s, a, b, nums = best
+        name = _clip(re.sub(r"\s*\(вид обращения[^)]*\)?", "", _src_row_title(t, a, b, "fkko")), 50)
+        out.setdefault(k, []).append(("vals", f"{_in_vol(src, f)} у «{name}» (код {_code_fmt(t, a, b)}) другие значения: "
+                                              f"{'; '.join(nums[:4])} (стр. {page_of(a)})"))
+    return out
+
+
+_SRC_TOTAL_FKKO_RX = re.compile(r"(?<![А-Яа-яЁё])(?:Итого|ИТОГО|Всего|ВСЕГО)(?:\s+(?P<cls>[1-5]|IV|V|I{1,3})\s*-?\s*"
+                                r"(?:го|ого|й)?\s+класс\w*(?:\s+опасност\w*)?)?\s*:?\s*"
+                                r"(?P<nums>\d[\d ]*[.,]\d+(?:\s+\d[\d ]*,\d+(?![.\d]))*)")
+_ROMAN = {"I": "1", "II": "2", "III": "3", "IV": "4", "V": "5"}
+
+
+def _total_key(label: str) -> str:
+    """Итоговая строка: класс опасности («Итого 4-го класса опасности» → «4») или «all» (общий «Итого»)."""
+    m = re.search(r"(?<!\w)([1-5]|IV|V|I{1,3})\s*-?\s*(?:го|ого|й)?\s+класс", label or "")
+    return _ROMAN.get(m.group(1), m.group(1)) if m else "all"
+
+
+def _fkko_totals(lines: list[str], tb: dict, src: "_Src", ts: dict) -> str:
+    """Т10 (Б-Т10-3в, Т10-Н4): итоги таблицы отходов — общий «Итого» и итог КАЖДОГО класса опасности, который есть в
+    таблице тома. Раньше таблица с «Итого 4-го класса» считалась имеющей итоги, а «Итого 5-го класса …» и «Итого: …»
+    тома не требовались (9.1 прогона 8: ни в одной из трёх таблиц, пометок 0). Итог — только под строками перечня
+    (≥ 2 строк с кодом) или сразу за другим итогом; из нескольких списков в окне страниц — тот, где стоят значения
+    таблицы ИИ."""
+    t, rows, spans, p = ts["t"], ts["rows"], ts["spans"], ts["p"]
+    have = set()
+    for k in _tbl_rows(lines, tb):
+        cells = lines[k].split("|")
+        first = next((c for c in cells if re.search(r"[А-Яа-яЁё]{3,}", c)), "")
+        if _TOTAL_ROW_RX.search(first.split("◈")[0]):
+            have.add(_total_key(first.split("◈")[0]))
+    blocks: list[tuple[int, list]] = []        # (начало участка перечня, [итоги])
+    a0 = 0
+    prev_end = None
+    for m in _SRC_TOTAL_FKKO_RX.finditer(t):
+        glued = prev_end is not None and not re.search(r"[А-Яа-яЁё\d]", t[prev_end:m.start()])
+        nrows = sum(1 for _c, ra, _rb in rows if a0 <= ra < m.start())
+        if glued and blocks:
+            blocks[-1][1].append(m)
+            prev_end = m.end()
+        elif nrows >= 2 or (nrows >= 1 and prev_end is not None):
+            blocks.append((a0, [m]))
+            prev_end = m.end()
+        else:
+            prev_end = None
+        a0 = m.end()
+    if not blocks:
+        return ""
+    mine = {sc_code for sc_code, _d in ts["map"].values()} | {c for c, _x in _name_rows(lines, tb, ts).values()}
+
+    def score(bl) -> int:                    # строки участка перечня с кодами таблицы ИИ (не значения: короткие «11,0»
+        return sum(1 for c, ra, _rb in rows if bl[0] <= ra < bl[1][-1].start() and c in mine)   # не в счёт)
+    want: dict[str, re.Match] = {}
+    for bl in blocks:                         # «Итого 4-го класса» делит перечень на два участка — берём оба
+        if not score(bl):
+            continue                          # итоги другого перечня (соседняя таблица в окне страниц)
+        for m in bl[1]:
+            if not re.search(r"[1-9]", m.group("nums")):
+                continue                      # «Итого 5-го класса опасности 0,0 0,0» — нулевой итог не требуем
+            key = _ROMAN.get(m.group("cls") or "", m.group("cls") or "all")
+            want.setdefault(key, m)
+    miss = [m for key, m in sorted(want.items(), key=lambda kv: (kv[0] == "all", kv[0])) if key not in have]
+    if not miss:
+        return ""
+
+    def page_of(pos: int) -> int | None:
+        return next((q for a, b, q in spans if a <= pos < b + 3), p)
+    shown = ", ".join(f"«{_clip(re.sub(r' +', ' ', m.group(0).strip()), 60)}»" for m in miss)
+    one = len(miss) == 1
+    return (f"◈ ПРОВЕРИТЬ: нет {'строки' if one else 'строк'} итогов — в источнике {shown} "
+            f"({src.label(ts['f'])}, стр. {page_of(miss[0].start())}).")
+
+
+def _table_completeness(lines: list[str], tb: dict, src: "_Src", ts: dict | None = None) -> list[str]:
+    """Т9 (Б-Т9-3б): таблица-перечень ИИ (отходы с кодом ФККО, вещества с кодом) короче таблицы источника, на которую
+    ссылается, — «◈ таблица неполная: в источнике N строк, здесь M — допишите: …» (M — сколько строк тома есть в
+    таблице ИИ; Т10: было число кодов ИИ — «в источнике 10 строк, здесь 10 — допишите…»; код ИИ, отличающийся от кода
+    тома 1–2 цифрами, — та же строка: пометка у кода, а не «допишите сучья»); итог источника не перенесён — «◈ нет
+    строки итогов» (у отходов — итог каждого класса и общий, _fkko_totals). Таблица источника — _table_source."""
+    ts = ts if ts is not None else _table_source(lines, tb, src)
+    if ts is None:
+        return []
+    kind, f, p, t, sc, rows, spans = ts["kind"], ts["f"], ts["p"], ts["t"], ts["sc"], ts["rows"], ts["spans"]
+    vals = ts["vals"]
+    matched = {sc_code for sc_code, _d in ts["map"].values()}
+    # строка ИИ без кода ФККО, но того же наименования, что строка тома (с числами), — эта строка есть (Т10, Б-Т10-3а)
+    matched |= {sc_code for sc_code, _c in _name_rows(lines, tb, ts).values()}
 
     def page_of(pos: int) -> int | None:
         return next((q for a, b, q in spans if a <= pos < b + 3), p)
     out = []
-    miss = [c for c in dict.fromkeys(c for c, _a, _b in rows) if c not in ai]
+    miss = [c for c in dict.fromkeys(c for c, _a, _b in rows) if c not in matched]
     if miss:
         shown = []
-        def _row_score(ab: tuple[int, int]) -> int:   # строка перечня: «… 5 5 9,6 16,0» — дробные числа после кода
-            tail = re.split(r"[А-Яа-яЁё]{2,}|…", t[ab[1]:ab[1] + 80])[0]
-            return len(re.findall(r"\d[.,]\d", tail))
         for c in miss[:4]:
             # то же место строки повторяется в перекрывающихся чанках — берём, где у строки есть числа и название
             occ = [(a, b, _src_row_title(t, a, b, kind)) for cc, a, b in rows if cc == c]
-            a, b, name = max(occ, key=lambda x: (_row_score((x[0], x[1])), bool(x[2])))
+            a, b, name = max(occ, key=lambda x: (_src_row_score(t, x[1]), bool(x[2])))
             name = _clip(re.sub(r"\s*\(вид обращения[^)]*\)?", "", name), 50)
             mass = ""
             if kind == "fkko":                  # числа строки после кода — до первого слова («Итого», следующая строка)
@@ -3702,15 +4406,20 @@ def _table_completeness(lines: list[str], tb: dict, src: "_Src") -> list[str]:
                 nums = re.findall(r"(?<![\d,.])\d+[.,]\d+(?![\d,.])", tail)
                 mass = nums[-1] if nums else ""
             shown.append(f"«{name}»" + (f" ({mass})" if mass else "") if name else ("код " + c))
-        out.append(f"◈ ПРОВЕРИТЬ: таблица неполная: в источнике {len(sc)} строк, здесь {len(set(codes))} — допишите: "
+        out.append(f"◈ ПРОВЕРИТЬ: таблица неполная: в источнике {len(sc)} строк, здесь {len(matched)} — допишите: "
                    f"{'; '.join(shown)}{' и др.' if len(miss) > 4 else ''} ({src.label(f)}, стр. {p}).")
+    if kind == "fkko":
+        msg = _fkko_totals(lines, tb, src, ts)
+        if msg:
+            out.append(msg)
+        return out
+    _kind, _codes, has_total = _tbl_codes(lines, tb)
     if not has_total:
         tm = list(re.finditer(r"(?:Итого|ИТОГО|Всего веществ)[^\d]{0,40}?:?\s*\d[\d ]*,\d+(?:\s+\d[\d ]*,\d+)*", t))
         if tm:
             # итог блока, где стоят значения таблицы ИИ (таблица 3.7 тома 6.1: блоки «2025 год» и «2045 год» со своими
             # «Всего веществ» — ревью Т9fix: к таблице 2025 г. предлагался итог 2045 г.); иначе — последний «Итого:»
-            # итог — только под строками перечня (≥ 2 строк с кодом с прошлого итога): «ИТОГО отхода на объекте: 47,92
-            # 94,46» расчётной таблицы (коды в ней — в скобках заголовка) итогом перечня не считается
+            # итог — только под строками перечня (≥ 2 строк с кодом с прошлого итога)
             scored, a0 = [], 0
             for x in tm:
                 nrows = sum(1 for _c, ra, _rb in rows if a0 <= ra < x.start())
@@ -3810,22 +4519,46 @@ def mark_table_checks(text: str, src: "_Src | None", chapter: str = "") -> str:
             if va == vb or len(sa & sb) >= 0.9 * max(len(sa), len(sb)):
                 add(ta, f"◈ ПРОВЕРИТЬ: таблица совпадает с таблицей ПК {tb_['scope']} — проверьте, это данные одного ПК.")
                 add(tb_, f"◈ ПРОВЕРИТЬ: таблица совпадает с таблицей ПК {ta['scope']} — проверьте, это данные одного ПК.")
+    rowmarks: dict[int, list[tuple[str, str]]] = {}
     for tb in blocks:
         try:
-            for msg in _table_completeness(lines, tb, src):
+            ts = _table_source(lines, tb, src)
+            for msg in _table_completeness(lines, tb, src, ts):
                 add(tb, msg)
+            if ts is not None:                # Т10 (Б-Т10-3): строка = строка того же кода ФККО в томе своего ПК
+                for k, ms in _code_row_checks(lines, tb, src, ts).items():
+                    rowmarks.setdefault(k, []).extend(ms)
             msg = _table_period_note(lines, tb, src)
             if msg:
                 add(tb, msg)
         except Exception as e:  # noqa: BLE001 — сверка вторична: сбой не роняет подраздел
             print(f"[gen] сверка таблицы: {type(e).__name__}: {e}", flush=True)
-    if not notes:
+    if not notes and not rowmarks:
         return text
+    hdrs = {k: tb["header"] for tb in blocks for k in range(tb["i"], tb["j"])}
     out = []
     for k, ln in enumerate(lines):
+        for what, msg in rowmarks.get(k, []):
+            ln = _cell_mark(ln, hdrs.get(k, []), what, msg)
         out.append(ln)
         out += notes.get(k, [])
     return "\n".join(out)
+
+
+def _cell_mark(line: str, header: list[str], what: str, msg: str) -> str:
+    """Пометка в ячейку строки таблицы: «code» — в ячейку кода ФККО, «vals» — в последнюю ячейку с числом; ячейка уже с
+    «◈» — через «; » (одна пометка на ячейку)."""
+    cells = line.split("|")
+    if what == "code":
+        idx = next((ci for ci, h in enumerate(header) if ci < len(cells) and re.search(r"(?<![а-яё])код", h or "", re.I)
+                    and re.search(r"\d", cells[ci])), None)
+    else:
+        idx = max((ci for ci, c in enumerate(cells) if re.search(r"\d", c.split("◈")[0])), default=None)
+    if idx is None:
+        return line
+    c = cells[idx].strip()
+    cells[idx] = f" {c}; {msg} " if "◈" in c else f" {c} ◈ {msg} "
+    return "|".join(cells)
 
 
 # посторонний алфавит (Т9: «Участок изысканий يقع в водоохранной зоне» — арабское слово дважды в 6.1): арабица, иврит,
@@ -4092,9 +4825,11 @@ def _save_context(project: str, results: list[dict], indicators: str, indicators
 
 
 # ревизия пост-обработки: кэш прерванного запуска с другой обработкой текста (сторожа, форма) не переиспользуется
-_GEN_REV = "0.56.0-r5"           # r3 — Т8: сверка значений со страницей/ПК/единицей, обрыв ответа, окно таблиц;
+_GEN_REV = "0.56.0-r6"           # r3 — Т8: сверка значений со страницей/ПК/единицей, обрыв ответа, окно таблиц;
 # r4 — ревью Т8fix: подпись строки источника без отката регэкспа, «возможный» обрыв без пометки;
 # r5 — Т9: markdown до сторожей, строка/страница/участок/период/таблица целиком, посторонний алфавит, журнал
+# r6 — Т10: шапка в несколько строк, пересчёт ИИ из другой графы, «E-08» и период, две таблицы с одинаковыми графами,
+#      строка отходов = строка того же кода ФККО, итоги по классам, подпись «Для пускового комплекса N…», формулы
 
 
 def _partial_sig(target: str, indicators: str, units: list[dict]) -> str:
@@ -4363,6 +5098,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                 raw = (f"СТАТУС: НЕДОСТАТОЧНО — нужно: повторить генерацию, ИИ недоступен "
                        f"({str(e)[:160]})")
             ok, need, text = _parse_status(raw)
+            last = {"raw": raw if not ai_failed else "", "trunc": trunc}   # ответ последнего прохода (Т10: заглушка)
             ctx = frag1 + "\n" + indicators
             frag_used, mode = frag1, "main"
             hits2: list[dict] = []
@@ -4381,6 +5117,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                                          indicators=indicators_t, fragments=frag2)
                     try:
                         raw2, trunc2 = ask_full([sys_msg, {"role": "user", "content": user2}], str(n))
+                        last = {"raw": raw2, "trunc": trunc2}
                         ok2, need2, text2 = _parse_status(raw2)
                         if ok2 and text2.strip():
                             ok, need, text, mode, trunc = True, need2, text2, "target", trunc2
@@ -4399,6 +5136,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                                      fragments=frag3) + _USER_PARTIAL.format(need=_tidy(need) or "не указано")
                 try:
                     raw3, trunc3 = ask_full([sys_msg, {"role": "user", "content": user3}], str(n))
+                    last = {"raw": raw3, "trunc": trunc3}
                     ok3, need3, text3 = _parse_status(raw3)
                     res["retried"] = True
                     if ok3 and text3.strip() and _substantial(text3):   # «НЕДОСТАТОЧНО» + рассуждения — не текст
@@ -4412,10 +5150,15 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             res["ctx_fragments"], res["ctx_mode"] = frag_used, mode
             if not ok or not text.strip():
                 need_c = _clean_need(need)
+                # Т10 (Т10-Н9): сырой ответ ИИ последнего прохода — и для заглушки (причину пустого «Введения» прогона 8
+                # по данным проверить было нельзя); причина — по ответу: оборван / один заголовок / «недостаточно»
+                why = _empty_reason(last["raw"], last["trunc"]) if not net_failed else ""
+                if last["raw"]:
+                    res["raw_text"] = last["raw"]
                 res.update(text=placeholder_text(u, need_c, hits=len(hits), sources=srcs, target_sources=tsrcs,
                                                  retried=bool(res.get("retried")), retry_error=retry_error,
-                                                 pass2_error=pass2_error),
-                           placeholder=True, ai_need=need_c, target_sources=tsrcs[:12])
+                                                 pass2_error=pass2_error, ai_reason=why),
+                           placeholder=True, ai_need=need_c, target_sources=tsrcs[:12], empty_reason=why)
             else:
                 res["raw_text"] = text        # ответ ИИ до сторожей — в section_gen_context.json (Т9: перепроверка)
                 text = finalize_unit_text(text, str(n), chapter, context=ctx, pk_vals=pk_vals, files=files,
@@ -4440,7 +5183,8 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             results.append(res)
             # ЖУРНАЛ ПОДРАЗДЕЛА (Т9): кто писал, сколько обращений, повтор при обрыве, пометки по видам, время
             st_m = _mark_stats(res.get("text", ""))
-            print(f"[gen] подраздел {n} готов: " + ("пустой (данных не хватает)" if res.get("placeholder") else
+            print(f"[gen] подраздел {n} готов: " + (f"пустой ({res.get('empty_reason') or 'ИИ счёл данные недостаточными'})"
+                                               if res.get("placeholder") else
                                                {"main": "по разделам-источникам", "target": "по существующему тому",
                                                 "partial": "частично"}.get(mode, mode))
                   + f"; ИИ {log_u.get('who') or (prov0 + ('/' + model0 if model0 else '')) or '?'}"
@@ -4491,6 +5235,13 @@ def _demd(text: str) -> str:
     text = re.sub(r"\*\*|__|`", "", text)
     text = re.sub(r"<br\s*/?>", " ", text, flags=re.I)
     text = re.sub(r"</?(?:sub|sup|b|i|u|em|strong)\s*>", "", text, flags=re.I)
+    # Т10 (Т10-Н8, 8.2): формула «> *L*Aэ = *K*N + *K*г + … + Δ*L*A,» и «где *K*N — …» — знак цитаты «>» в начале
+    # строки и курсив обозначений вплотную к букве («*K*N», «Δ*L*A»): общее правило ниже такие «*» не снимало (за
+    # закрывающей «*» — буква), а в строке «где *K*N — … *N*, ед./ч» склеивало «*…*» через полстроки. Курсив обозначения
+    # (1–3 знака без пробелов) снимается ПЕРВЫМ, вплотную к букве/цифре с любой стороны
+    text = re.sub(r"(?m)^[ \t]*>[ \t]+", "", text)
+    text = re.sub(r"(?<![*\\])\*([^\s*|]{1,3})\*(?=[^\W_])|(?<=[^\W_])\*([^\s*|]{1,3})\*(?!\*)",
+                  lambda m: m.group(1) or m.group(2), text)
     text = re.sub(r"(?<![*\w])\*(?=\S)([^*\n]{1,1500}?)(?<=\S)\*(?![*\w])", lambda m: m.group(1), text)
     text = re.sub(r";\s*;", ";", text)
     text = re.sub(r"(?<!\.)\.\.(?!\.)", ".", text)
