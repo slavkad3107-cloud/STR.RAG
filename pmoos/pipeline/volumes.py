@@ -560,13 +560,83 @@ def _expert_field(a: dict, field: str) -> bool:
     return a.get("status") == "edited" and field == "answer"
 
 
+def calc_real(calc_task) -> bool:
+    """«Задание расчётчику» по существу — ЕДИНОЕ правило docx_writer.calc_task_real (Т9: «Нет расчётных задач…»,
+    «Расчёт не требуется» — не задание; block1 брал любое непустое поле, docx_writer — нет, у 6.3 №66 три модуля
+    давали три разных вердикта). Запас — прежнее имя _calc_real и то же правило здесь."""
+    try:
+        from ..output import docx_writer as _dw
+        fn = getattr(_dw, "calc_task_real", None) or getattr(_dw, "_calc_real", None)
+        if fn is not None:
+            return bool(fn(calc_task))
+    except Exception:  # noqa: BLE001
+        pass
+    t = str(calc_task or "").strip().lower().replace("ё", "е")
+    return bool(t) and not re.match(
+        r"(?:нет\s+расчетн|расчет\w*\s+не\s+требуется|не\s+требуется|расчетных\s+задач\s+нет|без\s+расчет)", t)
+
+
+def ve_field(tok, field: str) -> str:
+    """Имя поля правки по тому в expert_fields (Т9): «volume_edits.6.1.edit_shall»."""
+    return f"volume_edits.{tok}.{field}"
+
+
+def shall_parts(a: dict) -> list[tuple[str, str, str]]:
+    """«Стало», которые уходят в тома (Т9, как docx_writer._volume_answers): (том или «», текст, имя поля в
+    expert_fields). Своя правка по тому (кроме ссылки «см. поле edit_shall») идёт в свой том; верхнее «стало» —
+    в тома без своей правки (или в единственный том ответа без правок по томам)."""
+    top = (a.get("edit_shall") or "").strip()
+    own: dict[str, str] = {}
+    for tok, ed in (a.get("volume_edits") or {}).items():
+        if not isinstance(ed, dict):
+            continue
+        s = (ed.get("edit_shall") or "").strip()
+        if s and not (_TOP_REF_RX.search(s) and top and not _TOP_REF_RX.search(top)):
+            own[str(tok)] = s
+    tvs = [str(t) for t in (a.get("target_volumes") or [])] or list(own)
+    out: list[tuple[str, str, str]] = []
+    if top and (not tvs or any(t not in own for t in tvs)):
+        out.append(("", top, "edit_shall"))
+    out += [(tok, s, ve_field(tok, "edit_shall")) for tok, s in own.items()]
+    return out
+
+
+def expert_shall(a: dict) -> bool:
+    """Т9: ВСЕ «стало», которые уходят в тома, написал эксперт (верхнее — «edit_shall», правка по тому —
+    «volume_edits.<том>.edit_shall» в expert_fields). Т8 смотрел только на верхнее поле: у 15 ответов с правками
+    по томам (№10, 34, 70…) правка эксперта в форме до тома не доходила, и флаги ИИ по ним не снимались никогда."""
+    parts = shall_parts(a)
+    return bool(parts) and all(_expert_field(a, f) for _t, _s, f in parts)
+
+
+def checked_shalls(a: dict) -> list[tuple[str, str, str]]:
+    """«Стало», по которым считаются флаги правки (расчётные числа, заглушки, служебный текст, «стало» = том) — в
+    формате shall_parts. Это всё, что уходит в тома, и ещё верхнее «стало» ИИ, которое в тома не идёт (у всех томов
+    своя правка), — пока в тома уходит хоть одна правка ИИ: верхнее поле — «лицо» ответа в карточке и таблице ответов,
+    его метки нужны, как и раньше. Т9fix (проверка Y1, №31, 54, 70): когда ВСЁ, что уходит в тома, написал эксперт
+    (expert_shall), оставшееся верхнее «стало» ИИ правку не держит — после правки всех трёх томов у №70 оставались
+    «3.827» и «выполнить расчёт», у №31/54 — заглушки «<значение>» из верхнего поля, которого в томах нет
+    (edit_answer об этом верхнем поле предупреждает)."""
+    parts = shall_parts(a)
+    top = (a.get("edit_shall") or "").strip()
+    if top and not any(f == "edit_shall" for _t, _s, f in parts) and \
+            not (parts and all(_expert_field(a, f) for _t, _s, f in parts)):
+        parts = [("", top, "edit_shall")] + parts
+    return parts
+
+
+def stale_top(a: dict) -> bool:
+    """Верхнее «стало» есть, но в флагах не участвует (checked_shalls): в тома не идёт, а всё, что идёт, — эксперта."""
+    return bool((a.get("edit_shall") or "").strip()) and \
+        not any(f == "edit_shall" for _t, _s, f in checked_shalls(a))
+
+
 def _calc_still_present(calc: list, a: dict) -> list:
     """Т8, B1(1): расчётные числа ИИ, которые ЕЩЁ стоят в «стало»/правках по томам. Эксперт заменил
     «0,2 м» на «7 м» — «0,2» уже не догадка в правке, а «7» — число эксперта, не догадка ИИ: «стало»,
-    написанное экспертом, в счёт не идёт (правки по томам в форме не правятся — их числа остаются)."""
-    parts = [] if _expert_field(a, "edit_shall") else [a.get("edit_shall") or ""]
-    parts += [str(ed.get("edit_shall") or "") for ed in (a.get("volume_edits") or {}).values() if isinstance(ed, dict)]
-    txt = "\n".join(p for p in parts if p.strip())
+    написанное экспертом, в счёт не идёт. Т9: правку по тому эксперт теперь тоже правит в форме
+    (expert_fields «volume_edits.<том>.edit_shall») — её числа в счёт не идут так же."""
+    txt = _calc_text(a)
     if not txt:
         return []
     _, pairs = _num_unit_pairs(txt)
@@ -581,6 +651,152 @@ def _calc_still_present(calc: list, a: dict) -> list:
         elif sx in with_unit:
             out.append(x)
     return out
+
+
+def _calc_text(a: dict) -> str:
+    """«Стало» ИИ, где ищутся расчётные числа: из тех, что проверяются (checked_shalls), — кроме написанных экспертом.
+    Т9fix: верхнее «стало» ИИ, которое в тома не идёт, когда всё, что идёт, написал эксперт, — не в счёт (№70)."""
+    return "\n".join(s for _t, s, f in checked_shalls(a) if s.strip() and not _expert_field(a, f))
+
+
+_PDK_CALC_RX = re.compile(r"\d+[.,]\d+\s*(?:доли|долей)?\s*ПДК", re.I)
+
+
+def calc_candidates(text: str) -> list[str]:
+    """Узел 4 (Opus): в расчётном ответе любое число с единицей и «N доли ПДК» в «стало» — кандидат в «расчётное
+    значение без расчёта» (до расчёта это догадка ИИ). Т9: кандидат, а не приговор — см. calc_known."""
+    _, pairs = _num_unit_pairs(text or "")
+    out = sorted({c for c, f in pairs if f})
+    out += sorted({m.group(0) for m in _PDK_CALC_RX.finditer(text or "")})
+    return out
+
+
+def _num_occurrences(text: str, canon: str) -> list[tuple[int, int, str, str]]:
+    """Вхождения числа canon С ЕДИНИЦЕЙ в тексте: (начало, конец, как записано, семейство единицы)."""
+    out = []
+    for m in _NUM_TOK_RX.finditer(text or ""):
+        t = re.sub(r"\s", "", m.group(0)).replace(",", ".")
+        if (t.rstrip("0").rstrip(".") if "." in t else t) != canon:
+            continue
+        um = _UNIT_AFTER_RX.match(text[m.end(): m.end() + 14])
+        if um:
+            out.append((m.start(), m.end(), m.group(0), um.lastgroup or ""))
+    return out
+
+
+def _same_context_in_text(canon: str, fam: str, shall: str, s: int, e: int, text: str) -> bool:
+    """То же число с той же основой единицы есть в тексте В ТОМ ЖЕ ОКРУЖЕНИИ, что и вхождение [s, e) в «стало»
+    (≥ 2 общих значимых слова в ±120 знаков) — как _same_context_in_volume, но для любого текста (Т9)."""
+    if not text:
+        return False
+    from ..output.docx_writer import _sig_words
+    near = _sig_words(shall[max(0, s - 120): e + 80])
+    if len(near) < 2:
+        return False
+    fb = fam.split("_")[0]
+    for p, _e2, _raw, f in _num_occurrences(text, canon)[:300]:
+        if f.split("_")[0] == fb and len(near & _sig_words(text[max(0, p - 120): p + 80])) >= 2:
+            return True
+    return False
+
+
+def calc_known(x, shall: str, *, known: str = "", toks: list[str] | None = None, texts: dict[str, str] | None = None,
+               project: str | None = None, pk: str | None = None) -> bool:
+    """Т9 (приёмка Т9-А: №34 «2/25/435», №35 «3/50», №55 «7», №61 «1», №62 «48/80», №70 «75/82/48/…»): число
+    «стало» расчётного ответа — НЕ догадка ИИ, если то же число с той же единицей уже есть рядом с тем же смыслом
+    (≥ 2 общих значимых слова в ±120 знаков, как _same_context_in_volume): в контексте ответа (known — замечание,
+    «было», источники, справка по ПК), в томе-адресате или в базе проекта своего ПК; характерное число (≥ 4 значащих
+    цифр) — и без окружения. Так ИИ переписал в «стало» существующий текст тома («на высоте 2 м», «шириной 7 м»,
+    «работает суммарно 1 час», показатели ПК из ПОС) — это не результат несделанного расчёта. Догадкой остаётся
+    число, которого в контексте нет (6.2 №40: «68 шт.» = 39 + 29 из «было» — пересчитал ИИ). Должно подтверждаться
+    КАЖДОЕ вхождение числа с единицей: одно вхождение из тома не оправдывает второе — новое значение рядом."""
+    sx = str(x)
+    toks, texts = list(toks or []), texts or {}
+    if re.search(r"[^\d.,\s]", sx):                      # «0,5 доли ПДК» — только дословно в контексте ответа
+        flat = re.sub(r"\s+", " ", sx).lower()
+        return bool(flat.strip()) and flat in re.sub(r"\s+", " ", known or "").lower()
+    occ = _num_occurrences(shall, sx)
+    if not occ:
+        return False
+    whole_pairs: set | None = None
+    for s, e, raw, fam in occ:
+        if _same_context_in_text(sx, fam, shall, s, e, known):
+            continue
+        if toks and _same_context_in_volume(sx, fam, raw, shall, toks, texts):
+            continue
+        if specific_number(sx):
+            if whole_pairs is None:
+                whole_pairs = _num_unit_pairs("\n".join(texts.get(t) or "" for t in toks))[1]
+                if project:
+                    try:
+                        whole_pairs = whole_pairs | project_number_pairs(project)[1]
+                    except Exception:  # noqa: BLE001 — нет кэша поиска
+                        pass
+            if (sx, fam) in whole_pairs:
+                continue
+        if project and _project_context_confirms(project, sx, fam, raw, shall, pk):
+            continue
+        return False
+    return True
+
+
+def calc_guesses(text: str, **kw) -> list[str]:
+    """Расчётные числа-догадки ИИ в «стало» расчётного ответа: кандидаты (calc_candidates) без тех, что уже есть
+    в контексте ответа, томе-адресате или базе проекта (calc_known). kw — как у calc_known."""
+    return [x for x in calc_candidates(text) if not calc_known(x, text, **kw)]
+
+
+_ELLIPSIS_RX = re.compile(r"…|\.{3,}")
+
+
+def was_windows(was: str, toks: list[str], texts: dict[str, str], margin: int = 1500) -> list[str]:
+    """Т9 (№43): «было», сокращённое многоточием («Мероприятия … № 13-3005/178 …»), — текст тома вокруг найденного
+    «было» (от начала первой части до конца последней, ± margin знаков): реквизиты, которые «стало» берёт из
+    вырезанной части «было», — текст самого заменяемого места, а не выдумка. Без многоточия — [] (окрестность для
+    чисел строится в _reflag отдельно)."""
+    if not was or not _ELLIPSIS_RX.search(was):
+        return []
+    parts = [p for p in _ELLIPSIS_RX.split(was) if len(re.findall(r"[А-Яа-яЁёA-Za-z0-9]+", p)) >= 3]
+    if not parts:
+        return []
+
+    def _rx(p: str, tail: bool) -> "re.Pattern":
+        w = re.findall(r"[А-Яа-яЁёA-Za-z0-9]+", p)
+        w = w[-6:] if tail else w[:6]
+        return re.compile(r"[\W_]+".join(re.escape(x) for x in w), re.I)
+    first, last = _rx(parts[0], False), _rx(parts[-1], True)
+    out: list[str] = []
+    for t in toks:
+        text = texts.get(t) or ""
+        for m in list(first.finditer(text))[:3]:
+            m2 = last.search(text, m.end(), m.end() + 6000) if len(parts) > 1 else None
+            end = m2.end() if m2 else m.end()
+            out.append(text[max(0, m.start() - margin): end + margin])
+    return out
+
+
+def number_label_spans(text: str, label: str) -> list[tuple[int, int]] | None:
+    """Т9 (для пометок в сдаточных, answers_table): где в тексте стоит ИМЕННО то значение, что названо меткой
+    детектора с подписью. «2 (служащих — 2)» — только «2» после подписи «служащих» (не «в 2 смены», не «ПК 2»;
+    и перед запятой: «служащих — 2,»); «120 (пикетаж км 41+120)» — весь пикет «км 41+120». → [(начало, конец)]
+    (пометку ставить после конца); None — метка без подписи (искать по числу и единице, как раньше)."""
+    lab = str(label or "").strip()
+    pm = _PICKET_LABEL_RX.search(lab)
+    if pm:
+        key = _picket_key(pm.group(1), pm.group(2))
+        return [(m.start(), m.end()) for m in _PICKET_RX.finditer(text or "")
+                if _picket_key(m.group("k") or m.group("k2"), m.group("m") or m.group("m2")) == key]
+    lt = _LABELLED_TAG.match(lab)
+    if lt:
+        c, word = lt.group(1), lt.group(2).lower().replace("ё", "е")
+        masked = _mask_not_values(text or "")
+        out = []
+        for m in re.finditer(r"(?<![\d.,])" + re.escape(c) + r"(?!\d|[.,]\d)", masked):
+            w = _num_label(masked, m.start(), m.end())
+            if w and w.lower().replace("ё", "е") == word:
+                out.append((m.start(), m.end()))
+        return out
+    return None
 
 
 _TOP_REF_RX = re.compile(r"см\.\s*поле|edit_shall|см\.\s*(?:общ\w*|выше)", re.I)
@@ -634,6 +850,10 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
     except Exception:  # noqa: BLE001
         recheck_overclaim = None
     try:
+        from .block1_answers import recheck_category
+    except Exception:  # noqa: BLE001
+        recheck_category = None
+    try:
         passport_txt = passport_text(project, oos_volumes(project, "OOS"))
     except Exception:  # noqa: BLE001
         passport_txt = ""
@@ -648,9 +868,25 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
     vol_tok_cache: dict[str, str] = {}
     changed = cleared = added = nochange = 0
     for a in answers:
+        # Т9: категория и шаблонное «Задание расчётчику» — по текущему классификатору (без ИИ), иначе исправленный
+        # классификатор не доходил до готовых ответов (Т9-А: на данных 33 из 34 и 6 лишних при 34 из 34 в коде)
+        cat_state = ""
+        if recheck_category is not None:
+            try:
+                cat_state = recheck_category(a)
+            except Exception:  # noqa: BLE001 — проверка вторична
+                cat_state = ""
+            if cat_state:
+                changed += 1
         shall = (a.get("edit_shall") or "").strip()
         if not shall and a.get("needs_ai"):
             continue                                        # заглушка «ИИ не ответил» — флагов нет
+        # Т9fix (проверка Y1, №31, 54, 70): верхнее «стало» ИИ в тома не идёт, а всё, что идёт, написал эксперт, —
+        # флаги считаются по его правкам по томам (checked_shalls), а не по оставшемуся «лицу» ИИ
+        chk_parts = checked_shalls(a)
+        top_stale = bool(shall) and not any(f == "edit_shall" for _t, _s, f in chk_parts)
+        if top_stale:
+            shall = "\n".join(s for _t, s, _f in chk_parts)
         toks = [t for t in (a.get("target_volumes") or []) if t in texts] or list(texts)
         # из тома — ТОЛЬКО окрестность места правки (±1500 знаков вокруг «было»): сверка по
         # всему тому подтверждала выдумки случайными совпадениями (тестировщик №5: «0,2 м»
@@ -736,9 +972,28 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         # любое число с единицей — догадка ИИ до расчёта (ревью кода Т7, дефект 4: _reflag стирал метку
         # «(расчётное значение без расчёта)» у 8 из 9 ответов и снимал запрет внесения). Т8, B1(1): но
         # число, которого в «стало»/правках по томам уже нет (эксперт заменил «0,2 м» на «7 м»), и
-        # «стало», написанное экспертом, — не догадка ИИ: метка и запрет по ним снимаются
+        # «стало», написанное экспертом, — не догадка ИИ: метка и запрет по ним снимаются. Т9: и число, которое
+        # уже стоит рядом с тем же смыслом в контексте ответа, томе-адресате или базе проекта (calc_known) —
+        # ИИ переписал существующий текст, а не угадал результат (приёмка Т9-А: №34, 35, 55, 61, 62, 70)
         calc_old = list(a.get("calc_numbers") or [])
-        calc_now = _calc_still_present(calc_old, a)
+        if str(a.get("calc_task") or "").strip() and not calc_real(a.get("calc_task")):
+            # Т9: расчётность — по ОДНОМУ правилу (docx_writer.calc_task_real): задание не по существу («Нет
+            # расчётных задач…», 6.3 №66) — чисел «до расчёта» нет (шаблонное задание, снятое классификатором,
+            # recheck_category снимает вместе с ними). Пустое задание при уже помеченных числах (старые данные) —
+            # метки держатся, как раньше, пока числа стоят в «стало»
+            calc_now = []
+        else:
+            _ctext = _calc_text(a)
+            # задание только что поставлено классификатором (замечание стало расчётным) — числа ищутся заново, как
+            # при генерации; иначе — только те, что ИИ уже пометил и что ещё стоят в его «стало» (Т8, B1(1))
+            calc_now = calc_candidates(_ctext) if cat_state == "set" else _calc_still_present(calc_old, a)
+            # Т9: число из контекста ответа, тома-адресата или базы проекта рядом с тем же смыслом — не догадка ИИ
+            _known = ctx + "\n" + (a.get("edit_was") or "") + "\n" + "\n".join(
+                str(ed.get("edit_was") or "") for ed in (a.get("volume_edits") or {}).values() if isinstance(ed, dict))
+            _tv1 = list(a.get("target_volumes") or [])
+            calc_now = [x for x in calc_now if not calc_known(
+                x, _ctext, known=_known, toks=toks, texts=texts, project=project,
+                pk=pk_of(str(_tv1[0])) if len(_tv1) == 1 else None)]
         if calc_now != calc_old:
             a["calc_numbers"] = calc_now
             changed += 1
@@ -755,7 +1010,16 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             changed += 1
         # «СТАЛО» = «БЫЛО» — считается заново (Т8, B1(2): флаг только ставился и не снимался)
         _was = (a.get("edit_was") or "").strip()
-        nc = bool(shall) and bool(_was) and (normalize(shall) == normalize(_was) or _same_text(shall, _was))
+        _ve0 = a.get("volume_edits") or {}
+        if top_stale:
+            # Т9fix: правки по томам эксперта — каждая со своим «было» (или верхним, если своего нет)
+            def _was_of(t: str) -> str:
+                _e = _ve0.get(t)
+                return ((_e.get("edit_was") or "").strip() if isinstance(_e, dict) else "") or _was
+            nc = any(s.strip() and _was_of(t) and (normalize(s) == normalize(_was_of(t)) or _same_text(s, _was_of(t)))
+                     for t, s, _f in chk_parts)
+        else:
+            nc = bool(shall) and bool(_was) and (normalize(shall) == normalize(_was) or _same_text(shall, _was))
         # показатели чужого пускового комплекса (приёмка, рек. 6) — без ИИ, по паспорту ПК
         try:
             if pp_all is None:
@@ -780,6 +1044,14 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                 " ".join(str(ed.get("edit_was") or "") for ed in (a.get("volume_edits") or {}).values()
                          if isinstance(ed, dict)) + " " + \
                 " ".join(str(x.get("snippet") or "") for x in ext_sources)
+            # Т9 (№43): «было», сокращённое многоточием, — сверка и с текстом тома вокруг найденного «было» (±1500
+            # знаков): реквизиты из вырезанной части «было» («№ 13-3005/178», «№ 3209-85») — текст самого места
+            _wins = was_windows(a.get("edit_was") or "", toks, texts)
+            for _vt, _ved in (a.get("volume_edits") or {}).items():
+                if isinstance(_ved, dict) and str(_vt) in texts:
+                    _wins += was_windows(str(_ved.get("edit_was") or ""), [str(_vt)], texts)
+            if _wins:
+                basis += " " + " ".join(_wins)
             pkey = project_text_key(project)
             ptok = project_text_tokens(project)
             vols_known = project_volume_tokens(project)
@@ -816,7 +1088,11 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             _ve = a.get("volume_edits") or {}
             was_by_tok = {t: ((_ve.get(t) or {}).get("edit_was") if isinstance(_ve.get(t), dict)
                               and ((_ve.get(t) or {}).get("edit_was") or "").strip() else _was) for t in toks}
-            aiv = bool(shall) and _already_in_volume(shall, was_by_tok, toks, texts)
+            if top_stale:                   # Т9fix: каждая правка эксперта — со своим томом и своим «было»
+                aiv = any(s.strip() and t in texts and _already_in_volume(s, {t: _was_of(t)}, [t], texts)
+                          for t, s, _f in chk_parts)
+            else:
+                aiv = bool(shall) and _already_in_volume(shall, was_by_tok, toks, texts)
         except Exception:  # noqa: BLE001 — проверка вторична
             aiv = bool(a.get("already_in_volume"))
         new_nc = nc or aiv
@@ -830,8 +1106,9 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         # «стало» с числами без источника при «Требуется…» — не вносить; РАСЧЁТНЫЕ числа — не
         # вносить никогда (до расчёта это догадка ИИ). Т8, B1(1): числа в «стало», которое написал
         # эксперт, — его решение, а не выдумка ИИ: правку они не запрещают (в списке остаются)
+        # Т9fix: «стало», написанное экспертом, — и правки по томам эксперта, когда верхнее поле ИИ в тома не идёт
         su = (bool(a.get("unsupported_numbers")) and bool(a.get("requires_docs"))
-              and not _expert_field(a, "edit_shall")) or bool(calc_now)
+              and not (_expert_field(a, "edit_shall") or top_stale)) or bool(calc_now)
         if su != bool(a.get("shall_unverified")):
             a["shall_unverified"] = su
             changed += 1

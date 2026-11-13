@@ -385,9 +385,32 @@ def api_answers_state(q, body):
     return {k: st.get(k) for k in ("status", "message", "total", "done")}
 
 
+def _ve_override(a: dict) -> list[str]:
+    """Тома, в которые вместо верхнего «стало» идёт правка по тому (Т9, п. 1): так раскладывает
+    docx_writer._volume_answers — непустое «стало» правки по тому, кроме ссылки на общее поле («см. поле
+    edit_shall») при непустом верхнем «стало». Правило одно — volumes.shall_parts (Т9, исполнитель Y1); без него —
+    тот же расчёт здесь."""
+    try:
+        from pmoos.pipeline.volumes import shall_parts
+        return [str(t) for t, _s, _f in shall_parts(a) if t]
+    except ImportError:
+        pass
+    try:
+        from pmoos.output.docx_writer import _META_RX as meta
+    except Exception:  # noqa: BLE001
+        meta = re.compile(r"см\.\s*поле|edit_shall|edit_was")
+    top = str(a.get("edit_shall") or "").strip()
+    out = []
+    for tok, ve in (a.get("volume_edits") or {}).items():
+        s = str((ve or {}).get("edit_shall") or "").strip() if isinstance(ve, dict) else ""
+        if s and not (meta.search(s) and top and not meta.search(top)):
+            out.append(str(tok))
+    return out
+
+
 def api_answers(q, body):
     from pmoos.pipeline.block1_answers import load_answers
-    from pmoos.output.answers_table import review_flags
+    from pmoos.output.answers_table import review_flags, ready_info
     out = []
     for a in (load_answers(q["project"]) or {}).get("answers", []):
         srcs = a.get("sources") or []
@@ -397,6 +420,9 @@ def api_answers(q, body):
             # честно помечая, что они не подтверждены ответом
             srcs = (a.get("retrieved_sources") or [])[:4]
             unverified = bool(srcs)
+        # «правка не завершена» и ПРИЧИНА — по одному правилу с сдаточными (Т9, п. 2: answers_table.ready_info →
+        # block1_answers.ready_state); карточка показывает причину вместо устаревшего «ИИ написал «внесено»…»
+        not_ready, why = ready_info(a)
         out.append({k: a.get(k, "") for k in (
             "number", "remark", "answer", "status", "category", "oos_volume",
             "edit_location", "edit_was", "edit_shall", "missing_data",
@@ -423,6 +449,10 @@ def api_answers(q, body):
                # У отклонённого — тоже (any_status): бейдж их не показывает, но «✅ Принять» отклонённого ответа
                # с пометками спрашивает подтверждение (перекрёстная проверка Т8)
                "review_flags": review_flags(a, any_status=True),
+               "not_ready": bool(not_ready),
+               "not_ready_reason": why if not_ready else "",
+               # тома, куда идёт правка по тому, а не верхнее «стало» (Т9, п. 1: предупреждение в карточке)
+               "ve_override": _ve_override(a),
                "already_in_volume": bool(a.get("already_in_volume")),
                "calc_task": a.get("calc_task") or "",
                "calc_numbers": a.get("calc_numbers") or [],
@@ -510,12 +540,71 @@ def api_corr_accept(q, body):
     return {"ok": True, "status": a.get("status"), "edit_was": a.get("edit_was", "")}
 
 
+_VE_FIELDS = ("edit_location", "edit_was", "edit_shall")
+_VE_NAMES = {"edit_location": "«где»", "edit_was": "«было»", "edit_shall": "«стало»"}
+
+
+def _clean_volume_edits(raw) -> dict:
+    """fields.volume_edits из карточки: {"6.1": {"edit_shall": "…"}} — только «где»/«было»/«стало» строками
+    (форма шлёт лишь изменённые поля); прочее отбрасывается."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    for tok, f in raw.items():
+        if not isinstance(f, dict) or not str(tok).strip():
+            continue
+        g = {k: str(f.get(k) or "") for k in _VE_FIELDS if k in f}
+        if g:
+            out[str(tok).strip()] = g
+    return out
+
+
+def _ws(s) -> str:
+    return re.sub(r"\s+", " ", str(s or "")).strip()
+
+
 def api_answer_edit(q, body):
-    """Ручная правка ответа: ответ / где / было / стало / приложить / не хватает."""
-    from pmoos.pipeline.block1_answers import edit_answer
-    a = edit_answer(body["project"], str(body.get("number", "")),
-                    body.get("fields") or {})
-    return {"ok": True, "status": a.get("status")}
+    """Ручная правка ответа: ответ / где / было / стало / приложить / не хватает.
+    Т9, п. 1: и правки по томам (volume_edits) — раньше в карточке только для чтения, а в том по ним шло их
+    «стало», а не исправленное экспертом верхнее (Т9-А: у 15 из 75 ответов правка эксперта молча не доходила до
+    тома). Карточка шлёт fields.volume_edits = {"6.1": {изменённые поля}}; принимает их
+    block1_answers.edit_answer. Ответ сервера — с предупреждениями (warnings): от edit_answer и свои —
+    правка по тому не сохранилась; эксперт поправил верхнее «стало», а в тома идут правки по томам."""
+    from pmoos.pipeline.block1_answers import edit_answer, load_answers
+    p, num = body["project"], str(body.get("number", ""))
+    fields = dict(body.get("fields") or {})
+    ve_req = _clean_volume_edits(fields.pop("volume_edits", None))
+    if ve_req:
+        fields["volume_edits"] = ve_req
+    before = next((a for a in (load_answers(p) or {}).get("answers", []) if str(a.get("number")) == num), {})
+    top_before = str(before.get("edit_shall") or "")
+    res = edit_answer(p, num, fields)
+
+    def _lst(w) -> list[str]:
+        w = [w] if isinstance(w, str) else list(w or []) if isinstance(w, (list, tuple)) else []
+        return [str(x) for x in w if str(x).strip()]
+    warns: list[str] = []
+    a = res
+    if isinstance(res, tuple):                       # (ответ, предупреждения)
+        a = res[0] if res else {}
+        warns += _lst(res[1] if len(res) > 1 else None)
+    a = a if isinstance(a, dict) else {}
+    own = "warnings" in a                            # edit_answer сам предупреждает (Т9, Y1) — его тексты главные
+    for k in ("warnings", "edit_warnings", "_warnings"):
+        warns += _lst(a.get(k))
+    cur = a.get("volume_edits") or {}
+    for tok, f in ve_req.items():
+        got = cur.get(tok) if isinstance(cur, dict) else None
+        lost = [k for k, v in f.items() if not isinstance(got, dict) or _ws(got.get(k)) != _ws(v)]
+        if lost and not any(tok in w for w in warns):       # о чужом томе edit_answer уже сказал
+            warns.append(f"правка по тому {tok} не сохранена ({', '.join(_VE_NAMES[k] for k in lost)}) — "
+                         "проверьте том в «Правках по томам» и сохраните ещё раз")
+    if not own and "edit_shall" in fields and _ws(top_before) != _ws(a.get("edit_shall")):
+        rest = [t for t in _ve_override(a) if "edit_shall" not in (ve_req.get(t) or {})]
+        if rest:
+            warns.append("верхнее «стало» изменено, но в " + ("том " if len(rest) == 1 else "тома ") +
+                         ", ".join(rest) + " идут правки по томам (их «стало») — поправьте и их")
+    return {"ok": True, "status": a.get("status"), "warnings": list(dict.fromkeys(warns))}
 
 
 def api_page_scan(q, body):

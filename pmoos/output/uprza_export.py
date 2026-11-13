@@ -214,8 +214,19 @@ class _Writer:
             return None
         return f"{ARCHIVE_DIR}/{b.name}"
 
+    def _same_as_archived(self, p: Path) -> bool:
+        """Прежний файл уже лежит в архиве той же копией (Т9: архив пополнялся одинаковыми файлами при каждом
+        перевыпуске без изменений) — второй раз не архивируем, файл просто перезаписывается."""
+        try:
+            if not self.archive.is_dir():
+                return False
+            cands = sorted(self.archive.glob(f"{p.stem}.до-*{p.suffix}"), key=lambda x: x.stat().st_mtime)
+            return bool(cands) and cands[-1].read_bytes() == p.read_bytes()
+        except OSError:
+            return False
+
     def _backup(self, p: Path) -> None:
-        if not p.exists():
+        if not p.exists() or self._same_as_archived(p):
             return
         rel = self.move_to_archive(p)
         if rel:

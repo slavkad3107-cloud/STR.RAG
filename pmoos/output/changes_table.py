@@ -14,7 +14,8 @@ from ..paths import project_paths
 def changes_rows(project: str) -> list[dict]:
     """Строки таблицы изменений из ответов Блока 1 (только где есть правка)."""
     from ..pipeline.block1_answers import load_answers
-    from .answers_table import _mark_unconfirmed, _status_ru, edit_incomplete, mark_text, review_flags, ru_sections
+    from .answers_table import (_mark_unconfirmed, _reason, _status_ru, edit_incomplete, fkko_not_number, mark_text,
+                                review_flags, ru_sections)
     rows: list[dict] = []
     for a in (load_answers(project) or {}).get("answers", []):
         if a.get("status") == "rejected":
@@ -27,9 +28,13 @@ def changes_rows(project: str) -> list[dict]:
         # «____ (уточнить)», нормативы — с пометкой; незавершённая правка — помечена.
         # Т8, C5 — так же, как в таблице ответов: пометки независимо от статуса (и у «правки» эксперта),
         # неподтверждённые и расчётные числа, «[ПРАВКА НЕ ЗАВЕРШЕНА]» не только при answer_overclaims
+        # Т9, п. 2: «правка не завершена» — ОДНО правило с таблицей ответов, сервером и карточкой (ready_info →
+        # block1_answers.ready_state); причина — отдельной колонкой «Что сделать»
         shall_txt = mark_text(shall or corr, a) if (shall or corr) else "—"
-        if edit_incomplete(a) and shall_txt != "—":
+        inc = edit_incomplete(a)
+        if inc and shall_txt != "—":
             shall_txt = "[ПРАВКА НЕ ЗАВЕРШЕНА] " + shall_txt
+        why = _reason(a) if inc else ""
         loc = ru_sections((a.get("edit_location") or "").strip())     # «раздел OOS» → «раздел ООС» (Т8, приёмка)
         rows.append({
             "number": str(a.get("number", "")),
@@ -43,6 +48,8 @@ def changes_rows(project: str) -> list[dict]:
             # «стало» расчётного ответа — шаблон с полями: что считать, видно только из задания расчётчику;
             # числа в нём — с пометками (Т8, C2: «… в задании расчётчику»)
             "calc_task": mark_text(str(a.get("calc_task") or "").strip(), a),
+            # что сделать, чтобы правку можно было внести (выдумки в причине — «____ (уточнить)», как везде)
+            "reason": _mark_unconfirmed(fkko_not_number(why), a) if why else "",
         })
     rows.sort(key=lambda r: (len(r["number"]), r["number"]))
     return rows
@@ -51,12 +58,14 @@ def changes_rows(project: str) -> list[dict]:
 def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> Path:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
+    from .answers_table import save_xlsx
     rows = changes_rows(project)
     wb = Workbook()
     ws = wb.active
     ws.title = "Таблица изменений"
     headers = ["№ замечания", "ГДЕ (том, пункт, таблица)", "БЫЛО (как сейчас)",
-               "СТАЛО (новая редакция)", "Приложить", "Статус", "Задание расчётчику"]
+               "СТАЛО (новая редакция)", "Приложить", "Статус", "Задание расчётчику",
+               "Что сделать (правка не завершена)"]
     ws.append(headers)
     head_fill = PatternFill("solid", fgColor="1F4E79")
     for c in ws[1]:
@@ -70,10 +79,10 @@ def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> P
         # статус и пометки проверки — те же, что в таблице ответов (Т8, C5)
         ws.append([r["number"], r["location"], r["was"], r["shall"], r["attachments"],
                    " · ".join([st_ru.get(r["status"], r["status"])] + list(r.get("flags") or [])),
-                   r.get("calc_task") or ""])
+                   r.get("calc_task") or "", r.get("reason") or ""])
         if r.get("flags") or r["status"] == "proposed":
             ws.cell(row=ws.max_row, column=6).fill = warn_fill
-    for col, width in zip("ABCDEFG", (12, 30, 52, 52, 32, 22, 40)):
+    for col, width in zip("ABCDEFGH", (12, 30, 52, 52, 32, 22, 40, 40)):
         ws.column_dimensions[col].width = width
     for row in ws.iter_rows(min_row=2):
         for c in row:
@@ -82,5 +91,4 @@ def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> P
     out = Path(out_path) if out_path else (
         project_paths(project)["out"] / "ТАБЛИЦА_изменений.xlsx")
     out.parent.mkdir(parents=True, exist_ok=True)
-    wb.save(str(out))
-    return out
+    return save_xlsx(wb, out)                  # строки — в sharedStrings (Excel 2003, Т9-А)

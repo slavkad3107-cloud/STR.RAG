@@ -111,6 +111,7 @@ def build_gaps_xlsx(project: str, *, out_path: str | Path | None = None) -> Path
     """Ведомость недостающих данных в xlsx (по одной строке на пробел)."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
+    from .answers_table import save_xlsx
     g = collect_gaps(project)
     wb = Workbook()
     ws = wb.active
@@ -151,5 +152,4 @@ def build_gaps_xlsx(project: str, *, out_path: str | Path | None = None) -> Path
     out = Path(out_path) if out_path else (
         project_paths(project)["out"] / "ВЕДОМОСТЬ_недостающих_данных.xlsx")
     out.parent.mkdir(parents=True, exist_ok=True)
-    wb.save(str(out))
-    return out
+    return save_xlsx(wb, out)                  # строки — в sharedStrings (Excel 2003, Т9-А)

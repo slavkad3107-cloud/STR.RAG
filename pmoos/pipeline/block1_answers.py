@@ -119,17 +119,8 @@ _FUTURE_RX = re.compile(
 _PLACEHOLDER_RX = re.compile(
     r"<[^<>\n]{2,80}>|_{3,}|(?<![А-Яа-яA-Za-z])(?:ХХ+|XX+)(?![А-Яа-яA-Za-z])|"
     r"\[[^\[\]\n]{0,40}(?:назван|наименован|номер|дат[аы]|значени|адрес|указать)[^\[\]\n]{0,40}\]", re.I)
-# «стало» — не текст тома, а заявление о правке/служебный текст (слова ищутся с «ё» → «е»)
-_SHALL_DOC_CHANGE_RX = re.compile(
-    r"\b(?:в\s+)?(?:раздел\w*|подраздел\w*|том[аеу]?|пункт\w*|п\.|приложени\w*|таблиц\w*|пмоос|моос|оос|"
-    r"проектн\w+\s+документаци\w*)(?:[^.;\n]|\.(?=\d)){0,160}?\b(?:внесен|уточнен|добавлен|дополнен|обновлен|"
-    r"исправлен|откорректирован|скорректирован|актуализирован|заменен|изменен|пересчитан)[ыоа]?\b|"
-    r"\b(?:в\s+)?приложени\w*(?:[^.;\n]|\.(?=\d)){0,40}?\bвключен[ыоа]?\b", re.I)
-_SHALL_CALC_DONE_RX = re.compile(
-    r"\bрасчет\w*(?:[^.;\n]|\.(?=\d)){0,120}?\b(?:выполнен|проведен|произведен)[аоы]?\b|"
-    r"\b(?:выполнен|проведен|произведен)[аоы]?\s+(?:[а-я]+\s+){0,2}?(?:расчет|пересчет|оценк)\w*|"
-    r"\bоценк\w*(?:[^.;\n]){0,60}?\b(?:выполнен|проведен|произведен)[аоы]?\b|"
-    r"\b(?:дополнительно\s+)?учтен[ыоа]?\s+(?:[а-я]+\s+){0,2}?(?:выброс|сброс|отход|источник)\w*", re.I)
+# «стало» — не текст тома, а служебный текст (слова ищутся с «ё» → «е»). Заявления о правке документа и о выполненном
+# расчёте block1 своими регэкспами больше не ищет (Т9): их судит единый детектор claim_in_text (docx_writer)
 _SHALL_NOVALUE_RX = re.compile(
     r"\b(?:высот|объем|количеств|значени|концентраци|расход|параметр|размер|площад|протяж|величин|норматив|"
     r"ставк|численност|интенсивност)\w*(?:[^.;\n]|\.(?=\d)){0,120}?\b(?:принят|определен|установлен|рассчитан|"
@@ -146,9 +137,22 @@ _SHALL_META_RX = re.compile(
     r"\(существующ\w+\s+(?:строк|данн|текст|значен)|см\.\s*(?:таблиц\w*\s*)?(?:выше|ниже)|\S\s*(?:→|->|=>)\s*\S", re.I)
 _SHALL_DOCS_RX = re.compile(
     r"(?:договор\w*|лицензи\w*|документ\w*|соглашени\w*|разрешени\w*|выписк\w*|копи[ияй]\w*|справк\w*|письм\w*)"
-    r"(?:[^.;\n]|\.(?=\s*[а-я\d_№])){0,90}?\b(?:заключен[ыао]?|прилага(?:ются|ется)|приложен[ыао]?|оформлен[ыао]?)\b|"
+    r"(?:[^.;\n]|\.(?=\s*[а-я\d_№])){0,90}?\b(?:заключен[ыао]?|прилага(?:ются|ется)|приложен[ыао]?|оформлен[ыао]?|"
+    r"добавлен[ыао]?)\b|"
     r"(?<!быть\s)(?<!должны\s)\bсогласован[ыао]?\b[^.;\n]{0,160}?№\s*_{2,}|"
-    r"\b(?:заключен|оформлен)[ыао]?\s+(?:договор|лицензи|соглашени)\w*", re.I)
+    r"\b(?:заключен|оформлен)[ыао]?\s+(?:договор|лицензи|соглашени)\w*|"
+    # Т9: «В приложение 6 добавлены обновлённые копии писем» — то же утверждение о документах, что «копии приложены»
+    # (документов программа не видела); на тексте трёх томов Опочки — 0 срабатываний
+    r"\b(?:добавлен|приложен)[ыао]?\s+(?:[а-я«»\-]+\s+){0,3}?(?:копи|документ|письм|справк|договор|лицензи|выписк|"
+    r"сертификат|протокол)\w*", re.I)
+# ответ заявляет, что ДОКУМЕНТЫ уже добавлены/приложены (Т9, №43: «в раздел ПМООС добавлены документы …: договор с
+# полигоном, лицензия полигона…»), а эти документы стоят в перечне «что приложить» — у программы их нет
+_DOCS_ADDED_RX = re.compile(
+    # между глаголом и документом — не «ссылки на», не «в проектную документацию» (№73: «внесены ссылки на проектную
+    # документацию» — о ссылках, а не о приложенных документах)
+    r"\b(?:добавлен|приложен|представлен|включен|внесен)[ыао]?\s+(?:(?!ссылк|проектн|в\s|во\s|на\s)[а-я«»,\-]+\s+){0,3}?"
+    r"(?:документ|копи|договор|лицензи|справк|письм|сертификат|протокол|заключени|выписк)\w*|"
+    r"(?:документ|копи[ияй]|договор|лицензи|справк|письм)\w*(?:[^.;\n]){0,60}?\b(?:добавлен|приложен)[ыао]?\b", re.I)
 # ответ заявляет ОБНОВЛЁННЫЕ ЗНАЧЕНИЯ (№8, 30, 53: «уточнены фоновые концентрации и климатические
 # характеристики»), а в «стало» — только ссылка на таблицу/справку без самих значений
 _VALUE_NOUNS = (r"(?:концентраци|значени|характеристик|показател|величин|параметр|количеств|объем|расход|ставк|"
@@ -213,8 +217,9 @@ def _explains_no_edit(a: dict, said: str, shall: str) -> bool:
     «стало» или «стало» = текст тома) либо правка не планировалась вовсе — пустое «стало», нет ни «где
     править», ни описания правки; и о ВНЕСЁННОЙ правке ответ не заявляет, а будущую не обещает («данные будут
     внесены» — правка нужна, B3). Расчётное замечание (calc_task) пояснением не закрывается: программа не
-    считает — там действует общее правило (B3)."""
-    if (a.get("calc_task") or "").strip() or _has_claim(said, _EDIT_MADE_RX) or _has_claim(said, _FUTURE_RX):
+    считает — там действует общее правило (B3). Расчётность — по calc_task_real (Т9: «Нет расчётных задач…» — не
+    задание)."""
+    if calc_task_real(a.get("calc_task")) or _has_claim(said, _EDIT_MADE_RX) or _has_claim(said, _FUTURE_RX):
         return False
     if _NO_EDIT_RX.search(_yo(said)):
         return True
@@ -314,40 +319,91 @@ def _sentence_tail(text: str, start: int) -> str:
     return text[start: start + m.start()] if m else text[start:]
 
 
-def _shall_service(shall: str) -> str:
-    """«Стало» — заявление о сделанном / служебный текст / ссылка на документ вместо текста тома →
-    короткое описание с цитатой; иначе «»."""
+def claim_in_text(text: str, calc: bool = False) -> str:
+    """ЕДИНЫЙ ДЕТЕКТОР заявлений о сделанной работе (Т9, ревизия кода): тот же, что в плане корректировки,
+    docx_writer.claim_in_text. Т8 правил ложные срабатывания (F1, R1) только в docx_writer._claim_text, а block1 держал
+    свои регэкспы: на обычном тексте томов 87 ложных «заявлений» против 3, без отрицания («В расчетах также не учтены
+    выбросы» → «учтены выбросы»), а от него зависит «ПРАВКА НЕ ЗАВЕРШЕНА». Запас — прежнее имя _claim_text (та же
+    сигнатура), если docx_writer ещё старый. calc — замечание расчётное."""
+    try:
+        from ..output import docx_writer as _dw
+    except Exception:  # noqa: BLE001
+        return ""
+    fn = getattr(_dw, "claim_in_text", None)
+    if fn is not None:
+        return fn(text, calc=calc) or ""
+    old = getattr(_dw, "_claim_text", None)
+    return (old(text, calc) or "") if old is not None else ""
+
+
+def calc_task_real(calc_task) -> bool:
+    """«Задание расчётчику» по существу — единое правило docx_writer.calc_task_real (Т9; см. volumes.calc_real)."""
+    from .volumes import calc_real
+    return calc_real(calc_task)
+
+
+# «Требуется пересчёт/расчёт» в самом ответе — замечание расчётное и без «Задания расчётчику» (ответ ИИ признаёт, что
+# расчёт нужен): «Расчёт выполнен…» без результата в «стало» при таком ответе — заявление о несделанном расчёте
+_NEEDS_CALC_RX = re.compile(r"\bтребу\w*\s+(?:[а-я]+\s+){0,2}?(?:перерасчет|пересчет|расчет)", re.I)
+# обещание (будущее время глагола правки), а не заявление о сделанном (Т9: №11 «Расчет … будет представлен…», №75
+# «будет представлен в таблице 5.10» подписывались «заявление о сделанном»)
+_FUT_CLAIM_RX = re.compile(
+    r"(?<![а-я])буд(?:ет|ут)\s+(?:[а-я]+\s+){0,2}?(?:представлен|внесен|приведен|дополнен|уточнен|откорректирован|"
+    r"скорректирован|актуализирован|пересчитан|включен|добавлен|заменен|выполнен|проведен|произведен|учтен|отражен|"
+    r"обновлен)\w*", re.I)
+
+
+def _promise(fragment: str) -> bool:
+    """Фрагмент заявления — обещание: глагол правки в будущем времени, а вне «будет …» сделанного нет."""
+    f = _yo(fragment)
+    if not _FUT_CLAIM_RX.search(f):
+        return False
+    rest = _FUT_CLAIM_RX.sub(" ", f)
+    return not (_has_claim(rest, _DONE_RX, _CLAIM_MORE_RX) or _has_claim(rest, _EDIT_MADE_RX))
+
+
+def _calc_context(a: dict, said: str = "") -> bool:
+    """Замечание расчётное для детектора заявлений: «Задание расчётчику» по существу или «Требуется пересчёт» в
+    самом ответе."""
+    return calc_task_real(a.get("calc_task")) or bool(_NEEDS_CALC_RX.search(_yo(said)))
+
+
+def _shall_service(shall: str, calc: bool = False) -> str:
+    """«Стало» — заявление о сделанном / обещание / служебный текст / ссылка на документ вместо текста тома →
+    короткое описание с цитатой; иначе «». Заявления — ОДНИМ детектором с планом корректировки (claim_in_text, Т9);
+    свои регэкспы block1 «правка документа» / «расчёт выполнен» сняты (на тексте томов они давали 87 ложных).
+    «Заявление без самого значения» («Высота источников … принята в соответствии с …») — только при расчётном
+    замечании и только если значений нет во ВСЁМ «стало» (Т9: у №28 значения 75/63/8/2/2/50 в «стало» были, а причина
+    говорила «без самого значения»; «Количество отходов рассчитано на основании ведомостей…» — обычный текст тома)."""
     if not (shall or "").strip():
         return ""
     s = _yo(shall)
     is_table = sum(1 for ln in s.splitlines() if ln.count("|") >= 2) >= 2
-    try:
-        from ..output.docx_writer import _DONE_CLAIM_RX as _DCR
-        dm = None if is_table else _DCR.search(s)
-    except Exception:  # noqa: BLE001
-        dm = None
-    if dm:
-        return f"заявление о сделанном («{dm.group(0)[:70]}»)"
-    m = _SHALL_DOC_CHANGE_RX.search(s)
-    if m:
-        return f"заявление о правке документа («{m.group(0)[:70]}»)"
-    m = _SHALL_CALC_DONE_RX.search(s)
-    if m and not _has_values(s):
-        return f"заявление о выполненном расчёте без результата («{m.group(0)[:70]}»)"
-    for m in _SHALL_NOVALUE_RX.finditer(s):
-        if not _has_values(_sentence_tail(s, m.start())):
+    claim = "" if is_table else claim_in_text(s, calc=calc)
+    if claim:
+        kind = "обещание без текста правки" if _promise(claim) else "заявление о сделанном"
+        return f"{kind} («{claim.strip()[:70]}»)"
+    if calc and not _has_values(s):
+        m = _SHALL_NOVALUE_RX.search(s)
+        if m:
             return f"заявление без самого значения («{m.group(0)[:70]}»)"
     m = _SHALL_FUTURE_RX.search(s)
     if m:
-        return f"обещание в будущем времени («{m.group(0)[:70]}»)"
+        return f"обещание без текста правки («{m.group(0)[:70]}»)"
     m = _SHALL_STAMP_RX.search(s)
     if m:
         return f"штамп листа («{m.group(0)[:40]}»)"
     m = _SHALL_META_RX.search(s)
     if m:
         return f"служебную пометку («{m.group(0)[:50]}»)"
-    m = _SHALL_DOCS_RX.search(s)
-    if m:
+    for m in _SHALL_DOCS_RX.finditer(s):
+        w = s[max(0, m.start() - 30): m.start()].lower()
+        if m.start() > 30 and " " in w:
+            w = w.split(" ", 1)[1]
+        if _NOT_DONE_BEFORE_RX.search(w) or re.search(
+                r"(?<![а-я])(?:не|будут|будет)\s+(?:[а-я]+\s+)?(?:заключен|прилага|приложен|оформлен|добавлен)",
+                m.group(0), re.I):
+            continue                                   # «не приложены», «копии … будут добавлены»
         return f"утверждение о документах («{m.group(0)[:70]}»)"
     return ""
 
@@ -371,6 +427,36 @@ def _novel_in_shall(a: dict) -> list[str]:
     base = tok_norm((a.get("remark") or "") + " " + (a.get("edit_was") or "") + " " + " ".join(
         str(ed.get("edit_was") or "") for ed in (a.get("volume_edits") or {}).values() if isinstance(ed, dict)))
     return [x for x in ents if tok_norm(x) not in base]
+
+
+# диапазон пикетажа «км 35+200 – км 41+120» / «ПК 136+50 – 170+47,06»
+_PICKET_RANGE_RX = re.compile(
+    r"(?:км|пк)\.?\s*\d{1,4}\s*\+\s*\d{1,3}(?:[.,]\d+)?\s*[–—-]\s*(?:(?:км|пк)\.?\s*)?\d{1,4}\s*\+\s*\d{1,3}(?:[.,]\d+)?",
+    re.I)
+
+
+def _num_label_text(label: str, shall: str) -> str:
+    """Метка детектора чисел — для причины: пикетаж целиком, а не обломок метров (Т9, №27: «120 (пикетаж км
+    41+120)» → «пикетаж км 35+200 – км 41+120», если пикет — конец диапазона в «стало»); однозначное число с
+    подписью — подписью («служащих — 2»), без голой цифры, которая в сдаточных помечалась бы у постороннего «2»."""
+    from .volumes import _PICKET_LABEL_RX, _LABELLED_TAG, _picket_key, _picket_keys
+    lab = str(label)
+    pm = _PICKET_LABEL_RX.search(lab)
+    if pm:
+        key = _picket_key(pm.group(1), pm.group(2))
+        for m in _PICKET_RANGE_RX.finditer(shall or ""):
+            if key in _picket_keys(m.group(0)):
+                return "пикетаж " + re.sub(r"\s+", " ", m.group(0)).strip()
+        return lab[pm.start() + 1: -1] if lab.endswith(")") else lab
+    lt = _LABELLED_TAG.match(lab)
+    if lt:
+        return f"{lt.group(2)} — {lt.group(1)}"
+    return lab
+
+
+def _num_labels_text(labels: list, shall: str, limit: int = 6) -> str:
+    """Метки чисел для текста причины (_num_label_text), без повторов."""
+    return ", ".join(dict.fromkeys(_num_label_text(x, shall) for x in labels[:limit]))
 
 
 def overclaim_reason(a: dict) -> str:
@@ -400,13 +486,14 @@ def _explanatory(a: dict, parts: tuple | None = None) -> bool:
 
 
 def _said_shall(a: dict) -> tuple[str, str, str]:
-    """(ответ без приставки + correction, все «стало» ответа, служебность «стало»)."""
+    """(ответ без приставки + correction, все проверяемые «стало» ответа, служебность «стало»).
+    Т9fix (проверка Y1, №31, 54, 70): «стало» — по volumes.checked_shalls: что уходит в тома, и верхнее поле ИИ, пока
+    в тома идёт хоть одна правка ИИ. Верхнее «стало» ИИ, которое в тома не идёт, когда все правки по томам написал
+    эксперт, правку не держит (заглушка «<значение>» из него давала «заполнить поля» после правки тома)."""
+    from .volumes import checked_shalls
     said = _draft_answer(a.get("answer") or "") + "\n" + (a.get("correction") or "")
-    ve = a.get("volume_edits") or {}
-    shalls = [(a.get("edit_shall") or "").strip()] + [str(ed.get("edit_shall") or "").strip()
-                                                      for ed in ve.values() if isinstance(ed, dict)]
-    shall = "\n".join(dict.fromkeys(s for s in shalls if s))
-    return said, shall, _shall_service(shall)
+    shall = "\n".join(dict.fromkeys(s.strip() for _t, s, _f in checked_shalls(a) if s.strip()))
+    return said, shall, _shall_service(shall, calc=_calc_context(a, said))
 
 
 def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
@@ -415,10 +502,12 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
     (честное «Требуется… будет внесено» при заглушках остаётся с приставкой, как и было).
     «Стало», которое написал эксперт (expert_fields, Т8, проверка F1), — его решение: расчётное замечание,
     его числа и ссылки правку не делают «незавершённой» (пометки чисел и ссылок остаются в сдаточных
-    документах); пустое «стало», заглушки, служебный текст, «стало» = том, чужой ПК — по-прежнему причина."""
-    from .volumes import _expert_field
+    документах); пустое «стало», заглушки, служебный текст, «стало» = том, чужой ПК — по-прежнему причина.
+    Т9: «стало» эксперта — ВСЕ «стало», что уходят в тома, включая правки по томам (volumes.expert_shall);
+    расчётность — по calc_task_real; числа в причине — с подписью и пикетажем целиком (_num_labels_text)."""
+    from .volumes import expert_shall as _expert_shall
     said, shall, service = _parts or _said_shall(a)
-    expert_shall = _expert_field(a, "edit_shall")
+    expert_shall = _expert_shall(a)
     if a.get("no_change") or a.get("already_in_volume"):
         return ("составить изменение — «стало» совпадает с текстом тома (правку подготовить вручную или "
                 "обосновать, что она не требуется)")
@@ -434,8 +523,8 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
         if calc:
             return "выполнить расчёт — в «стало» расчётные значения без расчёта: " + ", ".join(calc[:6])
         nums = [str(x) for x in (a.get("unsupported_numbers") or []) if "расчётное" not in str(x)]
-        return "подтвердить числа в «стало» по источникам" + (": " + ", ".join(nums[:6]) if nums else "")
-    if (a.get("calc_task") or "").strip() and not expert_shall:
+        return "подтвердить числа в «стало» по источникам" + (": " + _num_labels_text(nums, shall) if nums else "")
+    if calc_task_real(a.get("calc_task")) and not expert_shall:
         return ("выполнить расчёт по «Заданию расчётчику» — программа расчёт не выполняет, "
                 "«выполнено/пересчитано» не подтверждено")
     if _has_claim(said, _VALUES_CLAIM_RX) and not _has_values(shall):
@@ -444,6 +533,11 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
     if refs:
         return (f"внести в «стало» ссылки, заявленные в ответе («{refs}»), — в «стало» их нет; "
                 "или убрать это заявление из ответа")
+    atts = [str(x).strip() for x in (a.get("attachments") or []) if str(x).strip()]
+    if atts and _has_claim(said, _DOCS_ADDED_RX):
+        # Т9, №43: ответ говорит «добавлены документы …», а они в перечне «что приложить» — у программы их нет
+        return ("приложить документы, которые ответ называет добавленными («" + "; ".join(atts[:3])[:160] +
+                "»), — у программы их нет; или убрать это заявление из ответа")
     if a.get("foreign_pk_values"):
         return "заменить показатели другого пускового комплекса: " + "; ".join(
             str(x) for x in a["foreign_pk_values"][:2])
@@ -459,7 +553,7 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
     if not _is_replacement(a):
         nums = [str(x) for x in (a.get("unsupported_numbers") or []) if "расчётное" not in str(x)]
         if nums:
-            return "подтвердить по источникам числа добавляемого текста: " + ", ".join(nums[:6])
+            return "подтвердить по источникам числа добавляемого текста: " + _num_labels_text(nums, shall)
         if (a.get("missing_data") or "").strip():
             return "получить недостающие данные"
     return ""
@@ -476,6 +570,35 @@ def overclaim_text(a: dict, reason: str) -> str:
         need = need[:_cut] if _cut > 120 else need[:400].rsplit(" ", 1)[0] + "…"
     loc = (a.get("edit_location") or "место уточнить")[:160]
     return f"{_PREFIX} — требуется: {need}. После получения данных правка вносится в: {loc}.\n{_DRAFT_MARK}{draft}"
+
+
+def ready_state(a: dict) -> dict:
+    """ЕДИНАЯ ПОДПИСЬ «правка не завершена» (Т9, для answers_table и сервера): {incomplete, reason, prefix}.
+    prefix — в ответе стоит приставка «ПРАВКА НЕ ЗАВЕРШЕНА» (answer_overclaims; её ведёт recheck_overclaim), reason —
+    её причина (overclaim_reason, сохранённая перепроверкой, или пересчитанная). Без приставки правка тоже не завершена,
+    если: «Задание расчётчику» по существу (calc_task_real), а «стало» писал не эксперт; в «стало» числа без источника
+    при «Требуется…» или расчётные числа до расчёта (shall_unverified); в «стало»/описании правки поля «____»/«<…>».
+    Тогда reason — что сделать (not_ready_reason), чтобы подпись «НЕ ЗАВЕРШЕНА» не отсылала к ответу без причины
+    (Т9: у 11 ответов «Правка в ПМООС (НЕ ЗАВЕРШЕНА — см. ответ)», а в ответе приставки нет). Статус ответа здесь не
+    учитывается (отклонённый — решает вызывающий)."""
+    from .volumes import checked_shalls, expert_shall as _expert_shall
+    if a.get("answer_overclaims"):
+        reason = str(a.get("overclaim_reason") or "").strip() or not_ready_reason(a) or "см. ответ"
+        return {"incomplete": True, "reason": reason, "prefix": True}
+    calc = calc_task_real(a.get("calc_task")) and not _expert_shall(a)
+    # Т9fix: «стало» — проверяемые (checked_shalls), без верхнего поля ИИ, которое в тома не идёт (№31, 54)
+    edit = "\n".join([s for _t, s, _f in checked_shalls(a)] + [str(a.get("correction") or "")]).strip()
+    ph = _PLACEHOLDER_RX.search(edit) if edit else None
+    if not (calc or (edit and (a.get("shall_unverified") or ph))):
+        return {"incomplete": False, "reason": "", "prefix": False}
+    reason = not_ready_reason(a)
+    if not reason and ph:
+        reason = f"заполнить поля в описании правки («{ph.group(0)[:40]}»)"
+    if calc and (not reason or reason.startswith("выполнить расчёт по «Заданию")):
+        # ответ о сделанном расчёте не заявлял (приставки нет) — «выполнено не подтверждено» тут не к месту
+        reason = ("выполнить расчёт по «Заданию расчётчику» — программа расчёт не выполняет, «стало» до расчёта "
+                  "в том не вносится")
+    return {"incomplete": True, "reason": reason or "проверить правку", "prefix": False}
 
 
 def _ws(s) -> str:
@@ -817,6 +940,40 @@ def _classify_remark(text: str) -> str:
            "отсутствуют данные", "не указан", "не приведен", "не приведён", "не представлены данные"):
         return "Ввести данные"
     return "Правка по источникам"
+
+
+# шаблонное «Задание расчётчику», которое ставит классификатор (а не ИИ), когда ИИ поле не заполнил
+CALC_TASK_TEMPLATE = "Требуется расчёт по замечанию: "
+
+
+def recheck_category(a: dict) -> str:
+    """Т9 (приёмка Т9-А, классификатор): перепроверка без ИИ пересчитывает категорию замечания по текущему
+    _classify_remark — исправленный классификатор не доходил до готовых ответов (на данных 33 из 34 расчётных и 6
+    лишних, в коде — 34 из 34 и 1 лишний). Категорию, которой нет в списке программы (пришла из файла замечаний),
+    не трогаем. Шаблонное задание классификатора (CALC_TASK_TEMPLATE) снимается вместе с расчётными числами, если
+    замечание больше не «Перерасчёт»; ставится, если замечание стало «Перерасчёт», а задания нет. Задание, которое
+    ИИ написал по существу, не трогаем. → «» — ничего; «cat» — сменилась только категория; «set» — задание
+    поставлено; «dropped» — задание снято."""
+    cat = a.get("category")
+    remark = a.get("remark") or ""
+    if cat is None or (cat and cat not in CATEGORIES) or not remark.strip():
+        return ""
+    new = _classify_remark(remark)
+    state = ""
+    if new != cat:
+        a["category"] = new
+        state = "cat"
+    ct = str(a.get("calc_task") or "").strip()
+    if new != "Перерасчёт" and ct.startswith(CALC_TASK_TEMPLATE.strip()):
+        a["calc_task"] = ""
+        a["calc_numbers"] = []
+        a["unsupported_numbers"] = [x for x in (a.get("unsupported_numbers") or [])
+                                    if "расчётное значение без расчёта" not in str(x)]
+        return "dropped"
+    if new == "Перерасчёт" and not ct:
+        a["calc_task"] = CALC_TASK_TEMPLATE + remark[:300]
+        return "set"
+    return state
 
 
 _CONF_VALUES = {"high", "medium", "low"}
@@ -1488,20 +1645,30 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         _cat_post = getattr(r, "category", "") or _classify_remark(r.text)
         calc_task = str(data.get("calc_task") or "").strip()
         calc_numbers: list[str] = []
-        if _cat_post == "Перерасчёт":
-            # узел 4 (Opus): в расчётном ответе любое число с единицей — не результат расчёта,
-            # а догадка ИИ → правка не вносится, число уходит в причину
-            from .volumes import _num_unit_pairs as _nup
-            _all_shall = data.get("edit_shall", "") + " " + " ".join(
+        if _cat_post == "Перерасчёт" and not calc_task:
+            calc_task = CALC_TASK_TEMPLATE + (r.text or "")[:300]
+        if _cat_post == "Перерасчёт" and calc_task_real(calc_task):
+            # узел 4 (Opus): в расчётном ответе число с единицей — не результат расчёта, а догадка ИИ → правка не
+            # вносится, число уходит в причину. Т9: кроме чисел, которые уже есть рядом с тем же смыслом в замечании,
+            # «было», фрагментах-источниках, справке по ПК, фрагментах тома-адресата или в базе проекта своего ПК
+            # (ИИ переписал существующий текст тома — «на высоте 2 м», «шириной 7 м»); задания по существу нет («Нет
+            # расчётных задач…») — чисел «до расчёта» нет (одно правило calc_task_real)
+            from .volumes import calc_guesses, pk_of as _pk_c
+            _all_shall = data.get("edit_shall", "") + "\n" + "\n".join(
                 str(v.get("edit_shall") or "") for v in (data.get("volume_edits") or {}).values() if isinstance(v, dict))
-            _, _pairs = _nup(_all_shall)
-            calc_numbers = sorted({f"{c}" for c, f in _pairs if f})
-            calc_numbers += sorted({m.group(0) for m in re.finditer(r"\d+[.,]\d+\s*(?:доли|долей)?\s*ПДК", _all_shall, re.I)})
+            _known = "\n".join([r.text or "", data.get("edit_was", "") or "", _ctx_full] +
+                               [str(v.get("edit_was") or "") for v in clean_vol_edits.values()])
+            _vtexts = {str(t): "\n".join((h.get("text") or "") for h in hs) for t, hs in _vh_all.items()}
+            _tvc = tv_by_idx.get(idx, [])
+            try:
+                calc_numbers = calc_guesses(_all_shall, known=_known, toks=list(_vtexts), texts=_vtexts,
+                                            project=project, pk=_pk_c(str(_tvc[0])) if len(_tvc) == 1 else None)
+            except Exception:  # noqa: BLE001 — сверка вторична: без неё все числа с единицей — догадки, как раньше
+                from .volumes import calc_candidates
+                calc_numbers = calc_candidates(_all_shall)
             if calc_numbers:
                 shall_unverified = True
                 unsupported_nums = list(dict.fromkeys(list(unsupported_nums) + [f"{x} (расчётное значение без расчёта)" for x in calc_numbers]))
-            if not calc_task:
-                calc_task = "Требуется расчёт по замечанию: " + (r.text or "")[:300]
         # флаги качества правки
         _shall = (data.get("edit_shall") or "").strip()
         shall_missing = bool(was_verified) and not _shall
@@ -1892,7 +2059,10 @@ def accept_placement(project: str, number: str, volume: str, text: str, mode: st
 def edit_answer(project: str, number: str, fields: dict) -> dict:
     """РУЧНАЯ ПРАВКА ответа (ТЗ 08.09: таблица с возможностью редактирования):
     ответ / где / было / стало / приложить / не хватает. Статус → edited,
-    user_answer = ответ; заглушка «без ИИ» снимается. След — в decisions.jsonl."""
+    user_answer = ответ; заглушка «без ИИ» снимается. След — в decisions.jsonl.
+    Т9: и правки по томам — fields["volume_edits"] = {"6.1": {"edit_shall", "edit_was", "edit_location"}} (только
+    присланные поля). Возвращает ответ с ключом warnings (список; в answers.json не пишется): например, эксперт
+    поправил только верхнее «стало», а в тома уходят правки по томам."""
     import re as _re
     data = load_answers(project)
     by_num = {str(a.get("number")): a for a in data.get("answers", [])}
@@ -1920,7 +2090,39 @@ def edit_answer(project: str, number: str, fields: dict) -> dict:
             return [str(v).strip() for v in (x or [])] == [str(v).strip() for v in (y or [])]
         return _re.sub(r"\s+", " ", str(x or "")).strip() == _re.sub(r"\s+", " ", str(y or "")).strip()
     _changed_f = [k for k in _before if k in fields and not _same(_before[k], a.get(k))]
+    warnings: list[str] = []
+    # ПРАВКИ ПО ТОМАМ (Т9, приёмка Т9-А: у 15 из 75 ответов в том уходит volume_edits[том]["edit_shall"], а форма
+    # правила только верхнее «стало» — правка эксперта до тома не доходила, флаги по правкам по томам не снимались).
+    # fields["volume_edits"] = {"6.1": {"edit_shall": …, "edit_was": …, "edit_location": …}} — только присланные поля,
+    # сливаются с существующими; изменённое пишется в expert_fields как «volume_edits.6.1.edit_shall»
+    _ve_changed, _ve_fields = _merge_volume_edits(a, fields.get("volume_edits"), _same, warnings)
+    _changed_f += _ve_fields
+    # верхнее «стало» — «лицо» ответа, скопированное из правки по тому (генерация: верхние поля пустые — берётся
+    # первая правка по тому): эксперт поправил правку по тому, а верхнее поле он не трогал и оно совпадало со старой
+    # правкой — идёт вслед, иначе в таблицах ответов печаталось бы старое «стало» ИИ с его метками
+    for tok, old_shall in _ve_changed.items():
+        if "edit_shall" not in _changed_f and old_shall.strip() and _same(a.get("edit_shall"), old_shall):
+            a["edit_shall"] = str(((a.get("volume_edits") or {}).get(tok) or {}).get("edit_shall") or "")
+            _changed_f.append("edit_shall")
+            break
+    # эксперт поправил ТОЛЬКО верхнее «стало», а в тома уходят правки по томам — сказать об этом, а не молчать
+    if "edit_shall" in _changed_f and not _ve_fields:
+        from .volumes import shall_parts
+        _parts = shall_parts(a)
+        own = [t for t, _s, _f in _parts if t]
+        if own:
+            warnings.append(f"у ответа правки по томам {', '.join(own)} — верхнее «стало» в "
+                            f"{'эти тома' if any(not t for t, _s, _f in _parts) else 'тома'} не идёт, "
+                            f"правьте правки по томам")
     a["expert_fields"] = sorted(set(a.get("expert_fields") or []) | set(_changed_f))
+    # Т9fix (проверка Y1, №31, 54, 70): эксперт написал все правки по томам, а верхнее «стало» осталось текстом ИИ и
+    # с ними не совпадает — флаги по нему больше не считаются (volumes.checked_shalls), но в карточке ответа оно
+    # видно, поэтому сказать: сверить или очистить
+    if _ve_fields and "edit_shall" not in _changed_f:
+        from .volumes import _expert_field as _ef, stale_top
+        if stale_top(a) and not _ef(a, "edit_shall"):
+            warnings.append("верхнее «стало» осталось текстом ИИ и в тома не идёт (в тома уходят ваши правки по "
+                            "томам) — сверьте его с правками по томам или очистите")
     a["status"] = "edited"
     a["user_answer"] = a.get("answer", "")
     a["needs_ai"] = False
@@ -1928,11 +2130,12 @@ def edit_answer(project: str, number: str, fields: dict) -> dict:
     # ФЛАГИ ПО НОВОМУ ТЕКСТУ (ревью кода Т7: после ручной правки «стало» план брал старые
     # unsupported_entities_shall/shall_unverified — удалённая экспертом выдумка всё равно уводила
     # правку вручную, а новая не проверялась)
-    if any(k in fields for k in ("edit_shall", "edit_was", "answer", "attachments", "correction")):
+    if any(k in fields for k in ("edit_shall", "edit_was", "answer", "attachments", "correction", "volume_edits")):
         try:
             from .volumes import _reflag, volume_texts
             _texts = volume_texts(project)
             if _texts:
+                _verify_ve_was(a, _ve_fields, _texts)
                 _reflag(project, [a], _texts)
                 a["flags_rechecked_at"] = datetime.now().isoformat(timespec="seconds")
         except Exception:  # noqa: BLE001 — перепроверка вторична, правка сохраняется
@@ -1942,7 +2145,67 @@ def edit_answer(project: str, number: str, fields: dict) -> dict:
     with dec.open("a", encoding="utf-8") as f:
         f.write(json.dumps(_audit_entry(data, str(number), "edited", a["user_answer"]),
                            ensure_ascii=False) + "\n")
-    return a
+    # предупреждения — в ответе вызова (интерфейс их показывает), в answers.json не сохраняются
+    return dict(a, warnings=warnings)
+
+
+_VE_EDIT_FIELDS = ("edit_shall", "edit_was", "edit_location")
+
+
+def _merge_volume_edits(a: dict, sent, same, warnings: list[str]) -> tuple[dict[str, str], list[str]]:
+    """Слить присланные правки по томам с ответом (Т9): только поля _VE_EDIT_FIELDS и только присланные; том — из
+    правок ответа или его томов-адресатов (чужой том — предупреждение). → ({том: прежнее «стало»} у томов, где
+    «стало» изменено; [имена изменённых полей «volume_edits.<том>.<поле>»])."""
+    from .volumes import ve_field
+    if not isinstance(sent, dict) or not sent:
+        return {}, []
+    ve = a.get("volume_edits")
+    if not isinstance(ve, dict):
+        ve = {}
+    allowed = {str(t) for t in ve} | {str(t) for t in (a.get("target_volumes") or [])}
+    shall_changed: dict[str, str] = {}
+    changed: list[str] = []
+    for tok, upd in sent.items():
+        tok = str(tok).strip()
+        if not isinstance(upd, dict) or not tok:
+            continue
+        if tok not in allowed:
+            warnings.append(f"том {tok} не среди томов-адресатов ответа — правка по нему не принята")
+            continue
+        ed = ve.get(tok)
+        if not isinstance(ed, dict):
+            ed = {}
+        for k in _VE_EDIT_FIELDS:
+            if k not in upd:
+                continue
+            new = str(upd.get(k) or "").strip()
+            old = str(ed.get(k) or "")
+            if same(old, new):
+                continue
+            if k == "edit_shall":
+                shall_changed[tok] = old
+            if k == "edit_was":
+                # «было» эксперта сверяется с томом заново (_verify_ve_was); прежняя цитата и её подтверждение — не его
+                ed["was_verified"] = False
+                ed["edit_was_unverified"] = ""
+            ed[k] = new
+            changed.append(ve_field(tok, k))
+        ve[tok] = ed
+    if changed:
+        a["volume_edits"] = ve
+    return shall_changed, changed
+
+
+def _verify_ve_was(a: dict, changed_fields: list[str], texts: dict[str, str]) -> None:
+    """«Было» правки по тому, которое написал эксперт, — подтверждено ли дословно в его томе (как reverify_answers);
+    текст эксперта не подменяется цитатой."""
+    from .volumes import ve_field, verify_was, _sliced
+    for tok, ed in (a.get("volume_edits") or {}).items():
+        if ve_field(tok, "edit_was") not in changed_fields or not isinstance(ed, dict):
+            continue
+        was = (ed.get("edit_was") or "").strip()
+        if was and str(tok) in texts:
+            ed["was_verified"] = bool(verify_was(was, _sliced(texts[str(tok)]))["verified"])
 
 
 def set_decisions(project: str, decisions: list[dict]) -> dict:

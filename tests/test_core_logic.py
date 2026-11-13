@@ -1149,7 +1149,8 @@ def test_round5_safe_replace_and_no_auto_insert(tmp_path, monkeypatch):
     assert "13,4" in paras and "5,58" in paras, "ячейки таблицы не тронуты"
     assert "15,0 т и передаются на утилизацию" in body and "вывозятся на полигон" not in body
     rows = {r["number"]: r for r in DW.last_report("Р5")["volumes"][0]["rows"]}
-    assert rows["6"]["status"] == "✓ заменено"
+    # Т9: №2 (таблица с тем же количеством 13,4 т, вручную) — вплотную к заменённому абзацу: «согласуйте формулировки»
+    assert rows["6"]["status"].startswith("⚠ заменено — та же тема в правке №2") and "согласуйте" in rows["6"]["status"]
     assert all(rows[n]["status"] == "вручную" for n in ("1", "2", "3", "4", "5"))
     assert "выключена" in rows["1"]["note"] and "таблиц" in rows["2"]["note"]
     assert rows["4"]["status"] == "вручную" and "заглушка" in rows["5"]["note"]   # реквизиты → заглушки, без «было» — вручную
@@ -1402,7 +1403,8 @@ def test_strict_placement_reserved_appendix_and_final_check(tmp_path, monkeypatc
     outs, failed = DW.write_corrected_volumes("Стр", [str(src)])
     assert outs and not failed
     txt = "\n".join(p.text for p in _all_out_paras(outs[0]))
-    notes = [c.text for c in Document(str(outs[0])).comments]       # Т8, A15: метка правки — примечание Word
+    # Т8, A15: метка правки — примечание Word (Т9: первая строка; вторая — «было: …»)
+    notes = [c.text.splitlines()[0] for c in Document(str(outs[0])).comments]
     assert "методике 2020 года" in txt and "изм. по замечанию №1" in notes
     # №2 без подтверждённого места — НЕ вставлен «по теме», а ушёл в ручной раздел
     assert "ТРЕБУЮЩИЕ РУЧНОГО РАЗМЕЩЕНИЯ" in txt and "№2. " in txt
@@ -1958,7 +1960,8 @@ def test_corrected_volume_replace_in_place(tmp_path, monkeypatch):
     assert outs and not failed
     txt = chr(10).join(par.text for par in _all_out_paras(outs[0]))
     assert "кварталами 178, 560" in txt               # «стало» вошло
-    assert "изм. по замечанию №1" in [c.text for c in Document(str(outs[0])).comments]  # пометка (примечание Word, Т8 A15)
+    # пометка (примечание Word, Т8 A15; Т9: первая строка, вторая — «было: …»)
+    assert "изм. по замечанию №1" in [c.text.splitlines()[0] for c in Document(str(outs[0])).comments]
     assert "и земли сельскохозяйственного назначения отсутствуют." not in txt
     assert "НЕ ДОЛЖНО ПОПАСТЬ" not in txt             # отклонённое — вне тома
     assert "Прочий текст раздела без изменений." in txt   # чужой текст цел

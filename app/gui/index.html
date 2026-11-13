@@ -786,7 +786,7 @@ function showAns(i) {
     ${a.calc_task ? `<div class="warn">📐 Задание расчётчику (ИИ расчёт не выполняет, числа в «стало» заменены полями): ${esc(a.calc_task.slice(0, 600))}</div>` : ""}
     ${(a.calc_numbers||[]).length ? `<div class="warn">⚠ В расчётном ответе ИИ подставил числа без расчёта: ${esc(a.calc_numbers.join("; "))} — правка в том не вносится.</div>` : ""}
     ${a.no_change ? `<div class="warn">⚠ «Стало» совпадает с «было» — менять нечего, проверьте ответ.</div>` : ""}
-    ${a.answer_overclaims ? `<div class="warn">⚠ ИИ написал «внесено», но правка не завершена (нет данных / заглушки / числа без источника) — в начало ответа добавлено «ПРАВКА НЕ ЗАВЕРШЕНА».</div>` : ""}
+    ${notReadyWarn(a)}
     ${a.was_kept_from_previous ? `<div class="msg">«Было» сохранено из прошлого прогона (тогда цитата была подтверждена по тому).</div>` : ""}
     ${a.location_mismatch ? `<div class="warn">⚠ «Где править» указывает на чужой том (не том-адресат) — уточните адрес правки в томе ООС.</div>` : ""}
     <h3>КАК БЫЛО ${a.was_verified ? '<span class="badge g">цитата подтверждена в томе</span>' : (a.edit_was ? '<span class="badge w">не проверено</span>' : "")}</h3>${ta("edWas", a.edit_was, 3)}
@@ -800,16 +800,16 @@ function showAns(i) {
       a.edit_was_candidates.map((c, i) => `<div style="margin:2px 0;padding:3px 6px;border-left:3px solid var(--line)">
         <button class="sec" data-wascand="${i}" style="padding:1px 6px">✔ взять</button> <span class="mut">том ${esc(c.volume)} · ${Math.round(c.score*100)}%</span>
         <div class="msg">${esc(c.quote)}</div></div>`).join("") : ""}
-    ${Object.keys(a.volume_edits||{}).length ? `<div class="mut">Правки по томам:</div>` + Object.entries(a.volume_edits).map(([t, e]) =>
-      `<div style="margin:3px 0;padding:4px 6px;border-left:3px solid var(--b)"><b>том ${esc(t)}</b> ${e.was_verified ? '<span class="badge g">было подтверждено</span>' : (e.edit_was_unverified ? '<span class="badge w">было не найдено</span>' : "")}
-       <div class="msg">где: ${esc(ruSec(e.edit_location)||"—")}<br>было: ${esc(e.edit_was||e.edit_was_unverified||"—")}<br>стало: ${esc((e.edit_shall||"—").replace(/\*\*/g, ""))}</div></div>`).join("") : ""}
     <div class="mut">где найдено «было»:</div>
     ${ws.file ? srcLine(ws, false) : "<div class='msg'>цитата в фрагментах контекста не найдена — проверьте текст «было» по тому</div>"}
     <label>ГДЕ ПРАВИТЬ (том, пункт, таблица): <input type="text" id="edLoc" value="${esc(ruSec(a.edit_location))}" style="width:100%"></label>
-    <h3>КАК ДОЛЖНО БЫТЬ</h3>${ta("edShall", a.edit_shall, 5)}
+    <h3>КАК ДОЛЖНО БЫТЬ</h3>${(a.ve_override||[]).length ? `<div class="mut">В ${a.ve_override.length > 1 ? "тома" : "том"} ${esc(a.ve_override.join(", "))} идут правки по томам (ниже), а не это поле.</div>` : ""}${ta("edShall", a.edit_shall, 5)}
+    <div id="veTopWarn">${veTopWarn(a, a.edit_shall)}</div>
     <div class="mut">встанет в том: ${pl ? esc(pl) : "нажмите «🔎 Проверить размещение правок» (нужны загруженные тома во ВЫГРУЗКЕ)"}</div>
+    ${blockedNotes((window._previewCh||{})[String(a.number)], (window._placeCands||{})[String(a.number)])}
     ${((window._previewCh||{})[String(a.number)]||[]).length ? `<div class="mut" style="margin-top:4px"><b>ПРЕДПРОСМОТР ПРАВКИ</b> — было → станет (удалённое зачёркнуто красным, добавленное — зелёным; куда и как — в строке над текстом):</div>` +
       window._previewCh[String(a.number)].map(previewBlock).join("") : ""}
+    ${veEditor(a)}
     <label>ПРИЛОЖИТЬ (документы через «;»): <input type="text" id="edAtt" value="${esc((a.attachments||[]).join("; "))}" style="width:100%"></label>
     <label>НЕ ХВАТАЕТ ДАННЫХ: <input type="text" id="edMiss" value="${esc(a.missing_data)}" style="width:100%"></label>
     <div style="margin-top:8px">
@@ -817,7 +817,10 @@ function showAns(i) {
       <button class="act" onclick="decideSel('accepted')">✅ Принять</button>
       <button class="sec" onclick="decideSel('rejected')">✖ Отклонить</button>
     </div>
+    <div id="ansSaveWarn">${saveWarnHtml((window._saveWarn||{})[String(a.number)])}</div>
     <div id="scanBox2"></div>`;
+  // правят верхнее «стало» у ответа с правками по томам — заметное предупреждение сразу (Т9, п. 1)
+  $("edShall").addEventListener("input", () => { $("veTopWarn").innerHTML = veTopWarn(a, $("edShall").value); });
   $("ansDetail").querySelectorAll("[data-wascand]").forEach(b => b.onclick = () => {
     $("edWas").value = (a.edit_was_candidates[+b.dataset.wascand] || {}).quote || "";
     toast("Цитата подставлена в «КАК БЫЛО» — нажмите «💾 Сохранить правку».");
@@ -855,11 +858,92 @@ async function saveAnsEdit() {
   const a = window._ans[window._ansSel];
   const fields = {answer: $("edAnswer").value, edit_was: $("edWas").value, edit_location: $("edLoc").value,
                   edit_shall: $("edShall").value, attachments: $("edAtt").value, missing_data: $("edMiss").value};
+  // правки по томам — только изменённые поля изменённых томов (Т9, п. 1)
+  const ve = veChanges(veOrig(a), veRead(a));
+  if (Object.keys(ve).length) fields.volume_edits = ve;
   try {
-    await api("answer_edit", {project: P, number: a.number, fields});
-    toast("Правка сохранена (статус: правка).");
+    const r = await api("answer_edit", {project: P, number: a.number, fields});
+    const w = (r && r.warnings) || [];
+    window._saveWarn = window._saveWarn || {};
+    window._saveWarn[String(a.number)] = w;            // предупреждения — в карточке до следующего сохранения
+    toast(w.length ? `Правка сохранена, но: ${w[0]}${w.length > 1 ? ` (+${w.length - 1})` : ""}` : "Правка сохранена (статус: правка).", w.length > 0);
     const sel = window._ansSel; await renderAnswers(); showAns(sel);
   } catch (e) { err(e); }
+}
+/* ── ПРАВКИ ПО ТОМАМ — РЕДАКТИРУЕМЫЕ (Т9, п. 1; Т9-А: у 15 из 75 ответов в том шло «стало» правки по тому, а
+   правка эксперта верхнего «стало» молча не доходила; править правку по тому было нельзя — она была только для
+   чтения). По каждому тому — «где», «было», «стало»; сохраняются только изменённые поля (fields.volume_edits). ── */
+const VE_FIELDS = ["edit_location", "edit_was", "edit_shall"];
+function veList(a) {
+  return Object.entries(a.volume_edits || {}).filter(([t, e]) => e && typeof e === "object");
+}
+/* то, чем заполнены поля формы: «где» — по-русски (как верхнее «где»), «было» — только найденное в томе
+   (пересказ ИИ — отдельной строкой, иначе его сохранили бы как цитату) */
+function veOrig(a) {
+  const o = {};
+  for (const [t, e] of veList(a)) o[t] = {edit_location: ruSec(e.edit_location || ""), edit_was: e.edit_was || "", edit_shall: e.edit_shall || ""};
+  return o;
+}
+function veEditor(a) {
+  const ve = veList(a);
+  if (!ve.length) return "";
+  // одной строкой на поле без переносов между тегами: #ansDetail — white-space:pre-wrap (перенос дал бы пустую строку)
+  return `<h3>ПРАВКИ ПО ТОМАМ <span class="mut">(в эти тома идёт их «стало», а не общее поле выше)</span></h3>` + ve.map(([t, e], i) => {
+    const o = veOrig(a)[t];
+    return `<details open style="margin:3px 0;padding:4px 6px;border-left:3px solid var(--b)" data-vetok="${esc(t)}">` +
+      `<summary><b>том ${esc(t)}</b> ${e.was_verified ? '<span class="badge g">было подтверждено</span>' : (e.edit_was_unverified ? '<span class="badge w">было не найдено</span>' : "")} <span class="mut">где: ${esc(ruSec(e.edit_location)||"—")}</span></summary>` +
+      `<label>где: <input type="text" id="veLoc${i}" value="${esc(o.edit_location)}" style="width:100%"></label>` +
+      `<label>было (дословно из тома ${esc(t)}): <textarea id="veWas${i}" rows="2" style="width:100%">${esc(o.edit_was)}</textarea></label>` +
+      (e.edit_was_unverified && !e.edit_was ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${esc(String(e.edit_was_unverified).slice(0, 300))}» — впишите дословную цитату или оставьте пустым.</div>` : "") +
+      `<label>стало (идёт в том ${esc(t)}): <textarea id="veShall${i}" rows="3" style="width:100%">${esc(o.edit_shall)}</textarea></label></details>`;
+  }).join("");
+}
+/* значения полей формы по томам: {том: {edit_location, edit_was, edit_shall}} */
+function veRead(a) {
+  const cur = {};
+  veList(a).forEach(([t], i) => {
+    const g = id => { const el = $(id); return el ? el.value : undefined; };
+    const f = {edit_location: g("veLoc" + i), edit_was: g("veWas" + i), edit_shall: g("veShall" + i)};
+    for (const k of VE_FIELDS) if (f[k] === undefined) delete f[k];
+    cur[t] = f;
+  });
+  return cur;
+}
+/* только изменённые поля изменённых томов (пробелы по краям не в счёт): {"6.1": {"edit_shall": "…"}} */
+function veChanges(orig, cur) {
+  const out = {};
+  for (const [t, f] of Object.entries(cur || {})) {
+    const o = (orig || {})[t] || {}, ch = {};
+    for (const k of VE_FIELDS)
+      if (f && f[k] !== undefined && String(f[k]).trim() !== String(o[k] ?? "").trim()) ch[k] = String(f[k]);
+    if (Object.keys(ch).length) out[t] = ch;
+  }
+  return out;
+}
+/* верхнее «стало» изменено, а в тома идут правки по томам — заметное предупреждение (Т9, п. 1) */
+function veTopWarn(a, val) {
+  const toks = a.ve_override || [];
+  if (!toks.length || String(val ?? "").trim() === String(a.edit_shall ?? "").trim()) return "";
+  return `<div class="warn"><b>⚠ В ${toks.length > 1 ? "тома" : "том"} ${esc(toks.join(", "))} идут правки по томам ниже</b> — изменённое здесь «стало» туда не попадёт. Поправьте «стало» в правке по ${toks.length > 1 ? "каждому тому" : "тому"} (раздел «ПРАВКИ ПО ТОМАМ»).</div>`;
+}
+/* предупреждения сервера после сохранения (правка по тому не сохранилась, верхнее «стало» не идёт в том и т. п.) */
+function saveWarnHtml(w) {
+  return (w || []).length ? `<div class="warn">⚠ После сохранения: ${(w || []).map(esc).join("; ")}.</div>` : "";
+}
+/* «правка не завершена» — ПРИЧИНА с сервера (Т9, п. 2: одно правило с сдаточными — block1_answers.ready_state);
+   было: «ИИ написал «внесено»…» только при answer_overclaims, без причины */
+function notReadyWarn(a) {
+  if (!a.not_ready || a.status === "rejected") return "";
+  const pre = String(a.answer || "").trimStart().startsWith("ПРАВКА НЕ ЗАВЕРШЕНА");
+  return `<div class="warn">⚠ Правка не завершена — требуется: ${esc(a.not_ready_reason || "см. пометки проверки")}.` +
+    (pre ? " В начале ответа — «ПРАВКА НЕ ЗАВЕРШЕНА» (так и в сдаточных документах)." : " В сдаточных документах — с той же причиной.") + `</div>`;
+}
+/* КАНДИДАТА МЕСТА НЕТ — почему (Т9, п. 4; Т9-А: «Принять место» не осталось ни у одной строки, а интерфейс не
+   объяснял): причина candidate_blocked из предпросмотра; у строки «вручную» без неё — подсказка плана */
+function blockedNotes(chs, cands) {
+  const has = new Set((cands || []).map(c => String(c.volume)));
+  return (chs || []).filter(ch => !has.has(String(ch.volume)) && (ch.blocked || (ch.mode === "manual" && ch.hint)))
+    .map(ch => `<div class="mut">Том ${esc(ch.volume)}: кнопка «Принять место» не предлагается — ${esc(ch.blocked || ch.hint)}.</div>`).join("");
 }
 async function checkPlacement() {
   toast("Анализ томов (десятки секунд)…");
@@ -873,7 +957,7 @@ async function checkPlacement() {
       // «станет» и «было» — ЦЕЛИКОМ (Т8, C6: сервер резал «станет» до 300 знаков); старый сервер — как было
       const shall = c.shall_full || c.correction || "", was = c.was_full || c.was || "";
       (chs[String(c.number)] = chs[String(c.number)] || []).push({volume: c.volume_token || v.volume, placed: c.placed, hint: c.hint || "",
-                                                                  blocked: c.candidate_blocked || "", was, shall});
+                                                                  blocked: c.candidate_blocked || "", mode: c.mode || "", was, shall});
       if (c.candidate && c.candidate.text) (cands[String(c.number)] = cands[String(c.number)] || []).push({volume: c.volume_token || v.volume, text: c.candidate.text, score: c.candidate.score, shall, mode: c.candidate.mode || "replace", heading: c.candidate.heading || "", note: c.candidate.note || "", warn: c.candidate.warn || []});
     }
     window._placement = map; window._placeCands = cands; window._previewCh = chs;

@@ -270,6 +270,33 @@ def _choose_hits(hits: list[tuple], n_occ: int, contexts: list[dict]) -> list[tu
     return hits[:n_occ]
 
 
+def _hit_labels(hits: list[tuple], labels: list[str], contexts: list[dict], pos: list[int] | None = None) -> list[str]:
+    """Т9: пункт тома («п. 1», «п. 2.1.4») для каждого места PDF у правки в нескольких местах — по словам вокруг
+    места (контекст окна правки в docx, _ctx_score); слова не различают места — по порядку в томе (pos) и в PDF.
+    Нет подписей — пустые строки."""
+    if not hits or not labels or not any(labels):
+        return [""] * len(hits)
+    out = [""] * len(hits)
+    if contexts and len(contexts) == len(labels):
+        pairs = sorted(((_ctx_score(h, contexts[j]), -hi, -j, hi, j) for hi, h in enumerate(hits)
+                        for j in range(len(labels))), reverse=True)
+        used_h, used_l = set(), set()
+        for sc, _a, _b, hi, j in pairs:
+            if sc <= 0:
+                break
+            if hi in used_h or j in used_l:
+                continue
+            out[hi] = labels[j]
+            used_h.add(hi)
+            used_l.add(j)
+        if len(used_h) == len(hits):
+            return out
+    if len(hits) == len(labels):
+        order = sorted(range(len(labels)), key=lambda j: (pos[j] if pos and j < len(pos) else j))
+        return [labels[j] for j in order]
+    return out
+
+
 def _shall_anchor(doc, shall: str, cache: list) -> list[tuple]:
     """Т8, A12: начало «стало» уже стоит в томе ДОСЛОВНО — правка дописывает/уточняет это предложение (6.2 №36:
     «Расчет рассеивания … проводился на высоте 2 м» — на стр. 29 и 35 (строительство и эксплуатация), а выноска
@@ -399,6 +426,8 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                                    "note": f"{why}; место в PDF не определено — см. сводку на первой странице"})
                 continue
             pages_: list[int] = []
+            labs = _hit_labels(hits, list(it.get("place_labels") or []), it.get("contexts") or [], it.get("place_pos"))
+            places_: list[dict] = []
             for h_no, hit in enumerate(hits):
                 pno, rects = hit[0], hit[1]
                 page = doc[pno]
@@ -413,32 +442,46 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                     pass
                 multi = (f" — МЕСТО {h_no + 1} ИЗ {len(hits)} (та же фраза стоит в томе в нескольких местах — "
                          f"правка во всех)") if len(hits) > 1 else ""
+                # Т9: у каждого места — свой пункт тома («ЭТО МЕСТО: п. 2.1.4»); «ГДЕ» из ответа одно на все места
+                lab = labs[h_no] if h_no < len(labs) else ""
                 r0 = fitz.Rect(*rects[0])
                 note = page.add_text_annot(fitz.Point(max(r0.x0 - 18, 5), r0.y0),
                                            f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num}{multi}\n"
                                            + (f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {warn[:300]}\n" if warn else "")
                                            +
                                            f"ГДЕ: {it.get('edit_location') or '—'}\n"
-                                           f"БЫЛО: {was[:400]}\nСТАЛО: {shall_show[:1300]}",
+                                           + (f"ЭТО МЕСТО: {lab}, стр. {pno + 1} (место {h_no + 1} из {len(hits)})\n"
+                                              if len(hits) > 1 and lab else "")
+                                           + f"БЫЛО: {was[:400]}\nСТАЛО: {shall_show[:1300]}",
                                            icon="Comment")
                 note.set_info(title=f"STR.RAG №{num}")
                 note.update()
-                toc.append([1, f"★ ПРАВКА №{num}" + (f" ({h_no + 1}/{len(hits)})" if len(hits) > 1 else "")
+                toc.append([1, f"★ ПРАВКА №{num}" + (f" ({h_no + 1}/{len(hits)}" + (f", {lab}" if lab else "") + ")"
+                                                     if len(hits) > 1 else "")
                             + f" — стр. {pno + 1}", pno + 1])
                 pages_.append(pno + 1)
+                places_.append({"label": lab, "page": pno + 1})
             placed += 1
             row = {"number": num, "status": "аннотация", "page": pages_[0], "score": hits[0][2],
                    "note": f"подсветка «было» + выноска со «стало», стр. {', '.join(map(str, pages_))}"}
             if len(pages_) > 1 or n_occ > 1:
                 row["pages"] = pages_
+                if any(p_["label"] for p_ in places_):
+                    row["places"] = places_
+                    row["note"] = "подсветка «было» + выноска со «стало»: " + "; ".join(
+                        (f"{p_['label']} — " if p_["label"] else "") + f"стр. {p_['page']}" for p_ in places_)
                 if len(pages_) < n_occ:
                     row["note"] += f"; в PDF найдено мест: {len(pages_)} из {n_occ}"
             report.append(row)
         # сводка правок без определённого места — выноски столбиком на 1-й странице
         for k, (num, loc, was, shall, why_l) in enumerate(loose):
+            # Т9 (приёмка: у 6 сводных выносок не было «⚠ ПРОВЕРИТЬ», у №71 — даже значка «⚠»): место в PDF не найдено —
+            # правку эксперт проверяет всегда; причина — после литерала, без второго «⚠»
+            why_s = re.sub(r"^\s*⚠\s*", "", why_l)
             note = doc[0].add_text_annot(
                 fitz.Point(8, 30 + 22 * (k % 34)),
-                f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — МЕСТО ОПРЕДЕЛИТЬ ВРУЧНУЮ ({why_l})\nГДЕ: {loc}\n"
+                f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — МЕСТО ОПРЕДЕЛИТЬ ВРУЧНУЮ\n⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {why_s[:400]}\n"
+                f"ГДЕ: {loc}\n"
                 + (f"БЫЛО: {was[:400]}\n" if was else "") + f"СТАЛО / ДОБАВИТЬ: {shall[:1300]}",
                 icon="Help")
             note.set_info(title=f"STR.RAG №{num}")

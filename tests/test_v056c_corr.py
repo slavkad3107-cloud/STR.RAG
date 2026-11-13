@@ -421,7 +421,9 @@ def test_a11_all_occurrences_replaced(tmp_path, monkeypatch):
     joined = "\n".join(paras)
     assert joined.count("земли промышленности") == 2 and "решенного использования – сооружения транспорта, связи, " \
         "инженерной инфраструктуры." not in [p for p in paras]
-    assert _comments(outs[0]).count("изм. по замечанию №7") == 2 and "[изм. по замечанию" not in joined
+    # Т9: вторым абзацем примечания — «было: …»; первая строка — метка правки
+    assert [c.splitlines()[0] for c in _comments(outs[0])].count("изм. по замечанию №7") == 2 \
+        and "[изм. по замечанию" not in joined
     assert paras.index("2.1.4. Характер землепользования района проектирования") > 0
     row = DW.last_report("A11")["volumes"][0]["rows"][0]
     assert row["status"] == "✓ заменено" and "во всех 2 местах" in row["note"]
@@ -597,7 +599,9 @@ def test_a15_mark_is_word_comment_and_final_check_reads_it(tmp_path, monkeypatch
     od = Document(str(outs[0]))
     assert not any("изм. по замечанию" in p.text for p in od.paragraphs), "служебная метка в тексте тома"
     cm = list(od.comments)
-    assert [c.text for c in cm] == ["изм. по замечанию №3"] and cm[0].author == "STR.RAG"
+    # Т9: вторым абзацем примечания — «было: …» (прежний текст места)
+    assert [c.text.splitlines()[0] for c in cm] == ["изм. по замечанию №3"] and cm[0].author == "STR.RAG"
+    assert cm[0].text.splitlines()[1].startswith("было: Отходы от уборки полосы отвода")
     marked = [p for p in od.paragraphs if p._p.find(".//" + qn("w:commentRangeStart")) is not None]
     assert len(marked) == 1 and "на вывоз и размещение" in marked[0].text
     assert any(r.font.highlight_color == WD_COLOR_INDEX.YELLOW for r in marked[0].runs)
@@ -869,7 +873,9 @@ def test_d13_accepted_place_keeps_warning_in_report_and_pdf(tmp_path, monkeypatc
     outs, failed = DW.write_corrected_volumes("B3", [str(src)])
     assert not failed
     rows = {r["number"]: r for r in DW.last_report("B3")["volumes"][0]["rows"]}
-    assert rows["1"]["status"] == "⚠ заменено по месту, принятому экспертом — проверить текст", rows["1"]
+    # Т9: контроль №2 правит тот же абзац — к статусу добавляется «та же тема в правке №2 … согласуйте формулировки»
+    assert rows["1"]["status"].startswith("⚠ заменено по месту, принятому экспертом — проверить текст"), rows["1"]
+    assert "правке №2" in rows["1"]["status"] and "согласуйте" in rows["1"]["status"]
     assert "место принято экспертом" in rows["1"]["note"]
     p = DW.project_paths("B3")["out"] / "Том 6.1_ПРАВКИ.pdf"
     d2 = fitz.open(str(p))

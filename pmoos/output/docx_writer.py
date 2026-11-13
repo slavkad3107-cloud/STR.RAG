@@ -837,7 +837,7 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
             e["hint"] = "нет текста правки («стало»)" if not shall else "«стало» совпадает с «было» — менять нечего"
             plan.append(e)
             continue
-        if _calc_real(e["calc_task"]) and (re.search(r"<[^<>\n]{2,80}>", shall) or _CALC_FIELD_RX.search(shall)):
+        if calc_task_real(e["calc_task"]) and (re.search(r"<[^<>\n]{2,80}>", shall) or _CALC_FIELD_RX.search(shall)):
             # расчётная правка с полями «<высота_5503>» / «____» — внести после расчёта (ревью кода Т7:
             # поля «<…>» уходили вручную с неверной причиной «не текст правки»)
             e["hint"] = "расчётная правка: шаблон с полями для значений — внести после расчёта (см. «Задание расчётчику»)"
@@ -867,15 +867,18 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
             e["hint"] = _meta_hint(meta.group(0))
             plan.append(e)
             continue
-        claim = _DONE_CLAIM_RX.search(shall)
+        # Т9: без отрицания («значения не уточнены»), обещания и прилагательного («уточнённые данные») — _done_claim;
+        # фраза, которая дословно есть в «было» (текст самого тома), — не заявление (проверка X)
+        was_n = _norm(was)
+        claim = _done_claim(shall, was_n)
         if claim and not e["is_table"]:
             # «таблица 7.5 пересчитана», «значения уточнены» — заявление о сделанном, а не
             # текст правки (приёмка: 6.2 №48 внесла в том ложное «пересчитана»)
-            e["hint"] = (f"в «стало» заявление о сделанном вместо самой правки: «{claim.group(0)[:60]}» — "
+            e["hint"] = (f"в «стало» заявление о сделанном вместо самой правки: «{claim[:60]}» — "
                          f"пересчёт/таблицу выполнить и внести вручную")
             plan.append(e)
             continue
-        claim2 = "" if e["is_table"] else _claim_text(shall, _calc_real(e["calc_task"]))
+        claim2 = "" if e["is_table"] else claim_in_text(shall, calc=calc_task_real(e["calc_task"]), source=was)
         if claim2:
             # Т8, A1(а): «В разделе ПМООС (Том 6.2, п.5.7) добавлено…», «(том 6.1, п.5.7) уточняются…», «В приложение 6
             # включены…», «проведена оценка…» без результата, «Расчёт выполнен…» при расчётном замечании — это
@@ -971,7 +974,7 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
                 e["hint"] = "в «стало» реквизиты без источника: " + "; ".join(remaining3[:5]) + " — проверить и внести вручную"
                 plan.append(e)
                 continue
-        if _calc_real(e["calc_task"]) and _CALC_FIELD_RX.search(shall):
+        if calc_task_real(e["calc_task"]) and _CALC_FIELD_RX.search(shall):
             e["hint"] = "расчётная правка: шаблон с полями «____» — внести после расчёта (см. «Задание расчётчику»)"
             plan.append(e)
             continue
@@ -981,7 +984,7 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
             e["hint"] = "«стало» содержит неподтверждённые числа" + (f": {nums}" if nums else "") + " (нужны данные)"
             plan.append(e)
             continue
-        if _calc_real(e["calc_task"]):
+        if calc_task_real(e["calc_task"]):
             # Т8, A1(в): РАСЧЁТНОЕ замечание — «стало» ИИ составил до расчёта (значения, «расчёт выполнен…»): ни
             # заменой, ни вставкой в том не вносится, даже без полей «<…>/____»
             e["hint"] = "расчётное замечание: «стало» внести после расчёта (см. «Задание расчётчику»)" + \
@@ -1054,25 +1057,42 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
                 i = -1
                 near = None
         extra: list[dict] = []
+        similar: list[dict] = []
         if i >= 0:
             # Т8, A11: ТА ЖЕ фраза «было» в томе ещё раз (6.1 №7: «Категория земель размещения трассы…» в п. 1 и
             # в п. 2.1.4) — заменялось одно вхождение, второе оставалось старым (в томе противоречие), а PDF-выноска
             # стояла у другого. Теперь — все вхождения, каждое через те же защиты; не проходит хоть одно — вручную
+            # Т9 (ревизия кода, критично): доп. вхождение — только ТА ЖЕ фраза (текст цитаты в окне совпадает с «было»
+            # или с первым местом: без знаков и регистра, либо сходство ≥ 0,97 при тех же числах и номерах — _same_text).
+            # Раньше брался любой абзац со сходством ≥ 0,80: «…площадью 14,8 га…» (0,94) заменялся «стало» с «12,5 га»,
+            # а финал-проверка писала «✓ заменено во всех местах». Похожий, но не тот же текст не заменяется — в перечне
+            # и PDF «⚠ похожий текст есть ещё в п. …, сверьте»
             excl = set(used) | set(range(i, i + k)) | set(kept)
             bad_x = ""
+            main_core = _occ_core(ix, i, k, was)
             for _ in range(6):
                 i8, k8, s8 = ix.find(was, excl)
                 if i8 < 0 or s8 < REPLACE_MIN_SCORE:
                     break
                 i8, k8, kept8 = _trim_window(ix, i8, k8, was, excl)
                 excl |= set(range(i8, i8 + k8)) | set(kept8)
+                core8 = _occ_core(ix, i8, k8, was)
+                if not (_same_text(core8, was) or (main_core and _same_text(core8, main_core))):
+                    similar.append({"idx": i8, "k": k8, "score": round(s8, 2), "section": _section_of(ix, i8),
+                                    "par_text": decode_garbled(" ".join(ix.text[i8:i8 + k8]))[:200]})
+                    continue
+                # те же защиты, что у первого места (Т9: потеря сведений/охраняемых категорий/кодов ФККО — по тексту
+                # САМОГО этого места тома)
+                w8 = core8 or was
                 b8 = _unsafe_replace(ix, i8, k8, was) or _off_topic(ix, i8, k8, was, remark) \
-                    or _list_boundary(ix, i8, k8, was) or _orphan_tail(ix, i8, k8, was) \
-                    or _list_to_paragraph(ix, i8, k8, shall) or _dup_below(ix, i8, k8, shall) \
+                    or _list_boundary(ix, i8, k8, was) or _loses_info(w8, shall) or _loses_terms(w8, shall) \
+                    or _orphan_tail(ix, i8, k8, was) or _list_to_paragraph(ix, i8, k8, shall) \
+                    or _loses_fkko(w8, shall) or _dup_below(ix, i8, k8, shall) \
                     or _stale_near_window(ix, i8, k8, shall) or _eats_caption(ix, i8, k8, shall)
-                extra.append({"idx": i8, "k": k8, "score": round(s8, 2),
+                extra.append({"idx": i8, "k": k8, "score": round(s8, 2), "section": _section_of(ix, i8),
                               "kept_heading": decode_garbled(" ".join(ix.text[j] for j in kept8)),
                               "par_text": decode_garbled(" ".join(ix.text[i8:i8 + k8]))[:200],
+                              "found_text": decode_garbled("\n".join(ix.text[i8:i8 + k8]))[:3000],
                               "keep_lines": _keep_lines(ix, i8, k8)})
                 if b8 and not bad_x:
                     bad_x = f"{b8} (место «{decode_garbled(' '.join(ix.text[i8:i8 + k8]))[:80]}»)"
@@ -1094,10 +1114,13 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
                      kept_heading=decode_garbled(" ".join(ix.text[j] for j in kept)),
                      par_text=decode_garbled(" ".join(ix.text[i:i + k]))[:200],
                      found_text=decode_garbled("\n".join(ix.text[i:i + k]))[:3000],
-                     keep_lines=_keep_lines(ix, i, k))
+                     keep_lines=_keep_lines(ix, i, k), section=_section_of(ix, i))
             if extra:
                 e["extra"] = extra
                 e["via"] = (via + "; " if via else "") + f"фраза встречается в томе {1 + len(extra)} раз — заменены все"
+            if similar:
+                # Т9: похожий, но не тот же текст (другие числа/слова) — не заменён; эксперт сверяет сам
+                e["similar_places"] = similar
         elif near:
             # похожее место есть, но не дословно: вставка «рядом» оставляла старый
             # абзац (противоречия 66/82 чел. — тестировщик №3) → вручную с подсказкой
@@ -1276,7 +1299,113 @@ def plan_corrections(doc, answers: list[dict]) -> tuple[list[dict], "_Index"]:
             e["hint"] = ("дословная цитата «было» в томе не найдена" if was else
                          "в ответе нет цитаты «было», а заголовок пункта из «где править» в томе не найден")
         plan.append(e)
+    _mark_related(plan, ix)
+    for e in plan:
+        if e["mode"] == "manual" and not e.get("candidate") and not e.get("candidate_blocked"):
+            # Т9 (приёмка: у 89 строк кандидата нет, а причины нет — интерфейс не мог объяснить, почему нет кнопки
+            # «Принять место»): причина есть всегда, когда кандидата нет
+            e["candidate_blocked"] = _no_candidate_reason(e)
     return plan, ix
+
+
+def _no_candidate_reason(e: dict) -> str:
+    """Т9: почему у ручной строки нет кандидата места («Принять место»), если программа не назвала причину сама:
+    правка ушла вручную ещё до поиска места (незавершённая, расчётная, заглушки, ссылки без источника…) или похожего
+    места в томе нет."""
+    hint = str(e.get("hint") or "")
+    if hint.startswith("дословная цитата «было» в томе не найдена"):
+        return "похожего места в томе нет (сходство «было» с текстом тома ниже 60 %) — место указать вручную"
+    if hint.startswith("цитата «было» найдена в томе не дословно"):
+        return ("найденное место слишком непохоже (сходство ниже 60 %) или это фрагмент таблицы — место указать "
+                "вручную")
+    if hint.startswith("в ответе нет цитаты «было»"):
+        return "нет цитаты «было» и заголовка пункта в томе — место указать вручную"
+    # интерфейс сам пишет «кнопка «Принять место» не предлагается — …»: здесь только причина
+    return hint[:200] or "программа не подтвердила текст правки"
+
+
+def _plan_warn(e: dict) -> str:
+    """Т9: предупреждение внесённой правки уже в предпросмотре (до записи): та же тема в другой правке тома, похожий
+    (не тот же) текст в другом месте; у ручной — та же тема во внесённой правке. «» — нет."""
+    out: list[str] = []
+    for r in (e.get("related") or [])[:2]:
+        out.append(f"⚠ та же тема в правке №{r['number']} ({r['mode']}) — согласуйте формулировки")
+    if e.get("similar_places"):
+        out.append("⚠ похожий текст (другие числа или слова) есть ещё: " + "; ".join(
+            (x.get("section") or f"«{(x.get('par_text') or '')[:40]}»") for x in e["similar_places"][:3]) + " — сверьте")
+    if e.get("related_note"):
+        out.append("⚠ " + e["related_note"])
+    return "; ".join(out)
+
+
+def _plan_windows(e: dict) -> list[tuple[int, int]]:
+    """Окна тома [idx, idx+k), которые правка заменяет (с остальными местами той же фразы) или куда вставляет."""
+    if e.get("mode") not in ("replace", "insert") or int(e.get("idx", -1)) < 0:
+        return []
+    return [(int(e["idx"]), int(e.get("k") or 1))] + [(int(x["idx"]), int(x["k"])) for x in e.get("extra") or []]
+
+
+def _related_why(e: dict, f: dict, wins_e: list, wins_f: list) -> str:
+    """Т9 (6.1 №7 и №1: обе про «категорию земель», №7 внесена заменой со «✓», №1 — вручную с другой формулировкой):
+    правка f того же тома касается того же текста, что и внесённая e. → чем («тот же абзац тома», «похожая цитата
+    «было»», «та же тема: …») или «»."""
+    for i1, k1 in wins_e:
+        for i2, k2 in wins_f:
+            if i2 < i1 + k1 and i1 < i2 + k2:
+                return "тот же абзац тома"
+            if i2 <= i1 + k1 and i1 <= i2 + k2:          # строки вплотную: в конверсии из PDF абзац = строки
+                return "соседние строки тома"
+    ga, gb = _grams(_norm(e.get("was") or "")), _grams(_norm(f.get("was") or ""))
+    if len(ga) >= 30 and len(gb) >= 30 and len(ga & gb) / min(len(ga), len(gb)) >= 0.6:
+        return "похожая цитата «было»"
+    # значимые слова заменяемого текста (или вставки — если «было» нет), которые есть в тексте другой правки:
+    # калибровка на 1306 парах правок Опочки — у №7/№1 0,83, у остальных пар с №7 не выше 0,17
+    wa = {w[:6] for w in _sig_words(e.get("was") or e.get("shall") or "")}
+    wb = {w[:6] for w in _sig_words((f.get("shall") or "") + " " + (f.get("was") or ""))}
+    common = wa & wb
+    if len(wa) >= 8 and len(common) >= 5 and len(common) / len(wa) >= 0.6:
+        # для эксперта — сами слова «было» (по порядку), а не их основы
+        words: list[str] = []
+        for w in re.findall(r"[а-яёa-z0-9]+", decode_garbled(e.get("was") or e.get("shall") or "").lower()):
+            if w[:5] in {c[:5] for c in common} and w not in words and len(w) >= 5:
+                words.append(w)
+            if len(words) >= 5:
+                break
+        return "та же тема: " + ", ".join(words) + "…"
+    return ""
+
+
+def _mark_related(plan: list[dict], ix: "_Index") -> None:
+    """Т9: у внесённой правки (замена/вставка) есть другая правка ТОГО ЖЕ тома (другой номер) про тот же текст —
+    формулировки надо согласовать: у внесённой — related (статус «⚠ … согласуйте формулировки», в PDF «⚠ ПРОВЕРИТЬ»),
+    у другой — related_note (в перечне, «_РУЧНЫХ_ПРАВКАХ» и PDF)."""
+    done = [e for e in plan if _plan_windows(e)]
+    if not done:
+        return
+    found: dict[int, list] = {}
+
+    def wins_of(f: dict) -> list:
+        w = _plan_windows(f)
+        if w or not f.get("was"):
+            return w
+        if id(f) not in found:
+            # ручная правка: где её «было» в томе (уверенное совпадение), место ничего не занимает
+            i, k, s = ix.find(f["was"], set())
+            found[id(f)] = [(i, k)] if i >= 0 and s >= REPLACE_MIN_SCORE else []
+        return found[id(f)]
+    for e in done:
+        for f in plan:
+            if f is e or str(f.get("number")) == str(e.get("number")) or f.get("mode") == "skip" or not f.get("shall"):
+                continue
+            why = _related_why(e, f, _plan_windows(e), wins_of(f))
+            if not why:
+                continue
+            mode_f = {"replace": "внесена заменой", "insert": "вставлена", "manual": "вручную"}.get(f["mode"], f["mode"])
+            e.setdefault("related", []).append({"number": str(f["number"]), "why": why, "mode": mode_f,
+                                                "shall": decode_garbled(f.get("shall") or "")[:80]})
+            mode_e = "внесена заменой" if e["mode"] == "replace" else "вставлена"
+            note = f"та же тема, что в правке №{e['number']} ({mode_e}; {why}) — согласуйте формулировки"
+            f["related_note"] = (f["related_note"] + "; " + note) if f.get("related_note") else note
 
 
 _HEAD_LINE_RX = re.compile(r"^\s*\d{1,2}(?:\.\d{1,2}){1,4}\.?\s+[А-ЯЁA-Z]")
@@ -1365,9 +1494,32 @@ def _same_text(a: str, b: str) -> bool:
         return False                      # и «1,5 м» ≠ «15 м», хотя без знаков строки равны
     if na == nb:
         return True
+    if _meaning_words(a) != _meaning_words(b):
+        return False                      # «превышения выявлены» ≠ «превышения не выявлены» (Т9, проверка X)
     if abs(len(na) - len(nb)) > 0.15 * max(len(na), len(nb)):
         return False
     return difflib.SequenceMatcher(None, na, nb, autojunk=False).ratio() >= 0.97
+
+
+# Т9 (проверка доработки X): слова, которые меняют смысл фразы при тех же числах, — отрицание и сравнение. Абзац тома
+# с одним лишним «не» («…превышения ПДК не выявлены…») при сходстве 0,98 и тех же числах считался ТОЙ ЖЕ фразой:
+# доп. место правки заменялось «стало» первого места, а «стало», отличное от «было» одним «не», — «менять нечего»
+_MEANING_WORDS = frozenset(("не", "ни", "нет", "без", "кроме"))
+_MEANING_STEMS = ("более", "менее", "больше", "меньше", "выше", "ниже", "свыше", "максимальн", "минимальн",
+                  "запрещ", "разреш", "допуска", "допустим", "недопуст")
+
+
+def _meaning_words(t: str) -> list[str]:
+    """Отрицания и слова сравнения текста по порядку (основа: «допускается» → «допуска»), для _same_text."""
+    out = []
+    for w in re.findall(r"[а-яё]+", decode_garbled(t or "").lower().replace("ё", "е")):
+        if w in _MEANING_WORDS:
+            out.append(w)
+            continue
+        stem = next((x for x in _MEANING_STEMS if w.startswith(x)), "")
+        if stem:
+            out.append(stem)
+    return out
 
 
 def _dry_place(ix: "_Index", was: str, shall: str, remark: str, used: set[int]) -> str:
@@ -1387,6 +1539,46 @@ def _dry_place(ix: "_Index", was: str, shall: str, remark: str, used: set[int]) 
         or _list_to_paragraph(ix, i, k, shall) or _loses_fkko(was, shall) or _dup_below(ix, i, k, shall) \
         or _stale_near_window(ix, i, k, shall)
     return f"; «было» в томе: «{place}»" + (f"; при замене: {bad[:160]}" if bad else "")
+
+
+def _occ_core(ix: "_Index", i: int, k: int, was: str) -> str:
+    """Т9: текст самой цитаты «было» в окне тома [i, i+k) — без того, что на первой и последней строке окна стоит до
+    и после неё (это сохраняется при замене, _span_context). По нему решается, та же ли это фраза (_same_text)."""
+    lines = [ix.text[j] for j in range(i, min(len(ix.text), i + k))]
+    wt = "\n".join(decode_garbled(t) for t in lines).strip()
+    pre, post = _span_context(lines, was)
+    if pre and wt.startswith(pre):
+        wt = wt[len(pre):]
+    if post:
+        j = wt.rfind(post)
+        if j > 0:
+            wt = wt[:j]
+    return wt.strip(" \n,;:")
+
+
+# заголовок пункта с номером («2.1.4. Характер землепользования…», «1. Общие сведения», «3 ОХРАНА НЕДР»)
+_SECTION_HEAD_RX = re.compile(r"^\s*(\d{1,2}(?:\.\d{1,2}){0,4})\.?\s+[А-ЯЁA-Z][А-ЯЁа-яёA-Za-z]{2,}")
+
+
+def _section_of(ix: "_Index", i: int) -> str:
+    """Т9: пункт тома, где стоит строка i, — для перечня и PDF у правки в нескольких местах («п. 1», «п. 2.1.4») и у
+    предупреждения «похожий текст есть ещё в п. …». Ближайший заголовок выше (до 600 строк): с номером — «п. N», без
+    номера ЗАГЛАВНЫМИ — «раздел «…»»; не оглавление, не колонтитул, после заголовка идёт текст. Нет — «»."""
+    n = len(ix.text)
+    for j in range(min(i, n - 1), max(-1, i - 600), -1):
+        if j in ix.toc or j in ix.noise:
+            continue
+        t = decode_garbled(ix.text[j]).strip()
+        if not t or len(t) > 140 or "\t" in t:
+            continue
+        m = _SECTION_HEAD_RX.match(t)
+        caps = j in ix.caps_head_lines and (j - 1) not in ix.caps_head_lines
+        if not (m or caps) or ix._is_front_matter(j):
+            continue
+        if sum(1 for q in range(j + 1, min(n, j + 7)) if len(ix.text[q]) > 60) < 2:
+            continue                       # строка таблицы/перечня «1 Земли…», а не заголовок пункта
+        return f"п. {m.group(1)}" if m else f"раздел «{t[:50]}»"
+    return ""
 
 
 def _keep_lines(ix: "_Index", i: int, k: int) -> list[int]:
@@ -1501,13 +1693,26 @@ def _drop_if_empty(par) -> bool:
     parent = el.getparent()
     if parent is None or parent.tag != qn("w:body"):
         return False
+    # Т9 (ревизия кода, регрессия Т8): формула Word (m:oMath, m:oMathPara) и символ w:sym — не текст w:t, _blank_par_text
+    # их не стирает, а абзац с ними считался пустым и удалялся вместе с формулой/символом
     bad = {qn(t) for t in ("w:drawing", "w:pict", "w:object", "w:fldChar", "w:fldSimple", "w:instrText",
-                           "w:bookmarkStart", "w:bookmarkEnd", "w:txbxContent", "w:sectPr", "w:pageBreakBefore",
+                           "w:bookmarkEnd", "w:txbxContent", "w:sectPr", "w:pageBreakBefore",
                            "w:footnoteReference", "w:endnoteReference", "w:commentRangeStart", "w:commentRangeEnd",
-                           "w:commentReference", "w:sdt", "w:ins", "w:del", "w:moveFrom", "w:moveTo")}
+                           "w:commentReference", "w:sdt", "w:ins", "w:del", "w:moveFrom", "w:moveTo",
+                           "m:oMath", "m:oMathPara", "w:sym", "w:control", "w:ruby")}
+    # закладка — якорь ссылок и оглавления: абзац с ней не удаляется; служебные закладки Word («_GoBack» — место
+    # последней правки, «_Hlk…» — скрытые якоря копирования) не держат абзац, только если и начало, и конец — в нём
+    marks = {b.get(qn("w:id")): (b.get(qn("w:name")) or "") for b in el.iter(qn("w:bookmarkStart"))}
+    ends = {b.get(qn("w:id")) for b in el.iter(qn("w:bookmarkEnd"))}
+    for bid, name in marks.items():
+        if not (name == "_GoBack" or name.startswith("_Hlk")) or bid not in ends:
+            return False
+    service_ids = set(marks)
     for ch in el.iter():
         tag = ch.tag
         if not isinstance(tag, str):
+            continue
+        if tag == qn("w:bookmarkEnd") and ch.get(qn("w:id")) in service_ids:
             continue
         if tag in bad or tag.endswith("}AlternateContent"):
             return False
@@ -1576,6 +1781,7 @@ def _trim_window(ix: "_Index", i: int, k: int, was: str, used: set[int]) -> tupl
 _NORMATIVE_ATT_RX = re.compile(
     r"^\s*(?:ГОСТ|СП\s|СНиП|СанПиН|Федеральн\w+\s+закон|Постановлени\w+\s+Правительств|Приказ\s+Мин|Распоряжени\w+\s+Правительств|"
     r"Методическ\w+\s+(?:пособи|указани|рекомендаци)|Кодекс|ФЗ\b)", re.I)
+# прежнее правило «таблица пересчитана» (до Т9); план и детектор теперь судят _done_claim — оставлено для старых импортов
 _DONE_CLAIM_RX = re.compile(
     r"(?:таблиц\w*|расч[её]т\w*|значени\w*|показател\w*|данны\w*|плат\w*|объ[её]м\w*)(?:[^.;\n]|\.(?=\d)){0,80}?"
     r"\b(?:пересчитан\w*|обновлен\w*|уточнен\w*|откорректирован\w*|актуализирован\w*|приведен\w*\s+в\s+соответстви\w*|"
@@ -1585,7 +1791,9 @@ _ORG_RX = re.compile(
     r"(?:ООО|ОАО|ЗАО|ПАО|АО|ФГБУ|ФГАУ|ФГБНУ|ФБУ|ФБУЗ|ФГУП|ГУП|МУП|ГБУ|ГКУ|ИП)\s*[«\"][^»\"\n]{2,80}[»\"]|"
     r"(?:Департамент|Управлени[ея]|Комитет|Министерств[оа]|Служб[аы]|Инспекци[яи])\s+[а-яё][а-яё \-]{4,70}|"
     # Т8, Б-Т8-5: «отделом дорожного мониторинга», «отдела транспортного планирования» (6.1 №10, в корпусе 0)
-    r"(?<![А-Яа-яЁё])[Оо]тдел(?:а|у|ом|е|ы|ов)?\s+[а-яё][а-яё\-]{3,}(?:\s+[а-яё][а-яё\-]{3,}){0,3}|"
+    # Т9: стратиграфия — «отдел(а) девонской системы», «отдел … яруса/подъяруса/серии» — геология, не организация
+    r"(?<![А-Яа-яЁё])[Оо]тдел(?:а|у|ом|е|ы|ов)?(?!\s+(?:[а-яё\-]+(?:ой|ей|ого|его)\s+){1,2}(?:систем|подъярус|ярус|"
+    r"сери[ийя]|свит|горизонт|эратем|эонотем)\w*)\s+[а-яё][а-яё\-]{3,}(?:\s+[а-яё][а-яё\-]{3,}){0,3}|"
     r"\b[А-ЯЁ][а-яё]*надзор[а-яё]*", re.U)
 _TITLE_AFTER_REF_RX = re.compile(
     r"(?:№\s*[\w/\-–‑]*\d[\w/\-–‑]*|\d+-ФЗ)(?:\s*от\s*[\d.]+(?:\s*г\.?)?)?\s*[«\"]([^»\"\n]{12,160})[»\"]")
@@ -1665,70 +1873,166 @@ _RESULT_RX = re.compile(
     r"в\s+пределах\s+(?:норм|допуст)", re.I)
 
 
-def _calc_real(ct) -> bool:
-    """Задание расчётчику по существу (не «Нет расчётных задач…», не «Расчёт не требуется» — так ИИ иногда
-    заполнял поле: 6.3 №66)."""
-    t = str(ct or "").strip().lower().replace("ё", "е")
+def calc_task_real(calc_task: str) -> bool:
+    """ЕДИНОЕ ПРАВИЛО (Т9, для docx_writer, block1_answers и answers_table): «Задание расчётчику» — задание по
+    существу. «Нет расчётных задач…», «Расчёт не требуется», «без расчёта» — так ИИ иногда заполнял поле (6.3 №66),
+    это не задание: замечание не расчётное, «нужен расчёт» и «ПРАВКА НЕ ЗАВЕРШЕНА» по нему не ставятся."""
+    t = str(calc_task or "").strip().lower().replace("ё", "е")
     if not t:
         return False
     return not re.match(r"(?:нет\s+расчетн|расчет\w*\s+не\s+требуется|не\s+требуется|расчетных\s+задач\s+нет|без\s+расчет)", t)
 
 
-def _claim_text(shall: str, calc: bool = False) -> str:
-    """Фрагмент «стало», который заявляет о сделанной (или будущей) работе либо ссылается на замечание,
-    вместо того чтобы быть текстом тома; «» — такого нет. calc — замечание расчётное (есть задание расчётчику)."""
-    s = decode_garbled(shall or "")
+def _calc_real(ct) -> bool:
+    """Прежнее имя calc_task_real (Т9: оставлено для старых вызовов)."""
+    return calc_task_real(ct)
+
+
+# Т9 (единое правило, ревизия кода: «В расчетах также не учтены выбросы…» считалось заявлением о расчёте): ОТРИЦАНИЕ —
+# глагол сделанного после «не» («не учтены», «расчёт не выполнен», «не были внесены», «не будет представлен») — это
+# обычный текст тома, а не заявление о сделанной работе
+_NEG_BEFORE_RX = re.compile(r"(?<![а-яё])не\s+(?:(?:был[аио]?|были|будет|будут|ещ[её]|пока|полностью)\s+)?$", re.I)
+_CLAIM_VERB_RX = re.compile(
+    r"(?<![а-яё])(?:добавлен|уточнен|включен|внесен|дополнен|откорректирован|скорректирован|исправлен|актуализирован|"
+    r"переработан|заменен|изменен|пересчитан|обновлен|учтен|отражен|приведен|выполнен|провед[её]н|произвед[её]н|"
+    r"представлен)[аоы]?(?![а-яё])|(?<![а-яё])(?:уточня|дополня|добавля|внося|корректиру|включа)(?:ют|е)тся(?![а-яё])",
+    re.I)
+
+
+def _negated(st: str, m: "re.Match") -> bool:
+    """Т9: найденный фрагмент заявления отрицается — его глагол сделанного стоит после «не» (± «был/будет/ещё»). Нет
+    глагола внутри фрагмента («по замечанию») — смотрим перед самим фрагментом."""
+    verbs = list(_CLAIM_VERB_RX.finditer(st, m.start(), m.end()))
+    if not verbs:
+        return bool(_NEG_BEFORE_RX.search(st[max(0, m.start() - 30): m.start()]))
+    return any(_NEG_BEFORE_RX.search(st[max(0, v.start() - 30): v.start()]) for v in verbs)
+
+
+# Т9: заявление «таблица 7.5 пересчитана», «значения уточнены» — только КРАТКОЕ причастие («уточнены»), не прилагательное
+# («с учётом уточнённых данных» — №75) и не обещание («будет пересчитан» — №11: его судит _FUTURE_RX).
+# Т9 (проверка доработки X): заявление «таблица пересчитана» ищется от ГЛАГОЛА (краткого причастия) назад к подлежащему
+# в той же части фразы. Раньше бралось совпадение _DONE_CLAIM_RX целиком («Расчёт не выполнен, но таблица пересчитана»
+# — от «Расчёт» до «пересчитана»), и «не» перед «выполнен» гасило всю фразу: заявление после «, но» терялось
+_DONE_PART_RX = re.compile(
+    r"(?<![а-яё])(?:(?:пересчитан|обновл[её]н|уточн[её]н|откорректирован|актуализирован)[аоы]?(?![а-яё])|"
+    r"привед[её]н[аоы]?\s+в\s+соответстви\w*|дополнен[аоы]?\s+(?:столбц|строк|граф|данн|сведени)\w*)", re.I)
+_DONE_SUBJ_RX = re.compile(r"(?<![а-яё])(?:таблиц|расч[её]т|значени|показател|данны|плат|объ[её]м)\w*", re.I)
+# граница части сложной фразы: «;», точка (не десятичная), «, но», «, а», «, однако», «, при этом», «, тогда как»
+_CLAUSE_CUT_RX = re.compile(
+    r"[;\n]|\.(?!\d)|,\s*(?:но|а|однако|при\s+этом|зато|тогда\s+как)(?![а-яё])|(?<![а-яё])однако(?![а-яё])", re.I)
+_PROMISE_BEFORE_RX = re.compile(r"(?<![а-яё])(?:будет|будут)\s+(?:[а-яё]+\s+)?$", re.I)
+
+
+def _done_claim(text: str, source_norm: str = "") -> str:
+    """Заявление «таблица 7.5 пересчитана», «значения уточнены» (Т9): краткое причастие без отрицания и обещания перед
+    ним и подлежащее (таблица/расчёт/значения/данные/плата/объём) в той же части фразы. «Расчёт не обновлён», «расчёт
+    будет пересчитан», «по уточнённым данным» — не заявление; «Расчёт не выполнен, но таблица пересчитана» — заявление
+    «таблица пересчитана». source_norm (_norm текста тома) — найденное есть в самом томе: это его текст, не заявление.
+    → найденный фрагмент или «»."""
+    s = decode_garbled(text or "")
+    for v in _DONE_PART_RX.finditer(s):
+        lo = max(0, v.start() - 80)
+        cuts = list(_CLAUSE_CUT_RX.finditer(s, lo, v.start()))
+        if cuts:
+            lo = cuts[-1].end()
+        subj = _DONE_SUBJ_RX.search(s, lo, v.start())
+        if not subj:
+            continue
+        before = s[max(0, v.start() - 30): v.start()]
+        if _NEG_BEFORE_RX.search(before) or _PROMISE_BEFORE_RX.search(before):
+            continue
+        frag = s[subj.start(): v.end()]
+        if source_norm and _norm(frag) and _norm(frag) in source_norm:
+            continue
+        return frag[:90]
+    return ""
+
+
+def claim_in_text(text: str, *, calc: bool = False, source: str = "") -> str:
+    """ЕДИНЫЙ ДЕТЕКТОР (Т9, для docx_writer, block1_answers и answers_table): фрагмент текста, который заявляет о
+    сделанной (или будущей) работе либо ссылается на замечание вместо того, чтобы быть текстом тома; «» — такого нет.
+    calc — замечание расчётное (calc_task_real). Отрицание («не учтены выбросы», «расчёт не выполнен») — не заявление
+    о сделанном, но только в своей части фразы: «Расчёт не выполнен, но таблица пересчитана» — заявление «таблица
+    пересчитана». «Таблица 7.5 пересчитана», «значения уточнены» — заявление (краткое причастие, не «уточнённые данные»;
+    так план корректировки решал и до Т9 — приёмка 6.2 №48 внесла в том ложное «пересчитана»).
+    source — текст самого тома («было», цитата места): предложение или фрагмент, который в нём есть дословно (без
+    знаков и регистра), — текст тома, а не заявление программы (Т9, проверка X: «Значения уточнены по данным
+    мониторинга» из тома не должно уводить правку вручную). «Учтены выбросы от котельной», «Данные внесены в
+    таблицу 3» без ссылки на сам раздел/том/ПМООС — обычные фразы тома (Т8, проверка F1/R1), не заявления."""
+    s = decode_garbled(text or "")
     if not s.strip() or _is_md_table(s):
         return ""
+    src_n = _norm(source) if source else ""
     oos_any = bool(_SELF_OOS_RX.search(s))
     has_result = bool(_RESULT_RX.search(s))
     for sent in re.split(r"(?<=[.!?])\s+(?=[А-ЯЁA-Z«(])|\n+", s):
         st = sent.strip()
         if not st:
             continue
-        strong = [m for m in (_SELF_OOS_RX.search(st), _SELF_VOL_RX.search(st)) if m]
-        # Т8, доработка 13.11 (проверка волны 1): ссылка на таблицу/пункт/приложение ВНУТРИ текста («В таблицу 5.3
-        # включены все источники выбросов», «В таблице 3.2 дополнены значения…», «В приложение 6 включены письма…») —
-        # так том описывает своё содержание; заявление о сделанном — только ссылка на САМ раздел/том/ПМООС
-        # (strong), на проектную документацию как место правки или на замечание («по замечанию» — ниже).
-        # Слабая ссылка на таблицу/пункт остаётся признаком только для обещаний «будет представлен в таблице …»
-        weak = [m for m in (_SELF_PD_RX.search(st),) if m]
-        refs = strong + weak + [m for m in (_SELF_WEAK_RX.search(st),) if m]
-        mv = _DONE_VERB_RX.search(st)
-        if strong and mv:
-            a_ = min([x.start() for x in strong] + [mv.start()])
-            a_ = 0 if a_ <= 25 else a_                   # «В разделе ПМООС…» — с начала фразы
-            return st[a_: a_ + 90]
-        if weak and mv and not _RESULT_RX.search(st):
-            # слабая ссылка («в проектную документацию внесены …»): заявление, только если результата в предложении
-            # нет; «… включены в проектную документацию» — описание содержания
-            w0 = min(x.start() for x in weak)
-            for v in _DONE_VERB_RX.finditer(st):
-                if v.group(0).lower().startswith("включ") and w0 > v.start():
-                    continue
-                a_ = min(w0, v.start())
-                a_ = 0 if a_ <= 25 else a_
-                return st[a_: a_ + 90]
-        mo = _SELF_OOS_RX.search(st)
-        mv2 = _DONE_VERB_STRONG_RX.search(st) if mo else None
-        if mo and mv2:
-            a_ = min(mo.start(), mv2.start())
+        if src_n and len(_norm(st)) >= 12 and _norm(st) in src_n:
+            continue                      # предложение самого тома
+        got = _claim_in_sentence(st, calc, oos_any, has_result)
+        if got:
+            return got
+    return _done_claim(s, src_n)
+
+
+def _claim_text(shall: str, calc: bool = False) -> str:
+    """Прежнее имя claim_in_text (Т9: оставлено для старых вызовов)."""
+    return claim_in_text(shall, calc=calc)
+
+
+def _first_claim(rx: "re.Pattern", st: str) -> "re.Match | None":
+    """Первое совпадение rx в предложении без отрицания перед глаголом сделанного (Т9)."""
+    return next((m for m in rx.finditer(st) if not _negated(st, m)), None)
+
+
+def _claim_in_sentence(st: str, calc: bool, oos_any: bool, has_result: bool) -> str:
+    """Заявление о сделанном в одном предложении «стало» (правила — у claim_in_text); найденное с отрицанием
+    перед глаголом («не учтены», «не выполнен») пропускается (Т9)."""
+    strong = [m for m in (_SELF_OOS_RX.search(st), _SELF_VOL_RX.search(st)) if m]
+    # Т8, доработка 13.11 (проверка волны 1): ссылка на таблицу/пункт/приложение ВНУТРИ текста («В таблицу 5.3
+    # включены все источники выбросов», «В таблице 3.2 дополнены значения…», «В приложение 6 включены письма…») —
+    # так том описывает своё содержание; заявление о сделанном — только ссылка на САМ раздел/том/ПМООС
+    # (strong), на проектную документацию как место правки или на замечание («по замечанию» — ниже).
+    # Слабая ссылка на таблицу/пункт остаётся признаком только для обещаний «будет представлен в таблице …»
+    weak = [m for m in (_SELF_PD_RX.search(st),) if m]
+    refs = strong + weak + [m for m in (_SELF_WEAK_RX.search(st),) if m]
+    mv = _first_claim(_DONE_VERB_RX, st)
+    if strong and mv:
+        a_ = min([x.start() for x in strong] + [mv.start()])
+        a_ = 0 if a_ <= 25 else a_                   # «В разделе ПМООС…» — с начала фразы
+        return st[a_: a_ + 90]
+    if weak and mv and not _RESULT_RX.search(st):
+        # слабая ссылка («в проектную документацию внесены …»): заявление, только если результата в предложении
+        # нет; «… включены в проектную документацию» — описание содержания
+        w0 = min(x.start() for x in weak)
+        for v in _DONE_VERB_RX.finditer(st):
+            if (v.group(0).lower().startswith("включ") and w0 > v.start()) or _negated(st, v):
+                continue
+            a_ = min(w0, v.start())
             a_ = 0 if a_ <= 25 else a_
             return st[a_: a_ + 90]
-        m = _CHANGES_DONE_RX.search(st) or _REMARK_REF_RX.search(st)
-        if m:
+    mo = _SELF_OOS_RX.search(st)
+    mv2 = _first_claim(_DONE_VERB_STRONG_RX, st) if mo else None
+    if mo and mv2:
+        a_ = min(mo.start(), mv2.start())
+        a_ = 0 if a_ <= 25 else a_
+        return st[a_: a_ + 90]
+    m = _first_claim(_CHANGES_DONE_RX, st) or _first_claim(_REMARK_REF_RX, st)
+    if m:
+        return st[m.start(): m.start() + 90]
+    m = _first_claim(_FUTURE_RX, st)
+    if m and (refs or _FUTURE_CTX_RX.search(st)):
+        return st[m.start(): m.start() + 90]
+    if not has_result:
+        m = _first_claim(_ASSESS_DONE_RX, st)
+        # «Оценка … выполнена в соответствии с СП …» — метод назван: как «расчёт выполнен по программе …»
+        if m and (not _METHOD_AFTER_RX.search(st[m.end():]) or calc or oos_any):
             return st[m.start(): m.start() + 90]
-        m = _FUTURE_RX.search(st)
-        if m and (refs or _FUTURE_CTX_RX.search(st)):
+        m = _first_claim(_CALC_DONE_RX, st)
+        if m and (calc or oos_any):
             return st[m.start(): m.start() + 90]
-        if not has_result:
-            m = _ASSESS_DONE_RX.search(st)
-            # «Оценка … выполнена в соответствии с СП …» — метод назван: как «расчёт выполнен по программе …»
-            if m and (not _METHOD_AFTER_RX.search(st[m.end():]) or calc or oos_any):
-                return st[m.start(): m.start() + 90]
-            m = _CALC_DONE_RX.search(st)
-            if m and (calc or oos_any):
-                return st[m.start(): m.start() + 90]
     return ""
 
 
@@ -1746,7 +2050,9 @@ _STAMP_CODE_LINE_RX = re.compile(r"^[ \t]*" + _STAMP_CODE + r"[ \t.]*$", re.M)
 _STAMP_LINE_RX = re.compile(
     r"^(?:" + _STAMP_WORD + r"(?:\s+" + _STAMP_WORD + r")*|стр\.?\s*\d{1,4}|\d+/\d+/\d+-[ПP]-?\d+/[А-ЯЁA-Z][\w.]*|"
     r"Подп\.?\s*и\s*дата|Инв\.?\s*№\s*подл\.?|Взам\.?\s*инв\.?\s*№|Разраб\.?|Пров\.?|Н\.?\s*контр\.?|Утв\.?|ГИП|Стадия|"
-    r"[.\s]*\.[.\s]*)$", re.I)
+    # строка из точек: «\s*\.[.\s]*» — линейно (Т9, ревизия кода: «[.\s]*\.[.\s]*$» откатывался квадратично — 10 тыс.
+    # «. » перед буквой — 2,2 с)
+    r"\s*\.[.\s]*)$", re.I)
 
 
 def _stamp_text(t: str) -> str:
@@ -1819,7 +2125,7 @@ def _candidate_block(a: dict, e: dict, shall: str) -> str:
     расчёт, документы, числа и ссылки без источника, служебный текст в «стало» в том не идут."""
     if a.get("answer_overclaims"):
         return "ответ помечен «ПРАВКА НЕ ЗАВЕРШЕНА»"
-    if _calc_real(e.get("calc_task")):
+    if calc_task_real(e.get("calc_task")):
         return "расчётное замечание — «стало» до расчёта"
     if a.get("requires_docs"):
         return "для правки нужны документы/данные"
@@ -1831,7 +2137,7 @@ def _candidate_block(a: dict, e: dict, shall: str) -> str:
         return "в «стало» ссылки без источника: " + "; ".join(ents[:3])
     if e.get("instr_removed"):
         return "в «стало» было указание исполнителю"
-    if _claim_text(shall, _calc_real(e.get("calc_task"))) or _META_RX.search(shall) or _DOCS_CLAIM_RX.search(shall) \
+    if claim_in_text(shall, calc=calc_task_real(e.get("calc_task"))) or _META_RX.search(shall) or _DOCS_CLAIM_RX.search(shall) \
             or _strip_instructions(shall)[1] or _stamp_text(shall):
         return "в «стало» служебный текст"
     if e.get("suspect") or a.get("shall_unverified") or a.get("foreign_pk_values") or a.get("location_mismatch"):
@@ -2038,10 +2344,16 @@ def _ref_confirmed(ref: str, shall: str, pos: int, pools: tuple, requisite: bool
     if stem_t in _PLACE_TYPES:
         # Т8, A13(3в): номер объекта размещения стоит сразу после его названия («полигон ТБО № 12»), а не любое
         # число рядом («полигон ТБО расположен в 12 км»): по исходному тексту — с «№», по словам — вплотную
-        rx_raw = re.compile(re.escape(stem_t) + r"[а-яё]*[^.;\n]{0,30}?№\s*" + re.escape(th) + r"(?!\d)", re.I)
+        # Т9 (ревизия кода: «МВНО № 10» из текста самого тома 6.2/6.3 помечался): в томе-конверсии ячейка таблицы
+        # разбита на строки («…на площадке\nведения работ\nМВНО №\n10») — перевод строки не обрывает запись; и та же
+        # запись «слово перед № + номер» («МВНО № 10») в «было»/томе-адресате — номер объекта из самого тома, не выдумка
+        rx_raw = re.compile(re.escape(stem_t) + r"[а-яё]*[^.;]{0,30}?№\s*" + re.escape(th) + r"(?!\d)", re.I)
+        lead = re.search(r"(?<![\w])([А-ЯЁA-Zа-яё][\w\-‑]{1,30})\s*$", shall[max(0, pos - 40): pos]) if pos >= 0 else None
+        rx_rec = re.compile(r"(?<![\w])" + re.escape(lead.group(1)) + r"\s*№\s*" + re.escape(th) + r"(?!\d)", re.I) \
+            if lead and th.isdigit() else None
         for i_, p in enumerate(pools):
             raw = raws[i_] if i_ < len(raws) else ""
-            if raw and rx_raw.search(raw):
+            if raw and (rx_raw.search(raw) or (rx_rec is not None and rx_rec.search(raw))):
                 return True
             if not raw and _tok_near(p, th, before=rx_t, win_b=20):
                 return True
@@ -2834,6 +3146,66 @@ def _std_run(run):
     run.font.size = Pt(12)
 
 
+def _src_format(par) -> tuple:
+    """Т9: свойства текста (w:rPr) первого непустого фрагмента абзаца тома и сам этот текст (не из вложенной рамки) —
+    по ним новый текст правки получает формат окна. Нет текста — (None, «»)."""
+    from docx.oxml.ns import qn
+    if par is None:
+        return None, ""
+    el = par._p
+    for r in el.iter(qn("w:r")):
+        anc = r.getparent()
+        nested = False
+        while anc is not None and anc is not el:
+            if anc.tag == qn("w:txbxContent"):
+                nested = True
+                break
+            anc = anc.getparent()
+        if nested:
+            continue
+        t = "".join(x.text or "" for x in r.iter(qn("w:t")))
+        if t.strip():
+            return r.find(qn("w:rPr")), t
+    return None, ""
+
+
+def _like_source(run, src_rpr, src_text: str, garbled_volume: bool) -> None:
+    """Т9: формат нового текста = формат текста окна (копия w:rPr без подсветки и скрытия); нет своего формата у
+    окна — без явного (наследует стиль абзаца, как соседние абзацы). Том-конверсия с испорченной кодировкой (шрифт с
+    глифами по смещённым кодам: обычная кириллица в нём — кракозябры) — шрифт Times New Roman, размер окна."""
+    import copy
+    from docx.oxml.ns import qn
+    r = run._r
+    old = r.find(qn("w:rPr"))
+    if old is not None:
+        r.remove(old)
+    if src_rpr is not None:
+        new = copy.deepcopy(src_rpr)
+        for tag in ("w:highlight", "w:vanish", "w:specVanish", "w:webHidden", "w:rPrChange"):
+            for x in new.findall(qn(tag)):
+                new.remove(x)
+        r.insert(0, new)
+    if garbled_volume or (src_text and decode_garbled(src_text) != src_text):
+        rf = r.get_or_add_rPr().get_or_add_rFonts()
+        for k in ("w:asciiTheme", "w:hAnsiTheme", "w:cstheme", "w:eastAsiaTheme"):
+            if rf.get(qn(k)) is not None:
+                del rf.attrib[qn(k)]
+        for k in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+            rf.set(qn(k), "Times New Roman")
+
+
+def _like_par_style(new_par, src_par) -> None:
+    """Т9: стиль абзаца вставки — как у абзаца-соседа (без нумерации списка и разрыва раздела)."""
+    from docx.oxml.ns import qn
+    try:
+        ppr = src_par._p.pPr
+        st = ppr.find(qn("w:pStyle")) if ppr is not None else None
+        if st is not None and st.get(qn("w:val")):
+            new_par._p.get_or_add_pPr().get_or_add_pStyle().set(qn("w:val"), st.get(qn("w:val")))
+    except Exception:  # noqa: BLE001 — без стиля абзац всё равно вставлен
+        pass
+
+
 def _aux_table(aux, par, rows: list[list[str]]) -> None:
     """Таблица Word в служебном документе сразу после абзаца par (ручной раздел)."""
     if not rows:
@@ -2871,13 +3243,20 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
     def _yellow(run):
         run.font.highlight_color = WD_COLOR_INDEX.YELLOW
 
-    def _mark(par, num, run=None):
+    def _mark(par, num, run=None, was_txt: str = ""):
         """Т8, A15: метка правки — ПРИМЕЧАНИЕ Word «изм. по замечанию №N» (автор STR.RAG) на вставленном тексте
         (он же подсвечен жёлтым), а не видимая «[изм. по замечанию №N]» в теле тома (Т8: служебный текст в теле).
-        Не удалось добавить примечание — прежняя видимая метка (финал-проверка понимает обе)."""
+        Не удалось добавить примечание — прежняя видимая метка (финал-проверка понимает обе).
+        Т9: вторым абзацем примечания — «было: …» (прежний текст места, до 300 знаков): эксперт видит в Word, что
+        заменено, не открывая перечень; первая строка примечания прежняя — по ней финал-проверка находит правку."""
         if run is not None and hasattr(doc, "add_comment"):
             try:
-                doc.add_comment(run, text=f"{_MARK_TEXT} №{num}", author="STR.RAG", initials="SR")
+                c = doc.add_comment(run, text=f"{_MARK_TEXT} №{num}", author="STR.RAG", initials="SR")
+                if was_txt:
+                    try:
+                        c.add_paragraph("было: " + was_txt[:300] + ("…" if len(was_txt) > 300 else ""))
+                    except Exception:  # noqa: BLE001 — без «было» примечание всё равно на месте
+                        pass
                 return
             except Exception:  # noqa: BLE001
                 pass
@@ -2887,11 +3266,14 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
         r.font.size = Pt(8)
         _yellow(r)
 
-    def _set_par(par, text):
+    def _set_par(par, text, fmt_par=None):
         """Заменить ТЕКСТ абзаца на «стало», сохранив нетекстовое содержимое:
         рисунки, разрывы, поля, вложенные рамки остаются (ревью: Run.text=''
         удалял w:drawing/w:pict/w:fldChar); стирается и текст внутри
-        гиперссылок/w:ins/w:smartTag (ревью: оставался хвост «старое+новое»)."""
+        гиперссылок/w:ins/w:smartTag (ревью: оставался хвост «старое+новое»).
+        Т9: формат нового текста — как у текста этого абзаца (или fmt_par — абзаца-соседа у вставки): стиль, шрифт,
+        размер окна, а не жёсткий Times New Roman 12 (приёмка: соседние абзацы без явного шрифта, вставка — TNR 12)."""
+        src_rpr, src_text = _src_format(fmt_par if fmt_par is not None else par)
         _blank_par_text(par)
         base = par.add_run(text)
         # новый текст — В НАЧАЛО абзаца (сразу после свойств), а не в хвост
@@ -2903,7 +3285,7 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
             ppr.addnext(r_el)
         else:
             par._p.insert(0, r_el)
-        _std_run(base)
+        _like_source(base, src_rpr, src_text, ix.garbled > 0.03)
         _yellow(base)
         return base
 
@@ -2977,7 +3359,9 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                 if w_head:
                     body = _strip_heading(body, w_head)
                 body_new = (pre + " " if pre else "") + body + (" " + post if post else "")
-                _mark(par, num, _set_par(par, body_new))
+                # Т9: «было» для примечания — текст самого этого места тома (у второго места — его собственный)
+                was_here = re.sub(r"(\w)[-‐‑]\s*\n\s*(\w)", r"\1\2", _occ_core(ix, w_idx, w_k, e.get("was") or ""))
+                _mark(par, num, _set_par(par, body_new), re.sub(r"\s+", " ", was_here).strip())
                 # остальные строки окна — стираем ТОЛЬКО текст (рисунки/рамки/поля
                 # остаются; текст перенесён в первую строку); штамп и номер листа не трогаем, а опустевший
                 # обычный абзац тела удаляем (Т8, A10: пустые абзацы на месте перенесённых строк)
@@ -2988,7 +3372,10 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                     _drop_if_empty(ix.pars[j])
             else:  # insert после заголовка
                 np = _insert_paragraph_after(par, [])
-                _mark(np, num, _set_par(np, body))
+                # Т9: формат вставки — как у текста пункта под заголовком (следующий абзац), а не как у заголовка
+                nxt_par = ix.pars[w_idx + 1] if w_idx + 1 < len(ix.pars) else par
+                _like_par_style(np, nxt_par)
+                _mark(np, num, _set_par(np, body, nxt_par), "— (новый текст вставлен, прежний текст не менялся)")
                 par = np
             if e["is_table"]:
                 from docx.oxml.ns import qn as _qn
@@ -3028,6 +3415,11 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
             r2 = p.add_run(f"Куда: {where}. ")
             _std_run(r2)
             r2.italic = True
+            if e.get("related_note"):
+                # Т9 (6.1 №1 и №7): та же тема во внесённой правке другого номера — согласовать формулировки
+                rl = p.add_run(f"⚠ {e['related_note']}. ")
+                _std_run(rl)
+                rl.bold = True
             if e.get("instr_removed"):
                 # Т8, A8: указание исполнителю, вырезанное из «стало», не теряется, если строка ушла вручную по
                 # другой причине
@@ -3039,9 +3431,11 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                 rw = p.add_run(f"БЫЛО: {e['was'][:600]} ")
                 _std_run(rw)
                 rw.italic = True
-                rs = p.add_run("СТАЛО: ")
-                _std_run(rs)
-                rs.bold = True
+            # Т9 (приёмка: у 29 из 89 записей без «было» — расчётные, заглушки, добавления — текст правки шёл сразу за
+            # причиной без подписи): подпись «СТАЛО:» у каждой записи
+            rs = p.add_run("СТАЛО: ")
+            _std_run(rs)
+            rs.bold = True
             shall_txt = _marked(e["shall"], e)          # Т8, Б-Т8-5: пометка у самого значения
             if re.search(r"^\s*(?:edit_shall|edit_was|attachments)\s*$|см\.\s*поле\s+edit_", shall_txt or "", re.I):
                 shall_txt = "(текст правки ИИ не составил — написать вручную по замечанию)"
@@ -3332,6 +3726,7 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
         # Т8, A11: фраза «было» встречалась в томе несколько раз — правка внесена во все места
         expected = 1 + len(e.get("extra") or []) if e["mode"] == "replace" else 1
         where = (e.get("par_text") or e.get("location") or "")[:120]
+        places_rows: list[dict] = []
         if e["mode"] == "skip":
             status, note = "пропуск", e.get("hint") or "у ответа нет текста правки («стало»)"
         elif e["mode"] == "manual":
@@ -3341,6 +3736,8 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                     if ok else "запись не найдена")
             if ok and e.get("instr_note"):
                 note += f"; {e['instr_note']}"          # Т8, A8: указание исполнителю не теряется
+            if ok and e.get("related_note"):
+                note += f"; ⚠ {e['related_note']}"      # Т9: та же тема во внесённой правке другого номера
         else:
             if cnt == expected:
                 status = "✓ заменено" if e["mode"] == "replace" else "✓ вставлено (старый текст не тронут)"
@@ -3354,9 +3751,14 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                     (f"; {e['via_note']}" if e.get("via_note") else "") + \
                     (f"; {e['instr_note']}" if e.get("instr_note") else "")
                 if expected > 1:
-                    places = [e.get("par_text") or ""] + [x.get("par_text") or "" for x in e.get("extra") or []]
-                    where = " | ".join(f"«{t_[:55]}»" for t_ in places)[:400]
-                    note += f"; заменено во всех {expected} местах тома: " + "; ".join(f"«{t_[:60]}»" for t_ in places)
+                    # Т9: у каждого места — его пункт тома («п. 1», «п. 2.1.4»): раньше перечень и выноски называли
+                    # одно «где» из ответа («п. 1, п. 2.1.4 (стр. 16)») для обоих мест
+                    plc = [(e.get("section") or "", e.get("par_text") or "")] + \
+                        [(x.get("section") or "", x.get("par_text") or "") for x in e.get("extra") or []]
+                    where = " | ".join((f"{s_} " if s_ else "") + f"«{t_[:55]}»" for s_, t_ in plc)[:400]
+                    note += f"; заменено во всех {expected} местах тома: " + \
+                        "; ".join((f"{s_} " if s_ else "") + f"«{t_[:60]}»" for s_, t_ in plc)
+                    places_rows = [{"label": s_, "text": t_[:120]} for s_, t_ in plc]
                 new_refs = _verify_new_refs(e)
                 if e["mode"] == "replace" and new_refs:
                     # замена аккуратна, но «стало» называет нормативы/реквизиты, которых нет ни в
@@ -3395,6 +3797,23 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                     status = ("⚠ заменено, рядом остался устаревший норматив" if status.startswith("✓")
                               else status + "; рядом остался устаревший норматив")
                     note += f"; в соседних строках осталась ссылка на {left} — удалить вручную"
+                if e.get("similar_places"):
+                    # Т9 (Б-Т8-6): похожий, но не тот же текст (другие числа/слова) — не заменён: эксперт сверяет сам
+                    sim = "; ".join((f"{x.get('section')} " if x.get("section") else "") + f"«{(x.get('par_text') or '')[:70]}»"
+                                    for x in e["similar_places"][:3])
+                    word = "заменено" if e["mode"] == "replace" else "вставлено"
+                    status = (f"⚠ {word} — похожий текст есть ещё в другом месте тома: сверьте" if status.startswith("✓")
+                              else status + "; похожий текст есть ещё в другом месте тома — сверьте")
+                    note += f"; похожий текст (другие числа или слова, не заменён) есть ещё: {sim} — сверьте"
+                if e.get("related"):
+                    # Т9 (6.1 №7 и №1): другая правка того же тома касается того же текста — согласовать формулировки
+                    rel = e["related"][0]
+                    head = f"та же тема в правке №{rel['number']} ({rel['mode']}: «{rel['shall'][:60]}»)"
+                    word = "заменено" if e["mode"] == "replace" else "вставлено"
+                    status = (f"⚠ {word} — {head}: согласуйте формулировки" if status.startswith("✓")
+                              else status + f"; {head} — согласуйте формулировки")
+                    note += "; " + "; ".join(f"та же тема в правке №{r['number']} ({r['mode']}; {r['why']})"
+                                             for r in e["related"][:4]) + " — согласуйте формулировки"
             elif cnt == 0:
                 status, note = "✗ НЕ ВНЕСЕНО", "метка правки (примечание «изм. по замечанию») в томе не найдена"
             elif cnt < expected:
@@ -3403,7 +3822,7 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                 status, note = "⚠ дубль", f"метка правки встречается {cnt} раз"
         rows.append({"number": num, "mode": e["mode"], "status": status, "note": note,
                      "remark": (e.get("remark") or "")[:700],
-                     "where": where,
+                     "where": where, "places": places_rows,
                      "location": e.get("location", ""),
                      # Т8, Б-Т8-5: «стало», задание и приложения — с пометками у неподтверждённых значений
                      "was": (e.get("was") or "")[:600], "shall": _marked(e.get("shall") or "", e)[:1300],
@@ -3460,13 +3879,22 @@ def _write_report(project: str, report: dict) -> Path:
         for r in rows:
             c = tbl.add_row().cells
             pr = pdf_rows.get(str(r["number"]))
-            way = r["status"] + (f"; в PDF: {pr['status']}" + (f" стр. {pr['page']}" if pr.get("page") else "")
+            # Т9: правка в нескольких местах — в графе PDF все страницы («стр. 16, 19»), а не только первая
+            pages_ = (pr.get("pages") or ([pr["page"]] if pr.get("page") else [])) if pr else []
+            way = r["status"] + (f"; в PDF: {pr['status']}" + (f" стр. {', '.join(map(str, pages_))}" if pages_ else "")
                                  if pr else "")
             def _cut(t: str, n: int) -> str:
                 return t if len(t) <= n else t[:n].rstrip() + " … [обрезано, полностью — в ответе]"
             c[0].text = r["number"]
             c[1].text = _cut(r.get("remark") or "—", 500)
             c[2].text = (r.get("location") or r.get("where") or "")
+            if len(r.get("places") or []) > 1:
+                # Т9: у правки в нескольких местах — каждое место со своим пунктом и страницей PDF (6.1 №7: п. 1 —
+                # стр. 16, п. 2.1.4 — стр. 19; раньше одно «п. 1, п. 2.1.4 (стр. 16)» из ответа)
+                pp_ = {str(x.get("label")): x.get("page") for x in ((pr or {}).get("places") or []) if x.get("label")}
+                c[2].text += "\nместа правки: " + "; ".join(
+                    (x.get("label") or f"место {j + 1}") + (f" (стр. PDF {pp_[x['label']]})" if pp_.get(x.get("label") or "") else "")
+                    for j, x in enumerate(r["places"]))
             c[3].text = _cut(r.get("was") or "—", 590)
             c[4].text = _cut(r.get("shall") or "—", 1190)
             c[5].text = "; ".join(_human_source(x) for x in (r.get("sources") or [])) or "—"
@@ -3666,7 +4094,9 @@ def preview_corrections(project: str, sources: list) -> dict:
         for e in plan:
             vol["changes"].append({"number": e["number"], "placed": _placed_text(e),
                                    "correction": e["shall"][:300], "mode": e["mode"],
-                                   "hint": e.get("hint", ""), "was": (e.get("was") or "")[:600],
+                                   # Т9: и предупреждения «та же тема» / «похожий текст» — уже в предпросмотре
+                                   "hint": "; ".join(x for x in (e.get("hint", ""), _plan_warn(e)) if x),
+                                   "was": (e.get("was") or "")[:600],
                                    # Т8, A14: интерфейсу для подсветки отличий нужен текст целиком (correction —
                                    # 300 знаков — оставлен для совместимости)
                                    "shall_full": e["shall"],
@@ -3708,6 +4138,8 @@ def _pdf_items(plan: list[dict], ix: "_Index", warn_after: dict | None = None) -
             warn = hint or "программа не подтвердила место правки"
             if e.get("instr_note"):
                 warn += "; " + e["instr_note"]          # Т8, A8
+            if e.get("related_note"):
+                warn = e["related_note"] + "; " + warn   # Т9: та же тема во внесённой правке — первым, не обрежется
         else:
             warn = (warn_after or {}).get(str(e["number"]), "")
         stamp_row = e["mode"] == "manual" and hint.startswith("в «стало» штамп")
@@ -3731,6 +4163,10 @@ def _pdf_items(plan: list[dict], ix: "_Index", warn_after: dict | None = None) -
         if e["mode"] == "replace" and e.get("idx", -1) >= 0:
             it["contexts"] = [_window_context(ix, e["idx"], e["k"])] + \
                 [_window_context(ix, x["idx"], x["k"]) for x in e.get("extra") or []]
+            if e.get("extra"):
+                # Т9: пункт тома у каждого места — выноска пишет «ЭТО МЕСТО: п. 2.1.4», а не одно «где» из ответа
+                it["place_labels"] = [e.get("section") or ""] + [x.get("section") or "" for x in e["extra"]]
+                it["place_pos"] = [int(e["idx"])] + [int(x["idx"]) for x in e["extra"]]   # порядок мест в томе
         items.append(it)
     return items
 

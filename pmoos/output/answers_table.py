@@ -86,7 +86,8 @@ _ORG_FORM_RX = re.compile(r"^(?:ООО|ОАО|ЗАО|ПАО|АО|ФГБУ|ФГА
 _SUFFIX_RX = re.compile(rf"[\-–][A-Za-zА-Яа-яЁё]+(?![{_W}])")
 # за датой закона — «г.» и номер закона: пометка после «… от 10.01.2002 № 7‑ФЗ», а не между датой и номером
 _LAW_TAIL_RX = re.compile(r"(?:\s*г(?:ода|\.|(?![А-Яа-яЁё])))?(?:\s*(?:№|N)\s*\d[\w/\-–]*)?")
-_PDK_AFTER_RX = re.compile(r"\s*(?:доли|долей)?\s*ПДК", re.I)
+# линейно (Т9, ревизия кода): два «\s*» подряд давали квадратичный откат на длинном пробельном хвосте
+_PDK_AFTER_RX = re.compile(r"\s*(?:(?:доли|долей)\s*)?ПДК", re.I)
 _UNIT_TAIL_RX = re.compile(r"/[A-Za-zА-Яа-яЁё³²]+")          # «2,5 %/год» — пометка после всей единицы
 _DIM = "хxХX×*"                                               # «445х435 м» — размеры через «х»
 # номер источника выбросов — идентификатор, а не значение (Т8, реальные ответы: «источники выбросов 6001» в
@@ -239,6 +240,94 @@ def _canon_num(raw: str) -> str:
     return t.rstrip("0").rstrip(".") if "." in t else t
 
 
+# ЧИСЛО С ПОДПИСЬЮ И ПИКЕТ (Т9-А, ревизия кода): метки детектора «2 (служащих — 2)» (однозначное число с подписью,
+# volumes.unsupported_numbers) и «120 (пикетаж км 41+120)». Пометка искалась по одному числу: «[⚠ число не
+# подтверждено]» вставало у постороннего «2» («в 2 смены», «по ПК 2», «табл. 2»), а у самого «служащих — 2,» (запятая
+# после числа) не ставилось; у пикета — у любого «120». Теперь место ищется по подписи (то же слово, первые 4 буквы,
+# число вплотную — как volumes._labelled_hits) и по всему пикету «км 41+120»
+_CAPTION_LABEL_RX = re.compile(r"^(\d+(?:[.,]\d+)?)\s*\(([А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z\-]{2,40})\s+[—–-]\s+\1\)$")
+_PICKET_LABEL_RX = re.compile(r"^[\d.,]+\s*\(пикетаж\s+(?:(?:км|ПК)\s+)?(\d{1,4})\+([\d.,]+)\)$", re.I)
+
+
+def _bound_label(lab) -> tuple[str, str, str] | None:
+    """Метка «N (подпись — N)» → ("cap", N, подпись); «M (пикетаж км K+M)» → ("pk", K, M); иначе None."""
+    s = _nz(str(lab or "")).strip()
+    m = _CAPTION_LABEL_RX.match(s)
+    if m:
+        return "cap", m.group(1), m.group(2)
+    m = _PICKET_LABEL_RX.match(s)
+    if m:
+        return "pk", m.group(1), m.group(2)
+    return None
+
+
+def _bound_spots(t: str, masked: str, a: dict) -> list[int]:
+    """Концы чисел с подписью и пикетов из меток детектора — места пометки «[⚠ число не подтверждено]»."""
+    labs = [lab for lab in a.get("unsupported_numbers") or []]
+    side = a.get("unsupported_numbers_side") or {}
+    for lst in (side.values() if isinstance(side, dict) else []):
+        labs += list(lst or [])
+    out: list[int] = []
+    low = t.lower().replace("ё", "е")
+    for b in dict.fromkeys(filter(None, (_bound_label(x) for x in labs))):
+        kind, x, y = b
+        if kind == "pk":
+            prx = re.compile(r"(?<![\d.,+])" + re.escape(x) + r"\s*\+\s*" + re.escape(y) + r"(?![\d+]|[.,]\d)")
+            out += [m.end() for m in prx.finditer(t)]
+            continue
+        nrx = re.compile(r"(?<![\d.,])" + re.escape(x) + r"(?!\d|[.,]\d)")
+        stem = y.lower().replace("ё", "е")[:4]
+        for sm in re.finditer(r"(?<![а-яa-z])" + re.escape(stem) + r"[а-яa-z]*", low):
+            # у каждой подписи — ОДНО число, по силе связи (Т9fix, проверка Y2: в «Из 2 служащих 2 в смену» пометка
+            # вставала у «2 в смену» — бралось первое число ПОСЛЕ подписи, даже без знака между ними):
+            # 1) после подписи через «—», «:», «=», «|» — форма самого детектора (volumes._num_label);
+            # 2) вплотную перед подписью, через пробел — «2 служащих»;
+            # 3) вплотную после подписи, через пробел — «служащих 2».
+            # Через запятую/точку число не привязывается: в «МОП — 2, служащих» двойка — МОП
+            nxt = next((m for m in nrx.finditer(t, sm.end(), min(len(t), sm.end() + 16))), None)
+            gap_after = t[sm.end():nxt.start()] if nxt else ""
+            prv = None
+            for m in nrx.finditer(t, max(0, sm.start() - 12), sm.start()):
+                prv = m                                                # ближайшее к подписи
+            if nxt and _CAP_SEP_RX.fullmatch(gap_after):               # «служащих — 2», «МОП: 2», «| МОП | 2 |»
+                hit = nxt
+            elif prv and _CAP_WS_RX.fullmatch(t[prv.end():sm.start()]):  # «2 служащих»
+                hit = prv
+            elif nxt and _CAP_WS_RX.fullmatch(gap_after):              # «служащих 2»
+                hit = nxt
+            else:
+                hit = None
+            if hit is not None and masked[hit.start():hit.end()] == t[hit.start():hit.end()]:
+                out.append(_unit_end(t, masked, hit.end()))
+    return out
+
+
+# промежуток между подписью и её числом (_bound_spots): только пробелы — или один знак «—», «–», «-», «:», «=», «|»
+# (после закрывающей кавычки/скобки подписи)
+_CAP_WS = "[ \t    ]"
+_CAP_WS_RX = re.compile(rf"{_CAP_WS}+")
+_CAP_SEP_RX = re.compile(rf"[»\"”)]?{_CAP_WS}*[—–\-:=|]{_CAP_WS}*")
+
+
+def _unit_end(t: str, masked: str, e: int) -> int:
+    """Конец числа вместе с единицей («2 чел.» в «служащие — 2 чел., МОП»): пометка после единицы, как у прочих."""
+    try:
+        from ..pipeline.volumes import _UNIT_AFTER_RX
+    except Exception:  # noqa: BLE001
+        return e
+    um = _UNIT_AFTER_RX.match(masked[e:e + 14])
+    if not um:
+        return e
+    end = e + um.end()
+    tail = _UNIT_TAIL_RX.match(t, end)
+    if tail:
+        return tail.end()
+    if (t[end:end + 1] == "." and t[end - 1:end].isalpha() and not t[end + 1:end + 2].isdigit()
+            and not _sentence_end(t, end)):
+        end += 1
+    return end
+
+
 def _number_labels(a: dict) -> tuple[set, set]:
     """Метки детектора чисел → (неподтверждённые {(число, семейство единицы)}, расчётные {число}).
     Неподтверждённые — unsupported_numbers («0,2 м», «0,667») и unsupported_numbers_side (задание расчётчику,
@@ -263,6 +352,8 @@ def _number_labels(a: dict) -> tuple[set, set]:
             p = parse(s[:-len(_CALC_SUFFIX)])
             if p:
                 calc.add(p[0])
+        elif _bound_label(s):
+            continue                      # число с подписью / пикет — ищется по подписи (_bound_spots)
         else:
             p = parse(s)
             if p:
@@ -270,6 +361,8 @@ def _number_labels(a: dict) -> tuple[set, set]:
     side = a.get("unsupported_numbers_side") or {}
     for lst in (side.values() if isinstance(side, dict) else []):
         for lab in lst or []:
+            if _bound_label(lab):
+                continue
             p = parse(lab)
             if p:
                 unconf.add(p)
@@ -345,7 +438,10 @@ def _mark_numbers(text: str, a: dict) -> str:
     if not text:
         return text
     unconf, calc = _number_labels(a)
-    if not (unconf or calc):
+    side = a.get("unsupported_numbers_side") or {}
+    bound = any(_bound_label(x) for x in list(a.get("unsupported_numbers") or []) +
+                [y for lst in (side.values() if isinstance(side, dict) else []) for y in (lst or [])])
+    if not (unconf or calc or bound):
         return text
     try:
         from ..pipeline.volumes import _NUM_TOK_RX, _UNIT_AFTER_RX, _mask_not_values, _num_unit_pairs
@@ -353,6 +449,8 @@ def _mark_numbers(text: str, a: dict) -> str:
         return text
     t = _nz(text)
     masked = _blank_end_dots(_mask_not_values(t))
+    # число с подписью и пикет — у самого значения, по подписи (Т9-А): «служащих — 2 [⚠ …],», не «в 2 [⚠ …] смены»
+    spots = _bound_spots(t, masked, a) if bound else []
     was = " \n ".join([str(a.get("edit_was") or "")] + [str(ed.get("edit_was") or "") for ed in
                                                          (a.get("volume_edits") or {}).values() if isinstance(ed, dict)])
     _, was_pairs = _num_unit_pairs(_nz(was))
@@ -385,6 +483,7 @@ def _mark_numbers(text: str, a: dict) -> str:
                   and not _sentence_end(t, end)):
                 end += 1                   # «41 чел., из них», «56 шт. в смену» — точка сокращения при единице
         ins.append((end, kind))
+    ins += [(p, MARK_NUM) for p in spots]
     if not ins:
         return text
     for pos, kind in sorted(set(ins), reverse=True):
@@ -393,14 +492,82 @@ def _mark_numbers(text: str, a: dict) -> str:
 
 
 def mark_text(text: str, a: dict, *, numbers: bool = True) -> str:
-    """Пометки сдаточного текста: выдумки (C1) и неподтверждённые/расчётные числа (C2)."""
-    t = _mark_unconfirmed(text, a)
+    """Пометки сдаточного текста: выдумки (C1) и неподтверждённые/расчётные числа (C2). Т9: код ФККО после
+    «№» — не номер документа (fkko_not_number)."""
+    t = _mark_unconfirmed(fkko_not_number(text), a)
     return _mark_numbers(t, a) if numbers else t
 
 
+# ─────────────── КОД ФККО — НЕ РЕКВИЗИТ (Т9-А, сдаточные, №66) ───────────────
+# ИИ пишет код отхода как номер документа: «Справка о классификации отходов (ФККО) – документ № 4 82 415 01 52 4».
+# Код ФККО — 11 цифр (группы 1-2-3-2-2-1 через пробелы или слитно) — классификатор, а не номер справки: в
+# ВЕДОМОСТИ и приложениях он выглядел реквизитом документа. «№»/«документ №» перед ним → «код ФККО»; слитные 11
+# цифр — только если рядом (до 80 знаков перед) сказано «ФККО»: иначе это может быть номер документа
+_SP = "[ \u00a0\u202f\u2009\u2007]"
+_FKKO_GROUPED = rf"\d{_SP}\d{{2}}{_SP}\d{{3}}{_SP}\d{{2}}{_SP}\d{{2}}{_SP}\d"
+_FKKO_NUM_RX = re.compile(rf"(?:(?<![А-Яа-яЁёA-Za-z])документ\w*{_SP}+)?(?:№|N(?![A-Za-z])){_SP}*"
+                          rf"(?=(?P<code>{_FKKO_GROUPED}|\d{{11}})(?![\d]|[.,/\-–\u2011]\d))")
+
+
+# Т9fix (проверка Y2): группы 1-2-3-2-2-1 — ещё не код ФККО. «приказ № 8 12 345 67 89 1 от …» превращалось в
+# «приказ код ФККО …» — портился настоящий номер документа. Код без слова «ФККО» рядом признаётся только при слове
+# «отход…» перед ним и без признаков реквизита: «№ … от <дата>» после кода или вид документа (приказ, договор,
+# протокол…) в той же части фразы перед «№» (до точки, «;» или новой строки)
+_FKKO_DATE_AFTER_RX = re.compile(rf"{_SP}*от(?:{_SP}+(?:[«\"]|\d)|{_SP}*\Z)", re.I)
+_FKKO_DOC_RX = re.compile(
+    r"\b(?:приказ\w*|постановлени\w*|распоряжени\w*|письм(?:о|а|ом|е|у)?|решени\w*|указ(?:а|ом|е|у|ы)?|"
+    r"закон(?:а|у|ом|е|ы)?|договор\w*|контракт\w*|соглашени\w*|лицензи\w*|протокол\w*|заключени\w*|"
+    r"свидетельств\w*|аттестат\w*|сертификат\w*|разрешени\w*|акт(?:а|ом|у|ы|е|ов)?|сч[её]т(?:а|у|ом|е)?|"
+    r"накладн\w*)\b", re.I)
+
+
+def fkko_not_number(text: str) -> str:
+    """«документ № 4 82 415 01 52 4» → «код ФККО 4 82 415 01 52 4» (Т9-А, №66); перед кодом уже сказано «ФККО»
+    («(ФККО) – документ № …») — «код 4 82 …». Номера документов («№ 1043», «№ 0456/23-01») не трогаются;
+    «№ … от <дата>» — номер документа, даже если цифры похожи на код (Т9fix, проверка Y2)."""
+    if not text or "№" not in text and "N" not in text:
+        return text
+
+    def rep(m: "re.Match") -> str:
+        code_end = m.end() + len(m.group("code"))
+        if _FKKO_DATE_AFTER_RX.match(text, code_end):
+            return m.group(0)                      # «№ … от 01.02.2020» — реквизит документа
+        before = text[max(0, m.start() - 80):m.start()]
+        near = "ФККО" in before.upper() or "ФККО" in text[code_end:code_end + 30].upper()
+        if near:
+            return "код "
+        if not re.fullmatch(_FKKO_GROUPED, m.group("code")):
+            return m.group(0)                      # слитные 11 цифр без слова «ФККО» рядом — возможно, номер
+        if "отход" not in before.lower() or _FKKO_DOC_RX.search(re.split(r"[.;\n]", before)[-1]):
+            return m.group(0)                      # не про отходы или «приказ № …» — номер документа
+        return "код ФККО "
+    return _FKKO_NUM_RX.sub(rep, text)
+
+
+def _split_prefix(ans: str) -> tuple[str, str]:
+    """Ответ с приставкой программы «ПРАВКА НЕ ЗАВЕРШЕНА — требуется: <причина>…\\nЧерновик ответа: <ответ>» →
+    (приставка с причиной, черновик); без приставки — («», ответ)."""
+    s = ans or ""
+    if has_prefix(s) and _DRAFT_MARK in s:
+        i = s.index(_DRAFT_MARK) + len(_DRAFT_MARK)
+        return s[:i], s[i:]
+    return "", s
+
+
+def _mark_answer(ans: str, a: dict) -> str:
+    """Текст ответа с пометками. Причина в приставке программы — её же перечень «что проверить» («подтвердить
+    числа в «стало» по источникам: 120 (пикетаж км 41+120)»): числа в ней не помечаются (Т9-А, №27: «120 [⚠ число
+    не подтверждено] (пикетаж км 41+120 [⚠ …])» — обломок пикетажа с пометкой), выдумки — как везде."""
+    head, draft = _split_prefix(ans)
+    if not head:
+        return mark_text(ans, a)
+    return _mark_unconfirmed(fkko_not_number(head), a) + mark_text(draft, a)
+
+
 def _answer_texts(a: dict) -> str:
-    """Все тексты ответа одной строкой (для пометок в колонке «Статус» и бейджей интерфейса)."""
-    parts = [final_answer_text(a), a.get("correction"), a.get("edit_location"), a.get("edit_shall"),
+    """Все тексты ответа одной строкой (для пометок в колонке «Статус» и бейджей интерфейса). Из ответа — без
+    причины в приставке программы (там пометок нет — см. _mark_answer)."""
+    parts = [_split_prefix(final_answer_text(a))[1], a.get("correction"), a.get("edit_location"), a.get("edit_shall"),
              a.get("calc_task"), a.get("missing_data")] + [str(x) for x in a.get("attachments") or []]
     for ed in (a.get("volume_edits") or {}).values():
         if isinstance(ed, dict):
@@ -408,29 +575,162 @@ def _answer_texts(a: dict) -> str:
     return _nz("\n".join(str(p) for p in parts if p))
 
 
+# ─────────────── ОДНО ПРАВИЛО «ПРАВКА НЕ ЗАВЕРШЕНА» (Т9, п. 2) ───────────────
+# Т9-А (ревизия кода): расчётность и «правка не завершена» считались в трёх местах по-разному: docx_writer
+# отсекал «Нет расчётных задач…», а таблицы ответов, ТАБЛИЦА изменений и интерфейс брали любое непустое
+# calc_task (№66: «нужен расчёт»); подпись «Правка в ПМООС (НЕ ЗАВЕРШЕНА — см. ответ)» стояла у 11 ответов, в
+# которых приставки «ПРАВКА НЕ ЗАВЕРШЕНА» нет. Теперь таблицы, сервер и карточка берут ОДНО правило конвейера:
+# block1_answers.ready_state(a) и docx_writer.calc_task_real; пока их нет — запасной расчёт ниже (прежний)
+_PREFIX = "ПРАВКА НЕ ЗАВЕРШЕНА"           # приставка программы в ответе (как block1_answers._PREFIX)
+_DRAFT_MARK = "Черновик ответа: "          # её вторая часть (block1_answers._DRAFT_MARK)
+
+
+def _calc_fn():
+    """Правило расчётности: docx_writer.calc_task_real → block1_answers.calc_task_real → docx_writer._calc_real
+    (ищется при каждом вызове: модули уже загружены, getattr дёшев)."""
+    _dw = None
+    try:
+        from . import docx_writer as _dw
+        f = getattr(_dw, "calc_task_real", None)
+    except Exception:  # noqa: BLE001
+        f = None
+    if f is None:
+        try:
+            from ..pipeline import block1_answers as _b1
+            f = getattr(_b1, "calc_task_real", None)
+        except Exception:  # noqa: BLE001
+            f = None
+    if f is None and _dw is not None:
+        f = getattr(_dw, "_calc_real", None)
+    return f
+
+
+def calc_real(a: dict) -> bool:
+    """Задание расчётчику по существу: «Нет расчётных задач; требуется лишь уточнение…» (№66), «Расчёт не
+    требуется» — не задание (Т9, п. 2). Функции правила передаётся текст задания (как docx_writer._calc_real);
+    принимает она ответ целиком — передаётся ответ."""
+    ct = str(a.get("calc_task") or "").strip()
+    if not ct:
+        return False
+    f = _calc_fn()
+    if f is None:
+        return True
+    try:
+        return bool(f(ct))
+    except (AttributeError, TypeError, KeyError):
+        try:
+            return bool(f(a))
+        except Exception:  # noqa: BLE001
+            return True
+
+
+def _norm_ready(r) -> tuple[bool, str] | None:
+    """Результат block1_answers.ready_state → (правка не завершена, причина); непонятный — None (запасной расчёт).
+    Понимает словарь ({"ready": …, "reason": …} / {"incomplete": …} / {"state": "ready"|…}), пару (готово?, причина)
+    и строку-причину («» — готово)."""
+    if isinstance(r, dict):
+        why = str(r.get("reason") or r.get("why") or "").strip()
+        for k, inverse in (("incomplete", False), ("not_ready", False), ("ready", True), ("ok", True)):
+            if k in r and isinstance(r[k], bool):
+                return (not r[k]) if inverse else r[k], why
+        st = str(r.get("state") or "").strip().lower()
+        if st:
+            return st not in ("ready", "готово", "ok", "done"), why
+        return bool(why), why
+    if isinstance(r, (tuple, list)) and len(r) == 2 and isinstance(r[0], bool):
+        return (not r[0]), str(r[1] or "").strip()
+    if isinstance(r, str):
+        return bool(r.strip()), r.strip()
+    return None
+
+
+def _all_shall(a: dict) -> str:
+    return " ".join([str(a.get("edit_shall") or "")] + [str(ed.get("edit_shall") or "") for ed in
+                                                       (a.get("volume_edits") or {}).values()
+                                                       if isinstance(ed, dict)]).strip()
+
+
+def _ready_fallback(a: dict) -> tuple[bool, str]:
+    """Запасной расчёт (пока в block1_answers нет ready_state): прежнее правило Т8 + расчётность по calc_real."""
+    def why_b1() -> str:
+        try:
+            from ..pipeline.block1_answers import not_ready_reason
+            return not_ready_reason(a)
+        except Exception:  # noqa: BLE001
+            return ""
+    if a.get("answer_overclaims"):
+        return True, str(a.get("overclaim_reason") or "").strip() or why_b1()
+    if calc_real(a):
+        from ..pipeline.volumes import _expert_field
+        if not _expert_field(a, "edit_shall"):
+            return True, ("выполнить расчёт по «Заданию расчётчику» — программа расчёт не выполняет, "
+                          "«стало» составлено до расчёта")
+    edit = (_all_shall(a) + " " + str(a.get("correction") or "")).strip()
+    if edit and (a.get("shall_unverified") or _PLACEHOLDER_RX.search(edit)):
+        why = why_b1()
+        if not why:
+            ph = _PLACEHOLDER_RX.search(edit)
+            why = f"заполнить поля в «стало» («{ph.group(0)[:40]}»)" if ph else "подтвердить числа в «стало» по источникам"
+        return True, why
+    return False, ""
+
+
+# Т9-А, сдаточные (№3): «Требуется: санэпидзаключение…», «НЕ ХВАТАЕТ ДАННЫХ: …», «стало» пустое — а статус просто
+# «принято» и «Правка в ПМООС» без пометки. Нет текста правки, а данных для неё не хватает — правка не завершена
+# (только «не хватает / недостаточно данных»: «отсутствуют сведения…» — обычно пересказ самого замечания)
+_NO_DATA_RX = re.compile(r"не\s+хватает\s+(?:\w+\s+)?данн|недостаточно\s+(?:\w+\s+)?данн", re.I)
+_MD_EMPTY_RX = re.compile(r"^(?:нет|—|-|–|не\s+требуется|не\s+выявлено|отсутствуют)\.?$", re.I)
+
+
+def needs_data(a: dict) -> str:
+    """Правки нет («стало» пустое — и общее, и по томам), а данных для неё не хватает: «не хватает данных» заполнено
+    или ответ сам это говорит → причина «получить недостающие данные: …»; иначе «»."""
+    if _all_shall(a):
+        return ""
+    md = re.sub(r"\s+", " ", str(a.get("missing_data") or "")).strip()
+    if md and not _MD_EMPTY_RX.match(md):
+        return "получить недостающие данные: " + (md[:160].rsplit(" ", 1)[0] + "…" if len(md) > 160 else md)
+    from .common import final_answer_text as _fat
+    if _NO_DATA_RX.search(_fat(a)):
+        return "получить недостающие данные (ответ говорит, что их не хватает)"
+    return ""
+
+
+def ready_info(a: dict) -> tuple[bool, str]:
+    """(правка не завершена?, причина «что сделать») по ОДНОМУ правилу — block1_answers.ready_state (Т9, п. 2);
+    без него — запасной расчёт. Статус не учитывается (отклонённые отсекает edit_incomplete). Сверху — правило
+    «нужны данные» (Т9-А, №3), если правило конвейера правку готовой посчитало."""
+    st = None
+    try:
+        from ..pipeline import block1_answers as _b1
+        rs = getattr(_b1, "ready_state", None)
+        if rs is not None:
+            st = _norm_ready(rs(a))
+    except Exception:  # noqa: BLE001 — правило конвейера сломалось: запасной расчёт, документ всё равно выйдет
+        st = None
+    inc, why = st if st is not None else _ready_fallback(a)
+    if not inc:
+        nd = needs_data(a)
+        if nd:
+            return True, nd
+    return bool(inc), why
+
+
+def has_prefix(text: str) -> bool:
+    """В тексте ответа стоит приставка программы «ПРАВКА НЕ ЗАВЕРШЕНА»."""
+    return str(text or "").lstrip().startswith(_PREFIX)
+
+
 def edit_incomplete(a: dict, *, any_status: bool = False) -> bool:
     """Правка не завершена (Т8, C3: раньше — только при answer_overclaims): ИИ заявил «внесено», а правка не
     сделана; в «стало» числа без источника при «Требуется…» или расчётные числа до расчёта (shall_unverified —
-    в том правка автоматически не вносится); в «стало»/описании правки остались поля для заполнения.
-    any_status — и у отклонённого ответа (см. review_flags).
-    Расчётное замечание (calc_task) — правка не завершена, пока «стало» не внёс эксперт: программа расчёт не
-    выполняет, «стало» ИИ — описание без результатов (Т8, приёмка: у №2, 13, 21, 58 бейдж был без
-    «не завершена», хотя в «стало» — «результаты расчёта представлены…»/«дополнительно учтены»). То же
-    правило — block1_answers.not_ready_reason («выполнить расчёт по „Заданию расчётчику“»)."""
+    в том правка автоматически не вносится); в «стало»/описании правки остались поля для заполнения;
+    расчётное замечание, пока «стало» не внёс эксперт (Т8, приёмка: №2, 13, 21, 58).
+    Т9, п. 2: правило — одно на всю программу (ready_info → block1_answers.ready_state), расчётность — по
+    calc_real («Нет расчётных задач…» — не задание). any_status — и у отклонённого ответа (см. review_flags)."""
     if a.get("status") == "rejected" and not any_status:
         return False
-    if a.get("answer_overclaims"):
-        return True
-    if str(a.get("calc_task") or "").strip():
-        from ..pipeline.volumes import _expert_field
-        if not _expert_field(a, "edit_shall"):
-            return True
-    edit =" ".join([str(a.get("edit_shall") or ""), str(a.get("correction") or "")] +
-                    [str(ed.get("edit_shall") or "") for ed in (a.get("volume_edits") or {}).values()
-                     if isinstance(ed, dict)]).strip()
-    if not edit:
-        return False
-    return bool(a.get("shall_unverified") or _PLACEHOLDER_RX.search(edit))
+    return ready_info(a)[0]
 
 
 def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
@@ -447,6 +747,8 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
     out: list[str] = []
     if edit_incomplete(a, any_status=True):
         out.append("правка не завершена")
+        if needs_data(a):
+            out.append("нужны данные")         # Т9-А (№3): «стало» нет, данных не хватает
     if a.get("no_change"):
         out.append("«стало» совпадает с «было»")
     if a.get("foreign_pk_values"):
@@ -461,7 +763,7 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
         out.append("числа без источника")
     if marked.count(MARK_CALC) > texts.count(MARK_CALC):
         out.append("расчётные числа до расчёта")
-    if str(a.get("calc_task") or "").strip():
+    if calc_real(a):                           # Т9, п. 2: «Нет расчётных задач…» (№66) — не задание
         out.append("нужен расчёт")
     return out
 
@@ -487,10 +789,38 @@ def _edit_block(a: dict) -> str:
     return ("\n\n" + "\n".join(parts)) if parts else ""
 
 
+def _short(s: str, n: int = 220) -> str:
+    s = re.sub(r"\s+", " ", str(s or "")).strip().rstrip(".;")
+    return s if len(s) <= n else s[:n].rsplit(" ", 1)[0] + "…"
+
+
+def _reason(a: dict) -> str:
+    """Причина незавершённой правки для печати (коротко); «см. ответ» (у правила нет своей причины) — пусто."""
+    why = _short(ready_info(a)[1])
+    return "" if why.lower() in ("см. ответ", "см. ответ.") else why
+
+
 def _corr_label(a: dict) -> str:
     """«Правка в ПМООС» — с пометкой, если правка не завершена (Т7, Б5: заявление «добавлено/уточнено»
-    печаталось со статусом «принято» без пометки; Т8: не только при answer_overclaims — см. edit_incomplete)."""
-    return "Правка в ПМООС (НЕ ЗАВЕРШЕНА — см. ответ)" if edit_incomplete(a) else "Правка в ПМООС"
+    печаталось со статусом «принято» без пометки; Т8: не только при answer_overclaims — см. edit_incomplete).
+    Т9, п. 2: «см. ответ» — только если в самом ответе есть приставка «ПРАВКА НЕ ЗАВЕРШЕНА» (у 11 ответов её не
+    было — подпись отсылала в никуда); иначе причина — в самой подписи (выдумки в ней — как везде)."""
+    if not edit_incomplete(a):
+        return "Правка в ПМООС"
+    if has_prefix(final_answer_text(a)):
+        return "Правка в ПМООС (НЕ ЗАВЕРШЕНА — см. ответ)"
+    why = _reason(a)
+    return (f"Правка в ПМООС (НЕ ЗАВЕРШЕНА — требуется: {_mark_unconfirmed(fkko_not_number(why), a)})" if why
+            else "Правка в ПМООС (НЕ ЗАВЕРШЕНА)")
+
+
+def _incomplete_note(a: dict) -> str:
+    """Строка «ПРАВКА НЕ ЗАВЕРШЕНА — требуется: …» для ответа, в тексте которого приставки нет и подписи
+    «Правка в ПМООС (…)» тоже нет (нет описания правки) — чтобы причина была видна в колонке ОТВЕТ (Т9, п. 2)."""
+    if not edit_incomplete(a) or has_prefix(final_answer_text(a)):
+        return ""
+    why = _reason(a)
+    return f"{_PREFIX} — требуется: {_mark_unconfirmed(fkko_not_number(why), a)}" if why else _PREFIX
 
 
 def _status_ru(a: dict) -> str:
@@ -519,16 +849,23 @@ def _answer_body(a: dict) -> str:
     """Колонка «ОТВЕТ»: текст ответа, описание правки, ГДЕ/БЫЛО/СТАЛО/ПРИЛОЖИТЬ — с пометками (Т8)."""
     ans = final_answer_text(a)
     corr = (a.get("correction") or "").strip()
-    body = mark_text(ans, a) if ans else ""
+    body = _mark_answer(ans, a) if ans else ""
     if corr and corr not in ans:
         lab = _corr_label(a)
         c = mark_text(corr, a)
         body = f"{body}\n\n{lab}: {c}" if body else f"{lab}: {c}"
+    else:
+        note = _incomplete_note(a)           # Т9, п. 2: причина видна и без подписи «Правка в ПМООС (…)»
+        if note:
+            body = f"{body}\n\n{note}" if body else note
     return (body or "—") + _edit_block(a)
 
 
+# Т9-А: пометки у номера (в docx и xlsx) — все, что ставит _number_mark («⚠БЕЗ ОПОРЫ», «✗ОТКЛОНЁН» не описывались)
 LEGEND = ("Пометки: «⚠НЕ ПРОВЕРЕН» — ответ не принят экспертом; «⚠ПРОВЕРИТЬ» — принят, но у ответа есть пометки "
-          "проверки (см. «Статус»); «____ (уточнить)» — реквизит или организация, которых нет в источниках; "
+          "проверки (см. «Статус»); «✗ОТКЛОНЁН» — ответ отклонён экспертом; «⚠БЕЗ ОПОРЫ» — поиск не нашёл опоры "
+          "в проектной документации; «ПРАВКА НЕ ЗАВЕРШЕНА — требуется: …» — что сделать, чтобы правку можно было "
+          "внести в том; «____ (уточнить)» — реквизит или организация, которых нет в источниках; "
           f"«{MARK_ENT}» — норматив/ссылка без источника; «{MARK_NUM}» — числа нет в источниках; "
           f"«{MARK_CALC}» — значение до выполнения расчёта. Перед сдачей пометки снять, данные уточнить.")
 
@@ -555,6 +892,95 @@ def unreviewed_stats(project: str) -> dict[str, int]:
             "с предупреждениями": flags,
             # Т8, C3: принятые, но с пометками проверки (незавершённая правка, выдумки, числа без источника)
             "с пометками проверки": sum(1 for a in rows if review_flags(a))}
+
+
+# ─────────────── XLSX ДЛЯ EXCEL 2003 (пакет совместимости): строки — в sharedStrings ───────────────
+# Т9-А, сдаточные: openpyxl 3.1 пишет КАЖДУЮ строку ячейкой t="inlineStr", файла xl/sharedStrings.xml нет.
+# Пользователь открывает xlsx в Excel 2003 через пакет совместимости (excelcnv); обычные inlineStr конвертер
+# принимает, но форматированные — нет («сбой конвертера», 29.10.2026), а Excel сам всегда пишет общую таблицу
+# строк. После сохранения строки переносятся в xl/sharedStrings.xml — без новых зависимостей (zipfile + re):
+# содержимое <is> переносится в <si> как есть (разметка у них одна и та же — CT_Rst), одинаковые — одной записью
+_INLINE_CELL_RX = re.compile(r'<c\b([^>]*?)\st="inlineStr"([^>]*?)(?:/>|>(?:<is>(.*?)</is>)?</c>)', re.S)
+_SST_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_SST_CT = "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"
+_SST_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings"
+
+
+def shared_strings(path: str | Path) -> Path:
+    """xlsx: ячейки inlineStr → общая таблица строк (t="s" + xl/sharedStrings.xml). Файл переписывается на месте
+    (через временный файл); файл уже с sharedStrings или без строк — не меняется."""
+    import os
+    import zipfile
+    p = Path(path)
+    with zipfile.ZipFile(p) as z:
+        items = [(i, z.read(i.filename)) for i in z.infolist()]
+    names = [i.filename for i, _ in items]
+    if "xl/sharedStrings.xml" in names:
+        return p
+    table: dict[str, int] = {}
+    order: list[str] = []
+    count = 0
+
+    def rep(m: "re.Match") -> str:
+        nonlocal count
+        inner = m.group(3)
+        if not inner:                              # пустая строка: ячейка без значения (стиль остаётся)
+            return f"<c{m.group(1)}{m.group(2)}/>"
+        if inner not in table:
+            table[inner] = len(order)
+            order.append(inner)
+        count += 1
+        return f'<c{m.group(1)} t="s"{m.group(2)}><v>{table[inner]}</v></c>'
+
+    out: list[tuple] = []
+    for info, data in items:
+        if info.filename.startswith("xl/worksheets/") and info.filename.endswith(".xml"):
+            data = _INLINE_CELL_RX.sub(rep, data.decode("utf-8")).encode("utf-8")
+        out.append((info, data))
+    if not order:
+        return p
+    sst = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<sst xmlns="{_SST_NS}" count="{count}" '
+           f'uniqueCount="{len(order)}">' + "".join(f"<si>{x}</si>" for x in order) + "</sst>").encode("utf-8")
+    fixed: list[tuple] = []
+    for info, data in out:
+        if info.filename == "[Content_Types].xml":
+            s = data.decode("utf-8")
+            if "/xl/sharedStrings.xml" not in s:
+                s = s.replace("</Types>", f'<Override PartName="/xl/sharedStrings.xml" ContentType="{_SST_CT}"/>'
+                                          "</Types>")
+            data = s.encode("utf-8")
+        elif info.filename == "xl/_rels/workbook.xml.rels":
+            s = data.decode("utf-8")
+            ids = {int(x) for x in re.findall(r'Id="rId(\d+)"', s)}
+            s = s.replace("</Relationships>", f'<Relationship Type="{_SST_REL}" Target="sharedStrings.xml" '
+                                              f'Id="rId{max(ids, default=0) + 1}"/></Relationships>')
+            data = s.encode("utf-8")
+        fixed.append((info, data))
+    tmp = p.with_name(p.name + ".tmp")
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            for info, data in fixed:
+                z.writestr(info.filename, data)
+                if info.filename == "xl/workbook.xml":
+                    z.writestr("xl/sharedStrings.xml", sst)
+            if "xl/workbook.xml" not in names:
+                z.writestr("xl/sharedStrings.xml", sst)
+        os.replace(tmp, p)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return p
+
+
+def save_xlsx(wb, out: Path) -> Path:
+    """Сохранить книгу openpyxl для Excel 2003: строки — в sharedStrings (см. shared_strings). Не вышло перевести
+    — остаётся файл openpyxl (его конвертер тоже открывает, если нет форматированных строк)."""
+    wb.save(str(out))
+    try:
+        shared_strings(out)
+    except Exception:  # noqa: BLE001
+        pass
+    return out
 
 
 def _out(project: str, out_path: str | Path | None, name: str) -> Path:
@@ -646,7 +1072,8 @@ def build_answers_table_xlsx(project: str, *, out_path: str | Path | None = None
     r = 2
     for a in rows:
         values = [
-            str(a.get("number", "")),
+            # пометка у номера — как в docx (Т9-А: лист «Пометки» описывал «⚠ПРОВЕРИТЬ», а в строках его не было)
+            str(a.get("number", "")) + _number_mark(a),
             a.get("category", "") or "",
             a.get("oos_volume", "") or "",
             a.get("remark", "") or "",
@@ -674,8 +1101,7 @@ def build_answers_table_xlsx(project: str, *, out_path: str | Path | None = None
         leg.cell(row=leg.max_row, column=1).alignment = wrap
 
     out = _out(project, out_path, f"Ответы_на_замечания_{project}.xlsx")
-    wb.save(str(out))
-    return out
+    return save_xlsx(wb, out)                  # строки — в sharedStrings (Excel 2003, Т9-А)
 
 
 def build_all(project: str) -> dict[str, Path]:
