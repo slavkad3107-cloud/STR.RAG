@@ -828,9 +828,21 @@ def foreign_pk_flags(a: dict, pp: dict[str, dict]) -> list[str]:
 
 
 def _is_oos_source(x: dict, oos_files: set[str]) -> bool:
-    """Фрагмент из тома самого раздела ООС (ТОМ-АДРЕСАТ или «ПО ТЕМЕ» из его приложений)."""
+    """Фрагмент из тома самого раздела ООС (ТОМ-АДРЕСАТ или «ПО ТЕМЕ» из его приложений). v0.58: приложение тома,
+    названное в адресе замечания ({ПРИЛОЖЕНИЕ …}), — источник данных («согласно приложению 3.1»), не «текст с ошибкой»."""
+    if str(x.get("tag") or "").startswith("ПРИЛОЖЕНИЕ"):
+        return False
     return (str(x.get("tag") or "").startswith("ТОМ-АДРЕСАТ") or str(x.get("section") or "") == "OOS"
             or str(x.get("file") or "") in oos_files)
+
+
+def _vol_tokens_of(text: str) -> set[str]:
+    """Номера томов в «где править» — тем же правилом, что block1 (docx_writer._volume_tokens)."""
+    try:
+        from ..output.docx_writer import _volume_tokens
+        return set(_volume_tokens(text or ""))
+    except Exception:  # noqa: BLE001
+        return {m.group(1) for m in _TOM_TOK_RX.finditer(text or "") if "." in m.group(1)}
 
 
 def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
@@ -866,6 +878,7 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
     except Exception:  # noqa: BLE001
         pp_all = None
     vol_tok_cache: dict[str, str] = {}
+    app_ranges: dict | None = None
     changed = cleared = added = nochange = 0
     for a in answers:
         # Т9: категория и шаблонное «Задание расчётчику» — по текущему классификатору (без ИИ), иначе исправленный
@@ -1115,6 +1128,29 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         if (a.get("unsupported_numbers") or a.get("no_change")) and a.get("confidence") == "high":
             a["confidence"] = "medium" if not a.get("no_change") else "low"
             changed += 1
+        # МЕСТО ПРАВКИ ПРОТИВ АДРЕСА ЗАМЕЧАНИЯ (v0.58) — заново на каждой перепроверке: чужой том (location_mismatch) и
+        # пункт/таблица/приложение/страница вне адреса замечания (location_item_mismatch) с причиной; эксперт поправил
+        # «где править» — флаг и причина уходят
+        try:
+            if app_ranges is None:
+                app_ranges = volume_appendix_ranges(project)
+            why = location_check(a, app_ranges)
+            _tvl = {str(t) for t in (a.get("target_volumes") or [])}
+            _lvl = _vol_tokens_of(a.get("edit_location") or "")
+            vol_mm = bool(_lvl and _tvl and not (_lvl & _tvl))
+            reason = why or (f"«где править» указывает на том {', '.join(sorted(_lvl))}, а замечание — к тому "
+                             f"{', '.join(sorted(_tvl))}: в том ООС автоматически не вносится" if vol_mm else "")
+            if vol_mm != bool(a.get("location_mismatch")) or bool(why) != bool(a.get("location_item_mismatch")) \
+                    or reason != (a.get("location_mismatch_reason") or ""):
+                a["location_mismatch"] = vol_mm
+                a["location_item_mismatch"] = bool(why)
+                a["location_mismatch_reason"] = reason
+                changed += 1
+            if (vol_mm or why) and a.get("confidence") == "high":
+                a["confidence"] = "medium"
+                changed += 1
+        except Exception:  # noqa: BLE001 — проверка вторична
+            pass
         # «ПРАВКА НЕ ЗАВЕРШЕНА» — по общему правилу (Т8, B3) после всех флагов: ставится и снимается
         if recheck_overclaim is not None and recheck_overclaim(a):
             changed += 1
@@ -1166,7 +1202,10 @@ def unsupported_requisites(text: str, context: str) -> list[str]:
 # \u0447\u0438\u0441\u043b\u043e: \u0441 \u0440\u0430\u0437\u0440\u044f\u0434\u0430\u043c\u0438 \u0447\u0435\u0440\u0435\u0437 \u043f\u0440\u043e\u0431\u0435\u043b (\u00ab3 827,05\u00bb) \u0418\u041b\u0418 \u0441\u043f\u043b\u043e\u0448\u043d\u043e\u0439 \u0437\u0430\u043f\u0438\u0441\u044c\u044e (\u00ab3827,05\u00bb, \u00ab2968\u00bb) \u2014 \u043f\u0440\u0438\u0451\u043c\u043a\u0430
 # \u04227: \u0441\u043f\u043b\u043e\u0448\u043d\u044b\u0435 \u0447\u0438\u0441\u043b\u0430 \u043e\u0442 1000 \u0434\u0435\u0442\u0435\u043a\u0442\u043e\u0440 \u043d\u0435 \u0432\u0438\u0434\u0435\u043b \u0432\u043e\u0432\u0441\u0435 (\u00ab3827,05 \u043c\u00bb \u0432 \u0422\u041a\u0420.\u0410\u0414 \u043d\u0435 \u043f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0430\u043b\u043e
 # \u00ab3 827,05 \u043c\u00bb \u0432 \u00ab\u0441\u0442\u0430\u043b\u043e\u00bb \u2014 \u043b\u043e\u0436\u043d\u0430\u044f \u0442\u0440\u0435\u0432\u043e\u0433\u0430; \u00ab2968 \u0430\u0432\u0442./\u0441\u0443\u0442\u00bb \u0432 \u00ab\u0441\u0442\u0430\u043b\u043e\u00bb \u043d\u0435 \u043f\u0440\u043e\u0432\u0435\u0440\u044f\u043b\u043e\u0441\u044c)
-_NUM_TOK_RX = re.compile(r"(?<![\d.,])(?:\d{1,3}(?:[ \u00a0\u202f\u2009]\d{3})+|\d+)(?:[.,]\d+)?(?![\d.,])")
+# v0.58 (Т11, п. 5): число перед точкой/запятой конца фразы («высота 0,5.», «374, из них») раньше не находилось
+# вовсе — «(?![\d.,])» отбрасывало его; теперь отбрасывается только продолжение числа («1.5.3», «0,25,» в «0,25,0,5»
+# по-прежнему не делится), а знак препинания после числа — нет
+_NUM_TOK_RX = re.compile(r"(?<![\d.,])(?:\d{1,3}(?:[ \u00a0\u202f\u2009]\d{3})+|\d+)(?:[.,]\d+)?(?!\d|[.,]\d)")
 
 
 # не числа-значения: коды ФККО, даты, шифры, обозначения нормативов (тестировщик №4:
@@ -1175,10 +1214,15 @@ _NOT_VALUE_RXS = [
     re.compile(r"\b\d\s\d{2}\s\d{3}\s\d{2}\s\d{2}\s\d\b"),                       # ФККО
     re.compile(r"\b\d{1,2}\s+(?:январ|феврал|март|апрел|ма[яй]|июн|июл|август|сентябр|октябр|ноябр|декабр)"
                r"\w*(?:\s+\d{4})?(?:\s*г(?:ода|\.)?)?", re.I),                          # 31 мая 2023 г.
-    re.compile(r"\b\d{1,2}\.\d{1,2}\.\d{2,4}\b"),                                      # 16.02.2008
+    # 16.02.2008; не начало шифра норматива «СанПиН 1.2.3685-21» (v0.58: иначе хвост «-21,» оставался числом —
+    # после правки _NUM_TOK_RX число перед запятой стало видно)
+    re.compile(r"\b\d{1,2}\.\d{1,2}\.\d{2,4}\b(?![-–‑]\d)"),
     re.compile(r"\b(?:ГОСТ(?:\s*Р)?|СП|СНиП|СанПиН|СН|РД|ОДМ|ВСН|МУ|МР|ГН|ФЗ|ПП(?:\s*РФ)?|ИТС|ISO|ИСО|IEC|МЭК)(?:\s*/\s*(?:IEC|МЭК))?"
                r"\s*№?\s*[\d][\d./\-–‑]*\d(?:\s*-\s*\d{2,4})?(?:-р|-ФЗ)?", re.I),   # СанПиН 1.2.3685-21
     re.compile(r"(?:№|N)\s*[\w./\-–‑]+", re.I),                                          # № 2409-р, № 717/14/15-П-1
+    # номер пункта списка в начале строки «15. Общие положения», «3) …» — не значение (v0.58: после правки
+    # _NUM_TOK_RX число перед точкой стало видно)
+    re.compile(r"(?m)^[ \t]*\d{1,3}[.)](?=[ \t]+\S)"),
     re.compile(r"\b\d+(?:[/\-–‑]\d+)+(?:[/\-–‑][А-ЯA-Zа-яa-z\d.]+)+"),                   # 117-24/С
     re.compile(r"\b(?:ст|стать\w+|п|пп|пункт\w*|табл\w*|таблиц\w*|рис\w*|прил\w*|приложени\w*|раздел\w*|глав\w*|"
                r"том\w*|лист\w*|стр|ИЗА|источник\w*\s*№?)\.?\s*№?\s*\d+(?:\.\d+)*"
@@ -1207,9 +1251,54 @@ _UNIT_FAMILIES = [
 _UNIT_AFTER_RX = re.compile(r"^\s{0,2}(?:" + "|".join(f"(?P<{k}>{v})" for k, v in _UNIT_FAMILIES) + ")", re.I)
 
 
+# номер пункта списка ВНУТРИ строки (v0.58, находка проверки: маска «^15.» выше видит номер только в начале строки,
+# а список, склеенный ИИ в абзац, — «…следующее: 1) Заменены …. 2) Уточнены …», «…стока. 12. Пересчёт …», «…: 14.
+# Термины … и 15. Общие положения» — давал метку на номерах от 10). Кандидат — число + «.»/«)» + пробел + заглавная
+# (или «, (). Номер пункта, если перед ним конец фразы («;», «!», «?», «.» после слова от 5 букв, скобки, кавычки или
+# числа — не после сокращения «т.ч.», «п.», «ок.»), начало строки, двоеточие при «)» — или есть соседний номер того же
+# списка (N−1 / N+1 с тем же знаком, причём хотя бы один из пары стоит после конца фразы / двоеточия / с начала
+# строки). Одиночное «и 15. Общие положения» без соседа по форме не отличить от значения в конце фразы («из них 5 и
+# 15. Остальные…», «Количество: 374. Из них…») — это та самая слепая зона, которую закрыла правка _NUM_TOK_RX, поэтому
+# такое число проверяется по источникам (метка — только если его нет ни во фрагментах, ни в замечании, ни в базе)
+_LIST_MARK_RX = re.compile(r"(?<![\d.,])(\d{1,3})([.)])(?=[ \t]+[«\"(]?[А-ЯЁA-Z])")
+_ABBR_TAIL_RX = re.compile(r"([А-ЯЁа-яёA-Za-z]*)\.$")
+
+
+def _list_marker_spans(s: str) -> list[tuple[int, int]]:
+    """Позиции номеров пунктов списка внутри строки (см. _LIST_MARK_RX) — для маски «не значение»."""
+    cands: list[tuple[int, str, int, int, str]] = []      # (номер, знак, начало, конец, сила: strong/colon/weak)
+    for m in _LIST_MARK_RX.finditer(s or ""):
+        pb = s[: m.start()].rstrip(" \t ")
+        last = pb[-1:]
+        if last in ("", "\n", "\r", ";", "!", "?"):
+            kind = "strong"
+        elif last == ":":
+            kind = "colon"
+        elif last == ".":
+            prev = pb[-2:-1]
+            wm = _ABBR_TAIL_RX.search(pb)
+            kind = "strong" if (prev in (")", "»", "\"") or prev.isdigit() or (wm and len(wm.group(1)) >= 5)) \
+                else "weak"
+        else:
+            kind = "weak"
+        cands.append((int(m.group(1)), m.group(2), m.start(1), m.end(1), kind))
+    out: list[tuple[int, int]] = []
+    for n, sign, a, b, kind in cands:
+        nb = [k for nn, ss, _, _, k in cands if ss == sign and abs(nn - n) == 1]
+        if kind == "strong" or (kind == "colon" and (sign == ")" or nb)) \
+                or (kind == "weak" and any(k in ("strong", "colon") for k in nb)):
+            out.append((a, b))
+    return out
+
+
 def _mask_not_values(s: str) -> str:
+    # номера пунктов списка — по исходному тексту (маски ниже затирают «п.», «т.ч.» и конец фразы пробелами);
+    # все замены сохраняют длину, позиции совпадают
+    spans = _list_marker_spans(s or "")
     for rx in _NOT_VALUE_RXS:
         s = rx.sub(lambda m: " " * len(m.group(0)), s)
+    for a, b in spans:
+        s = s[:a] + " " * (b - a) + s[b:]
     return s
 
 
@@ -1529,6 +1618,329 @@ def location_from_remark(remark: str) -> str:
     for m in re.finditer(r"приложени[еяи]\s*([\d.]+\d)", t, re.I):
         parts.append(f"приложение {m.group(1)}")
     return "; ".join(dict.fromkeys(parts))[:160]
+
+
+# ───────────── адрес замечания и «где править» (v0.58) ─────────────
+# Т9/Т11, ТОП-10 п. 1: location_mismatch сверял только НОМЕР ТОМА — «Том 6.1, п. 3.3.1, Таблица 3.6» при адресе
+# замечания «Том 6.1, приложение 4.2» (№12, 13), «п. 4.1.1» при «п. 1; п. 5.1» (№6), «стр. 29» при «приложение 4.2»
+# (№11, 33, 34) проходили как верное место. Адрес замечания — то, что стоит после «Том 6.х» до следующего тома или
+# основания (норматив, «Методическое пособие», «Раздел 5, Том 5.1.3»): пункты/таблицы/приложения ИЗ ДРУГИХ документов
+# («ПП № 87, п.40», «раздел 2.2.2 Пособия») в адрес тома не попадают
+_TOM_TOK_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z_])том[аеу]?\s*№?\s*(\d+(?:\.\d+)*)", re.I)
+_ADDR_STOP_RX = re.compile(
+    r"(?<![А-Яа-яЁёA-Za-z_])(?:том[аеу]?\s*№?\s*\d|раздел\w*\s+\d+(?!\.\d))|«|постановлени|правительств|федеральн|"
+    r"закон|кодекс|\bГрК\b|ГОСТ|СанПиН|\bСП\s*\d|методическ|рекомендаци|отч[её]т|\bИРД\b|ведомост\w+\s+объем", re.I)
+_ITEM_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:пп?\.|пункт\w*|подраздел\w*)\s*№?\s*(\d+(?:\.\d+)*)|"
+                      r"(?<![А-Яа-яЁёA-Za-z])раздел\w*\s*(\d+\.\d+(?:\.\d+)*)", re.I)
+_NUM_LIST = r"((?:\s*(?:,|и|[-‑–—])\s*\d+(?:\.\d+)*(?![\d.]*\s*(?:г\b|км|м\b)))*)"
+_TABLE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:табл\.?|таблиц\w*)\s*№?\s*(\d+(?:\.\d+)*)" + _NUM_LIST, re.I)
+_APP_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:прил\.?|приложени\w*)\s*№?\s*(\d+(?:\.\d+)*)" + _NUM_LIST, re.I)
+_PAGE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])стр\.?\s*(\d+)(?:\s*[-‑–—]\s*(\d+))?", re.I)
+
+
+def volume_segments(text: str) -> list[tuple[str, str]]:
+    """[(номер тома, текст после «Том N» до следующего тома/основания)] — адрес по томам."""
+    t = text or ""
+    ms = list(_TOM_TOK_RX.finditer(t))
+    out: list[tuple[str, str]] = []
+    for i, m in enumerate(ms):
+        seg = t[m.end(): ms[i + 1].start() if i + 1 < len(ms) else len(t)]
+        st = _ADDR_STOP_RX.search(seg)
+        out.append((m.group(1), seg[: st.start()] if st else seg))
+    return out
+
+
+def _num_list(first: str, tail: str) -> list[str]:
+    """«4.1» + «–4.3» → 4.1, 4.2, 4.3; «3.33» + «, 3.34, 3.35» → три номера; «4» + «, 5» → 4, 5."""
+    out = [first]
+    prev = first
+    for sep, num in re.findall(r"\s*(,|и|[-‑–—])\s*(\d+(?:\.\d+)*)", tail or ""):
+        if sep in "-‑–—" and "." in prev and "." in num and prev.rsplit(".", 1)[0] == num.rsplit(".", 1)[0]:
+            a, b = int(prev.rsplit(".", 1)[1]), int(num.rsplit(".", 1)[1])
+            if 0 < b - a <= 20:
+                out += [f"{prev.rsplit('.', 1)[0]}.{k}" for k in range(a + 1, b + 1)]
+                prev = num
+                continue
+        out.append(num)
+        prev = num
+    return out
+
+
+def address_refs(text: str) -> dict[str, set]:
+    """Ссылки на места тома в тексте: пункты, таблицы, приложения, страницы."""
+    t = text or ""
+    items = {m.group(1) or m.group(2) for m in _ITEM_RX.finditer(t)}
+    tables = {x for m in _TABLE_RX.finditer(t) for x in _num_list(m.group(1), m.group(2))}
+    apps = {x for m in _APP_RX.finditer(t) for x in _num_list(m.group(1), m.group(2))}
+    pages: set[int] = set()
+    for m in _PAGE_RX.finditer(t):
+        a = int(m.group(1))
+        b = int(m.group(2)) if m.group(2) else a
+        pages.update(range(a, min(b, a + 30) + 1) if b >= a else {a})
+    return {"items": items, "tables": tables, "apps": apps, "pages": pages}
+
+
+def remark_address(remark: str) -> dict[str, dict[str, set]]:
+    """{том: ссылки} — адрес замечания по томам (несколько упоминаний одного тома объединяются)."""
+    out: dict[str, dict[str, set]] = {}
+    for tok, seg in volume_segments(remark):
+        r = address_refs(seg)
+        cur = out.setdefault(tok, {"items": set(), "tables": set(), "apps": set(), "pages": set()})
+        for k, v in r.items():
+            cur[k] |= v
+    return out
+
+
+def _chapters(r: dict) -> set[str]:
+    return {x.split(".")[0] for x in (r.get("items") or set()) | (r.get("tables") or set())}
+
+
+def _app_compat(a: str, b: str) -> bool:
+    return a == b or a.startswith(b + ".") or b.startswith(a + ".")
+
+
+def _in_range(p: int, rng) -> bool:
+    """Страница в диапазоне приложения (±1: «стр.» в ответе бывает номером листа, а не страницы PDF)."""
+    return bool(rng) and rng[0] - 1 <= p <= rng[1] + 1
+
+
+def _fmt_refs(r: dict) -> str:
+    def _k(x: str):
+        return tuple(int(p) for p in x.split(".") if p.isdigit())
+    parts = [f"п. {x}" for x in sorted(r.get("items") or (), key=_k)] + \
+        [f"табл. {x}" for x in sorted(r.get("tables") or (), key=_k)] + \
+        [f"приложение {x}" for x in sorted(r.get("apps") or (), key=_k)]
+    if not parts and r.get("pages"):
+        ps = sorted(r["pages"])
+        parts = [f"стр. {ps[0]}" + (f"–{ps[-1]}" if ps[-1] != ps[0] else "")]
+    return "; ".join(parts[:8])
+
+
+def _loc_vs_address(tok: str, seg: str, addr: dict[str, dict[str, set]], ranges: dict) -> str:
+    """Место правки (часть «где править» для тома tok) против адреса замечания; причина или «»."""
+    L = address_refs(seg)
+    if not any(L.values()):
+        return ""                                 # «Таблица параметров источников выбросов» — сверить нечем
+    R = addr.get(tok) or {}
+    if not any((R.get(k) for k in ("items", "tables", "apps"))):
+        # адреса в этом томе замечание не даёт — но пункт мог прийти из адреса ДРУГОГО тома замечания (Т8, №4:
+        # «Том 6.3, п. 24» из «Раздел 5, Том 5.1.3, п.24»)
+        if L["items"] and not L["apps"]:
+            for ot, orf in addr.items():
+                if ot != tok and L["items"] <= (orf.get("items") or set()):
+                    return (f"место правки (п. {', '.join(sorted(L['items']))}) — пункт из адреса другого документа "
+                            f"(Том {ot}); для тома {tok} замечание пункта не называет — найти место в томе {tok}")
+        return ""
+    if _chapters(R) & _chapters(L):
+        return ""                                 # тот же раздел тома (п. 3.5.1 при адресе «п. 3.3.2») — не спорим
+    if any(_app_compat(a, b) for a in R.get("apps", ()) for b in L["apps"]):
+        # «где править» — ОДНО приложение и страница «было» вне него (№34: «Приложение 4.2 (стр. 29)»); перечень
+        # приложений («Приложения 4.1–4.3 (стр. 25)») — несколько мест, страница «было» относится к одному из них
+        if len(L["apps"]) == 1 and not (L["items"] or L["tables"]) and L["pages"]:
+            rngs = [(b, ranges.get(b)) for b in L["apps"] if ranges.get(b)]
+            if rngs and not any(_in_range(p, r) for p in L["pages"] for _b, r in rngs):
+                b, r = rngs[0]
+                ps = sorted(L["pages"])
+                return (f"в «где править» — приложение {b}, но место (стр. {ps[0]}) вне приложения {b} "
+                        f"(стр. {r[0]}–{r[1]}): «было» взято не из приложения")
+        return ""
+    if L["pages"] and R.get("apps") and any(_in_range(p, ranges.get(a)) for p in L["pages"] for a in R["apps"]):
+        return ""                                 # страница внутри приложения из адреса (№57: «стр. 192» = прил. 4.2)
+    if not (L["items"] or L["tables"] or L["apps"]):
+        apps = [(a, ranges.get(a)) for a in sorted(R.get("apps") or ()) if ranges.get(a)]
+        if not apps:
+            return ""                             # только страницы при адресе из пунктов — сверить нечем
+        return (f"место правки ({_fmt_refs(L)}) — вне " + ", ".join(
+            f"приложения {a} (стр. {r[0]}–{r[1]})" for a, r in apps) + f", названного в замечании (том {tok})")
+    return f"место правки ({_fmt_refs(L)}) не совпадает с адресом замечания ({_fmt_refs(R)}) в томе {tok}"
+
+
+def location_check(a: dict, ranges: dict[str, dict] | None = None) -> str:
+    """Сверка «где править» (общего и по томам) с адресом замечания (v0.58): причина или «». ranges — диапазоны
+    страниц приложений томов ({том: {«4.2»: (195, 246)}}, appendix_ranges): без них страницы не сверяются."""
+    tv = [str(t) for t in (a.get("target_volumes") or [])]
+    if not tv:
+        return ""
+    addr = remark_address(a.get("remark") or "")
+    pairs: list[tuple[str, str]] = []
+    loc = str(a.get("edit_location") or "")
+    if loc.strip():
+        segs = volume_segments(loc)
+        if segs:
+            pairs += [(t, s) for t, s in segs if t in tv]
+        elif len(tv) == 1:
+            pairs.append((tv[0], loc))            # «где править» без тома — единственный том-адресат
+    for t, ed in (a.get("volume_edits") or {}).items():
+        vl = str(ed.get("edit_location") or "") if isinstance(ed, dict) else ""
+        if vl.strip() and str(t) in tv:
+            segs = [(x, s) for x, s in volume_segments(vl) if x == str(t)]
+            pairs += segs or ([] if volume_segments(vl) else [(str(t), vl)])
+    for t, seg in pairs:
+        why = _loc_vs_address(t, seg, addr, (ranges or {}).get(t) or {})
+        if why:
+            return why
+    return ""
+
+
+# ───────────── приложения тома и листы смежных томов (v0.58) ─────────────
+# Заголовок приложения — отдельная строка «Приложение 3.1. Расчет …» вне оглавления (в оглавлении — отточие с
+# номером страницы); приложение длится до заголовка следующего приложения, не вложенного в него (3 → до 4; 3.1 → до 3.2)
+_APP_HEAD_RX = re.compile(r"(?m)^[ \t]*(?:ПРИЛОЖЕНИЕ|Приложение)[ \t]+№?[ \t]*(\d+(?:\.\d+)*)\.?(?:[ \t]+\S[^\n]*)?$")
+_TOC_RX = re.compile(r"(?:\.{6,}|…{3,})\s*\d+\s*$", re.M)
+
+
+def appendix_ranges(chunks: list[dict]) -> dict[str, tuple[int, int]]:
+    """{«3.1»: (стр. начала, стр. конца)} по чанкам одного тома ([{page, text}] в порядке следования)."""
+    heads: list[tuple[int, str]] = []
+    last_page = 0
+    for c in chunks:
+        p = c.get("page")
+        if not isinstance(p, int):
+            continue
+        last_page = max(last_page, p)
+        txt = c.get("text") or ""
+        if _TOC_RX.search(txt):
+            continue
+        for m in _APP_HEAD_RX.finditer(txt):
+            heads.append((p, m.group(1)))
+    heads.sort(key=lambda x: x[0])
+    out: dict[str, tuple[int, int]] = {}
+    for i, (p, num) in enumerate(heads):
+        if num in out:
+            continue
+        end = last_page
+        for p2, n2 in heads[i + 1:]:
+            if n2 != num and not n2.startswith(num + "."):
+                end = p2 - 1 if p2 > p else p2
+                break
+        out[num] = (p, max(p, end))
+    return out
+
+
+_APP_RANGES: dict[str, tuple[float, dict]] = {}
+
+
+def volume_appendix_ranges(project: str) -> dict[str, dict[str, tuple[int, int]]]:
+    """{том ООС: appendix_ranges} по кэшу поиска bm25_corpus.pkl (база не открывается); кэш на процесс."""
+    from ..paths import project_paths
+    fp = project_paths(project)["root"] / "bm25_corpus.pkl"
+    try:
+        mt = fp.stat().st_mtime
+    except OSError:
+        return {}
+    hit = _APP_RANGES.get(project)
+    if hit and hit[0] == mt:
+        return hit[1]
+    out: dict[str, dict] = {}
+    try:
+        import pickle
+        oos = {f: volume_token(f) for f in oos_volumes(project, "OOS").values()}
+        with fp.open("rb") as f:
+            data = pickle.load(f)
+        by: dict[str, list[dict]] = {}
+        for t, pl in zip(data.get("texts") or [], data.get("payloads") or []):
+            fn = (pl or {}).get("file") or ""
+            if fn in oos:
+                pg = str((pl or {}).get("page_number") or "")
+                by.setdefault(fn, []).append({"ci": (pl or {}).get("chunk_index") or 0,
+                                              "page": int(pg) if pg.isdigit() else None, "text": t or ""})
+        for fn, ch in by.items():
+            ch.sort(key=lambda c: c["ci"])
+            out[oos[fn]] = appendix_ranges(ch)
+    except Exception:  # noqa: BLE001 — без диапазонов страницы просто не сверяются
+        out = {}
+    _APP_RANGES.clear()
+    _APP_RANGES[project] = (mt, out)
+    return out
+
+
+def remark_appendices(remark: str, toks) -> list[tuple[str, str]]:
+    """Приложения томов-адресатов, названные в адресе замечания: [(том, «3.1»)] («Том 6.1, приложение 4.2. Том 6.1,
+    приложение 3.1» → 6.1/4.2, 6.1/3.1)."""
+    toks = {str(t) for t in toks or ()}
+    out: list[tuple[str, str]] = []
+    for tok, seg in volume_segments(remark):
+        if tok not in toks:
+            continue
+        for m in _APP_RX.finditer(seg):
+            for x in _num_list(m.group(1), m.group(2)):
+                if (tok, x) not in out:
+                    out.append((tok, x))
+    return out
+
+
+# «лист ТКР.АД - ВР1», «листы ТКР.НО.ВР1-ВР4», «лист ТКР.НО.СО»: шифр листа из основания замечания
+_SHEET_RX = re.compile(
+    r"(?<![А-Яа-яЁёA-Za-z])лист\w*\s+((?:[А-ЯЁA-Z]{2,6}\s*[.\-–—]\s*){1,3})([А-ЯЁA-Z]{1,4})\s*(\d{1,3})?"
+    r"(?:\s*[-–—]\s*(?:[А-ЯЁA-Z]{1,4})?\s*(\d{1,3}))?")
+
+
+def remark_sheets(remark: str, oos_map: dict[str, str] | None = None, limit: int = 6) -> list[tuple[str, str]]:
+    """Листы смежных томов из основания: [(том, шифр «ТКР.НО.ВР1»)], диапазон «ВР1-ВР4» раскрывается."""
+    out: list[tuple[str, str]] = []
+    for tok, _seg in volume_segments(remark):
+        if oos_map and tok in oos_map:
+            continue
+        m0 = re.search(r"(?<![А-Яа-яЁёA-Za-z_])том[аеу]?\s*№?\s*" + re.escape(tok), remark or "", re.I)
+        if not m0:
+            continue
+        rest = (remark or "")[m0.end():]
+        nxt = _TOM_TOK_RX.search(rest)
+        rest = rest[: nxt.start()] if nxt else rest
+        for m in _SHEET_RX.finditer(rest):
+            pre = ".".join(p for p in re.split(r"\s*[.\-–—]\s*", m.group(1).strip()) if p)
+            kind, a, b = m.group(2), m.group(3), m.group(4)
+            nums = [""] if not a else [str(k) for k in range(int(a), (int(b) if b and int(b) >= int(a) else int(a)) + 1)]
+            for n in nums[:limit]:
+                code = f"{pre}.{kind}{n}"
+                if (tok, code) not in out:
+                    out.append((tok, code))
+    return out[:limit]
+
+
+def sheet_rx(code: str) -> re.Pattern:
+    """Регэксп шифра листа в штампе: «ТКР.НО.ВР1» ↔ «…/ТКР.НО.ВР1», «ТКР.АД-ВР1», «ТКР.Ад - ВР1»; «ВР1» ≠ «ВР11»."""
+    parts = [p for p in re.split(r"[.\-–—\s]+", code) if p]
+    last = parts[-1]
+    m = re.match(r"([А-ЯЁA-Z]+)(\d*)$", last, re.I)
+    tail = (re.escape(m.group(1)) + (r"\s*" + m.group(2) if m.group(2) else "")) if m else re.escape(last)
+    body = r"[\s.\-–—]*".join([re.escape(p) for p in parts[:-1]] + [tail])
+    return re.compile(r"(?<![А-Яа-яЁёA-Za-z])" + body + r"(?![\dА-Яа-яЁёA-Za-z])", re.I)
+
+
+_ANY_SHEET_RX = re.compile(r"[А-ЯЁA-Z]{2,5}\s*[.\-–]\s*(?:[А-ЯЁA-Zа-я]{2,5}\s*[.\-–]\s*)?(?:ВР|СО|ГЧ|ПЗ)\s*\d{0,2}(?!\d)")
+
+
+def sheet_pages(chunks: list[dict], code: str) -> set[int]:
+    """Страницы тома со штампом листа code (без оглавления/ведомости документов: на такой странице 3+ разных
+    шифров листов — считается по всей странице, оглавление режется на чанки)."""
+    rx = sheet_rx(code)
+    codes_by_page: dict[int, set[str]] = {}
+    refs_by_page: dict[int, int] = {}
+    hit: set[int] = set()
+    for c in chunks:
+        p = c.get("page")
+        if not isinstance(p, int):
+            continue
+        t = c.get("text") or ""
+        codes_by_page.setdefault(p, set()).update(re.sub(r"[\s.\-–]", "", x.upper()) for x in _ANY_SHEET_RX.findall(t))
+        # строки-ссылки «стр. 177» — признак содержания/ведомости документов (3.1.1 стр. 4: шифр ВР1 один на странице)
+        refs_by_page[p] = refs_by_page.get(p, 0) + len(_TOC_PAGE_REF_RX.findall(t))
+        if rx.search(t):
+            hit.add(p)
+    return {p for p in hit if len(codes_by_page.get(p, ())) < 3 and refs_by_page.get(p, 0) < 3}
+
+
+_TOC_PAGE_REF_RX = re.compile(r"(?m)^\s*(?:\|\s*)?стр\.\s*\d+(?:\s*[-–]\s*\d+)?\s*(?:\|\s*)?$")
+
+
+def looks_like_toc(text: str) -> bool:
+    """Фрагмент — содержание/ведомость документов (отточия с номерами страниц, 3+ ссылок «стр. N» отдельными строками,
+    3+ разных шифров листов), а не данные: тема «объёмы работ» приносила ведомость документов ТКР.АД стр. 4 (№61/62/66)."""
+    t = text or ""
+    if len(_TOC_RX.findall(t)) >= 2 or len(_TOC_PAGE_REF_RX.findall(t)) >= 3:
+        return True
+    return len({re.sub(r"[\s.\-–]", "", x.upper()) for x in _ANY_SHEET_RX.findall(t)}) >= 3
 
 
 def _norm_key(ident: str) -> str:

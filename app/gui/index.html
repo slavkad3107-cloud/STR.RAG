@@ -46,6 +46,9 @@ tr:hover td{background:#f7fafd}
 .badge{display:inline-block;font-size:12px;border-radius:9px;padding:1px 8px;background:#e7ecf3}
 .badge.w{background:#fde3d6;color:var(--warn)}
 .badge.g{background:#dcf2e3;color:var(--ok)}
+/* первая пометка под бейджем в списке ответов — не выше двух строк (v0.58: высокий бейдж в узкой колонке) */
+.flag2{font-size:11px;line-height:1.25;color:var(--warn);margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;
+       -webkit-box-orient:vertical;overflow:hidden}
 .split{display:flex;gap:12px;align-items:flex-start}
 .split>.l{flex:1;min-width:340px}.split>.r{flex:1.4}
 #ansDetail{white-space:pre-wrap;background:#fff;border:1px solid var(--line);
@@ -567,12 +570,12 @@ async function renderAnswers() {
   </div>
   <div class="split">
     <div class="l card tscroll" style="max-height:78vh;overflow:auto;flex:1;padding-top:0">
-      <table><thead><tr><th>№</th><th>Замечание</th><th>Ответ</th><th style="width:86px">Статус</th><th style="width:110px">Правка</th></tr></thead>
+      <table><thead><tr><th>№</th><th>Замечание</th><th>Ответ</th><th style="width:104px">Статус</th><th style="width:110px">Правка</th></tr></thead>
       <tbody>${d.answers.map((a,i) => `
         <tr id="ansRow${i}" onclick="showAns(${i})" style="cursor:pointer">
           <td>${esc(a.number)}</td><td class="msg">${esc((a.remark||"").slice(0,110))}</td>
           <td class="msg">${esc((a.answer||"").slice(0,110))}</td>
-          <td><span class="badge ${flagCls(a)}" title="${flagged(a) ? esc(a.review_flags.join("; ")) : ""}">${(a.needs_ai || !(a.answer||"").trim()) ? "⚠ без ИИ" : (stRu[a.status]||"?") + flagShort(a)}</span></td>
+          <td>${listBadge(a, stRu)}</td>
           <td class="msg" id="ansPl${i}">${a.edit_shall ? (a.edit_location ? esc(ruSec(a.edit_location).slice(0,40)) : "есть") : "—"}</td>
         </tr>`).join("") || "<tr><td colspan=5>ответов пока нет — загрузите файл замечаний и нажмите «① Найти ответы»</td></tr>"}
       </tbody></table>
@@ -590,6 +593,16 @@ async function renderAnswers() {
    а принятие такого ответа спрашивает подтверждение (decideSel) */
 function flagged(a) { return (a.review_flags || []).length > 0 && a.status !== "rejected"; }
 function flagCls(a) { return flagged(a) ? "w" : a.status === "accepted" ? "g" : a.status === "proposed" ? "w" : ""; }
+/* бейдж статуса в СПИСКЕ ответов (v0.58, Т9–Т11: «высокий бейдж в узкой колонке» — «принят · ⚠ правка не завершена
+   (+3)» в колонке 86 px переносился на 4–5 строк): в цветной плашке — статус и число пометок одной строкой, под ней —
+   первая пометка мелко, не длиннее двух строк; все пометки — во всплывающей подсказке и в карточке ответа */
+function listBadge(a, stRu) {
+  if (a.needs_ai || !(a.answer || "").trim()) return `<span class="badge w nowrap">⚠ без ИИ</span>`;
+  const fl = flagged(a) ? a.review_flags : [];
+  const tip = fl.length ? ` title="${esc(fl.join("; "))}"` : "";
+  return `<span class="badge ${flagCls(a)} nowrap"${tip}>${esc((stRu || {})[a.status] || "?")}${fl.length ? " · ⚠ " + fl.length : ""}</span>` +
+    (fl.length ? `<div class="flag2"${tip}>${esc(fl[0])}${fl.length > 1 ? ` (+${fl.length - 1})` : ""}</div>` : "");
+}
 function flagShort(a) {
   const fl = a.review_flags || [];
   return flagged(a) ? " · ⚠ " + fl[0] + (fl.length > 1 ? ` (+${fl.length - 1})` : "") : "";
@@ -676,13 +689,18 @@ function toggleClip(btn) {
   if (!box) return;
   btn.textContent = box.classList.toggle("clip") ? "▼ показать целиком" : "▲ свернуть";
 }
-/* блок предпросмотра одной правки (по «🔎 Проверить размещение правок»): «станет» — целиком (shall_full) */
-function previewBlock(ch) {
+/* блок предпросмотра одной правки (по «🔎 Проверить размещение правок»): «станет» — целиком (shall_full).
+   v0.58 (приёмки Т9–Т11: «причина „Принять место не предлагается“ показана дважды подряд»): причину показывает
+   blockedNotes над предпросмотром — здесь её строки больше нет; подсказка плана (hint), которую blockedNotes уже
+   показал вместо причины (правка «вручную» без кандидата), в заголовке не повторяется. cands — кандидаты места ответа.
+   «указано: Том 6.1, раздел OOS…» в строке размещения — по-русски (ruSec), как «где» */
+function previewBlock(ch, cands) {
   const was = ch.was || "", shall = ch.shall || "";
+  const hasCand = (cands || []).some(c => String(c.volume) === String(ch.volume));
+  const hintNoted = !hasCand && !ch.blocked && ch.mode === "manual" && !!ch.hint;
   // одной строкой: #ansDetail — white-space:pre-wrap, перенос в шаблоне дал бы пустую строку
   let h = `<div style="margin:4px 0;padding:4px 6px;border-left:3px solid var(--b)">` +
-    `<div class="mut"><b>том ${esc(ch.volume)}</b> · ${esc(ch.placed || "")}${ch.hint ? ` <span class="warn">(${esc(ch.hint)})</span>` : ""}</div>` +
-    (ch.blocked ? `<div class="mut">Кнопка «Принять место» не предлагается: ${esc(ch.blocked)}</div>` : "");
+    `<div class="mut"><b>том ${esc(ch.volume)}</b> · ${esc(ruSec(ch.placed || ""))}${ch.hint && !hintNoted ? ` <span class="warn">(${esc(ch.hint)})</span>` : ""}</div>`;
   if (was && shall) {
     const d = diffHtml(was, shall);
     h += clipBox("Было / найдено в томе (удалённое зачёркнуто):", d.was, was.length) +
@@ -789,6 +807,7 @@ function showAns(i) {
     ${notReadyWarn(a)}
     ${a.was_kept_from_previous ? `<div class="msg">«Было» сохранено из прошлого прогона (тогда цитата была подтверждена по тому).</div>` : ""}
     ${a.location_mismatch ? `<div class="warn">⚠ «Где править» указывает на чужой том (не том-адресат) — уточните адрес правки в томе ООС.</div>` : ""}
+    ${(a.location_item_mismatch && !a.location_mismatch) ? `<div class="warn">⚠ «Где править» не совпадает с адресом замечания${a.location_mismatch_reason ? ": " + esc(a.location_mismatch_reason) : ""} — сверьте пункт, таблицу или приложение.</div>` : ""}
     <h3>КАК БЫЛО ${a.was_verified ? '<span class="badge g">цитата подтверждена в томе</span>' : (a.edit_was ? '<span class="badge w">не проверено</span>' : "")}</h3>${ta("edWas", a.edit_was, 3)}
     ${a.edit_was_unverified ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${esc(a.edit_was_unverified.slice(0,300))}» — впишите дословную цитату из тома или оставьте пустым.</div>` : ""}
     ${((window._placeCands||{})[String(a.number)]||[]).length ? `<div class="warn">Программа предлагает место для этой правки — проверьте и подтвердите кнопкой. «Принять место»: найденный абзац тома станет «было» и при записи заменится текстом правки. «Вставить после заголовка»: текст правки встанет сразу после заголовка пункта, прежний текст пункта останется — проверьте, нет ли противоречия.</div>` +
@@ -808,7 +827,7 @@ function showAns(i) {
     <div class="mut">встанет в том: ${pl ? esc(pl) : "нажмите «🔎 Проверить размещение правок» (нужны загруженные тома во ВЫГРУЗКЕ)"}</div>
     ${blockedNotes((window._previewCh||{})[String(a.number)], (window._placeCands||{})[String(a.number)])}
     ${((window._previewCh||{})[String(a.number)]||[]).length ? `<div class="mut" style="margin-top:4px"><b>ПРЕДПРОСМОТР ПРАВКИ</b> — было → станет (удалённое зачёркнуто красным, добавленное — зелёным; куда и как — в строке над текстом):</div>` +
-      window._previewCh[String(a.number)].map(previewBlock).join("") : ""}
+      window._previewCh[String(a.number)].map(ch => previewBlock(ch, (window._placeCands||{})[String(a.number)])).join("") : ""}
     ${veEditor(a)}
     <label>ПРИЛОЖИТЬ (документы через «;»): <input type="text" id="edAtt" value="${esc((a.attachments||[]).join("; "))}" style="width:100%"></label>
     <label>НЕ ХВАТАЕТ ДАННЫХ: <input type="text" id="edMiss" value="${esc(a.missing_data)}" style="width:100%"></label>
@@ -878,10 +897,25 @@ function veList(a) {
   return Object.entries(a.volume_edits || {}).filter(([t, e]) => e && typeof e === "object");
 }
 /* то, чем заполнены поля формы: «где» — по-русски (как верхнее «где»), «было» — только найденное в томе
-   (пересказ ИИ — отдельной строкой, иначе его сохранили бы как цитату) */
+   (пересказ ИИ — отдельной строкой, иначе его сохранили бы как цитату); «стало» — без значков выделения markdown
+   (v0.58, Т9–Т11: «**» в правке по тому 6.2 у №35; block1_answers чистит только верхние поля; «____» — поле для
+   значения, не разметка). Поле сохраняется, только если эксперт его изменил (veChanges сравнивает с этим же видом).
+   v0.58, доработка (проверка ui): снимается только ПАРНАЯ разметка вокруг текста — «**…**», «__…__», «`…`»; знаки
+   внутри слов и записей остаются («__init__.py», «my_var__x», «x**2 + y**3», одиночная «**»). Та же запись, что
+   answers_table.plain_md (сдаточные таблицы) — форма и таблица показывают одно и то же */
 function veOrig(a) {
+  const md = s => {
+    for (let k = 0; k < 3; k++) {             // вложенное «**жирный `код`**» — за несколько проходов
+      const n = s.replace(/(?<![0-9A-Za-zА-Яа-яЁё_*])(\*\*|__)(?=[^\s*_])((?:(?!\1|\n[ \t]*\n)[\s\S])*?[^\s*_])\1(?![0-9A-Za-zА-Яа-яЁё_*]|\.[0-9A-Za-zА-Яа-яЁё])|`([^`\n]+)`/g,
+                          (m, d, b, c) => d ? b : c);
+      if (n === s) break;
+      s = n;
+    }
+    return s;
+  };
   const o = {};
-  for (const [t, e] of veList(a)) o[t] = {edit_location: ruSec(e.edit_location || ""), edit_was: e.edit_was || "", edit_shall: e.edit_shall || ""};
+  for (const [t, e] of veList(a)) o[t] = {edit_location: ruSec(e.edit_location || ""), edit_was: e.edit_was || "",
+                                          edit_shall: md(String(e.edit_shall || ""))};
   return o;
 }
 function veEditor(a) {
@@ -1033,7 +1067,7 @@ async function renderExport() {
     <button class="sec" onclick="$('corrInp').click()">📄 Загрузить исходные тома (docx / doc / pdf / rtf / odt)…</button>
     <input type="file" id="corrInp" hidden multiple accept=".docx,.doc,.pdf,.rtf,.odt,.docm" onchange="corrUpload(this.files)">
     <table style="margin:6px 0"><tbody>${cv.volumes.map(v =>
-      `<tr><td>${esc(v.name)}${v.note ? ` <span class="msg">· ${esc(v.note)}</span>` : ""}</td><td style="width:80px">${v.kb} КБ</td>
+      `<tr><td>${esc(v.name)}${corrOrigNote(v)}${v.note ? ` <span class="msg">· ${esc(v.note)}</span>` : ""}</td><td style="width:80px">${v.kb} КБ</td>
        <td style="width:60px"><button class="sec" data-cdel="${esc(v.name)}">✖</button></td></tr>`).join("") ||
       "<tr><td class='msg'>исходные тома не загружены</td></tr>"}</tbody></table>
     <div class="msg"><b>Что получится:</b><br>
@@ -1086,6 +1120,21 @@ async function corrUpload(files) {
   toast(`Загружено томов: ${n}`); await renderExport();
   if ($("corrBox")) $("corrBox").textContent = notes.join("\n");
 }
+/* исходник тома в списке загруженных томов (v0.58, приёмки Т9–Т11: «PDF поверх оригинала» у томов «.docx» — в
+   списке и в финал-проверке том из PDF назывался своей Word-конверсией, и было не понять, что исходник — PDF) */
+function corrOrigNote(v) {
+  return v && v.from_pdf ? ` <span class="msg">· исходник — PDF${v.orig ? ` «${esc(v.orig)}»` : ""}: правки лягут выносками поверх него («_ПРАВКИ.pdf»), этот Word — рабочая копия</span>` : "";
+}
+/* заголовок тома в финал-проверке: том из PDF — именем PDF-исходника (а не его Word-конверсии); «PDF поверх
+   оригинала» — только у такого тома (from_pdf; в старых отчётах признака может не быть — тогда по наличию PDF) */
+function corrVolTitle(v) {
+  const fromPdf = v.from_pdf === true || (v.from_pdf === undefined && !!(v.pdf && v.pdf.output));
+  return fromPdf ? `<b>${esc(String(v.volume || "").replace(/\.docx$/i, ".pdf"))}</b> <span class="msg">(исходник PDF; Word — рабочая копия${v.output ? ` «${esc(v.output)}»` : ""})</span>`
+                 : `<b>${esc(v.volume)}</b>${v.output ? ` <span class="msg">→ «${esc(v.output)}»</span>` : ""}`;
+}
+function corrPdfShown(v) {
+  return !!(v.pdf && v.pdf.output) && v.from_pdf !== false;
+}
 function renderCorrReport(rep) {
   const box = $("corrReport"); if (!box) return;
   if (!rep.volumes) { box.innerHTML = ""; return; }
@@ -1093,8 +1142,8 @@ function renderCorrReport(rep) {
   box.innerHTML = `<h3>Финал-проверка откорректированного раздела</h3>
     <div class="msg">заменено ${st.replace||0} · вставлено под заголовок ${st.insert||0} · вручную ${st.manual||0} · пропущено ${st.skip||0} · не внесено ${st.missing||0} ·
       приложений зарезервировано ${st.reserved||0} ${rep.report_docx ? `<button class="sec" onclick="openPath(${JSON.stringify(rep.report_docx)})">Открыть отчёт</button>` : ""}</div>
-    ${rep.volumes.map(v => `<b>${esc(v.volume)}</b>${v.error ? ` <span class="warn">⚠ ${esc(v.error)}</span>` : ""}
-      ${v.pdf && v.pdf.output ? ` <span class="msg">· PDF поверх оригинала: по месту ${v.pdf.placed}, у пункта ${v.pdf.at_heading||0}, в сводке на стр. 1 — ${v.pdf.loose||0} (всего ${v.pdf.total})
+    ${rep.volumes.map(v => `${corrVolTitle(v)}${v.error ? ` <span class="warn">⚠ ${esc(v.error)}</span>` : ""}
+      ${corrPdfShown(v) ? ` <span class="msg">· PDF поверх оригинала: по месту ${v.pdf.placed}, у пункта ${v.pdf.at_heading||0}, в сводке на стр. 1 — ${v.pdf.loose||0} (всего ${v.pdf.total})
         <button class="sec" onclick="openPath(${JSON.stringify(v.pdf.output)})">Открыть PDF</button></span>` : (v.pdf && v.pdf.error ? ` <span class="warn">PDF: ${esc(v.pdf.error)}</span>` : "")}
       <table><thead><tr><th>№</th><th>Статус</th><th>Куда / способ</th><th>Приложения</th></tr></thead>
       <tbody>${(v.rows||[]).map(r => `<tr><td>${esc(r.number)}</td><td>${esc(r.status)}</td>
@@ -1172,6 +1221,7 @@ async function renderUprza() {
       Выгрузка <b>справочная</b>: параметры источников (высота, диаметр, координаты, ГВС) расчётчик вносит в УПРЗА по
       приложению тома. Файлы — в папке объекта (out), открываются в Excel; что в каком файле — в «ЗАДАНИЕ_УПРЗА.txt».<br>
       «Импортировать результаты» — загрузить результаты расчёта рассеивания из УПРЗА (txt / csv / xlsx), чтобы увидеть превышения ПДК.</div>
+    ${uprFormatHelp(d.format_help)}
     <button class="act" id="uprBtn" onclick="doExport2()">📤 Сформировать выгрузку для УПРЗА</button>
     <button class="sec" onclick="$('uprInp').click()">📥 Импортировать результаты…</button>
     <input type="file" id="uprInp" hidden accept=".txt,.csv,.xlsx" onchange="upUprza(this.files[0])">
@@ -1183,6 +1233,13 @@ async function renderUprza() {
       `<tr><td>${esc(r.code)}</td><td>${esc(r.name)||"—"}</td><td>${r.max_pdk}</td></tr>`).join("") ||
       "<tr><td colspan=3>результаты не импортированы</td></tr>"}</tbody></table>
   </div>`;
+}
+/* формат файла импорта результатов УПРЗА — справка с сервера (uprza_import.IMPORT_FORMAT: одно описание с ЗАДАНИЕМ;
+   v0.58, приёмки Т9–Т11: «формат импорта без описания столбцов»). Старый сервер её не отдаёт — справки нет */
+function uprFormatHelp(lines) {
+  if (!(lines || []).length) return "";
+  return `<details style="margin:4px 0"><summary>Какой файл результатов можно импортировать (столбцы)</summary>` +
+    `<div class="msg">${lines.map(esc).join("\n")}</div></details>`;
 }
 async function doExport2() {
   const b = $("uprBtn"), m = $("uprMsg");

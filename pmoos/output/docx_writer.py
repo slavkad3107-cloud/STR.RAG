@@ -2181,6 +2181,28 @@ def _alnum_key(t: str) -> str:
     return re.sub(r"[^0-9a-zа-я]+", "", (t or "").lower().replace("ё", "е"))
 
 
+# v0.58 (приёмка Т11, ТОП-10 п. 10: «при сверке неразрывные пробелы и дефисы не приводятся к обычным»): ИИ пишет
+# «ГОСТ 12.1.005‑88», «№ 0456/23‑01» с неразрывным дефисом U+2011 и узким неразрывным пробелом U+202F, а справочник
+# нормативов, «было» и тома — с обычными. Сверка словами (_tok_norm, _alnum_key) их и так не различает; различали
+# сверки по самой записи: номер норматива (volumes._norm_key берёт «\d[\d./\-]*\d» — на «‑» номер рвался:
+# «12.1.005‑88» → «12.1.005», и действующий ГОСТ из справочника шёл в «ссылки без источника», 6.2 №54) и «сущность
+# есть в этом тексте» (_entity_in). Метки флагов остаются как написал ИИ — нормализуется только сравнение.
+_CMP_CHARS = str.maketrans({"\u00a0": " ", "\u202f": " ", "\u2007": " ", "\u2009": " ", "\u200a": " ",
+                            "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-"})
+
+
+def _cmp_chars(t: str) -> str:
+    """Текст для СРАВНЕНИЯ: неразрывные и узкие пробелы → обычный пробел, дефисы U+2010–U+2013 → «-» (длина та же —
+    позиции совпадений не сдвигаются)."""
+    return (t or "").translate(_CMP_CHARS)
+
+
+def _norm_key_cmp(ident: str) -> str:
+    """volumes._norm_key по тексту с обычными пробелами и дефисами (см. _cmp_chars)."""
+    from ..pipeline.volumes import _norm_key
+    return _norm_key(_cmp_chars(ident))
+
+
 def _tok_norm(t: str) -> str:
     """Слова через один пробел с пробелами по краям (строчные, ё→е, прочее — пробел), как
     volumes.tok_norm: «подстрока с пробелами по краям» = совпадение по границам слов."""
@@ -2204,6 +2226,59 @@ def _tok_near(pool: str, tok: str, before: "re.Pattern | None" = None, after: "r
         i = pool.find(pat, i + 1)
         n += 1
     return False
+
+
+def _tok_glued_left(pool: str, tok: str, raw: str = "") -> bool:
+    """Название из нескольких слов есть в pool, но первое слово приклеено к предыдущему: в тексте тома-конверсии из
+    PDF пропал пробел («светильникВолна\\nLED-100» → « светильникволна led 100 »). v0.58 (приёмка Т11, №66: «Волна
+    LED‑100» из самого тома 6.3 шла в «ссылки без источника»). Только для названия от двух слов, первое — не короче
+    4 букв (короткое «Тех» нашлось бы в «экотех»); справа — граница слова, как у _tok_near.
+    Склейка должна быть видна, иначе любое название проходило бы как конец более длинного слова (проверка v0.58 ui:
+    «Есть вода 5» подтверждалось словом «лесть»): приклеенная слева часть — сама слово от 4 букв и (а) встречается в
+    том же тексте отдельным словом («светильник» в томе 6.3 есть) или (б) в исходном тексте raw название начинается
+    с заглавной сразу после строчных («светильникВолна» — _camel_glued; у пула слов регистра уже нет)."""
+    words = (tok or "").split()
+    if len(words) < 2 or len(words[0]) < 4 or not words[0].isalpha() or not pool:
+        return False
+    pat = tok + " "
+    i = pool.find(pat)
+    n = 0
+    camel = None
+    while i >= 0 and n < 2000:
+        left = pool[pool.rfind(" ", 0, i) + 1:i]
+        if len(left) >= 4 and left.isalpha():
+            if " " + left + " " in pool:
+                return True
+            if camel is None:
+                camel = _camel_glued(raw, words)
+            if camel:
+                return True
+        i = pool.find(pat, i + 1)
+        n += 1
+    return False
+
+
+_GLUE_W = "0-9A-Za-zА-Яа-яЁё"
+
+
+def _camel_glued(raw: str, words: list) -> bool:
+    """В исходном тексте есть название (слова в форме _tok_norm) с заглавной первой буквой сразу после четырёх
+    строчных: «светильникВолна\\nLED-100» — пробел потерян при конверсии (v0.58, _tok_glued_left). Разделители между
+    словами — любые незнаковые (как у _tok_norm), справа — граница слова; «е» = «е/ё»."""
+    if not raw or not words or not words[0]:
+        return False
+
+    def ci(w: str) -> str:
+        return "".join("[её]" if ch == "е" else re.escape(ch) for ch in w)
+
+    w0 = words[0]
+    first = "[ЕЁ]" if w0[0] == "е" else re.escape(w0[0].upper())
+    rx = (r"(?<=[a-zа-яё]{4})" + first + "(?i:" + ci(w0[1:]) + ")"
+          + "".join(r"[^" + _GLUE_W + r"]+(?i:" + ci(w) + ")" for w in words[1:]) + r"(?![" + _GLUE_W + "])")
+    try:
+        return re.search(rx, raw) is not None
+    except re.error:
+        return False
 
 
 # тип документа перед номером: «постановлением … № 274», «ИЗА № 5503», «лицензия № 12345-2024»
@@ -2407,7 +2482,13 @@ def _orgish(name: str, before: str) -> bool:
 
 
 def _entity_in(label: str, shall: str) -> bool:
-    """Сущность из списка перепроверки относится к этому «стало» (а не к правке другого тома)."""
+    """Сущность из списка перепроверки относится к этому «стало» (а не к правке другого тома).
+    v0.58: сравнение без различия обычных/неразрывных пробелов и дефисов и без различия пробела и переноса строки
+    (_cmp_chars): метка «№ 0456/23‑01» (U+202F, U+2011) есть и в «стало», которое эксперт перепечатал с обычными
+    знаками, и в «было» из тома, где та же запись разбита переносом строки."""
+    def _w(t: str) -> str:
+        return re.sub(r"\s+", " ", _cmp_chars(t))
+    label, shall = _w(label), _w(shall)
     m = re.match(r"название документа «(.+?)»?$", label)
     if m:
         return m.group(1)[:40] in shall
@@ -2526,7 +2607,10 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
         if "_" in name or "<" in name or not _orgish(name, s[:m.start()]):
             continue
         t = _tok_norm(name).strip()
-        if t and not any(_tok_near(p, t) for p in pools_req):
+        # v0.58 (Т11, №66): в томе-конверсии из PDF название бывает приклеено к слову перед ним («светильникВолна
+        # LED-100») — это то же название, а не выдумка (_tok_glued_left; пул и его исходный текст — парами: pools_req и
+        # raws_req собраны в одном порядке)
+        if t and not any(_tok_near(p, t) or _tok_glued_left(p, t, r) for p, r in zip(pools_req, raws_req)):
             _add(out, m.group(0))                          # «Полигон‑IV», «ЭкоТех»
     for m in _TOPO_ORG_RX.finditer(s):
         # Т8, A13(3а): «Псковский завод переработки асфальтобетонной крошки» (без кавычек и ООО)
@@ -2635,7 +2719,8 @@ def _registry_conflict(shall: str, start: int, end: int, head: str) -> "tuple[st
     чем акт) не сверяется: номер принадлежит ему."""
     try:
         from ..normatives.engine import _registry
-        from ..pipeline.volumes import _norm_key
+        from ..pipeline.volumes import _norm_key as _nk_src  # noqa: F401 — модуль доступен (иначе except)
+        _norm_key = _norm_key_cmp            # v0.58: «12.1.005‑88» = «12.1.005-88» (_cmp_chars)
         k = _norm_key(head)
         if not k:
             return None
@@ -2741,7 +2826,8 @@ def _registry_title(title: str, ref_with_number: str = "") -> bool:
     ним; если номер справочнику неизвестен — по любому названию справочника."""
     try:
         from ..normatives.engine import _registry
-        from ..pipeline.volumes import _norm_key
+        from ..pipeline.volumes import _norm_key as _nk_src  # noqa: F401 — модуль доступен (иначе except)
+        _norm_key = _norm_key_cmp            # v0.58: «12.1.005‑88» = «12.1.005-88» (_cmp_chars)
         k = _alnum_key(title)[:40]
         if not k:
             return False
@@ -2962,12 +3048,14 @@ def _stale_near_window(ix: "_Index", i: int, k: int, shall: str, radius: int = 4
     осталось «…приложениях к постановлению … № 913»)."""
     try:
         from ..normatives.engine import _registry
-        from ..pipeline.volumes import _norm_key
+        from ..pipeline.volumes import _norm_key as _nk_src  # noqa: F401 — модуль доступен (иначе except)
+        _norm_key = _norm_key_cmp            # v0.58: «12.1.005‑88» = «12.1.005-88» (_cmp_chars)
         reg = _registry()
     except Exception:  # noqa: BLE001
         return ""
     around = " ".join(decode_garbled(ix.text[j]) for j in list(range(max(0, i - radius), i))
                       + list(range(i + k, min(len(ix.text), i + k + radius))))
+    around, shall = _cmp_chars(around), _cmp_chars(shall)      # v0.58: «№ 2409‑р» = «№ 2409-р»
     for item in reg.values():
         if str(item.get("status") or "") not in ("replaced", "cancelled"):
             continue
@@ -3590,7 +3678,8 @@ def _known_actual(ref: str, full: str = "", doc_type: str = "") -> bool:
     запись и при несовпадении даты сразу «нет»)."""
     try:
         from ..normatives.engine import _registry
-        from ..pipeline.volumes import _norm_key
+        from ..pipeline.volumes import _norm_key as _nk_src  # noqa: F401 — модуль доступен (иначе except)
+        _norm_key = _norm_key_cmp            # v0.58: «12.1.005‑88» = «12.1.005-88» (_cmp_chars)
         if re.match(r"\s*(?:ст\.|стать)", ref, re.I):
             return False                       # статья кодекса — не норматив из справочника
         k = _norm_key(ref)
@@ -3655,7 +3744,8 @@ def _stale_normative_nearby(texts: list[str], mark: str, shall: str, radius: int
     уже называет его замену («№ 913» рядом с новым «№ 1043»). pos — строка с меткой (по умолчанию первая)."""
     try:
         from ..normatives.engine import _registry
-        from ..pipeline.volumes import _norm_key
+        from ..pipeline.volumes import _norm_key as _nk_src  # noqa: F401 — модуль доступен (иначе except)
+        _norm_key = _norm_key_cmp            # v0.58: «12.1.005‑88» = «12.1.005-88» (_cmp_chars)
         reg = _registry()
     except Exception:  # noqa: BLE001
         return ""
@@ -3666,6 +3756,7 @@ def _stale_normative_nearby(texts: list[str], mark: str, shall: str, radius: int
             return ""
     around = " ".join(decode_garbled(t) for j, t in enumerate(texts[max(0, pos - radius): pos + radius + 1])
                       if j != min(pos, radius))
+    around, shall = _cmp_chars(around), _cmp_chars(shall)      # v0.58: «№ 2409‑р» = «№ 2409-р»
     for item in reg.values():
         if str(item.get("status") or "") not in ("replaced", "cancelled"):
             continue

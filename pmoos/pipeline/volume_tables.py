@@ -17,6 +17,9 @@
      склеивается; период — по подписи таблицы, шапке («за весь период реконструкции») или ближайшему заголовку выше.
      Контроль: номера строк подряд, у каждой строки все значения, итог каждого класса и общий итог = сумме строк
      (с допуском на округление строк тома). ИТОГОВ В ТОМЕ НЕТ — программа их НЕ считает.
+  3. ПЛАТА ЗА РАЗМЕЩЕНИЕ ОТХОДОВ (v0.58, Т12) — таблица «Расчет платы … от размещения отходов» (в томах Опочки табл. 7.5):
+     строки-разделы «Период реконструкции. Отходы …», строки (масса, ставка, коэффициент, плата — текстом), итоги «ИТОГО …»
+     как в томе; итоги сверяются с суммой плат строк, не считаются; итоги тома находятся и без разбора таблицы (fee_totals).
 
 Тексты томов берутся из корпуса поиска (тот же, что у сверки значений со страницами; файл bm25_corpus.pkl проекта):
 векторная база (Qdrant) для этого не открывается.
@@ -467,6 +470,253 @@ def waste_tables(chunks: list[dict], pk_file: dict[str, str],
     return out
 
 
+# ─────────────────────────── плата за размещение отходов (v0.58) ───────────────────────────
+# v0.58 (Т12, п. 2): таблицы платы 10.2.x писал ИИ — 26 строк из 26 верны, а итог ПК 2 «4 283 230,61» выдуман (в томе 6.2,
+# стр. 108 и по сумме строк — 4 310 260,61). Теперь таблицу платы строит программа из табл. «Расчет платы за негативное
+# воздействие … от размещения отходов» тома своего ПК (в томах Опочки — табл. 7.5): № п.п., наименование, класс, масса
+# т/период, ставка руб./т, доп. коэффициент, плата руб./период — ТЕКСТОМ, как в томе; строки-разделы («Период
+# реконструкции. Отходы, относящиеся к твердым коммунальным отходам»), итоги «ИТОГО за размещение…», «ИТОГО за период…» —
+# как в томе, на своих местах. Итоги программа НЕ считает: только сверяет их с суммой строк (status).
+_F_CAP_OK_RX = re.compile(r"плат\w*.{0,80}?размещени\w*\s+отход|размещени\w*\s+отход\w*.{0,60}?плат", re.I | re.S)
+_F_HEAD_OK_RX = re.compile(r"ставк", re.I)
+_F_HEAD_PAY_RX = re.compile(r"Платеж|Плата", re.I)
+_F_SECTION_RX = re.compile(r"^\s*Период\s+(?:реконструкци|строительств|эксплуатаци)\w*\b", re.I)
+_F_TOTAL_RX = re.compile(r"^\s*(?:ИТОГО|Итого|ВСЕГО|Всего)\b")
+_F_VAL_RX = re.compile(rf"^\s*({_W_NUM}|[-–—])\s*$")
+_F_TAIL_VAL_RX = re.compile(rf"[:\s]({_W_NUM})\s*$")
+_F_HEAD_LINE_RX = re.compile(r"^(?:N|№|п\.?|п\.\s*п\.?)$|Наименовани|отходов$|Класс|опасност|Количеств|образующ|классам|"
+                             r"ности|т/период|Мiотх|ставк|руб\.|Нiбл|Доп\.|фициент|гг\.|Платеж|размещени|пределах|"
+                             r"установлен|ных\s+норма|тивов", re.I)
+
+
+def _f_period(s: str) -> str:
+    k = ue.period_key(s or "")
+    if k != PER_U:
+        return k
+    low = (s or "").lower()
+    if "реконструкц" in low or "строительств" in low:
+        return PER_C
+    if "эксплуатац" in low:
+        return PER_O
+    return PER_U
+
+
+def parse_fee_tables(units: list[tuple]) -> list[dict]:
+    """Таблицы «Расчет платы … от размещения отходов» тома (единицы stitch_chunks одного файла) → [{table_no, caption,
+    items, pages, status, ok}]. Элемент: {"type": "section", "text", "period"} — строка-раздел тома; {"type": "row", "no",
+    "name", "class", "vals": [масса, ставка, коэф., плата], "page", "period"}; {"type": "total", "label", "value", "page",
+    "period"} — итог как в томе (подпись склеена из строк)."""
+    lines = _w_lines(units)
+    n = len(lines)
+    tables: list[dict] = []
+    i = 0
+    while i < n:
+        page, s = lines[i][0], lines[i][1].strip()
+        mcap = _W_CAP_RX.match(s)
+        if not mcap:
+            i += 1
+            continue
+        cap_parts = [mcap.group(2)] if mcap.group(2).strip() else []
+        head: list[str] = []
+        j = i + 1
+        while j < n and j <= i + 60:
+            t = lines[j][1].strip()
+            if not t:
+                j += 1
+                continue
+            if _W_CAP_RX.match(t) or _F_SECTION_RX.match(t) or _F_TOTAL_RX.match(t) or \
+                    (_W_ROWNO_RX.match(t) and head and j + 1 < n and re.match(r"[А-ЯЁA-Z(]", lines[j + 1][1].strip() or "x")):
+                break
+            if not head and len(cap_parts) < 8 and not re.match(r"^(?:N|№)$", t):
+                cap_parts.append(t)
+            else:
+                head.append(t)
+            j += 1
+        cap = ue._dehyphen_join(cap_parts)
+        htxt = " ".join(head)
+        if not (_F_CAP_OK_RX.search(cap) and _F_HEAD_OK_RX.search(htxt) and _F_HEAD_PAY_RX.search(htxt)):
+            i = max(j, i + 1)
+            continue
+        head_set = set(head)
+        tab = {"table_no": mcap.group(1), "caption": cap[:300], "items": [], "page": page}
+        per = _f_period(cap) if not re.search(r"реконструкц\w*\s+и\s+эксплуатац|строительств\w*\s+и\s+эксплуатац",
+                                                cap, re.I) else PER_U
+        unexplained = 0
+        k = j
+        while k < n:
+            pg, t = lines[k][0], lines[k][1].strip()
+            if not t:
+                k += 1
+                continue
+            if _W_CAP_RX.match(t) or (_W_SECTION_RX.match(t) and not _W_ROWNO_RX.match(t)):
+                break
+            if _F_SECTION_RX.match(t) and len(t) <= 160:
+                per = _f_period(t)
+                tab["items"].append({"type": "section", "text": t, "period": per, "page": pg})
+                unexplained = 0
+                k += 1
+                continue
+            if _F_TOTAL_RX.match(t):
+                parts, val, q = [], None, k
+                while q < n and len(parts) < 6:
+                    u = lines[q][1].strip()
+                    if not u:
+                        q += 1
+                        continue
+                    if parts and _F_VAL_RX.match(u):
+                        val, q = _F_VAL_RX.match(u).group(1), q + 1
+                        break
+                    if parts and (_F_TOTAL_RX.match(u) or _F_SECTION_RX.match(u) or _W_ROWNO_RX.match(u)):
+                        break
+                    mt = _F_TAIL_VAL_RX.search(u)
+                    if mt and (u.rstrip().endswith(mt.group(1))) and not re.search(r"\d+\.\d+\.\d{4}\s*$", u):
+                        parts.append(u[:mt.start() + 1].rstrip())
+                        val, q = mt.group(1), q + 1
+                        break
+                    parts.append(u)
+                    q += 1
+                label = re.sub(r"\s+", " ", ue._dehyphen_join(parts)).strip()
+                tp = _f_period(label) if re.search(r"за\s+период", label, re.I) else per
+                tab["items"].append({"type": "total", "label": label, "value": val or "", "page": pg, "period": tp})
+                unexplained = 0
+                k = q
+                continue
+            mno = _W_ROWNO_RX.match(t)
+            nxt = next((lines[x][1].strip() for x in range(k + 1, min(n, k + 4)) if lines[x][1].strip()), "")
+            if mno and re.match(r"[А-ЯЁA-Z(]", nxt):
+                parts, q = [], k + 1
+                while q < n and len(parts) < 12:
+                    u = lines[q][1].strip()
+                    if not u:
+                        q += 1
+                        continue
+                    if _W_CLASS_RX.match(u) or _F_VAL_RX.match(u) or _F_TOTAL_RX.match(u) or _W_CAP_RX.match(u):
+                        break
+                    parts.append(u)
+                    q += 1
+                klass = ""
+                while q < n and not lines[q][1].strip():
+                    q += 1
+                if q < n and _W_CLASS_RX.match(lines[q][1]):
+                    klass, q = _w_class(lines[q][1]), q + 1
+                vals, q2 = _w_values(lines, q, 4, limit=6)
+                name = ue._dehyphen_join(parts)
+                if name and vals:
+                    tab["items"].append({"type": "row", "no": mno.group(1), "name": name, "class": klass,
+                                         "vals": vals, "page": pg, "period": per})
+                    unexplained = 0
+                    k = q2
+                    continue
+            if t in head_set or _F_HEAD_LINE_RX.search(t):
+                k += 1
+                continue
+            unexplained += 1
+            if unexplained > 8:
+                break
+            k += 1
+        if any(it["type"] == "row" for it in tab["items"]):
+            tab["pages"] = sorted({it["page"] for it in tab["items"] if it.get("page") is not None})
+            tab["status"] = fee_status(tab)
+            tab["ok"] = tab["status"].startswith("сверено")
+            tables.append(tab)
+        i = max(k, i + 1)
+    return tables
+
+
+def fee_status(t: dict) -> str:
+    """Контроль разобранной таблицы платы: номера строк подряд, 4 значения у строки, итоги тома = сумме плат строк
+    (итог «за период» — всем строкам периода, прочий итог — строкам после предыдущего итога; «-» — ноль)."""
+    rows = [it for it in t["items"] if it["type"] == "row"]
+    nos = [int(r["no"]) for r in rows if str(r.get("no", "")).isdigit()]
+    if nos and nos != list(range(nos[0], nos[0] + len(nos))):
+        return "проверить: строки тома разобраны не все (номера строк не по порядку)"
+    short = [r["no"] for r in rows if len(r["vals"]) < 4]
+    if short:
+        return f"проверить: у строки № {short[0]} разобраны не все значения (масса, ставка, коэффициент, плата)"
+    since: list = []
+    for it in t["items"]:
+        if it["type"] == "row":
+            since.append(it)
+            continue
+        if it["type"] != "total":
+            continue
+        tv = _dec(it.get("value"))
+        if tv is None:
+            since = []
+            continue
+        sel = [r for r in rows if r.get("period") == it.get("period")] if re.search(r"за\s+период", it["label"], re.I) \
+            else since
+        vs = [v for v in (_dec(r["vals"][3]) for r in sel) if v is not None]
+        if not vs or not _sum_ok(vs, tv):
+            s = sum(vs, Decimal(0))
+            return (f"проверить: сумма плат строк ({ue._num_text(format(s, 'f'))} руб.) ≠ «{_clip_label(it['label'])}» "
+                    f"тома ({it['value']})")
+        since = []
+    tots = [it for it in t["items"] if it["type"] == "total" and _dec(it.get("value")) is not None]
+    return (f"сверено: строк {len(rows)}" + (", итоги тома = сумме плат строк" if tots else "; итогов в томе нет"))
+
+
+def _clip_label(s: str, n: int = 60) -> str:
+    s = re.sub(r"\s+", " ", s or "").strip()
+    return s if len(s) <= n else s[:n - 1].rstrip() + "…"
+
+
+def fee_tables(chunks: list[dict], pk_file: dict[str, str],
+               by_file: dict | None = None) -> dict[tuple[str, str], list[dict]]:
+    """{(ПК, период): [таблица платы]} по томам ООС пусковых комплексов: таблица тома на несколько периодов делится
+    по строкам-разделам «Период …» (итог «за период …» — своему периоду)."""
+    files = [f for f in pk_file.values() if f]
+    if not files or not chunks:
+        return {}
+    if by_file is None:
+        by_file = ue.stitch_chunks([c for c in chunks if c.get("file") in files])
+    out: dict[tuple[str, str], list[dict]] = {}
+    for pk, f in pk_file.items():
+        for t in parse_fee_tables(by_file.get(f) or []):
+            pers = list(dict.fromkeys(it.get("period", PER_U) for it in t["items"] if it["type"] == "row"))
+            for per in pers:
+                items = [it for it in t["items"] if it.get("period") == per]
+                part = dict(t, kind="fee", pk=pk, file=f, period_key=per, items=items,
+                            pages=sorted({it["page"] for it in items if it.get("page") is not None}))
+                out.setdefault((pk, per), []).append(part)
+    return out
+
+
+_FEE_TOTAL_LINE_RX = re.compile(r"^\s*(?:ИТОГО|Итого)\b.{0,200}?(?:размещени\w*\s+отход|за\s+период)", re.I)
+
+
+def fee_totals(units: list[tuple]) -> list[dict]:
+    """Итоги платы за размещение отходов в томе, даже если сама таблица не разобралась: [{label, value, page}] —
+    строка «ИТОГО за размещение отходов…» / «ИТОГО за период…» (подпись до 4 строк) и число за ней."""
+    lines = _w_lines(units)
+    out: list[dict] = []
+    i = 0
+    while i < len(lines):
+        s = lines[i][1].strip()
+        if not _F_TOTAL_RX.match(s):
+            i += 1
+            continue
+        parts, val, q = [s], None, i + 1
+        mt = _F_TAIL_VAL_RX.search(s)
+        if mt and s.rstrip().endswith(mt.group(1)):
+            val, parts = mt.group(1), [s[:mt.start() + 1].rstrip()]
+        while val is None and q < len(lines) and q <= i + 6:
+            u = lines[q][1].strip()
+            q += 1
+            if not u:
+                continue
+            mv = _F_VAL_RX.match(u)
+            if mv:
+                val = mv.group(1)
+                break
+            parts.append(u)
+        label = re.sub(r"\s+", " ", ue._dehyphen_join(parts)).strip()
+        if val and _dec(val) is not None and _FEE_TOTAL_LINE_RX.match(label) and re.search(r"отход|период", label, re.I):
+            out.append({"label": label, "value": val, "page": lines[i][0]})
+        i = max(q, i + 1)
+    return out
+
+
 # ─────────────────────────── где в томе стоят таблицы-перечни (даже не разобранные) ───────────────────────────
 # v0.57 (ревью, раунд 2): если таблицу ПК программа не разобрала, пометка «◈ ПРОВЕРИТЬ» называла только страницу из
 # ссылки ИИ (в моделировании «нет таблиц выбросов ПК 2» — «сверьте со стр. 34», а перечни тома — на стр. 30–32).
@@ -501,15 +751,18 @@ class VolumeTables:
     {(вид, ПК): [стр.]}: где в томе стоят таблицы-перечни этого вида (для пометки, если таблица не разобрана)."""
 
     def __init__(self, pk_file: dict[str, str], emis: dict | None = None, waste: dict | None = None,
-                 error: str = "", cap_pages: dict | None = None):
+                 error: str = "", cap_pages: dict | None = None, fee: dict | None = None,
+                 fee_tot: dict | None = None):
         self.pk_file = dict(sorted(pk_file.items()))
         self.emis = emis or {}
         self.waste = waste or {}
         self.error = error
         self.cap_pages = cap_pages or {}
+        self.fee = fee or {}                 # v0.58: плата за размещение отходов {(ПК, период): [таблица]}
+        self.fee_tot = fee_tot or {}         # v0.58: итоги платы тома {ПК: [{label, value, page}]} — и без разбора таблицы
 
     def of(self, kind: str) -> dict:
-        return self.emis if kind == "emis" else self.waste
+        return {"emis": self.emis, "waste": self.waste, "fee": getattr(self, "fee", {})}.get(kind, self.waste)
 
     def has(self, kind: str) -> bool:
         return bool(self.of(kind))
@@ -532,12 +785,23 @@ def collect(project: str, pk_file: dict[str, str], corpus: Any = None,
         files = [f for f in pk_file.values() if f]
         by_file = ue.stitch_chunks([c for c in chunks if c.get("file") in files]) if chunks and files else {}
         cap: dict[tuple[str, str], list[int]] = {}
+        ftot: dict[str, list[dict]] = {}
         for pk, f in pk_file.items():
             for kind, pages in caption_pages(by_file.get(f) or []).items():
                 if pages:
                     cap[(kind, pk)] = pages
+            try:                            # итоги платы — вторичны: сбой не роняет таблицы выбросов и отходов
+                tots = fee_totals(by_file.get(f) or [])
+            except Exception:  # noqa: BLE001
+                tots = []
+            if tots:
+                ftot[pk] = tots
+        try:
+            fee = fee_tables(chunks, pk_file, by_file)
+        except Exception:  # noqa: BLE001 — таблица платы не разобралась: у ИИ останется своя с честной пометкой
+            fee = {}
         return VolumeTables(pk_file, emission_tables(chunks, pk_file), waste_tables(chunks, pk_file, by_file),
-                            cap_pages=cap)
+                            cap_pages=cap, fee=fee, fee_tot=ftot)
     except Exception as e:  # noqa: BLE001
         return VolumeTables(pk_file, error=str(e)[:200])
 
@@ -595,6 +859,11 @@ def caption(t: dict, num: str) -> str:
         what = "Выбросы загрязняющих веществ"
         per = t["period"]
         yr = f", {t['year']} г." if t.get("year") else ", год в таблице тома не указан"
+    elif t["kind"] == "fee":
+        what = "Плата за размещение отходов"
+        per = {PER_C: "период строительства (реконструкции)", PER_O: "период эксплуатации"}.get(
+            t["period_key"], "период в томе не указан")
+        yr = ""
     else:
         what = "Отходы"
         per = {PER_C: "период строительства (реконструкции)", PER_O: "период эксплуатации"}.get(
@@ -640,5 +909,26 @@ def waste_md(t: dict, num: str) -> str:
     return "\n".join(out)
 
 
+def fee_md(t: dict, num: str) -> str:
+    """Таблица платы за размещение отходов тома (v0.58): строки-разделы, строки и итоги — как в томе, на своих местах;
+    числа — текстом, как в томе (программа плату не пересчитывает)."""
+    out = [caption(t, num), "",
+           "| № п.п. | Наименование отходов | Класс опасности | Количество, т/период | Ставка платы, руб./т | "
+           "Доп. коэффициент | Плата, руб./период |",
+           "| --- | --- | --- | --- | --- | --- | --- |"]
+    for it in t["items"]:
+        if it["type"] == "section":
+            out.append(f"|  | {_cell(it['text'])} |  |  |  |  |  |")
+        elif it["type"] == "row":
+            vals = list(it["vals"]) + [""] * (4 - len(it["vals"]))
+            out.append(f"| {it['no']} | {_cell(it['name'])} | {it.get('class') or ''} | "
+                       + " | ".join(_cell(v) for v in vals[:4]) + " |")
+        else:
+            out.append(f"|  | {_cell(it['label'])} |  |  |  |  | {_cell(it.get('value') or '')} |")
+    return "\n".join(out)
+
+
 def table_md(t: dict, num: str) -> str:
+    if t["kind"] == "fee":
+        return fee_md(t, num)
     return emission_md(t, num) if t["kind"] == "emis" else waste_md(t, num)

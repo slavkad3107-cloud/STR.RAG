@@ -96,22 +96,46 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
                 hi += 1
             want |= set(range(lo, hi + 1))
         parts, merged = [], []
+        # v0.58: где в склейке сама находка и сколько в ней табличных чанков — окно фрагмента в контексте
+        # ответа строится вокруг находки, а таблица показывается до конца (block1._format_context; Т11 №62:
+        # «Итого стволов: 106» стояло в третьем чанке склеенной ведомости и в окно 3000 знаков от начала не входило)
+        hit_off, off, n_tab = -1, 0, 0
         for i in sorted(want):
             cell = index.get((f, i))
             if not cell or cell["id"] in used:
                 continue
             if cell.get("text"):
+                if parts:
+                    off += len("\n…\n")
+                if i == idx:
+                    hit_off = off
                 parts.append(cell["text"])
                 merged.append(cell["id"])
+                off += len(cell["text"])
+                n_tab += 1 if cell.get("is_table") else 0
         if not parts:
             out.append(h)
             continue
         used.update(merged)
         new = dict(h)
-        new["text"] = "\n…\n".join(parts).strip()
+        joined = "\n…\n".join(parts)
+        lead = len(joined) - len(joined.lstrip())
+        new["text"] = joined.strip()
         new["expanded_from"] = merged
+        new["hit_offset"] = max(0, hit_off - lead) if hit_off >= 0 else 0
+        new["table_chunks"] = n_tab
+        new["hit_text"] = h.get("text") or ""       # сам найденный чанк (проверки «это содержание?» — по нему)
         out.append(new)
     return out
+
+
+def _page_of(pl: dict) -> int | None:
+    """Номер страницы PDF чанка: payload.page_number или «стр. N» из loc (v0.58)."""
+    v = str((pl or {}).get("page_number") or "").strip()
+    if not v.isdigit():
+        m = re.search(r"стр\.\s*(\d+)", str((pl or {}).get("loc") or ""))
+        v = m.group(1) if m else ""
+    return int(v) if v.isdigit() else None
 
 
 @dataclass
@@ -200,12 +224,99 @@ class HybridRetriever:
     @staticmethod
     def _build_by_index(corp: _Corpus) -> None:
         bx: dict = {}
-        for cid, txt, pl in zip(corp.ids, corp.texts, corp.payloads):
+        for pos, (cid, txt, pl) in enumerate(zip(corp.ids, corp.texts, corp.payloads)):
             f = (pl or {}).get("file")
             ci = (pl or {}).get("chunk_index")
             if f is not None and ci is not None:
-                bx[(f, ci)] = {"id": cid, "text": txt, "is_table": bool(pl.get("is_table"))}
+                # payload — ссылка (не копия), pos — место в корпусе BM25: нужны поиску внутри набора чанков
+                # (v0.58, search(chunks=…))
+                bx[(f, ci)] = {"id": cid, "text": txt, "is_table": bool(pl.get("is_table")), "payload": pl,
+                               "pos": pos}
         corp.by_index = bx
+
+    def file_chunks(self, project: str, file: str) -> list[dict]:
+        """Чанки одного файла по порядку (v0.58): [{chunk_index, page, is_table, text}] — для поиска внутри
+        приложения тома («Приложение 3.1» — от его заголовка до следующего) и листа смежного тома по штампу
+        («…/ТКР.НО.ВР1»). Страница — из payload.page_number (номер страницы PDF, как в «стр. N»)."""
+        corp = self._load_corpus(project)
+        out: list[dict] = []
+        for (f, ci), cell in corp.by_index.items():
+            if f != file:
+                continue
+            out.append({"chunk_index": ci, "page": _page_of(cell.get("payload") or {}), "id": cell.get("id"),
+                        "is_table": bool(cell.get("is_table")), "text": cell.get("text") or ""})
+        out.sort(key=lambda c: c["chunk_index"])
+        return out
+
+    def _restricted_lists(self, project: str, query: str, queries: list[str], chunks, *,
+                          candidates: int) -> tuple[list[list[dict]], list[float], list[str]]:
+        """Поиск ВНУТРИ заданного набора чанков (v0.58): приложение тома-адресата, лист смежного тома. Плотная
+        часть — по векторам самих чанков из кэша эмбеддингов (при индексации они уже посчитаны; Qdrant фильтра по
+        номеру чанка в этом слое нет), BM25 — по всему корпусу с отбором набора; чанки без единого общего слова
+        с запросом остаются в конце списка (набор узкий — по теме по определению)."""
+        corp = self._load_corpus(project)
+        inactive = self._inactive(project)
+        keys = [k for k in sorted(chunks, key=lambda k: (str(k[0]), k[1]))
+                if k in corp.by_index and k[0] not in inactive]
+        lists: list[list[dict]] = []
+        weights: list[float] = []
+        groups: list[str] = []
+        if not keys:
+            return lists, weights, groups
+        cells = [corp.by_index[k] for k in keys]
+
+        def _item(c: dict, score: float) -> dict:
+            return {"id": c["id"], "score": float(score), "text": c.get("text") or "", "payload": c.get("payload") or {}}
+        normalize = bool(self.cfg.get("retrieval.rrf_normalize_dense", True))
+        dv, cells_d = None, cells
+        try:
+            import numpy as _np
+            if len(cells) <= int(self.cfg.get("retrieval.restricted_dense_max", 400)):
+                dv = _np.asarray(self.embedder.embed_documents([c.get("text") or "" for c in cells]), dtype=_np.float32)
+            else:
+                # большой набор (все приложения тома) — только векторы из кэша (при индексации они там), без
+                # пересчёта на CPU; чанки без вектора остаются только в BM25
+                dv, cells_d = self._cached_vectors(cells)
+        except Exception as e:  # noqa: BLE001
+            print(f"[retrieval] векторы набора чанков: {e}", flush=True)
+            dv = None
+        if dv is not None and len(dv):
+            try:
+                import numpy as _np
+                for q in queries:
+                    qv = _np.asarray(self.embedder.embed_queries([q])[0], dtype=_np.float32)
+                    sc = dv @ qv
+                    order = _np.argsort(-sc, kind="stable")[:candidates]
+                    lists.append([_item(cells_d[i], sc[i]) for i in order])
+                    weights.append(float(self.cfg.get("retrieval.dense_weight", 1.0)))
+                    groups.append("dense" if normalize else "flat")
+            except Exception as e:  # noqa: BLE001 — без плотной части остаётся BM25
+                print(f"[retrieval] плотный поиск в наборе чанков: {e}", flush=True)
+        if self.cfg.get("retrieval.use_bm25", True) and corp.bm25:
+            scores = corp.bm25.get_scores(_tok(query))
+            ranked = sorted(range(len(cells)), key=lambda i: -float(scores[cells[i]["pos"]]) if "pos" in cells[i] else 0.0)
+            lists.append([_item(cells[i], scores[cells[i]["pos"]] if "pos" in cells[i] else 0.0)
+                          for i in ranked[:candidates]])
+            weights.append(float(self.cfg.get("retrieval.bm25_weight", 1.0)))
+            groups.append("bm25")
+        return lists, weights, groups
+
+    def _cached_vectors(self, cells: list[dict]):
+        """Векторы чанков ТОЛЬКО из дискового кэша эмбеддингов (без модели) → (матрица, чанки с вектором) или
+        (None, []); у заглушек эмбеддера без кэша — (None, [])."""
+        import numpy as _np
+        cobj = getattr(self.embedder, "_cache_obj", None)
+        mid_fn = getattr(self.embedder, "_cache_model_id", None)
+        if not callable(cobj) or not callable(mid_fn):
+            return None, []
+        cache = cobj()
+        mid = mid_fn()
+        keys = [cache.key(mid, c.get("text") or "") for c in cells]
+        have = cache.get_many(list(dict.fromkeys(keys)))
+        got = [(c, have[k]) for c, k in zip(cells, keys) if k in have]
+        if not got:
+            return None, []
+        return _np.vstack([v for _c, v in got]).astype(_np.float32), [c for c, _v in got]
 
     def _build_bm25(self, corp: _Corpus) -> None:
         if corp.tokens is None:
@@ -440,9 +551,11 @@ class HybridRetriever:
                exclude_sections: list[str] | None = None,
                use_expansion: bool | None = None,
                expansions: list[str] | None = None,
-               files: list[str] | None = None) -> list[dict]:
+               files: list[str] | None = None,
+               chunks=None) -> list[dict]:
         """files — ограничить поиск конкретными файлами (payload.file): так
-        берутся фрагменты ТОМА-АДРЕСАТА для контракта «было» (v0.55)."""
+        берутся фрагменты ТОМА-АДРЕСАТА для контракта «было» (v0.55).
+        chunks — набор (file, chunk_index): искать только среди них (v0.58: приложение тома, лист по штампу)."""
         top = top or int(self.cfg.get("retrieval.top_k", 8))
         self._files_filter = set(files) if files else None
         candidates = candidates or int(self.cfg.get("retrieval.candidates", 60))
@@ -464,24 +577,27 @@ class HybridRetriever:
                 self.embedder.embed_queries(queries)
             except Exception:  # noqa: BLE001
                 pass
-        lists: list[list[dict]] = []
-        for q in queries:
-            lists.append(self._dense(project, q, candidates=candidates,
-                                     sections=sections, exclude_sections=exclude_sections))
-        # Нормировка dense — ПОДОКУМЕНТНАЯ (средний reciprocal-rank по dense-спискам,
-        # где документ встретился): семантика не топит единственный BM25-список,
-        # но и одиночная чисто-семантическая находка не теряет вес (раньше деление
-        # веса на N списков опускало её ниже худшего элемента BM25).
-        dense_w = float(self.cfg.get("retrieval.dense_weight", 1.0))
-        normalize = bool(self.cfg.get("retrieval.rrf_normalize_dense", True))
-        weights: list[float] = [dense_w] * len(lists)
-        groups: list[str] = ["dense" if normalize else "flat"] * len(lists)
-        # BM25 по исходному замечанию (точные термины важнее перефраза)
-        if self.cfg.get("retrieval.use_bm25", True):
-            lists.append(self._bm25(project, query, candidates=candidates,
-                                    sections=sections, exclude_sections=exclude_sections))
-            weights.append(float(self.cfg.get("retrieval.bm25_weight", 1.0)))
-            groups.append("bm25")
+        if chunks is not None:
+            lists, weights, groups = self._restricted_lists(project, query, queries, chunks, candidates=candidates)
+        else:
+            lists = []
+            for q in queries:
+                lists.append(self._dense(project, q, candidates=candidates,
+                                         sections=sections, exclude_sections=exclude_sections))
+            # Нормировка dense — ПОДОКУМЕНТНАЯ (средний reciprocal-rank по dense-спискам,
+            # где документ встретился): семантика не топит единственный BM25-список,
+            # но и одиночная чисто-семантическая находка не теряет вес (раньше деление
+            # веса на N списков опускало её ниже худшего элемента BM25).
+            dense_w = float(self.cfg.get("retrieval.dense_weight", 1.0))
+            normalize = bool(self.cfg.get("retrieval.rrf_normalize_dense", True))
+            weights = [dense_w] * len(lists)
+            groups = ["dense" if normalize else "flat"] * len(lists)
+            # BM25 по исходному замечанию (точные термины важнее перефраза)
+            if self.cfg.get("retrieval.use_bm25", True):
+                lists.append(self._bm25(project, query, candidates=candidates,
+                                        sections=sections, exclude_sections=exclude_sections))
+                weights.append(float(self.cfg.get("retrieval.bm25_weight", 1.0)))
+                groups.append("bm25")
 
         fused = self._rrf(lists, k=int(self.cfg.get("retrieval.rrf_k", 60)),
                           weights=weights, groups=groups)

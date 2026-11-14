@@ -74,7 +74,11 @@ def _data_sheet(hits: list[dict], passport_lines: str, limit: int = 25) -> str:
         if tag.startswith("ТОМ-АДРЕСАТ"):
             continue
         src = f"[{pl.get('file', '')}, {pl.get('loc', '')}]"
-        for m in _NUM_UNIT_LINE_RX.finditer(h.get("text") or ""):
+        # v0.58: числа — из того окна фрагмента, что видит ИИ (вокруг находки), а не из начала склейки: табличные
+        # чанки документа нумеруются подряд, и склейка таблицы начиналась с первых таблиц тома (стр. 3–7)
+        wide = bool(pl.get("is_table")) or int(h.get("table_chunks") or 0) >= 2 or bool(h.get("wide"))
+        for m in _NUM_UNIT_LINE_RX.finditer(_center_snippet(h.get("text") or "", 6000 if wide else 3000,
+                                                            pos=h.get("hit_offset"))):
             frag = re.sub(r"\s+", " ", m.group(1)).strip(" ,;:-–")
             key = re.sub(r"\W+", "", frag.lower())[:60]
             if len(frag) < 8 or key in seen:
@@ -680,7 +684,10 @@ def recheck_overclaim(a: dict) -> bool:
                       a.get("confidence"), a.get("user_answer"))
 
 
-# тема замечания → прицельный запрос; разделы None = искать в томе-адресате (его приложения)
+# тема замечания → прицельный запрос; разделы None = искать в томе-адресате (его приложения).
+# v0.58 (Т9/Т11, «данные есть в базе, но не доходят»): словарь запросов — словами самих ведомостей («Снос зелёных
+# насаждений, валка деревьев, стволов» — в ТКР.АД-ВР1 нет слова «вырубка»; «монтаж светодиодного светильника» —
+# в ТКР.НО.ВР), ЛОС ищутся и в ПОС (ЛОС ПК 2 — ПОС 5.1.2, стр. 25, №45), добавлена интенсивность движения (№10, 32, 55)
 _TOPIC_SOURCES: list[tuple[Any, str, str, list[str] | None]] = [
     (re.compile(r"высот\w*\s+источник|газовоздушн|\bГВС\b|параметр\w*\s+(?:источник|выброс)|диаметр\w*\s+усть", re.I),
      "Параметры источников выбросов: номер ИЗА, высота, диаметр устья, объём и температура газовоздушной смеси",
@@ -692,21 +699,115 @@ _TOPIC_SOURCES: list[tuple[Any, str, str, list[str] | None]] = [
      "Расчёт шума: источники шума, уровни звука, расчётные точки, эквивалентный и максимальный уровень, дБА",
      "расчёт шума", None),
     (re.compile(r"деревь|вырубк|зел[её]н\w*\s+насажден|древесн|корчев", re.I),
-     "Ведомость вырубки деревьев и кустарника: количество, диаметр стволов, порода, корчёвка пней",
+     "Ведомость объёмов работ: снос зелёных насаждений, вырубка, валка деревьев, количество стволов по диаметрам, "
+     "корчёвка пней, итого стволов",
      "вырубка деревьев", ["TKR", "PPO", "POS", "PZU"]),
     (re.compile(r"светильник|освещени|\bламп", re.I),
-     "Наружное освещение: марка и количество светильников, тип ламп, опоры",
+     "Наружное освещение: ведомость объёмов работ и спецификация — монтаж светодиодных светильников, марка "
+     "светильника, количество, шт, опоры",
      "наружное освещение", ["TKR", "IOS_ES", "IOS"]),
     (re.compile(r"очистн\w*\s+сооружен|\bЛОС\b|поверхностн\w*\s+сток|ливнев", re.I),
      "Локальные очистные сооружения поверхностного стока: марка, производительность, расход, степень очистки",
-     "очистные сооружения", ["TKR", "IOS_VK", "IOS_NVK", "IOS"]),
+     "очистные сооружения", ["TKR", "IOS_VK", "IOS_NVK", "IOS", "POS"]),
     (re.compile(r"отход\w*[^.]{0,80}(?:количеств|объ[её]м|расч[её]т|норматив)|(?:количеств|объ[её]м)\w*[^.]{0,40}отход", re.I),
      "Ведомость объёмов работ: демонтаж, разборка покрытия, объёмы материалов и отходов, потери материалов",
      "объёмы работ и отходов", ["POS", "TKR", "SM"]),
     (re.compile(r"численност|количеств\w*\s+(?:работающ|строител|рабочих)", re.I),
      "Потребность в кадрах: максимальная численность работающих, рабочие, ИТР, служащие, МОП",
      "численность работающих", ["POS"]),
+    (re.compile(r"интенсивност\w*\s+(?:движени|автотранспорт|транспорт)", re.I),
+     "Интенсивность движения автотранспорта: существующая и перспективная, автомобилей в сутки, авт/сут, "
+     "доля грузовых, расчётный год",
+     "интенсивность движения", ["TKR"]),
 ]
+
+# Якоря замечания для прицельного запроса (v0.58): номера ИЗА («№ 5501»), сокращения объекта («ДЭС», «ЛОС») и период —
+# общий запрос «параметры источников выбросов» приносил шапки расчёта эксплуатации (6.1 стр. 288/249) вместо строк
+# ДЭС 5501–5503 периода реконструкции (№12, 34, 57)
+_ANCHOR_STOP = {"РФ", "ПП", "ООС", "ПД", "ТКР", "ПОС", "ИЭИ", "ИГМИ", "ИГИ", "ИГДИ", "ИРД", "ГОСТ", "СП", "ФЗ", "НИИ",
+                "ЦГМС", "МООС", "ПМООС", "СЭЗ", "ГРРО", "ООО", "АО", "ВР", "СО", "АД", "НО", "НК", "ПДК", "МРР",
+                "ИЗА", "ПК", "СЗЗ", "ОВОС", "ГрК", "III", "II", "IV", "VI", "ТУ", "СНиП", "СН", "РД"}
+
+
+def _remark_anchors(text: str) -> str:
+    t = text or ""
+    nums = list(dict.fromkeys(re.findall(r"№\s*(\d{4})(?!\d)", t)))[:6]
+    abbr = [w for w in dict.fromkeys(re.findall(r"(?<![А-Яа-яЁёA-Za-z])([А-ЯЁ]{2,4})(?![А-Яа-яЁёA-Za-z])", t))
+            if w not in _ANCHOR_STOP][:4]
+    per = re.search(r"период\w*\s+(реконструкци|строительств|эксплуатаци)\w*", t, re.I)
+    return " ".join((["ИЗА " + " ".join(nums)] if nums else []) + abbr + ([per.group(0)] if per else [])).strip()
+
+
+_TAG_VOL = "ТОМ-АДРЕСАТ"
+_TAG_APP = "ПРИЛОЖЕНИЕ"
+
+
+def _tag(h: dict) -> str:
+    return str((h.get("payload") or {}).get("_tag") or "")
+
+
+def _select_context(hits: list[dict], top_k: int = 8, *, min_general: int = 3,
+                    targeted_max: int = 8) -> list[dict]:
+    """ФРАГМЕНТЫ КОНТЕКСТА ОТВЕТА (v0.58): фрагменты тома-адресата (для «было») — СВОЙ бюджет, прицельные
+    (ДОЗАГРУЖЕНО, ПРИЛОЖЕНИЕ, ОСНОВАНИЕ, ПО ТЕМЕ — до targeted_max) идут все, общий поиск — не меньше min_general.
+    Раньше лимит top_k = 8 был общим: у замечаний к трём томам 8 из 8 мест занимал ТОМ-АДРЕСАТ (№1, 5, 70–75 — ни
+    одного источника), у остальных прицельные и общие делили 5 мест (Т11 п. 3: «данные есть в базе, но не доходят»).
+    Порядок: догруженное, том-адресат, приложения, основание, тема, общий поиск. Повтор того же чанка отбрасывается;
+    чанк внутри склейки «страницами» (приложение, лист — wide, видна почти целиком) — тоже. Внутри обычной склейки
+    соседей/таблицы — нет: её окно показывает лишь часть (замер на 30 замечаниях: так терялись таблицы ИЭИ стр. 444/445,
+    ТКР.НК стр. 72, на которые ИИ опирался в прогоне 6)."""
+    seen: set[str] = set()
+    out_d, out_v, out_t, out_g = [], [], [], []
+    order = sorted(range(len(hits)), key=lambda i: (
+        0 if _tag(hits[i]).startswith("ДОЗАГРУЖЕНО") else 2 if _tag(hits[i]).startswith(_TAG_VOL) else
+        1 if _tag(hits[i]).startswith(_TAG_APP) else 3 if _tag(hits[i]) else 4, i))
+    for i in order:
+        h = hits[i]
+        if str(h.get("id")) in seen:
+            continue
+        seen.add(str(h.get("id")))
+        if h.get("wide"):
+            seen.update(str(x) for x in (h.get("expanded_from") or []))
+        tg = _tag(h)
+        if tg.startswith("ДОЗАГРУЖЕНО"):
+            out_d.append(h)
+        elif tg.startswith(_TAG_VOL):
+            out_v.append(h)
+        elif tg:
+            out_t.append(h)
+        else:
+            out_g.append(h)
+    out_t = out_t[:max(0, targeted_max)]
+    n_src = max(int(top_k), len(out_d) + len(out_t) + int(min_general))
+    rest = max(0, n_src - len(out_d) - len(out_t))
+    # порядок в промпте прежний: догруженное, том-адресат, прицельные, общий поиск
+    return out_d + out_v + out_t + out_g[:rest]
+
+
+def _fit_budget(sel: list[dict], budget: int, *, max_chars: int = 3000, table_chars: int | None = None,
+                min_general: int = 3) -> list[dict]:
+    """Общий объём контекста (v0.58): сверх budget знаков снимаются последние фрагменты общего поиска (не меньше
+    min_general). Замер на ОПОЧКЕ: у замечаний к трём томам 9 фрагментов тома-адресата + 8 общих давали до 78 тыс.
+    знаков промпта; прицельные и том-адресат не трогаются."""
+    if not budget or budget <= 0:
+        return sel
+    tc = int(table_chars or 2 * max_chars)
+
+    def _len(h: dict) -> int:
+        pl = h.get("payload") or {}
+        wide = bool(pl.get("is_table")) or int(h.get("table_chunks") or 0) >= 2 or bool(h.get("wide"))
+        return min(len(h.get("text") or ""), tc if wide else max_chars) + 150
+    out = list(sel)
+    total = sum(_len(h) for h in out)
+    n_gen = sum(1 for h in out if not _tag(h))
+    i = len(out) - 1
+    while total > budget and n_gen > min_general and i >= 0:
+        if not _tag(out[i]):
+            total -= _len(out[i])
+            out.pop(i)
+            n_gen -= 1
+        i -= 1
+    return out
 
 
 def _was_fits_shall(was: str, shall: str) -> bool:
@@ -749,12 +850,14 @@ _USER_TMPL = (
     "НАЙДЕННЫЕ ФРАГМЕНТЫ ПРОЕКТНОЙ ДОКУМЕНТАЦИИ (источники; фрагменты с меткой "
     "{{ТОМ-АДРЕСАТ …}} — из самого тома, который правим: ТОЛЬКО для дословной цитаты edit_was, "
     "ФАКТЫ и ЧИСЛА для «стало» из него не брать (в нём и есть ошибки, на которые указал эксперт); "
-    "{{ОСНОВАНИЕ …}} — из тома, названного в "
+    "{{ПРИЛОЖЕНИЕ N тома …}} — приложение тома-адресата, названное в адресе замечания: в нём место правки "
+    "(цитата edit_was) и/или исходные данные тома, на которые ссылается замечание («согласно приложению 3.1» — "
+    "значения бери оттуда со ссылкой на приложение); {{ОСНОВАНИЕ …}} — из тома (листа), названного в "
     "замечании; {{ПО ТЕМЕ: …}} — прицельно найденные по теме замечания таблицы и ведомости: числа для "
     "правки бери в первую очередь из них; {{ДОЗАГРУЖЕНО для №N}} — документ, который эксперт добавил "
     "специально по этому замечанию: используй его обязательно):\n{context}\n\n"
     "ПРАВИЛА (нарушение = брак):\n"
-    "1) edit_was — ТОЛЬКО дословная копия фрагмента с меткой {{ТОМ-АДРЕСАТ}} (без "
+    "1) edit_was — ТОЛЬКО дословная копия фрагмента с меткой {{ТОМ-АДРЕСАТ}} или {{ПРИЛОЖЕНИЕ …}} (без "
     "пересказа и без текста замечания); если такого фрагмента нет — оставь edit_was "
     "пустым и напиши в missing_data, какой пункт тома нужен.\n"
     "2) Реквизиты (номера лицензий/договоров/писем/справок, названия организаций, "
@@ -801,25 +904,30 @@ _USER_TMPL = (
 )
 
 
-def _center_snippet(text: str, max_chars: int, anchor: str = "") -> str:
+def _center_snippet(text: str, max_chars: int, anchor: str = "", pos: int | None = None) -> str:
     """Обрезка вокруг НАЙДЕННОГО места, а не «первые N символов».
 
     Находка аудита: обрезка до 900 символов применялась ПОСЛЕ склейки соседних
     чанков и таблиц — в запрос уходило начало соседнего фрагмента, а сама
-    находка (например строка «ИТОГО: 12,345 т/год») в контекст не попадала."""
+    находка (например строка «ИТОГО: 12,345 т/год») в контекст не попадала.
+    v0.58: pos — где в склейке сам найденный чанк (hybrid.expand_hits → hit_offset); anchor важнее."""
     text = text or ""
     if len(text) <= max_chars:
         return text
-    pos = text.find(anchor) if anchor else -1
-    if pos < 0:
-        pos = 0
-    start = max(0, pos - max_chars // 3)
+    p = text.find(anchor) if anchor else -1
+    if p < 0:
+        p = pos if isinstance(pos, int) and 0 <= pos < len(text) else 0
+    start = max(0, min(p - max_chars // 3, len(text) - max_chars))
     out = text[start:start + max_chars]
     return ("…" if start else "") + out + ("…" if start + max_chars < len(text) else "")
 
 
 def _format_context(hits: list[dict], limit: int = 8,
-                    max_chars: int = 3000) -> tuple[str, list[dict]]:
+                    max_chars: int = 3000, table_chars: int | None = None) -> tuple[str, list[dict]]:
+    """table_chars (v0.58) — окно фрагмента-таблицы: таблица (склейка табличных чанков) показывается до конца,
+    если влезает в table_chars (по умолчанию 2 × max_chars), иначе — окно вокруг найденной строки (Т11: «Итого
+    стволов: 106», количества FREGAT LED 58/10/18 в конце ведомостей в окно 3000 знаков от начала не входили)."""
+    table_chars = int(table_chars or 2 * max_chars)
     lines, srcs = [], []
     for i, h in enumerate(hits[:limit], 1):
         pl = h.get("payload", {})
@@ -828,8 +936,9 @@ def _format_context(hits: list[dict], limit: int = 8,
         sec = pl.get("section", "")
         # 3000 символов вместо 900: окно моделей — десятки тысяч токенов, а
         # таблица выбросов со склеенным заголовком в 900 символов не влезала
-        snippet = _center_snippet(h.get("text", "") or "", max_chars,
-                                  (pl.get("match") or ""))
+        is_tab = bool(pl.get("is_table")) or int(h.get("table_chunks") or 0) >= 2 or bool(h.get("wide"))
+        snippet = _center_snippet(h.get("text", "") or "", table_chars if is_tab else max_chars,
+                                  (pl.get("match") or ""), pos=h.get("hit_offset"))
         tag = pl.get("_tag") or ""
         lines.append(f"[{i}] {('{' + tag + '} ') if tag else ''}(раздел: {sec}; файл: {file}; место: {loc})\n{snippet}")
         srcs.append({"n": i, "file": file, "loc": loc, "section": sec, "tag": tag,
@@ -1252,15 +1361,14 @@ def run_block1(project: str, cfg: Config | None = None, *,
     return out
 
 
-def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
-                 src_codes: list, progress=None) -> list[dict]:
-    """Обработать ПАКЕТ замечаний: retrieval → задания ИИ → batch → сборка.
-    Тело прежнего монолитного run_block1, вынесенное для пакетного режима."""
+def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: list) -> dict:
+    """СБОР ФРАГМЕНТОВ ДЛЯ ОТВЕТОВ ПАКЕТА без ИИ (v0.58: вынесено из _answer_pack — сбор контекста проверяется на
+    реальной базе отдельно от генерации). → {hits_per, tv_by_idx, vol_hits_by_idx, oos_map, oos_files, oos_by_num,
+    passport}; hits_per[k] — все найденные фрагменты замечания k с метками, в контекст ответа их отбирает
+    _select_context."""
     retr = HybridRetriever(cfg)
     try:
         queries = [r.text for r in remarks]
-        if progress:
-            progress(0, len(remarks), "Поиск источников по замечаниям…")
         # ПОИСК ПО ВСЕЙ БАЗЕ (07.09.2026, замечание юзера: «план был — RAG по
         # ВСЕМ разделам ПД, а потом искать ответы»). Раньше фильтр src_codes
         # оставлял только разделы с флагом is_source: на ОПОЧКЕ невидимыми были
@@ -1301,7 +1409,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
     # текста замечания (не из первого чанка), фрагменты чужого ПК — вон/в конец,
     # плюс отдельный поиск ПО САМОМУ ТОМУ для дословного «было».
     from .volumes import (oos_volumes, target_volumes, pk_of, pk_filter,
-                          passport_text, volume_token)
+                          passport_text, volume_token, looks_like_toc)
     oos_map = oos_volumes(project, str(cfg.get("target_section", "OOS") or "OOS"))
     oos_files = set(oos_map.values())
     tv_by_idx: dict[int, list[str]] = {}
@@ -1314,18 +1422,20 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                 oos_by_num[str(_r.number)] = oos_map[tv[0]]
             pk = pk_of(tv[0]) if len(tv) == 1 else None
             hits_per[_k] = pk_filter(hits_per[_k], pk, oos_files)
-        # фрагменты тома-адресата: по одному запросу на (замечание, том)
-        per_file: dict[str, list[int]] = {}
+        # фрагменты тома-адресата: по одному запросу на (замечание, том). v0.58: у них свой бюджет (_select_context) —
+        # раньше при общем лимите 8 у замечания к трём томам третий том получал 2 места, а источники — ни одного
+        per_file: dict[tuple[str, int], list[int]] = {}
         for _k, tv in tv_by_idx.items():
+            _top = 3 if len(tv) == 1 else max(1, int(cfg.get("answers.volume_frags_multi", 3)))
             for tok in tv[:3]:
-                per_file.setdefault(oos_map[tok], []).append(_k)
+                per_file.setdefault((oos_map[tok], _top), []).append(_k)
         retr2 = HybridRetriever(cfg, embedder=getattr(retr, 'embedder', None), reranker=getattr(retr, 'reranker', None))
         try:
-            for fname, idxs in per_file.items():
+            for (fname, _top), idxs in per_file.items():
                 tok = next(t for t, f in oos_map.items() if f == fname)
                 try:
                     res = retr2.batch_search(project, [remarks[i].text for i in idxs],
-                                             files=[fname], top=3, candidates=24,
+                                             files=[fname], top=_top, candidates=24,
                                              use_expansion=False)
                 except Exception as e:  # noqa: BLE001
                     print(f"[block1] поиск по тому {tok}: {e}", flush=True)
@@ -1334,6 +1444,12 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                     for h in hs:
                         h["payload"] = dict(h.get("payload") or {}, _tag=f"ТОМ-АДРЕСАТ {tok}")
                     vol_hits_by_idx.setdefault(i, {})[tok] = hs
+            # ПРИЛОЖЕНИЯ ТОМА-АДРЕСАТА ИЗ АДРЕСА ЗАМЕЧАНИЯ (v0.58; Т9/Т11, №11–14, 34, 57: «Том 6.1, приложение 4.2.
+            # Том 6.1, приложение 3.1» — поиск по всему тому приносил текст п. 3.3 (стр. 29–33), а не таблицу параметров
+            # ИЗА прил. 4.2 и расчёт ДЭС прил. 3.1 с Qог = 0,213467 м³/с, Тог = 723 К). Поиск — внутри страниц
+            # приложения (от его заголовка до следующего); найденное — и в контекст (метка {ПРИЛОЖЕНИЕ …}), и в пул
+            # дословного «было»
+            _app_hits(project, cfg, retr2, remarks, tv_by_idx, oos_map, vol_hits_by_idx)
         finally:
             retr2.close()
         # том-адресат первым в контексте; дубли по id убираем
@@ -1355,6 +1471,22 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
     ref_by_idx: dict[int, list[str]] = {}
     for _k, _r in enumerate(remarks):
         ref_by_idx[_k] = [t for t in ref_volumes(_r.text, oos_map) if t in _all_files][:3]
+    # ЛИСТЫ ИЗ ОСНОВАНИЯ (v0.58; Т9/Т11, №62, 66: «Том 3.4.3, листы ТКР.НО.ВР1-ВР4», «Том 3.1.3, лист ТКР.АД - ВР1») —
+    # ищутся по штампу листа на страницах тома (а не по всему тому: поиск по тексту замечания приносил ведомость
+    # документов стр. 3 и титул стр. 21, а FREGAT LED 58/10/18 и «Итого стволов 106» — нет). Том, у которого листы
+    # нашлись, общим поиском по основанию уже не ищется
+    _sheet_done: dict[int, set[str]] = {}
+    try:
+        retr6 = HybridRetriever(cfg, embedder=getattr(retr, 'embedder', None), reranker=getattr(retr, 'reranker', None))
+        try:
+            _sheet_done = _sheet_hits(project, cfg, retr6, remarks, oos_map,
+                                      {t: Path(f).name for t, f in _all_files.items()}, hits_per)
+        finally:
+            retr6.close()
+    except Exception as e:  # noqa: BLE001 — листы вторичны: остаётся общий поиск по основанию
+        print(f"[block1] листы основания: {e}", flush=True)
+    for _k, _toks in _sheet_done.items():
+        ref_by_idx[_k] = [t for t in ref_by_idx.get(_k, []) if t not in _toks]
     per_ref: dict[str, list[int]] = {}
     for _k, toks in ref_by_idx.items():
         for tok in toks:
@@ -1371,13 +1503,12 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                     print(f"[block1] поиск по основанию {tok}: {e}", flush=True)
                     res = [[] for _ in idxs]
                 for i, hs in zip(idxs, res):
+                    hs = [h for h in hs if not looks_like_toc(h.get("hit_text") or h.get("text") or "")]   # v0.58: не содержание тома
                     for h in hs:
                         h["payload"] = dict(h.get("payload") or {}, _tag=f"ОСНОВАНИЕ том {tok}")
-                    seen_ids = {str(h.get("id")) for h in hits_per[i]}
-                    add = [h for h in hs if str(h.get("id")) not in seen_ids]
-                    # после фрагментов тома-адресата, перед общим поиском
-                    nvol = sum(1 for h in hits_per[i] if (h.get("payload") or {}).get("_tag", "").startswith("ТОМ-АДРЕСАТ"))
-                    hits_per[i] = hits_per[i][:nvol] + add + hits_per[i][nvol:]
+                    # после помеченных фрагментов, перед общим поиском; тот же чанк из общего поиска уступает место
+                    # (v0.58: раньше пропадал «ОСНОВАНИЕ», оставалась безымянная копия)
+                    hits_per[i] = _add_targeted(hits_per[i], hs)
         finally:
             retr3.close()
 
@@ -1416,31 +1547,61 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
     # суть ответа 0,26 из 2 — общий поиск не приносит приложения тома и листы ТКР, где лежат
     # высоты ИЗА, ведомости вырубки, марки светильников, параметры ЛОС). Для каждой темы —
     # прицельный запрос: в том-адресат (приложения) или в профильные разделы проекта
+    # v0.58 (Т9/Т11): тема ищется в документах СВОЕГО пускового комплекса (ТКР.НК 3.7.1 ПК 1 приходил к тому ПК 2,
+    # №45; ПОС 5.3.1.2 и ТКР.АД 3.1.2 ПК 2 — к тому ПК 3, №61/62/66), у замечания к нескольким томам — по каждому ПК
+    # отдельно (№72: деревья 226 / 267 / 106 — по одному числу на ПК); запрос дополнен якорями замечания (№ ИЗА, ДЭС,
+    # период), тема в томе-адресате — только по страницам его приложений
     try:
-        _present = {str((fi or {}).get("section") or "") for fi in _state_files(project).values()}
-        _topic_jobs: list[tuple[int, str, str, list[str] | None, list[str] | None]] = []
+        _sf = _state_files(project)
+        _present = {str((fi or {}).get("section") or "") for fi in _sf.values()}
+        _sec_files: dict[str, list[str]] = {}
+        for _rel, _fi in _sf.items():
+            _sec_files.setdefault(str((_fi or {}).get("section") or ""), []).append(Path(_rel).name)
+        _topic_jobs: list[tuple[int, str, str, list[str] | None, list[str] | None, str]] = []
         for _k, _r in enumerate(remarks):
+            _tvk = [t for t in tv_by_idx.get(_k, []) if t in oos_map][:3]
+            _anch = _remark_anchors(_r.text or "")
             for _rx, _q, _label, _secs in _TOPIC_SOURCES:
                 if not _rx.search(_r.text or ""):
                     continue
-                if _secs is None:                       # искать в томе-адресате (приложения)
-                    _files = [oos_map[t] for t in tv_by_idx.get(_k, []) if t in oos_map][:3]
-                    if _files:
-                        _topic_jobs.append((_k, _q, _label, None, _files))
-                else:
-                    _use = [c for c in _secs if c in _present]
-                    if _use:
-                        _topic_jobs.append((_k, _q, _label, _use, None))
+                _qa = (_q + ". " + _anch) if _anch else _q
+                if _secs is None:                       # искать в томе-адресате (приложения) — по тому отдельно
+                    for _t in _tvk:
+                        _topic_jobs.append((_k, _qa, _label, None, [oos_map[_t]], _t if len(_tvk) > 1 else ""))
+                    continue
+                _use = [c for c in _secs if c in _present]
+                if not _use:
+                    continue
+                _pks = list(dict.fromkeys(pk_of(t) for t in _tvk)) if _tvk else [None]
+                for _pk in _pks:
+                    _fl = None
+                    if _pk:
+                        _fl = sorted({f for c in _use for f in _sec_files.get(c, [])
+                                      if pk_of(volume_token(f)) in (None, _pk)}) or None
+                    _topic_jobs.append((_k, _qa, _label, _use, _fl, f"ПК {_pk}" if _pk and len(_pks) > 1 else ""))
         if _topic_jobs:
             retr4 = HybridRetriever(cfg, embedder=getattr(retr, 'embedder', None), reranker=getattr(retr, 'reranker', None))
+            _fc_cache: dict = {}
             try:
-                for _k, _q, _label, _use, _files in _topic_jobs[:120]:
+                _njobs: dict[tuple[int, str], int] = {}
+                for _k, _q, _label, _use, _files, _sub in _topic_jobs:
+                    _njobs[(_k, _label)] = _njobs.get((_k, _label), 0) + 1
+                for _k, _q, _label, _use, _files, _sub in _topic_jobs[:160]:
+                    _top = 2 if _njobs.get((_k, _label), 1) == 1 else 1
                     try:
-                        if _files:
-                            _hs = retr4.batch_search(project, [_q], files=_files, top=2, candidates=16,
-                                                     use_expansion=False)[0]
+                        if _use is None:
+                            _keys = _volume_app_keys(project, retr4, _files[0], _fc_cache)
+                            if _keys:
+                                _hs = retr4.batch_search(project, [_q], chunks=_keys, top=_top, candidates=16,
+                                                         use_expansion=False)[0]
+                            else:
+                                _hs = retr4.batch_search(project, [_q], files=_files, top=_top, candidates=16,
+                                                         use_expansion=False)[0]
+                        elif _files:
+                            _hs = retr4.batch_search(project, [_q], sections=_use, files=_files, top=_top,
+                                                     candidates=16, use_expansion=False)[0]
                         else:
-                            _hs = retr4.batch_search(project, [_q], sections=_use, top=2, candidates=16,
+                            _hs = retr4.batch_search(project, [_q], sections=_use, top=_top, candidates=16,
                                                      use_expansion=False)[0]
                     except Exception as e:  # noqa: BLE001
                         print(f"[block1] поиск по теме «{_label}»: {e}", flush=True)
@@ -1448,31 +1609,227 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                     _pk = None
                     _tvk = tv_by_idx.get(_k, [])
                     if len(_tvk) == 1:
-                        from .volumes import pk_of as _pk_of2
-                        _pk = _pk_of2(_tvk[0])
+                        _pk = pk_of(_tvk[0])
                     _hs = pk_filter(_hs, _pk, set(oos_map.values())) if _pk else _hs
+                    _hs = [h for h in _hs if not looks_like_toc(h.get("hit_text") or h.get("text") or "")]   # v0.58: не содержание
+                    if _use is None and _files:
+                        # тема в приложениях тома — страница находки и следующая, как у приложения из адреса (№11: шапка
+                        # «Параметры источников выбросов» стр. 197, строки ИЗА 6509/6510/5501 — стр. 197–198)
+                        _ch = _file_chunks(project, retr4, _files[0], _fc_cache)
+                        _hs = [_regroup_pages(h, _ch, {p, p + 1}) if (p := _hit_page(h)) is not None else h
+                               for h in _hs]
                     for h in _hs:
                         _in_oos = (h.get("payload") or {}).get("file", "") in set(oos_map.values())
                         h["payload"] = dict(h.get("payload") or {},
-                                            _tag=f"ПО ТЕМЕ: {_label}" + (" (приложение тома ООС — только для «было»)" if _in_oos else ""))
-                    _seen = {str(h.get("id")) for h in hits_per[_k]}
-                    _add = [h for h in _hs if str(h.get("id")) not in _seen]
-                    _n0 = sum(1 for h in hits_per[_k]
-                              if (h.get("payload") or {}).get("_tag", "").startswith(("ТОМ-АДРЕСАТ", "ОСНОВАНИЕ")))
-                    hits_per[_k] = hits_per[_k][:_n0] + _add + hits_per[_k][_n0:]
+                                            _tag=f"ПО ТЕМЕ: {_label}" + (f" ({_sub})" if _sub else "")
+                                            + (" (приложение тома ООС — только для «было»)" if _in_oos else ""))
+                    hits_per[_k] = _add_targeted(hits_per[_k], _hs)
             finally:
                 retr4.close()
     except Exception as e:  # noqa: BLE001 — тематический поиск не должен ронять ответы
         print(f"[block1] источники по теме: {e}", flush=True)
 
+    return {"hits_per": hits_per, "tv_by_idx": tv_by_idx, "vol_hits_by_idx": vol_hits_by_idx, "oos_map": oos_map,
+            "oos_files": oos_files, "oos_by_num": oos_by_num, "passport": passport}
+
+
+def _location_item_reason(project: str, a: dict) -> str:
+    """Причина несовпадения «где править» с адресом замечания внутри тома (volumes.location_check) или «»;
+    диапазоны страниц приложений — из кэша поиска проекта (нет кэша — страницы не сверяются)."""
+    try:
+        from .volumes import location_check, volume_appendix_ranges
+        try:
+            ranges = volume_appendix_ranges(project)
+        except Exception:  # noqa: BLE001
+            ranges = {}
+        return location_check(a, ranges)
+    except Exception as e:  # noqa: BLE001 — проверка вторична
+        print(f"[block1] сверка места правки: {e}", flush=True)
+        return ""
+
+
+def _volume_mismatch_reason(location: str, toks) -> str:
+    """Понятная причина location_mismatch (чужой том): «где править» — том X, замечание — к тому Y."""
+    from ..output.docx_writer import _volume_tokens as _vt
+    lv = ", ".join(sorted(_vt(location or ""))) or "другой том"
+    tv = ", ".join(str(t) for t in toks or []) or "—"
+    return f"«где править» указывает на том {lv}, а замечание — к тому {tv}: в том ООС автоматически не вносится"
+
+
+def _add_targeted(hits: list[dict], add: list[dict]) -> list[dict]:
+    """Прицельные фрагменты — перед общим поиском (после уже помеченных), без повторов по id. Тот же чанк, найденный
+    общим поиском, уступает место прицельному (№62: лист ТКР.АД-ВР21 стр. 116 был и в общем поиске — прицельная склейка
+    листа пропадала как «повтор»)."""
+    tagged = {str(h.get("id")) for h in hits if _tag(h)}
+    add = [h for h in add if str(h.get("id")) not in tagged]
+    ids = {str(h.get("id")) for h in add}
+    hits = [h for h in hits if _tag(h) or str(h.get("id")) not in ids]
+    n0 = next((i for i, h in enumerate(hits) if not _tag(h)), len(hits))
+    return hits[:n0] + add + hits[n0:]
+
+
+def _file_chunks(project: str, retr, fname: str, cache: dict) -> list[dict]:
+    """Чанки файла через ретривер (кэш на пакет); у заглушек поиска в тестах метода нет — пусто."""
+    if fname not in cache:
+        fc = getattr(retr, "file_chunks", None)
+        try:
+            cache[fname] = fc(project, fname) if callable(fc) else []
+        except Exception as e:  # noqa: BLE001
+            print(f"[block1] чанки {fname}: {e}", flush=True)
+            cache[fname] = []
+    return cache[fname]
+
+
+def _volume_app_keys(project: str, retr, fname: str, cache: dict) -> set | None:
+    """(файл, чанк) всех приложений тома (от первого заголовка «Приложение N» до конца) — для темы «в томе»."""
+    from .volumes import appendix_ranges
+    ch = _file_chunks(project, retr, fname, cache)
+    rng = appendix_ranges(ch) if ch else {}
+    if not rng:
+        return None
+    p0 = min(r[0] for r in rng.values())
+    keys = {(fname, c["chunk_index"]) for c in ch if isinstance(c.get("page"), int) and c["page"] >= p0}
+    return keys or None
+
+
+def _regroup_pages(h: dict, chunks: list[dict], pages: set) -> dict:
+    """Фрагмент = все чанки того же вида (текст/таблица) на страницах pages, по порядку (v0.58). Приложение-расчёт и
+    лист ведомости читаются страницами: «Дизель» по ДЭС 5501 — стр. 181–182 тома 6.2, а соседи ±1 чанк от шапки расчёта
+    не доходили до строки «Qог=…=0.213467» (№34); склейка таблиц ведомости шла через все листы подряд (ВР1…ВР4), и
+    лист ВР3 с FREGAT LED 55 — 18 шт в окно не попадал (№66). wide — окно фрагмента как у таблицы."""
+    pl = h.get("payload") or {}
+    ci0 = pl.get("chunk_index")
+    is_tab = bool(pl.get("is_table"))
+    sel = sorted((c for c in chunks if c.get("page") in pages and bool(c.get("is_table")) == is_tab and c.get("id")),
+                 key=lambda c: c["chunk_index"])
+    if not sel or ci0 not in {c["chunk_index"] for c in sel}:
+        return h
+    parts: list[str] = []
+    off = hit_off = 0
+    for c in sel:
+        if parts:
+            off += len("\n…\n")
+        if c["chunk_index"] == ci0:
+            hit_off = off
+        parts.append(c.get("text") or "")
+        off += len(parts[-1])
+    return dict(h, text="\n…\n".join(parts), expanded_from=[c["id"] for c in sel], hit_offset=hit_off, wide=True,
+                table_chunks=len(sel) if is_tab else 0)
+
+
+def _hit_page(h: dict) -> int | None:
+    pl = h.get("payload") or {}
+    v = str(pl.get("page_number") or "").strip()
+    if not v.isdigit():
+        m = re.search(r"стр\.\s*(\d+)", str(pl.get("loc") or ""))
+        v = m.group(1) if m else ""
+    return int(v) if v.isdigit() else None
+
+
+def _app_hits(project: str, cfg: Config, retr, remarks: list, tv_by_idx: dict, oos_map: dict,
+              vol_hits_by_idx: dict) -> None:
+    """Фрагменты приложений тома-адресата, названных в адресе замечания (volumes.remark_appendices), — поиском
+    внутри страниц приложения; в vol_hits_by_idx[k][том] с меткой {ПРИЛОЖЕНИЕ N тома …}. До 2 фрагментов на
+    приложение (при трёх и более приложениях — по одному), не больше трёх приложений."""
+    from .volumes import remark_appendices, appendix_ranges
+    cache: dict = {}
+    rng_cache: dict[str, dict] = {}
+    per = max(1, int(cfg.get("answers.appendix_frags", 2)))
+    for k, r in enumerate(remarks):
+        apps = remark_appendices(r.text or "", [t for t in tv_by_idx.get(k, []) if t in oos_map])[:3]
+        if not apps:
+            continue
+        top = per if len(apps) <= 2 else 1
+        for tok, app in apps:
+            fname = oos_map[tok]
+            ch = _file_chunks(project, retr, fname, cache)
+            if not ch:
+                continue
+            if fname not in rng_cache:
+                rng_cache[fname] = appendix_ranges(ch)
+            rg = rng_cache[fname].get(app)
+            if not rg:
+                continue
+            keys = {(fname, c["chunk_index"]) for c in ch if isinstance(c.get("page"), int) and rg[0] <= c["page"] <= rg[1]}
+            if not keys:
+                continue
+            try:
+                hs = retr.batch_search(project, [r.text], chunks=keys, top=top, candidates=12, use_expansion=False)[0]
+            except Exception as e:  # noqa: BLE001
+                print(f"[block1] поиск по приложению {app} тома {tok}: {e}", flush=True)
+                hs = []
+            out = []
+            for h in hs:
+                p = _hit_page(h)
+                if p is not None:                     # страница находки и следующая (продолжение расчёта/таблицы)
+                    h = _regroup_pages(h, ch, {x for x in (p, p + 1) if rg[0] <= x <= rg[1]})
+                h["payload"] = dict(h.get("payload") or {},
+                                    _tag=f"{_TAG_APP} {app} тома {tok} (названо в замечании, стр. {rg[0]}–{rg[1]})")
+                out.append(h)
+            vol_hits_by_idx.setdefault(k, {}).setdefault(tok, []).extend(out)
+
+
+def _sheet_hits(project: str, cfg: Config, retr, remarks: list, oos_map: dict, files_by_tok: dict,
+                hits_per: list) -> dict[int, set[str]]:
+    """Листы смежных томов из основания (volumes.remark_sheets): по фрагменту на лист (до 4), поиском внутри
+    страниц со штампом листа; метка {ОСНОВАНИЕ том X, лист ТКР.НО.ВР1}. → {k: тома, у которых листы найдены}."""
+    from .volumes import remark_sheets, sheet_pages
+    cache: dict = {}
+    done: dict[int, set[str]] = {}
+    lim = max(1, int(cfg.get("answers.sheet_frags", 4)))
+    for k, r in enumerate(remarks):
+        for tok, code in remark_sheets(r.text or "", oos_map)[:lim]:
+            fname = files_by_tok.get(tok)
+            if not fname:
+                continue
+            ch = _file_chunks(project, retr, fname, cache)
+            pages = sheet_pages(ch, code) if ch else set()
+            if not pages:
+                continue
+            keys = {(fname, c["chunk_index"]) for c in ch if c.get("page") in pages}
+            try:
+                hs = retr.batch_search(project, [r.text], chunks=keys, top=1, candidates=8, use_expansion=False)[0]
+            except Exception as e:  # noqa: BLE001
+                print(f"[block1] поиск по листу {code} тома {tok}: {e}", flush=True)
+                hs = []
+            hs = [_regroup_pages(h, ch, pages) for h in hs]      # весь лист — его страницы, без соседних листов
+            for h in hs:
+                h["payload"] = dict(h.get("payload") or {}, _tag=f"ОСНОВАНИЕ том {tok}, лист {code}")
+            if hs:
+                hits_per[k] = _add_targeted(hits_per[k], hs)
+                done.setdefault(k, set()).add(tok)
+    return done
+
+
+def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
+                 src_codes: list, progress=None) -> list[dict]:
+    """Обработать ПАКЕТ замечаний: retrieval → задания ИИ → batch → сборка.
+    Тело прежнего монолитного run_block1, вынесенное для пакетного режима; поиск — collect_context_hits (v0.58)."""
+    if progress:
+        progress(0, len(remarks), "Поиск источников по замечаниям…")
+    _col = collect_context_hits(project, cfg, remarks, src_codes)
+    hits_per, tv_by_idx, vol_hits_by_idx = _col["hits_per"], _col["tv_by_idx"], _col["vol_hits_by_idx"]
+    oos_map, oos_files, oos_by_num, passport = _col["oos_map"], _col["oos_files"], _col["oos_by_num"], _col["passport"]
+    from .volumes import pk_of, volume_token
+
     # 3) формируем задания для ИИ (с few-shot из памяти прошлых проектов)
     use_mem = bool(cfg.get("memory.enabled", True))
     mem_k = int(cfg.get("memory.k", 2))
-    jobs, ctx_sources = [], []
+    jobs, ctx_sources, ctx_sel = [], [], []
     for r, hits in zip(remarks, hits_per):
-        ctx, srcs = _format_context(hits, limit=int(cfg.get("retrieval.top_k", 8)),
-                                    max_chars=int(cfg.get("retrieval.snippet_chars", 3000)))
+        # v0.58: отбор фрагментов — свой бюджет у тома-адресата, прицельные все, общий поиск ≥ 3 (_select_context)
+        _sel = _select_context(hits, int(cfg.get("retrieval.top_k", 8)),
+                               min_general=int(cfg.get("answers.context_min_general", 3)),
+                               targeted_max=int(cfg.get("answers.context_targeted_max", 8)))
+        _sel = _fit_budget(_sel, int(cfg.get("answers.context_max_chars", 50000)),
+                           max_chars=int(cfg.get("retrieval.snippet_chars", 3000)),
+                           table_chars=int(cfg.get("retrieval.table_snippet_chars", 0)) or None,
+                           min_general=int(cfg.get("answers.context_min_general", 3)))
+        ctx, srcs = _format_context(_sel, limit=len(_sel),
+                                    max_chars=int(cfg.get("retrieval.snippet_chars", 3000)),
+                                    table_chars=int(cfg.get("retrieval.table_snippet_chars", 0)) or None)
         ctx_sources.append((srcs, hits))
+        ctx_sel.append(_sel)
         _tv = tv_by_idx.get(len(jobs), [])
         _vb = ""
         if _tv:
@@ -1500,8 +1857,8 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         _pl_lines = "\n".join(ln for ln in passport.splitlines() if not _own_pk or f"ПК {_own_pk} " in ln) if passport else ""
         _sheet = _data_sheet(_hits_sheet, _pl_lines)
         if _sheet:
-            _vb += ("ЛИСТ ИСХОДНЫХ ДАННЫХ (числа для «стало» — ТОЛЬКО отсюда и из фрагментов {ПО ТЕМЕ}; "
-                    "числа другого пускового комплекса не брать):\n" + _sheet + "\n")
+            _vb += ("ЛИСТ ИСХОДНЫХ ДАННЫХ (числа для «стало» — ТОЛЬКО отсюда и из фрагментов {ПО ТЕМЕ}, {ОСНОВАНИЕ …} "
+                    "и {ПРИЛОЖЕНИЕ …}; числа другого пускового комплекса не брать):\n" + _sheet + "\n")
         if _vb:
             _vb += "\n"
         user_msg = _USER_TMPL.format(num=r.number, remark=r.text, context=ctx or "(не найдено)",
@@ -1618,9 +1975,12 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         # контекст для проверки чисел/реквизитов «стало» — БЕЗ фрагментов исправляемого тома
         # (том не подтверждает «стало»; окрестность «было» проверяется отдельно в reverify)
         _oos_files = set(oos_map.values())
+        # v0.58: приложение тома, НАЗВАННОЕ в адресе замечания как данные («согласно данным расчёта … (приложение
+        # 3.1)»), — источник значений для «стало» (Qог из прил. 3.1 в таблицу прил. 4.2, №12/34/57), не «текст с ошибкой»
         _ctx_full = "\n".join((h.get("text") or "") for h in hits
-                              if not str((h.get("payload") or {}).get("_tag", "")).startswith("ТОМ-АДРЕСАТ")
-                              and (h.get("payload") or {}).get("file", "") not in _oos_files) \
+                              if _tag(h).startswith(_TAG_APP) or (
+                                  not _tag(h).startswith(_TAG_VOL)
+                                  and (h.get("payload") or {}).get("file", "") not in _oos_files)) \
             + "\n" + passport
         unsupported = unsupported_requisites(
             " ".join([answer_text, data.get("edit_shall", ""), data.get("correction", "")]), _ctx_full)
@@ -1715,12 +2075,16 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             _src = _locate_in_hits(data.get("edit_was", ""), hits) or {}
             if _src.get("loc") and _src["loc"] not in (data.get("edit_location") or ""):
                 data["edit_location"] = (data.get("edit_location") or "").rstrip(" ;") + f" ({_src['loc']})"
+        # МЕСТО ПРАВКИ ПРОТИВ АДРЕСА ЗАМЕЧАНИЯ (v0.58; Т9/Т11: сверялся только номер тома) — пункт/таблица/приложение/
+        # страница «где править» против адреса замечания; причина — в location_mismatch_reason
+        location_item_why = _location_item_reason(project, {
+            "remark": r.text, "edit_location": data.get("edit_location", ""), "target_volumes": tv_by_idx.get(idx, []),
+            "volume_edits": clean_vol_edits})
         # источник для consistency = ТЕ ЖЕ фрагменты, что ушли модели в контекст
         # (раньше hits[:5] при контексте top_k=8 — сущности из фрагментов 6-8 давали
         # ложные «unsupported_refs»). Плюс текст самого замечания: норматив,
         # процитированный экспертом, — легитимная ссылка, а не «выдумка» ответа.
-        _ctx_limit = int(cfg.get("retrieval.top_k", 8))
-        src_text = "\n".join((h.get("text") or "") for h in hits[:_ctx_limit])
+        src_text = "\n".join((h.get("text") or "") for h in ctx_sel[idx])
         cons = compare(src_text + "\n" + (r.text or ""),
                        answer_text + " " + data.get("correction", ""))
 
@@ -1738,7 +2102,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                 or answer_overclaims or not _shall or foreign_pk:
             confidence = "low"
         elif was_verified and _shall and used_sources and not requires_docs and not location_mismatch \
-                and not no_change and not unsupported_nums:
+                and not location_item_why and not no_change and not unsupported_nums:
             confidence = "high"
         else:
             confidence = "medium"
@@ -1781,6 +2145,12 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             "volume_edits": clean_vol_edits,
             "unsupported_requisites": unsupported,
             "location_mismatch": location_mismatch,
+            # v0.58: «где править» не совпадает с адресом замечания внутри тома (пункт/таблица/приложение/страница);
+            # причина — для эксперта (и для чужого тома тоже, location_mismatch)
+            "location_item_mismatch": bool(location_item_why),
+            "location_mismatch_reason": location_item_why or (
+                _volume_mismatch_reason(data.get("edit_location", ""), tv_by_idx.get(idx, []))
+                if location_mismatch else ""),
             "unsupported_numbers": unsupported_nums,
             "shall_unverified": shall_unverified,
             "shall_missing": shall_missing,

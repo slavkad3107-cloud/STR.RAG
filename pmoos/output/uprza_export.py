@@ -9,9 +9,10 @@
   1. uprza_vybrosy_том-<том>_<период>.csv — строки таблиц выбросов тома по томам (пусковым
      комплексам) и периодам, с этапом строительства / годом эксплуатации, страницей и
      статусом сверки с итогом блока тома;
-  2. uprza_vybrosy.csv     — сводка для ориентировки: по веществу одна строка тома с наибольшим г/с;
+  2. uprza_vybrosy.csv     — сводка для ориентировки: по веществу одна строка тома с наибольшим г/с
+     (+ v0.58: наибольший т/год вещества и где он; другие написания наименования в томах);
   3. uprza_istochniki.csv  — № ИЗА, найденные в томах (геометрию заполняет расчётчик);
-  4. ЗАДАНИЕ_УПРЗА.txt      — описание файлов, столбцов, статусов и порядок работы.
+  4. ЗАДАНИЕ_УПРЗА.txt      — описание файлов, столбцов, статусов, порядок работы и формат импорта результатов.
 
 Формат CSV (v0.56, у пользователя Excel 2003 в русской Windows): Windows-1251, разделитель «;»,
 десятичная запятая, «Том» текстом («том 6.1»), код ЗВ — ="0301" (Excel не срезает ведущий ноль).
@@ -29,6 +30,7 @@ from typing import Any
 
 from ..paths import project_paths
 from ..entities import find_pollutants, pollutant_code
+from .uprza_import import IMPORT_FORMAT
 
 _GS_RE = re.compile(r"(\d+[.,]?\d*)\s*г/с", re.IGNORECASE)
 _TY_RE = re.compile(r"(\d+[.,]?\d*)\s*т/год", re.IGNORECASE)
@@ -290,13 +292,96 @@ def _write_sources_csv(path: Path, iza: list[dict] | None = None, writer: _Write
 
 
 _EXT_HEADERS = ["Том", "Период", "Этап_строительства", "Год_эксплуатации", "Вид_строки", "Таблица", "Стр", "Лист"]
+# только СВОДНЫЙ uprza_vybrosy.csv (v0.58, приёмки Т9–Т11): «Выброс_т_год» сводного — из строки с наибольшим г/с, а не
+# наибольший годовой выброс (у 0301 Опочки 1,846948 при 7,497264 т/год в 2045 г.) — наибольший т/год отдельным
+# столбцом и где он; у одного кода в томах разные наименования (0301 — три написания) — варианты тома отдельно.
+# Построчные файлы по томам и периодам этих столбцов не получают (231 строка «Перечня» сверена с томами)
+_SUMMARY_HEADERS = ["Т/год, максимум за год", "Где максимум т/год", "Наименования в томе"]
+
+
+def _name_key(s: Any) -> str:
+    """Наименование для сравнения написаний: пробелы и переносы, регистр, ё/е — не отличие."""
+    return re.sub(r"\s+", " ", str(s or "")).strip().lower().replace("ё", "е")
+
+
+def _ref_names() -> dict[str, str]:
+    """Код ЗВ → наименование по справочнику веществ программы (data/entities/pollutants.yaml и пользовательский
+    поверх — последний выигрывает, как в entities)."""
+    out: dict[str, str] = {}
+    try:
+        from ..entities import pollutants
+        for p in pollutants():
+            c, n = str(p.get("code") or "").strip(), str(p.get("name") or "").strip()
+            if c and n:
+                out[c] = n
+    except Exception:  # noqa: BLE001 — справочник вторичен: без него наименования остаются как в томе
+        pass
+    return out
+
+
+def _short(s: Any, n: int = 48) -> str:
+    s = re.sub(r"\s+", " ", str(s or "")).strip()
+    return s if len(s) <= n else s[:n - 2].rstrip() + "…"
+
+
+def summary_extras(summary: list[dict], all_rows: list[dict]) -> list[dict]:
+    """Сводка по веществам (строка с наибольшим г/с) → копии строк с полями только для сводного файла:
+    t_year_max (+ _text) и t_year_max_where — наибольший т/год вещества по ВСЕМ строкам томов (строки перечня — этапы
+    строительства и годы эксплуатации — и итоги за период; лист расчёта одного источника — нет), где он;
+    names_other — другие написания кода в томах; name — по справочнику программы, если написаний больше одного и код
+    в справочнике есть (иначе как было — из строки с наибольшим г/с); name_table — наименование той строки."""
+    from .uprza_emissions import KIND_SHEET, period_key
+    from ..pipeline.volumes import volume_token
+    by_code: dict[str, list[dict]] = {}
+    for r in all_rows or []:
+        by_code.setdefault(str(r.get("code") or ""), []).append(r)
+    ref = _ref_names()
+    out: list[dict] = []
+    for s in summary:
+        code = str(s.get("code") or "")
+        grp = by_code.get(code, [])
+        s2 = dict(s, name_table=s.get("name", ""))
+        # наибольший т/год (значение — как в томе; одинаковое в нескольких строках — первая и сколько ещё)
+        best, same = None, 0
+        for r in grp:
+            if r.get("kind") == KIND_SHEET or r.get("t_year") in (None, ""):
+                continue
+            v = float(r["t_year"])
+            if best is None or v > float(best["t_year"]):
+                best, same = r, 0
+            elif v == float(best["t_year"]):
+                same += 1
+        if best is not None:
+            s2["t_year_max"], s2["t_year_max_text"] = best.get("t_year"), best.get("t_year_text", "")
+            when = f"{best['year']} г." if best.get("year") else _short(best.get("stage"))
+            parts = [_vol_text(volume_token(best.get("file", "")) or best.get("file", "")),
+                     period_key(best.get("period", "")), when, best.get("kind") or "",
+                     f"стр. {best['page']}" if best.get("page") is not None else ""]
+            s2["t_year_max_where"] = ", ".join(p for p in parts if p) + \
+                (f" (то же значение ещё в {same} строк{'е' if same == 1 else 'ах'})" if same else "")
+        # написания кода в томах
+        variants: list[str] = []
+        for r in [s] + grp:
+            nm = re.sub(r"\s+", " ", str(r.get("name") or "")).strip()
+            if nm and _name_key(nm) not in {_name_key(x) for x in variants}:
+                variants.append(nm)
+        if len(variants) > 1:
+            chosen = ref.get(code) or s.get("name", "")
+            s2["name"] = chosen
+            s2["names_other"] = [v for v in variants if _name_key(v) != _name_key(chosen)]
+            s2["name_ref"] = bool(ref.get(code))
+        out.append(s2)
+    return out
 
 
 def _write_pollutants_csv(path: Path, rows: list[dict], extended: bool = False,
-                          writer: _Writer | None = None) -> Path:
+                          writer: _Writer | None = None, summary: bool = False) -> Path:
     headers = ["Код_ЗВ", "Наименование_ЗВ", "Выброс_г_с", "Выброс_т_год", "N_источника", "Статус"]
     if extended:
         headers += _EXT_HEADERS
+    summary = summary and extended                 # столбцы сводного — только при данных из таблиц томов
+    if summary:
+        headers += _SUMMARY_HEADERS
     w = writer or _Writer(path.parent)
     real, f = w.open(path, encoding=CSV_ENCODING, backup=writer is None)
     with f:
@@ -304,7 +389,7 @@ def _write_pollutants_csv(path: Path, rows: list[dict], extended: bool = False,
         cw.writerow([_cp1251(h) for h in headers])
         if not rows:
             cw.writerow(["—", _cp1251("ЗВ не распознаны — заполните вручную по таблице выбросов ПМООС"), "", "", "", ""]
-                        + ([""] * len(_EXT_HEADERS) if extended else []))
+                        + ([""] * len(_EXT_HEADERS) if extended else []) + ([""] * len(_SUMMARY_HEADERS) if summary else []))
             return real
         for r in rows:
             base = [_excel_text_code(r.get("code")), _cp1251(r.get("name", "")), _val(r, "g_s"), _val(r, "t_year"),
@@ -314,6 +399,9 @@ def _write_pollutants_csv(path: Path, rows: list[dict], extended: bool = False,
                          _cp1251(r.get("stage", "")), r.get("year", ""), _cp1251(r.get("kind", "")),
                          _cp1251(r.get("table", "")), r.get("page", "") if r.get("page") is not None else "",
                          r.get("sheet", "")]
+            if summary:
+                base += [_val(r, "t_year_max"), _cp1251(r.get("t_year_max_where", "")),
+                         _cp1251(" | ".join(r.get("names_other") or []))]
             cw.writerow(base)
     return real
 
@@ -407,8 +495,9 @@ def _write_task_txt(path: Path, project: str, rows: list[dict], extra: dict,
     lines += [
         "  • uprza_vybrosy.csv — сводка ТОЛЬКО ДЛЯ ОРИЕНТИРОВКИ: по каждому веществу одна строка тома",
         "    с наибольшим г/с (г/с и т/год — из этой же строки, с томом, периодом, этапом/годом и страницей).",
-        "    Т/год в ней — из строки с наибольшим г/с, это НЕ наибольший годовой выброс вещества: максимум",
-        "    т/год ищите в файле своего тома и периода. Тома и периоды в нём смешаны — для расчёта не годится;",
+        "    «Выброс_т_год» в ней — из строки с наибольшим г/с, это НЕ наибольший годовой выброс вещества:",
+        "    наибольший т/год — в столбце «Т/год, максимум за год» (где он — в «Где максимум т/год»; при выгрузке",
+        "    из таблиц томов). Тома и периоды в нём смешаны — для расчёта не годится;",
         "  • uprza_istochniki.csv — № источников выбросов (ИЗА), найденные в томах, и где они указаны.",
         "    Высоту, диаметр, координаты и параметры ГВС заполняет расчётчик по приложению тома",
         "    «Параметры источников выбросов». «Примечание» — где брать параметры источника; номер,",
@@ -438,6 +527,15 @@ def _write_task_txt(path: Path, project: str, rows: list[dict], extra: dict,
         "    источника в приложении тома);",
         "  Таблица — подпись таблицы тома; " + _page_col_text(extra.get("sheet_offset")),
         "  Лист — номер листа по штампу страницы.",
+        "  Только в сводном uprza_vybrosy.csv (v0.58):",
+        "  Т/год, максимум за год — наибольший т/год вещества по всем томам и периодам: из строк перечня",
+        "    (этапы строительства, годы эксплуатации) и итогов за период; лист расчёта одного источника не",
+        "    учитывается. Значение — как в томе; это НЕ сумма по томам (пусковые комплексы не складываются);",
+        "  Где максимум т/год — том, период, этап или год, вид строки и страница этого значения (если то же",
+        "    значение есть в нескольких строках — первая из них и сколько ещё);",
+        "  Наименования в томе — заполнен, если у одного кода в таблицах томов разные наименования: тогда в",
+        "    «Наименование_ЗВ» — наименование по справочнику веществ программы (если код в нём есть, иначе —",
+        "    из строки с наибольшим г/с), а остальные написания из томов — здесь, через « | ».",
         "",
         "⚠ НЕ СКЛАДЫВАЙТЕ столбцы Выброс_г_с и Выброс_т_год целиком: в одном файле тома и периода —",
         "  строки разных этапов (годов) и разных видов. «итог за период» — итоговые т/год тома за весь",
@@ -475,7 +573,14 @@ def _write_task_txt(path: Path, project: str, rows: list[dict], extra: dict,
               else f"ВЕЩЕСТВА ИЗ ОТВЕТОВ ИИ (БЕЗ ЗНАЧЕНИЙ) ({len(rows)}):"]
     if rows:
         for r in rows:
-            lines.append(f"  – [{r['code']}] {r['name']}")
+            line = f"  – [{r['code']}] {r['name']}"
+            if r.get("summary_name") is not None:      # v0.58: у кода в томах разные наименования
+                if _name_key(r["summary_name"]) != _name_key(r["name"]):
+                    line += (f"; в сводном — «{r['summary_name']}»"
+                             + (" (по справочнику программы)" if r.get("name_ref") else ""))
+                if r.get("others"):
+                    line += "; в томах также: " + " | ".join(f"«{x}»" for x in r["others"])
+            lines.append(line)
     else:
         lines.append("  (не распознано автоматически — заполните вручную)")
     if validation:
@@ -503,9 +608,15 @@ def _write_task_txt(path: Path, project: str, rows: list[dict], extra: dict,
         "  3. Для каждого источника задайте перечень ЗВ и выбросы (г/с, т/год) по таблицам тома;",
         "     файл своего тома и периода — для сверки (этап/год — в столбцах).",
         "  4. Выполните расчёт рассеивания, постройте карты рассеивания и СЗЗ.",
+        "  5. Результаты расчёта (наибольшие концентрации веществ в долях ПДК) сохраните из УПРЗА в txt / csv /",
+        "     xlsx и загрузите в программе: вкладка УПРЗА → «📥 Импортировать результаты…» (формат — ниже).",
         "",
-        "СПРАВОЧНИК ЗВ: коды и наименования переносятся из таблиц тома как есть. Справочник",
-        "  (data/entities/pollutants.yaml) нужен только для строк, где наименование начинается со",
+        "ИМПОРТ РЕЗУЛЬТАТОВ РАСЧЁТА В ПРОГРАММУ (какой файл подойдёт):",
+    ] + ["  " + x for x in IMPORT_FORMAT] + [
+        "",
+        "СПРАВОЧНИК ЗВ: коды и наименования переносятся из таблиц тома как есть (в сводном файле у кода с",
+        "  разными наименованиями в томах — наименование справочника, см. «Наименования в томе»). Справочник",
+        "  (data/entities/pollutants.yaml) нужен и для строк, где наименование начинается со",
         "  строчной буквы («0123 диЖелезо триоксид…»): такая строка берётся, если её код есть в",
         "  справочнике. Перечень веществ сверьте с таблицами ПМООС и действующим перечнем ЗВ",
         "  (распоряжение Правительства РФ № 2909-р).",
@@ -546,6 +657,8 @@ def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[
         for r in irows:
             rows.append(dict(r, volume=volume_token(r.get("file", "")) or r.get("file", ""),
                              period_key=period_key(r.get("period", "")), row_status=r.get("status", "")))
+        # v0.58: наибольший т/год и написания наименования — только для сводного файла (summary_extras)
+        rows = summary_extras(rows, info.get("rows") or [])
         extra["only_in_answers"] = [r for r in ai_rows if r.get("code") not in known and r.get("code") != "—"]
         extra["origin"] = (f"таблицы выбросов томов ООС в базе проекта: "
                            + "; ".join(f"{f} ({n} строк)" for f, n in (info.get("per_file") or {}).items()))
@@ -585,7 +698,8 @@ def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[
     # БЭКАП ПЕРЕД ПЕРЕЗАПИСЬЮ (находка аудита): эти CSV инженер ДОЗАПОЛНЯЕТ ВРУЧНУЮ —
     # прежние файлы сохраняются в «_архив_выгрузок» с отметкой времени; занятый файл не трогается.
     src = _write_sources_csv(out / "uprza_istochniki.csv", extra.get("iza"), writer=_BackupWriter(w))
-    pol = _write_pollutants_csv(out / "uprza_vybrosy.csv", rows, extended=bool(irows), writer=_BackupWriter(w))
+    pol = _write_pollutants_csv(out / "uprza_vybrosy.csv", rows, extended=bool(irows), writer=_BackupWriter(w),
+                                summary=True)
     result: dict[str, Any] = {"istochniki": src, "vybrosy": pol}
     files_by_label: dict[str, str] = {}
     per_paths: dict[str, Path] = {}
@@ -633,4 +747,14 @@ class _BackupWriter:
 
 
 def _summary_for_task(rows: list[dict]) -> list[dict]:
-    return [{"code": r.get("code", ""), "name": r.get("name", "")} for r in rows]
+    """Вещества для ЗАДАНИЯ: наименование — как в таблице тома (строка с наибольшим г/с); если у кода в томах
+    разные написания — и наименование сводного файла (по справочнику) и другие написания (v0.58)."""
+    out = []
+    for r in rows:
+        it = {"code": r.get("code", ""), "name": r.get("name_table") or r.get("name", "")}
+        if r.get("names_other") is not None:
+            it["summary_name"] = r.get("name", "")
+            it["name_ref"] = bool(r.get("name_ref"))
+            it["others"] = [x for x in (r.get("names_other") or []) if _name_key(x) != _name_key(it["name"])]
+        out.append(it)
+    return out

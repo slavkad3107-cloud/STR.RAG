@@ -61,6 +61,58 @@ def ru_sections(t: str) -> str:
     return _SEC_LAT_RX.sub(lambda m: _SEC_RU[m.group(1)], str(t or ""))
 
 
+# выделение markdown («**а также …**», `код`) — в «стало» правок по томам его никто не снимал (Т9–Т11: «**» у 6.2
+# №35): block1_answers чистит только верхние поля. «__жирный__» — разметка, а «____» (3+) — поле для значения.
+# v0.58, доработка (проверка ui): снимается только ПАРНАЯ разметка вокруг текста — «**…**», «__…__» (снаружи — не
+# буква и не цифра, внутри — без того же знака и пустой строки, по краям не пробел) и «`…`» (в одной строке); знаки
+# внутри слов и записей остаются: «__init__.py», «my_var__x», «x**2 + y**3», одиночная «**». Та же запись — в
+# интерфейсе (index.html, veOrig). docx_writer._clean_shall (то, что пишется в том) снимает знаки по-прежнему все —
+# на реальных ответах разницы нет: разметка в них только парная (6.2 №35)
+_MD_W = "0-9A-Za-zА-Яа-яЁё"
+_MD_RX = re.compile(r"(?<![" + _MD_W + r"_*])(\*\*|__)(?=[^\s*_])((?:(?!\1|\n[ \t]*\n)[\s\S])*?[^\s*_])\1"
+                    r"(?![" + _MD_W + r"_*]|\.[" + _MD_W + r"])|`([^`\n]+)`")
+
+
+def plain_md(t: str) -> str:
+    """Текст для печати без значков выделения markdown (v0.58): «**а также …**» → «а также …»; вложенное
+    («**жирный `код`**») — за несколько проходов."""
+    s = str(t or "")
+    for _ in range(3):
+        n = _MD_RX.sub(lambda m: m.group(2) if m.group(1) else m.group(3), s)
+        if n == s:
+            break
+        s = n
+    return s
+
+
+def volume_parts(a: dict) -> list[dict]:
+    """Правки, которые УХОДЯТ В ТОМА (то же правило, что при записи томов: volumes.shall_parts — как
+    docx_writer._volume_answers): [{"volume": «6.1» или «» (верхнее «стало»), "volumes": тома верхней правки,
+    "location", "was", "shall"}]. Своя правка по тому — со своими «где»/«было» («где» — верхнее, если своего нет;
+    «было» — только своё). v0.58 (Т9–Т11: таблица ответов печатала верхнее «стало», когда в тома шли только правки по
+    томам — у 15 из 75 ответов Опочки)."""
+    try:
+        from ..pipeline.volumes import shall_parts
+        parts = shall_parts(a)
+    except Exception:  # noqa: BLE001 — без модуля томов: как раньше, одно верхнее поле
+        top = (a.get("edit_shall") or "").strip()
+        parts = [("", top, "edit_shall")] if top else []
+    ve = a.get("volume_edits") or {}
+    own = [str(t) for t, _s, _f in parts if t]
+    out: list[dict] = []
+    for tok, s, _f in parts:
+        if tok:
+            e = ve.get(tok) if isinstance(ve.get(tok), dict) else {}
+            out.append({"volume": str(tok), "volumes": [str(tok)], "shall": s,
+                        "location": (e.get("edit_location") or a.get("edit_location") or "").strip(),
+                        "was": (e.get("edit_was") or "").strip()})
+        else:
+            tvs = [str(t) for t in (a.get("target_volumes") or [])]
+            out.append({"volume": "", "volumes": [t for t in tvs if t not in own], "shall": s,
+                        "location": (a.get("edit_location") or "").strip(), "was": (a.get("edit_was") or "").strip()})
+    return out
+
+
 # колонка ИСТОЧНИК: «раздел: OOS; файл: …» (common.source_ref_lines пишет код раздела как есть) — после «раздел:»
 # код однозначен, поэтому по-русски и двухбуквенные; имя файла не трогается
 _SEC_RU_ALL = {**_SEC_RU, "PZ": "ПЗ", "AR": "АР", "KR": "КР", "PB": "ПБ", "SM": "СМ", "OTHER": "прочее"}
@@ -755,6 +807,8 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
         out.append("показатель другого ПК")
     if a.get("location_mismatch"):
         out.append("место правки не в томе-адресате")
+    elif a.get("location_item_mismatch"):
+        out.append("место правки не совпадает с адресом замечания")   # v0.58: пункт/таблица вне адреса
     texts = _answer_texts(a)
     if _occurrences(texts, _entities(a)):
         out.append("ссылки/реквизиты без источника")
@@ -774,14 +828,31 @@ def _edit_block(a: dict) -> str:
     Жалоба пользователя: из текста ответа не видно, ЧТО НА ЧТО заменить в томе.
     Теперь в документ идут адрес правки, текущая формулировка, новая
     формулировка и перечень документов к приложению.
-    Т8: пометки — в каждом поле отдельно; цитата «было» — текст тома, печатается дословно."""
+    Т8: пометки — в каждом поле отдельно; цитата «было» — текст тома, печатается дословно.
+    v0.58: в тома идут правки по томам (volume_parts) — печатаются они, по тому «где / было / стало»; верхнее «стало»
+    — только если оно само идёт в тома (в тома без своей правки)."""
     parts = []
-    if a.get("edit_location"):
-        parts.append(f"ГДЕ ПРАВИТЬ: {_mark_unconfirmed(ru_sections(a['edit_location']), a)}")
-    if a.get("edit_was"):
-        parts.append(f"БЫЛО: «{a['edit_was']}»")
-    if a.get("edit_shall"):
-        parts.append(f"СТАЛО: «{mark_text(str(a['edit_shall']), a)}»")
+    vp = volume_parts(a)
+    if any(p["volume"] for p in vp):
+        for p in vp:
+            vols = p["volumes"]
+            if p["volume"]:
+                parts.append(f"ПРАВКА В ТОМ {p['volume']}:")
+            else:
+                parts.append(f"ПРАВКА В {'ТОМА' if len(vols) > 1 else 'ТОМ'} {', '.join(vols)} (общая):" if vols
+                             else "ПРАВКА (общая):")
+            if p["location"]:
+                parts.append(f"ГДЕ ПРАВИТЬ: {_mark_unconfirmed(ru_sections(p['location']), a)}")
+            if p["was"]:
+                parts.append(f"БЫЛО: «{p['was']}»")
+            parts.append(f"СТАЛО: «{mark_text(plain_md(p['shall']), a)}»")
+    else:
+        if a.get("edit_location"):
+            parts.append(f"ГДЕ ПРАВИТЬ: {_mark_unconfirmed(ru_sections(a['edit_location']), a)}")
+        if a.get("edit_was"):
+            parts.append(f"БЫЛО: «{a['edit_was']}»")
+        if a.get("edit_shall"):
+            parts.append(f"СТАЛО: «{mark_text(plain_md(str(a['edit_shall'])), a)}»")
     if a.get("attachments"):
         parts.append("ПРИЛОЖИТЬ: " + "; ".join(mark_text(str(x), a) for x in a["attachments"]))
     if a.get("missing_data"):

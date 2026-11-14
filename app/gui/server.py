@@ -436,6 +436,9 @@ def api_answers(q, body):
                "volume_edits": a.get("volume_edits") or {},
                "unsupported_requisites": a.get("unsupported_requisites") or [],
                "location_mismatch": bool(a.get("location_mismatch")),
+               # v0.58: пункт/таблица/приложение «где править» вне адреса замечания — с причиной
+               "location_item_mismatch": bool(a.get("location_item_mismatch")),
+               "location_mismatch_reason": a.get("location_mismatch_reason") or "",
                "unsupported_numbers": a.get("unsupported_numbers") or [],
                "shall_unverified": bool(a.get("shall_unverified")),
                "no_change": bool(a.get("no_change")),
@@ -703,6 +706,31 @@ def _corr_dir(project: str) -> Path:
     return d
 
 
+def _orig_of(cdir: Path, stem: str) -> list[Path]:
+    """Оригиналы тома в corr_sources/_orig (PDF/DOC/RTF/ODT, из которых сделан <stem>.docx)."""
+    od = cdir / "_orig"
+    return sorted(p for p in od.glob("*") if p.is_file() and p.stem == stem) if od.is_dir() else []
+
+
+def _retire_orig(cdir: Path, stem: str) -> list[str]:
+    """Оригиналы тома — в corr_sources/_orig/_заменённые (не удаляя); вернуть их имена."""
+    moved: list[str] = []
+    for p in _orig_of(cdir, stem):
+        dst_dir = p.parent / "_заменённые"
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        dst = dst_dir / p.name
+        k = 2
+        while dst.exists():
+            dst = dst_dir / f"{p.stem} ({k}){p.suffix}"
+            k += 1
+        try:
+            p.replace(dst)
+            moved.append(p.name)
+        except OSError:
+            pass
+    return moved
+
+
 def api_corr_upload(q, body_bytes):
     """Загрузка ИСХОДНОГО тома раздела для внесения правок: .docx как есть;
     .pdf/.doc/.rtf/.odt приводятся к .docx (pmoos.ingest.convert: LibreOffice /
@@ -716,7 +744,14 @@ def api_corr_upload(q, body_bytes):
     if name.lower().endswith(".docx"):
         dest = cdir / name
         dest.write_bytes(body_bytes)
-        return {"saved": dest.name, "method": "copy", "note": ""}
+        # v0.58 (приёмки Т9–Т11: «PDF поверх оригинала» у тома .docx): том, раньше загруженный как PDF, заменили
+        # исходным Word — прежний PDF-оригинал в _orig больше не его оригинал. Иначе запись правок клала бы выноски
+        # на старый PDF и называла бы Word-том «_РАБОЧАЯ_КОПИЯ» (docx_writer смотрит _orig/<имя>.pdf). Оригинал не
+        # удаляется — уходит в _orig/_заменённые
+        moved = _retire_orig(cdir, dest.stem)
+        return {"saved": dest.name, "method": "copy",
+                "note": (f"прежний оригинал тома ({', '.join(moved)}) больше не используется — том теперь Word "
+                         f"(оригинал перенесён в corr_sources/_orig/_заменённые)" if moved else "")}
     orig_dir = cdir / "_orig"
     orig_dir.mkdir(parents=True, exist_ok=True)
     orig = orig_dir / name
@@ -744,7 +779,11 @@ def api_corr_list(q, body):
                 _log(f"corr: {f.name} — восстановлена кодировка ({fixed:.0%})")
         except Exception as e:  # noqa: BLE001
             note = f"не удалось проверить кодировку: {str(e)[:80]}"
-        vols.append({"name": f.name, "kb": f.stat().st_size // 1024, "note": note})
+        # v0.58: исходник тома — PDF (правки пойдут выносками поверх него, этот Word — рабочая копия) или Word
+        pdf = d / "_orig" / f"{f.stem}.pdf"
+        from_pdf = pdf.exists()
+        vols.append({"name": f.name, "kb": f.stat().st_size // 1024, "note": note,
+                     "from_pdf": from_pdf, "orig": pdf.name if from_pdf else ""})
     return {"volumes": vols}
 
 
@@ -832,6 +871,9 @@ def api_corr_delete(q, body):
     t = d / Path(str(body.get("name", ""))).name
     if t.exists():
         t.unlink()
+    # v0.58: и его оригинал из _orig (PDF, из которого он сконвертирован) — в _orig/_заменённые: иначе он оставался
+    # невидимым, и том с тем же именем, загруженный потом как Word, получал выноски на старом PDF
+    _retire_orig(d, t.stem)
     return {"ok": True}
 
 
@@ -847,8 +889,9 @@ def api_uprza_import(q, body_bytes):
 
 
 def api_uprza(q, body):
-    from pmoos.output.uprza_import import load_uprza_results
-    return load_uprza_results(q["project"]) or {"rows": []}
+    from pmoos.output.uprza_import import IMPORT_FORMAT, load_uprza_results
+    # v0.58: и формат файла импорта — справка вкладки УПРЗА (приёмки Т9–Т11: столбцы нигде не были описаны)
+    return dict(load_uprza_results(q["project"]) or {"rows": []}, format_help=IMPORT_FORMAT)
 
 
 def api_open(q, body):
@@ -902,6 +945,56 @@ def api_project_import(q, body_bytes):
 
 
 # ───────────── ВЕРСИИ ДОКУМЕНТОВ (ТЗ: видно и выбрано, что использовать) ─────────────
+def _versions_sig(d) -> str:
+    """Содержание versions.json без времени пересчёта (generated_at)."""
+    if not isinstance(d, dict):
+        return ""
+    return json.dumps({k: v for k, v in d.items() if k != "generated_at"}, ensure_ascii=False, sort_keys=True)
+
+
+def _versions_refresh(p: str, analyze) -> dict:
+    """Пересчёт версий для вкладки — versions.json ПИШЕТСЯ ТОЛЬКО ПРИ РЕАЛЬНОМ ИЗМЕНЕНИИ (v0.58; приёмки Т9–Т11:
+    «versions.json меняется от одного открытия вкладок»). analyze_versions пересчитывает группы и всегда
+    перезаписывает файл: новое время generated_at и расчётная «актуальная» версия вместо выбранной вручную
+    (set_current_version) — открытие вкладки молча сбрасывало выбор эксперта, а с ним и то, какие файлы поиск
+    считает неактуальными (inactive_files). Здесь: прежний файл читается до пересчёта; ручной выбор сохраняется, пока
+    состав версий группы прежний; если по содержанию ничего не изменилось — файл возвращается побайтно, с прежним
+    временем изменения."""
+    import os
+    from pmoos.paths import project_paths
+    vp = project_paths(p)["versions"]
+    old, old_raw, old_st = None, None, None
+    try:
+        old_raw, old_st = vp.read_bytes(), vp.stat()
+        old = json.loads(old_raw.decode("utf-8"))
+    except (OSError, ValueError):
+        old = None
+    data = analyze(p, object_type=_ot(p))
+    if not isinstance(old, dict):
+        return data
+    for gk, g in (data.get("groups") or {}).items():
+        og = (old.get("groups") or {}).get(gk)
+        if not isinstance(og, dict):
+            continue
+        vers = g.get("versions") or []
+        files = sorted(str(v.get("file")) for v in vers)
+        chosen = og.get("current_file")
+        if chosen and chosen != g.get("current_file") and chosen in files and \
+                files == sorted(str(v.get("file")) for v in (og.get("versions") or [])):
+            for v in vers:
+                v["is_current"] = (v.get("file") == chosen)
+            g["current_file"] = chosen
+    try:
+        if _versions_sig(old) == _versions_sig(data):
+            vp.write_bytes(old_raw)                                  # ничего не изменилось — файл как был
+            os.utime(vp, ns=(old_st.st_atime_ns, old_st.st_mtime_ns))
+            return old
+        vp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as e:
+        _log(f"versions: {p}: не удалось записать versions.json ({e})")
+    return data
+
+
 def api_versions(q, body):
     from pmoos.versioning.versions import analyze_versions, inactive_files
     from pmoos.paths import data_root, slugify
@@ -911,7 +1004,7 @@ def api_versions(q, body):
         # объекта нет / ещё ничего не загружено — не создаём versions.json
         # (иначе удалённый объект «воскресает» папкой-призраком)
         return {"groups": [], "warnings": [], "inactive": []}
-    data = analyze_versions(p, object_type=_ot(p))
+    data = _versions_refresh(p, analyze_versions)
     groups = []
     for gkey, g in (data.get("groups") or {}).items():
         groups.append({"key": gkey, "section": g.get("section"), "base": g.get("base"),
