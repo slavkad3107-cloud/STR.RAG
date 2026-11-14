@@ -232,11 +232,14 @@ def test_p3_related_edit_same_topic_warns_both(tmp_path, monkeypatch):
     monkeypatch.setattr(DW, "_PLAN_PROJECT", {"name": ""})
     plan, _ = DW.plan_corrections(_doc_topic(), _topic_answers())
     by = {e["number"]: e for e in plan}
-    assert by["7"]["mode"] == "replace" and by["1"]["mode"] == "manual", by["1"].get("hint")
-    assert [r["number"] for r in by["7"]["related"]] == ["1"] and "та же тема" in by["7"]["related"][0]["why"]
-    assert "правке №7" in by["1"]["related_note"] and "согласуйте" in by["1"]["related_note"]
+    # v0.58, Т13, п.2 (доработка; было — Т9: №7 заменой с «⚠ та же тема»): №1 ушла вручную по своей причине, но человек
+    # внесёт её в другой абзац тома — два разных утверждения о категории земель → №7 тоже вручную, у обеих «противоречит»
+    assert by["7"]["mode"] == "manual" and by["1"]["mode"] == "manual", by["7"].get("hint")
+    assert by["7"]["hint"].startswith("противоречит правке №1 того же тома (та же тема") and \
+        by["7"]["conflict_with"] == ["1"]
+    assert "противоречит правке №7 того же тома" in by["1"]["hint"] and "согласуйте" in by["1"]["hint"]
     assert not by["9"].get("related") and not by["9"].get("related_note"), "шум — другая тема"
-    # запись: статус «⚠ … согласуйте формулировки», в PDF «⚠ ПРОВЕРИТЬ», у ручной — пометка в перечне и файле
+    # запись: обе вручную с причиной «противоречит правке №N», в PDF «⚠ ПРОВЕРИТЬ», в перечне и ручном файле
     src = tmp_path / "Том 6.1.docx"
     _doc_topic().save(str(src))
     (tmp_path / "_orig").mkdir()
@@ -247,22 +250,21 @@ def test_p3_related_edit_same_topic_warns_both(tmp_path, monkeypatch):
     _project(tmp_path, monkeypatch, "P3", _topic_answers())
     outs, failed = DW.write_corrected_volumes("P3", [str(src)])
     rows = {r["number"]: r for r in DW.last_report("P3")["volumes"][0]["rows"]}
-    assert rows["7"]["status"].startswith("⚠ заменено — та же тема в правке №1 (вручную") \
-        and rows["7"]["status"].endswith("согласуйте формулировки"), rows["7"]["status"]
+    assert rows["7"]["status"] == "вручную" and "противоречит правке №1" in rows["7"]["note"], rows["7"]
     assert rows["9"]["status"].startswith("✓ заменено")
-    assert "⚠ та же тема, что в правке №7" in rows["1"]["note"]
+    assert "противоречит правке №7" in rows["1"]["note"]
     aux = DW.project_paths("P3")["out"] / "Том 6.1_РУЧНЫЕ_ПРАВКИ.docx"
     assert any("№1. " in t and "правке №7" in t for t in _paras(aux))
     d2 = fitz.open(str(DW.project_paths("P3")["out"] / "Том 6.1_ПРАВКИ.pdf"))
     notes = [a.info.get("content", "") for pg in d2 for a in pg.annots() if a.type[1] == "Text"]
     d2.close()
     n7 = [t for t in notes if t.startswith("ПРАВКА ПО ЗАМЕЧАНИЮ №7")]
-    assert n7 and "⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ" in n7[0] and "та же тема в правке №1" in n7[0]
+    assert n7 and "⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ" in n7[0] and "противоречит правке №1" in n7[0]
     n1 = [t for t in notes if t.startswith("ПРАВКА ПО ЗАМЕЧАНИЮ №1")]
     assert n1 and "правке №7" in n1[0]
-    # предупреждение видно уже в предпросмотре (до записи)
+    # причина видна уже в предпросмотре (до записи)
     ch = {c["number"]: c for c in DW.preview_corrections("P3", [str(src)])["volumes"][0]["changes"]}
-    assert "⚠ та же тема в правке №1" in ch["7"]["hint"] and "та же тема, что в правке №7" in ch["1"]["hint"]
+    assert "противоречит правке №1" in ch["7"]["hint"] and "противоречит правке №7" in ch["1"]["hint"]
 
 
 def test_p3_without_related_edit_stays_clean(monkeypatch):

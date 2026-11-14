@@ -368,6 +368,18 @@ def _project_corpus(project: str) -> dict:
             pos_ += len(t) + 1
         rec = {"key": _alnum_key(text), "tokens": tok_norm(text), "text": text, "starts": starts,
                "pks": [pk_of(volume_token(f)) for _t, f in kept_]}
+        # v0.58b (Т13, п. 3): ВСЕ фрагменты базы (и тома ООС) по (файл, страница) — полный текст страниц, которые
+        # ушли ИИ в контекст ответа (в answers.json от них остаётся 300 знаков snippet): «данные есть в источниках»
+        pages: dict[tuple[str, int], list[str]] = {}
+        for t, pl in zip(data.get("texts") or [], data.get("payloads") or []):
+            pl = pl or {}
+            pg = pl.get("page_number")
+            if pg is None:
+                mm = re.search(r"\d+", str(pl.get("loc") or ""))
+                pg = int(mm.group(0)) if mm else None
+            if pl.get("file") and isinstance(pg, int):
+                pages.setdefault((pl["file"], pg), []).append(decode_garbled(t or ""))
+        rec["pages"] = pages
     except Exception:  # noqa: BLE001
         rec = {"key": "", "tokens": "", "text": ""}
     _PROJECT_KEYS.clear()
@@ -397,6 +409,36 @@ def project_number_pairs(project: str) -> tuple[set[str], set[tuple[str, str]]]:
         rec["nums"] = {c for c in nums if specific_number(c)}
         rec["pairs"] = {(c, f) for c, f in pairs if specific_number(c)}
     return rec["nums"], rec["pairs"]
+
+
+def source_texts(project: str | None, a: dict, *, max_pages: int = 24,
+                 skip_tags: tuple[str, ...] = ()) -> list[tuple[str, str]]:
+    """v0.58b (Т13, п. 3–4): тексты источников ответа (sources + retrieved_sources) — ПОЛНЫЕ страницы из кэша поиска
+    (bm25_corpus.pkl, и тома ООС тоже: приложение тома — источник значений), без кэша — snippet. → [(подпись, текст)],
+    подпись — «том 6.1, стр. 183» / «ТКР.НО_том 3.4.2, стр. 49». skip_tags — без фрагментов с такими метками
+    («ТОМ-АДРЕСАТ» — окрестность самого «было»: его значения — не «данные из источников»)."""
+    pages = (_project_corpus(project).get("pages") or {}) if project else {}
+    out: list[tuple[str, str]] = []
+    seen: set = set()
+    for s in list(a.get("sources") or []) + list(a.get("retrieved_sources") or []):
+        if not isinstance(s, dict) or (skip_tags and str(s.get("tag") or "").startswith(skip_tags)):
+            continue
+        f = str(s.get("file") or "")
+        mm = re.search(r"\d+", str(s.get("loc") or ""))
+        key = (f, int(mm.group(0)) if mm else None)
+        if key in seen:
+            continue
+        seen.add(key)
+        tok = volume_token(f)
+        stem = Path(f).stem
+        lab = (f"том {tok}" if tok and "ООС" in f else re.sub(r"^Раздел ПД №\d+_", "", stem)) + \
+            (f", {s.get('loc')}" if s.get("loc") else "")
+        txt = "\n".join(pages.get(key) or []) or str(s.get("snippet") or "")
+        if txt.strip():
+            out.append((lab, txt))
+        if len(out) >= max_pages:
+            break
+    return out
 
 
 def project_volume_tokens(project: str) -> set[str]:
@@ -845,6 +887,620 @@ def _vol_tokens_of(text: str) -> set[str]:
         return {m.group(1) for m in _TOM_TOK_RX.finditer(text or "") if "." in m.group(1)}
 
 
+# ─────────── v0.58b (приёмка Т13): заглушки вместо значений тома, данные в источниках, реквизиты, параметры ИЗА ───────────
+# «+» — внутри слова: пикет «132+20» — одно значение (прогон 6, №74: было «132», «20» по отдельности)
+_WIPE_TOK_RX = re.compile(r"\x00\d+\x00|\w+(?:[.,/\-‑–+]\w+)*")
+
+
+def _ph_rx() -> "re.Pattern":
+    """Заглушка «стало» — то же правило, что у «ПРАВКА НЕ ЗАВЕРШЕНА» (block1_answers._PLACEHOLDER_RX)."""
+    from .block1_answers import _PLACEHOLDER_RX
+    return _PLACEHOLDER_RX
+
+
+def _dehyphen(t: str) -> str:
+    """Цитата тома без переносов слов («дан-\\nные» → «данные»); переносы строк — пробелы."""
+    t = re.sub(r"(?<=[а-яёa-z])[-‑]\s*\n\s*(?=[а-яёa-z])", "", t or "")
+    return re.sub(r"\s+", " ", t)
+
+
+def _wtoks(text: str) -> list[tuple[str, int, int]]:
+    """Слова/числа текста: (ключ — строчные, ё→е, «,»→«.»; начало; конец)."""
+    return [(m.group(0).lower().replace("ё", "е").replace(",", "."), m.start(), m.end())
+            for m in _WIPE_TOK_RX.finditer(text or "")]
+
+
+# доработка после проверки (№48, 27, 21, 44, 18): что считать затёртым значением и как его назвать эксперту.
+# Реквизит/дата: «от 27.12.2025 № 2167», «01 марта 2022 г», «№ 717/14/15-П-2/ПОС1»
+_WIPE_REQ_RX = re.compile(
+    r"\d{1,2}\.\d{1,2}\.\d{2,4}|(?:№|N)\s*\d|\d{1,2}\s+(?:январ|феврал|март|апрел|ма[яй]|июн|июл|август|сентябр|"
+    r"октябр|ноябр|декабр)\w*\s+\d{4}", re.I)
+_WIPE_FKKO_RX = re.compile(r"(?<!\d)\d\s\d{2}\s\d{3}\s\d{2}\s\d{2}\s\d(?!\d)")
+# номер раздела перед заголовком «3.2. Характеристика уровня …» — не значение
+_WIPE_HEAD_NUM_RX = re.compile(r"(?<![\d.,])\d+(?:\.\d+)+\.?(?=\s+[А-ЯЁA-Z])")
+# ссылка на таблицу/пункт/раздел/том/страницу («таблице 5.4», прогон 6 №38) — адрес, а не значение тома
+_WIPE_REF_RX = re.compile(r"(?<![А-ЯЁа-яёA-Za-z])(?:ст|стать\w+|п|пп|пункт\w*|табл\w*|рис\w*|прил\w*|раздел\w*|"
+                          r"подраздел\w*|глав\w*|том\w*|лист\w*|стр)\.?\s*№?\s*\d+(?:\.\d+)*", re.I)
+# пикет «ПК170+47,06», «132+20» — одно значение
+_WIPE_PICKET_RX = re.compile(r"(?<![\d.,])(?:ПК\s*)?\d{1,4}\+\d{2}(?:[.,]\d+)?(?![\d])", re.I)
+# заглушка сама несёт значение («<5920 м>»): ИИ поставил значение под вопрос, а не стёр значение тома
+_PH_VALUE_RX = re.compile(r"\s*(?:около|≈|~)?\s*-?\d[\d\s.,]*(?:\s*[A-Za-zА-Яа-яЁё°%³²/.]+){0,2}\s*")
+
+
+def _plain_values(seg: str) -> list[tuple[int, int, str]]:
+    """Числа-значения участка: (начало, конец, «число единица»). Не значения: коды ФККО, даты, шифры, номера пунктов
+    и разделов (маски _mask_not_values), цифры в названии марки/шифра («LED-100», «ВР20», «W1», «2/ТКР», «4000К» —
+    вплотную к букве), минус перед числом — со значением («-10,8»); пикет «ПК170+47,06» — одно значение."""
+    out = [(m.start(), m.end(), m.group(0)) for m in _WIPE_PICKET_RX.finditer(seg)]
+    masked = _WIPE_PICKET_RX.sub(lambda m: " " * len(m.group(0)), seg)
+    masked = _WIPE_HEAD_NUM_RX.sub(lambda m: " " * len(m.group(0)), _mask_not_values(masked))
+    for m in _NUM_TOK_RX.finditer(masked):
+        a_, b_ = m.start(), m.end()
+        pre, pre2 = seg[a_ - 1: a_], seg[max(0, a_ - 2): a_ - 1]
+        post = seg[b_: b_ + 2]
+        if re.match(r"[A-Za-zА-Яа-яЁё_]", pre) or (pre in "-‑–" and pre and re.match(r"[A-Za-zА-Яа-яЁё]", pre2)) or \
+                re.match(r"[A-ZА-ЯЁ_]|/[A-Za-zА-Яа-яЁё]", post):
+            continue
+        num = seg[a_: b_]
+        if re.fullmatch(r"(?:19|20)\d{2}", num) and re.match(r"\s*(?:г\b|г\.|год)", seg[b_: b_ + 6]):
+            continue                                      # год («на 2025 г.») — не значение (№10)
+        if pre in "-−" and pre and (not pre2 or not re.match(r"[\wА-Яа-яЁё]", pre2)):
+            num = "-" + num
+        um = _UNIT_AFTER_RX.match(seg[b_: b_ + 14])
+        unit = ""
+        if um and seg[b_ + um.end(): b_ + um.end() + 1] != "/":      # «2,4 т/ куб. м» — не «2,4 т»
+            unit = " " + um.group(0).strip()
+        out.append((a_, b_, num + unit))
+    return sorted(out)
+
+
+def placeholder_wipes(was: str, shall: str) -> list[str]:
+    """v0.58b (Т13, п. 2: №11, 17, 23, 36, 51, 55, 62): заглушка «стало» стоит на месте КОНКРЕТНОГО значения или
+    реквизита «было» — «на высоте 2 м» → «на высоте <значение…> м», «от 28.02.2019 № 206» → «от <дата> № <номер>»,
+    «5361 автомобилей» → «<значение…>»: «Принять все» затёрло бы верные данные тома. → значения «было», которые
+    заглушка затирает (с единицей, если она стоит следом и осталась в «стало»); [] — нет. Сопоставление «было» и «стало»
+    — по словам (difflib): заглушка — одно «слово» на месте участка «было» с цифрами.
+    Доработка после проверки: (а) заглушка со значением внутри («<5920 м>», №27) — не затирание; (б) если в том же
+    участке «стало» кроме заглушки стоит свой реквизит/дата (№48: «01 марта 2022 г» → «27.12.2025 № 2167 … <год>») или
+    свои числа (№21: «Волна LED-100 76» → «FREGAT LED 100 (W1) 4000К <количество>»), значения «было» этого вида
+    заменены значениями, а не заглушкой; (в) участок длиннее 3 слов (строка таблицы, перечень) — не кусок текста с
+    обрывками распознавания («LED-100 œ 145 шт. (717/14/15 П2/ТКР.ВР2) 145 12800 …»), а отдельные значения («145 шт»,
+    «12800», …) и коды ФККО («код ФККО 7 33 100 01 72 4»); номер раздела перед заголовком и однозначные номера строк
+    без единицы — не значения."""
+    if not (was or "").strip() or not (shall or "").strip():
+        return []
+    rx = _ph_rx()
+    if not rx.search(shall):
+        return []
+    import difflib
+    w = _dehyphen(was)
+    sh = _dehyphen(shall)
+    phs = [m.group(0) for m in rx.finditer(sh)]
+    cnt = iter(range(10 ** 6))
+    s = rx.sub(lambda m: f" \x00{next(cnt)}\x00 ", sh)
+    wt, st = _wtoks(w), _wtoks(s)
+    sm = difflib.SequenceMatcher(None, [k for k, _a, _b in wt], [k for k, _a, _b in st], autojunk=False)
+    out: list[str] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag != "replace" or not any(k.startswith("\x00") for k, _a, _b in st[j1:j2]):
+            continue
+        reg = wt[i1:i2]
+        if not any(re.search(r"\d", k) for k, _a, _b in reg):
+            continue                                  # заглушка вместо слов («<тип контейнера>») — не значение
+        # (а) заглушки участка сами со значением («<5920 м>»)
+        idx = [int(k.strip("\x00")) for k, _a, _b in st[j1:j2] if k.startswith("\x00")]
+        if all(_PH_VALUE_RX.fullmatch(phs[i].strip("<>[]_ ")) for i in idx if i < len(phs)):
+            continue
+        seg_w = w[reg[0][1]: reg[-1][2]]
+        seg_s = re.sub(r"\x00\d+\x00", " ", s[st[j1][1]: st[j2 - 1][2]])
+        # (б) в «стало» участка — свои реквизиты / свои числа: значения «было» того же вида заменены, а не затёрты
+        req_s = bool(_WIPE_REQ_RX.search(seg_s))
+        plain_s = bool(_plain_values(seg_s))
+        # единица следом в «было» (и та же в «стало»): «2» → «2 м»
+        unit_after = ""
+        if i2 < len(wt) and j2 < len(st) and wt[i2][0] == st[j2][0]:
+            um = _UNIT_AFTER_RX.match(w[wt[i2][1]: wt[i2][2]])
+            if um and um.end() == wt[i2][2] - wt[i2][1]:
+                unit_after = w[wt[i2][1]: wt[i2][2]]
+        if len(reg) <= 3 and len(seg_w) <= 40:
+            # короткий участок — значение/реквизит/шифр целиком («28.02.2019 № 206», «РОСС RU.CG04.H00023», «2»)
+            is_req = bool(_WIPE_REQ_RX.search(seg_w))
+            if (is_req and req_s) or (not is_req and plain_s and _plain_values(seg_w)):
+                continue
+            if not is_req and not re.search(r"\d", _WIPE_REF_RX.sub(" ", seg_w)):
+                continue                                  # «таблице 5.4» — адрес, а не значение
+            # слова строчными перед значением («январь), ℃ -10,8») — не значение; минус перед числом — значение
+            k0 = 0
+            while k0 < len(reg) - 1 and not re.search(r"\d", reg[k0][0]) and \
+                    re.fullmatch(r"[а-яёa-z]+", w[reg[k0][1]: reg[k0][2]]):
+                k0 += 1
+            st0 = reg[k0][1]
+            if k0 and w[st0 - 1: st0] in "-−" and w[st0 - 1: st0]:
+                st0 -= 1
+            lab = w[st0: reg[-1][2]].strip(" œ–—:;,(")      # «œ 6350 м» (тире из PDF), «… ПОС1) œ»
+            if lab.count(")") > lab.count("("):
+                lab = lab.rstrip(" )œ–—-:;,")
+            unit = False
+            if unit_after and lab and not re.search(r"[A-Za-zА-Яа-яЁё]$", lab.split()[-1]):
+                lab += " " + unit_after
+                unit = True
+            # одни однозначные числа без единицы — номера пунктов списка «1) … 2) …» под «<перечень критериев>»
+            if not unit and not any(len(re.sub(r"\D", "", k)) >= 2 for k, _a, _b in reg):
+                continue
+            labs = [lab] if lab else []
+        else:
+            # (в) длинный участок — отдельные значения
+            labs = []
+            if not req_s:
+                labs += ["код ФККО " + m.group(0) for m in _WIPE_FKKO_RX.finditer(seg_w)]
+            if not plain_s:
+                vals = _plain_values(seg_w)
+                seen: set[str] = set()
+                for n_, (_a, _b, v) in enumerate(vals):
+                    if n_ == len(vals) - 1 and unit_after and " " not in v and seg_w[_b:].strip() == "":
+                        v += " " + unit_after
+                    picket = "+" in v                     # «ПК 73+00» — значение целиком
+                    core = re.sub(r"\s", "", v).upper() if picket else _cn(v.split(" ")[0].lstrip("-"))
+                    if (not picket and len(re.sub(r"\D", "", v.split(" ")[0])) < 2 and " " not in v) or core in seen:
+                        continue                          # номер строки/точки без единицы; повтор значения
+                    seen.add(core)
+                    labs.append(v)
+            labs = labs[:6]
+        for lab in labs:
+            lab = re.sub(r"\s*œ\s*", " – ", lab).strip(" –")     # тире PDF-конверсии («ТКР.АД œВР20»)
+            if lab and lab not in out:
+                out.append(lab)
+    return out
+
+
+def answer_wipes(a: dict) -> list[str]:
+    """placeholder_wipes по всем «стало» ИИ, которые проверяются (checked_shalls; «стало» эксперта — его решение),
+    каждое — со своим подтверждённым «было» (правка по тому — со своим; непроверенный пересказ ИИ — не «было»).
+    Одно значение в нескольких «стало» (верхнее и правки по томам 6.1–6.3 с одним текстом, прогон 6 №74) — один раз:
+    без тома, если оно и в верхнем «стало», иначе «тома 6.1, 6.2: …»."""
+    ve = a.get("volume_edits") or {}
+    top_was = (a.get("edit_was") or "").strip() if a.get("was_verified") or not a.get("edit_was_unverified") else ""
+    vols: dict[str, list[str]] = {}
+    for tok, s, f in checked_shalls(a):
+        if not s.strip() or _expert_field(a, f):
+            continue
+        ed = ve.get(tok) if tok else None
+        was = top_was
+        if isinstance(ed, dict) and (ed.get("edit_was") or "").strip():
+            was = ed["edit_was"]
+        for x in placeholder_wipes(was, s):
+            t = tok if tok and len(ve) > 1 else ""
+            if t not in vols.setdefault(x, []):
+                vols[x].append(t)
+    out: list[str] = []
+    for x, ts in vols.items():
+        if "" in ts:
+            out.append(x)
+        else:
+            out.append(("том " if len(ts) == 1 else "тома ") + ", ".join(ts) + ": " + x)
+    return out
+
+
+# заглушка без единицы — что в ней «названо»: марка/тип/модель (ищется название латиницей рядом со словом темы);
+# «<название организации>» не ищется: кавычек в источниках много («Правил», «мусор строительный») — подсказка была бы шумом
+_NAME_SLOT_RX = re.compile(r"марк|тип\b|модел", re.I)
+# заглушка требует РАСЧЁТА («<значение по расчёту>») — дословно в источниках её значения нет
+_CALC_SLOT_RX = re.compile(r"расч[её]т|пересч[её]т|рассчит", re.I)
+# слова самих заглушек и общие — не тема значения («<значение по ведомостям объемов работ>»)
+_SLOT_STOP = {"значе", "уточн", "данны", "ведом", "объем", "работ", "соотв", "указа", "требу", "получ", "резул",
+              "расче", "пересч", "метод", "рекоме", "докум", "проек", "разде", "прило", "табли", "колич", "велич",
+              "приня", "значи", "основ", "согла"}
+# слова фразы перед заглушкой, которые темы не задают («Исходные данные для расчетов … представлены в Приложении»):
+# №55 — «расчётная» совпала с «Расчетные нагрузки» ТКР, и «приведенная интенсивность» дорожной одежды (731 авт/сут)
+# сошла за интенсивность движения
+_SLOT_HEAD_STOP = {"приня", "равны", "соотв", "согла", "соста", "значе", "указа", "данны", "расче", "исход", "харак",
+                   "прило", "предс", "основ", "разде", "табли", "пункт", "резул", "велич", "показ", "парам"}
+
+
+def _slot_keys(text: str) -> set[str]:
+    """Ключи темы: значимые слова (основа 5 букв, как _sig_words), аббревиатуры («ГВС», «ДЭС», «ИЗА» — короче 5 букв,
+    _sig_words их теряет) и номера от 4 цифр (ИЗА № 5501)."""
+    from ..output.docx_writer import _sig_words
+    t = (text or "").replace("ё", "е").replace("Ё", "Е")      # «Объёмный» = «Объем»
+    return _sig_words(t) | {x.lower() for x in re.findall(r"(?<![А-ЯЁA-Zа-яёa-z])[А-ЯЁ]{2,5}(?![А-ЯЁA-Zа-яёa-z])", t)} | \
+        set(re.findall(r"(?<![\d.,])\d{4}(?!\d|[.,]\d)", t))
+
+
+# интенсивность движения словами («5361 автомобилей в сутки») — та же единица, что «авт./сут» (avtday); общий
+# _UNIT_FAMILIES не меняется (его правило «/» держат метки чисел во всех документах)
+_INTENS_UNIT_RX = re.compile(r"^\s{0,2}(?:автомоб\w*|авт\.?)\s+в\s+сут\w*", re.I)
+
+
+def _unit_fam_at(text: str, pos: int) -> tuple[str, str]:
+    """(семейство единицы, как записана) сразу после позиции; нет — («», «»)."""
+    um = _UNIT_AFTER_RX.match(text[pos: pos + 14])
+    im = _INTENS_UNIT_RX.match(text[pos: pos + 30])
+    if im and (not um or (um.lastgroup or "") != "avtday"):
+        return "avtday", im.group(0).strip()
+    return ((um.lastgroup or ""), um.group(0).strip()) if um else ("", "")
+
+
+def _slot_words(shall: str, start: int, end: int, inner: str) -> tuple[set[str], set[str], str]:
+    """Тема места без значения: ключи фразы перед ним (до 140 знаков в пределах предложения — для строки таблицы и
+    шапка над ней) и ключи самой заглушки (без её служебных слов «значение по …»); семейство единицы (после места или
+    внутри заглушки «<…, м³>")."""
+    fam = _unit_fam_at(shall, end)[0]
+    if not fam:
+        for part in re.split(r"[,;]", inner)[1:]:
+            um2 = _UNIT_AFTER_RX.match(part.strip())
+            if um2:
+                fam = um2.lastgroup or ""
+                break
+    head = shall[max(0, start - 140): start]
+    cut = max(head.rfind(". "), head.rfind(";"))
+    if cut >= 0 and cut < len(head) - 20:
+        head = head[cut + 1:]
+    years = {x for x in _slot_keys(head) if re.fullmatch(r"(?:19|20)\d{2}", x)}
+    words = {x for x in _slot_keys(head) - years if x not in _SLOT_HEAD_STOP}
+    # из заглушки — что за значение, без того, откуда его брать («<значение по данным дорожного управления>»: №55 —
+    # «дорожного» совпало с «дорожной одежды» ТКР)
+    what = re.split(r"\s(?:по|из|согласно|в\s+соответствии)\s", " " + inner + " ", maxsplit=1)[0]
+    inner_w = {x for x in _slot_keys(what) if x not in _SLOT_STOP}
+    return words, inner_w, fam
+
+
+def _num_in(c: str, text: str) -> bool:
+    return any(_cn(m.group(0)) == _cn(c) for m in _NUM_TOK_RX.finditer(text or ""))
+
+
+def placeholder_data(a: dict, src: list[tuple[str, str]], *, limit: int = 4, confirm: str | None = None,
+                     topics: list | None = None) -> list[str]:
+    """v0.58b (Т13, п. 3: №12, 33, 44 …): данные для места без значения в «стало» ЕСТЬ в источниках ответа (задание
+    расчётчику, страницы-источники), а ИИ оставил заглушку / «принята в соответствии с …» и пишет «данных нет».
+    Место — заглушка «<…>» или заявление без самого значения (block1._SHALL_NOVALUE_RX). Кандидат — значение той же
+    единицы рядом (±120 знаков) с ≥ 2 ключами темы места (в задании расчётчику — с одним: оно всё про замечание);
+    заглушка-название (марка/тип/модель) — строка источника со словом самой заглушки и названием латиницей;
+    номера ИЗА места — их строки в таблице параметров источников. Значения самого «было» — не «данные из источников»
+    (это затирание, shall_placeholder_wipes). → [«0,213467 м3/с (задание расчётчику)», «Монтаж светодиодного
+    светильника FREGAT LED шт 13 (ТКР.НО_том 3.4.2, стр. 49)»]: эксперту — подставить значение, а не искать заново."""
+    from .block1_answers import _SHALL_NOVALUE_RX
+    rx = _ph_rx()
+    out: list[str] = []
+    calc = str(a.get("calc_task") or "")
+    # из задания расчётчику (его пишет ИИ) — только числа, которые есть в источниках ответа / томе (confirm — их полный
+    # текст; №12: Qог 0,213467 — из прил. 3.1 тома, стр. 183); без confirm — как есть
+    pool = ([("задание расчётчику", calc)] if calc.strip() else []) + list(src or [])
+    was_all = "\n".join([str(a.get("edit_was") or "")] + [str(ed.get("edit_was") or "") for ed in
+                                                         (a.get("volume_edits") or {}).values() if isinstance(ed, dict)])
+    for _tok, shall, f in checked_shalls(a):
+        if not shall.strip() or _expert_field(a, f):
+            continue
+        slots = [(m.start(), m.end(), m.group(0).strip("<>[]_ "), False) for m in rx.finditer(shall)]
+        slots += [(m.start(), m.end(), "", True) for m in _SHALL_NOVALUE_RX.finditer(shall.replace("ё", "е"))]
+        for start, end, inner, novalue in slots:
+            # номера ИЗА места — по порядку в тексте (множество ключей порядка не держит: подсказки менялись от
+            # запуска к запуску)
+            iza_nums = list(dict.fromkeys(re.findall(r"(?<![\d.,])\d{4}(?!\d|[.,]\d)",
+                                                     shall[max(0, start - 140): end] if not novalue else
+                                                     shall[start: end])))
+            iza_nums = [x for x in iza_nums if not re.fullmatch(r"(?:19|20)\d{2}", x)]
+            if novalue:                                   # «Высота источников … № 6509 … принята в соответствии с …»
+                words, inner_w = _slot_keys(shall[start: end]) - _SLOT_HEAD_STOP, set()
+                pm = _IZA_PARAM_RX.search(shall[start: end])
+                fam = (_IZA_UNIT.get(pm.group(1).lower(), ("",))[0] if pm else "")
+            else:
+                words, inner_w, fam = _slot_words(shall, start, end, inner)
+            name_slot = bool(inner) and bool(_NAME_SLOT_RX.search(inner))
+            topic = words | inner_w
+            best: list[tuple[int, str]] = []
+            for lab, text in pool:
+                need = 1 if lab == "задание расчётчику" else 2
+                # заявление без значения («Высота … принята в соответствии с …») — только строки ИЗА: числа исходных
+                # данных («средняя высота 110 м над уровнем моря») — о другом; «<значение по расчёту>» — не ищется
+                if fam and len(topic) >= need and not novalue and not _CALC_SLOT_RX.search(inner):
+                    masked = _mask_not_values(text)
+                    for nm in _NUM_TOK_RX.finditer(masked):
+                        nf, unit = _unit_fam_at(masked, nm.end())
+                        if not nf or nf.split("_")[0] != fam.split("_")[0] or _num_in(nm.group(0), was_all) or \
+                                (need == 1 and confirm is not None and not _num_in(nm.group(0), confirm)):
+                            continue
+                        k = len(_slot_keys(text[max(0, nm.start() - 120): nm.end() + 60]) & topic)
+                        if k >= need:                     # задание расчётчику — первым: оно про это замечание
+                            best.append((k + (20 if need == 1 else 0), f"{nm.group(0)} {unit} ({lab})"))
+                if name_slot and inner_w:
+                    for ln in re.split(r"\n(?=\s*\d|\s*[А-ЯЁ])|\|", text):
+                        ln = re.sub(r"\s+", " ", ln).strip()
+                        if 8 <= len(ln) <= 160 and _slot_keys(ln) & inner_w and re.search(r"[A-Z]{3,}", ln):
+                            best.append((10 + len(_slot_keys(ln) & topic), f"«{ln[:90]}» ({lab})"))
+                for n in [x for x in iza_nums if x in topic][:4]:
+                    for r in iza_rows(n, text, limit=1):
+                        best.append((4, f"ИЗА {n}: {' '.join(r[:8])} ({lab})"))
+            best.sort(key=lambda x: -x[0])
+            took = 0
+            for _k, v in best:
+                # одна и та же строка источника из разных фрагментов («…FREGAT LED шт 13» / «…FREGAT LED шт») — один раз
+                key = _alnum_key_v(v.split(" (")[0])
+                if any(key in _alnum_key_v(x.split(" (")[0]) or _alnum_key_v(x.split(" (")[0]) in key for x in out):
+                    continue
+                out.append(v)
+                if topics is not None:
+                    topics.append(topic)
+                took += 1
+                if took >= 3:
+                    break
+            if len(out) >= limit:
+                return out[:limit]
+    return out
+
+
+def missing_data_contradiction(a: dict, found: list[str], topics: list[set]) -> str:
+    """«Не хватает данных» ИИ о ТОЙ ЖЕ теме, для которой значение нашлось в источниках ответа (≥ 1 общий ключ темы
+    места и текста «не хватает данных»: №12 «нет уточнённых значений объёма ГВС для ДЭС» — Qог 0,213467 м3/с есть) →
+    текст пометки; «не хватает данных» о другом (№61: протяжённость трассы — а найдены концентрации) — «»."""
+    md = re.sub(r"\s+", " ", str(a.get("missing_data") or "")).strip()
+    if not md or not found:
+        return ""
+    mk = _slot_keys(md) - _SLOT_STOP - _SLOT_HEAD_STOP
+    hits = [v for v, tp in zip(found, topics) if tp & mk]
+    return ("«не хватает данных» противоречит источникам ответа — там есть: " + "; ".join(hits[:3])) if hits else ""
+
+
+def _alnum_key_v(t: str) -> str:
+    return re.sub(r"[^0-9a-zа-я]+", "", (t or "").lower().replace("ё", "е"))
+
+
+# ВЫВОД О НЕПРИМЕНИМОСТИ / ОТСУТСТВИИ в «стало» (Т13, №5: «данные водные объекты не относятся к рыбохозяйственным.
+# Расчет ущерба водным биоресурсам не выполнялся» — документа ВБР в базе нет): закрывает замечание «по существу»
+_CONCL_RX = re.compile(
+    r"(?<![а-яё])не\s+(?:относ(?:ится|ятся)|явля(?:ется|ются)|требу(?:ется|ются)|выполнял(?:ся|ась|ось|ись)|"
+    r"производил(?:ся|ась|ось|ись)|проводил(?:ся|ась|ось|ись)|попада(?:ет|ют)|затрагива(?:ет|ют)|"
+    r"располож\w+|подлеж(?:ит|ат)|оказыва(?:ет|ют)|предусматрива(?:ет|ют)ся|установлен\w*)"
+    r"(?:\s+[^.;\n]{0,80})?", re.I)
+
+
+def unsourced_conclusions(shall: str, was: str, basis: str) -> list[str]:
+    """v0.58b (Т13, п. 1, №5): НОВЫЙ (нет в «было») вывод «не относится / не является / не требуется / не выполнялся»
+    в «стало», которого нет в источниках ответа (basis — замечание, «было», источники, база проекта): то же отрицание
+    с теми же значимыми словами (≥ 2 из сказуемого и того, о чём вывод) должно стоять рядом в источнике. → цитаты
+    выводов без опоры."""
+    from ..output.docx_writer import _sig_words
+    out: list[str] = []
+    wk = tok_norm(was)
+    low_b = (basis or "").lower().replace("ё", "е")
+    for m in _CONCL_RX.finditer(shall or ""):
+        # начало предложения: «. » перед заглавной, «;» или новая строка (точки дат «16.12.2025» — не конец фразы)
+        st = max([0] + [x.end() for x in re.finditer(r"[.!?]\s+(?=[А-ЯЁA-Z])|[;\n]", shall[: m.start()])])
+        sent = shall[st: m.end()].strip()
+        if tok_norm(sent).strip() and tok_norm(sent) in wk:
+            continue                                      # вывод уже стоит в томе («было») — не новый
+        words = _sig_words(sent)
+        verb = m.group(0).split()[1].lower().replace("ё", "е")
+        pred = _sig_words(m.group(0)) - {verb[:5]}          # о чём вывод: «к рыбохозяйственным», «ущерба»
+        if len(words) < 2:
+            continue
+        ok = False
+        for i, nm in enumerate(re.finditer(r"(?<![а-яё])не\s+" + re.escape(verb[:6]), low_b)):
+            if i >= 400:
+                break
+            if len(_sig_words(low_b[max(0, nm.start() - 160): nm.end() + 120]) & words) >= 2 and \
+                    (not pred or _sig_words(low_b[nm.start(): nm.end() + 120]) & pred):
+                ok = True
+                break
+        if not ok:
+            q = re.sub(r"\s+", " ", sent)
+            out.append(q if len(q) <= 110 else "…" + q[-110:].split(" ", 1)[-1])    # хвост фразы — с целого слова
+    return out
+
+
+# РЕКВИЗИТ документа «от ДД.ММ.ГГГГ № N» / «№ N от ДД.ММ.ГГГГ» и его вид (слово перед ним)
+_REQ_PAIR_RX = re.compile(
+    r"от\s+(\d{1,2}\.\d{1,2}\.\d{4})\s*(?:г\.?|года)?\s*(?:№|N)\s*([\w./\-‑–]+)|"
+    r"(?:№|N)\s*([\w./\-‑–]+?)\s*,?\s*от\s+(\d{1,2}\.\d{1,2}\.\d{4})", re.I)
+_REQ_KIND_RX = re.compile(r"(приказ|постановлен|распоряжен|письм|решени|сертификат|лицензи|договор|заключени|"
+                          r"протокол|справк|ответ|соглашени|разрешени)\w*", re.I)
+
+
+def _requisites(text: str) -> list[tuple[str, str, str, int]]:
+    """[(вид, дата, номер, позиция)] реквизитов «от даты № номер» текста; вид — слово-документ в 90 знаках перед."""
+    out = []
+    for m in _REQ_PAIR_RX.finditer(text or ""):
+        date, num = (m.group(1), m.group(2)) if m.group(1) else (m.group(4), m.group(3))
+        kinds = list(_REQ_KIND_RX.finditer(text[max(0, m.start() - 90): m.start()]))
+        kind = kinds[-1].group(1).lower()[:7] if kinds else ""
+        out.append((kind, date, num.strip(".-–‑").lower(), m.start()))
+    return out
+
+
+# общие слова нормативных актов — не тема документа («Об утверждении требований…», «приказ», «порядок»)
+_REQ_TOPIC_STOP = {"утвер", "прика", "поряд", "требо", "осуще", "приня", "орган", "сроко", "предс", "посто", "прави",
+                   "распо", "минис", "федер", "росси", "закон", "редак", "измен", "внесе", "дейст", "соотв", "основ",
+                   "сведе", "докум", "некот", "актов"}
+
+
+def _req_in(date: str, num: str, text: str, near: set[str] | None = None) -> bool:
+    """Тот же реквизит (дата и номер вместе, в любом порядке, ≤ 40 знаков между) есть в тексте; near — и тема та же:
+    вокруг найденного (−150…+220 знаков: вид и название документа) ≥ 2 общих значимых слова с текстом вокруг
+    реквизита в «стало» (№ 109 от 18.02.2022 в ИЭИ — приказ о программе ПЭК, а «стало» называет так методику ВБР)."""
+    from ..output.docx_writer import _sig_words
+    d = re.escape(date)
+    n = re.escape(num)
+    rx = re.compile(d + r"[^\n]{0,40}?(?:№|N)\s*" + n + r"(?![\w])|(?:№|N)\s*" + n + r"[^\n]{0,40}?" + d, re.I)
+    for i, m in enumerate(rx.finditer(text or "")):
+        if near is None:
+            return True
+        if i >= 50:
+            break
+        if len((_sig_words(text[max(0, m.start() - 150): m.end() + 220]) - _REQ_TOPIC_STOP) & near) >= 2:
+            return True
+    return False
+
+
+def requisite_swaps(was: str, shall: str, basis: str) -> list[str]:
+    """v0.58b (Т13, п. 4, №46: «приказом Минсельхоза от 06.05.2020 № 238» тома → «… от 18.02.2022 № 109»): в «стало»
+    реквизит «было» ЗАМЕНЁН другим реквизитом того же вида (приказ на приказ, письмо на письмо), а нового реквизита
+    нет в источниках (basis — замечание, источники ответа, база проекта) и в справочнике нормативов нет записи с тем
+    же номером, датой и той же темой (≥ 2 общих слова с названием; № 109 от 18.02.2022 — приказ о ПЭК, а не методика
+    ВБР). → [«от 06.05.2020 № 238 → от 18.02.2022 № 109»]."""
+    from ..output.docx_writer import _sig_words
+    old = _requisites(_dehyphen(was))
+    if not old:
+        return []
+    new = _requisites(shall)
+    out: list[str] = []
+    for kind, date, num, pos in new:
+        if any(d == date and n == num for _k, d, n, _p in old):
+            continue                                      # тот же реквизит, что в «было»
+        gone = [(k, d, n) for k, d, n, _p in old if k == kind and not _req_in(d, n, shall)]
+        if not gone:
+            continue
+        around = shall[max(0, pos - 400): pos + 80]
+        near = _sig_words(around) - _REQ_TOPIC_STOP
+        if _req_in(date, num, basis, near) or _req_in_registry(date, num, around):
+            continue
+        k0, d0, n0 = gone[0]
+        lab = f"от {d0} № {n0} → от {date} № {num}"
+        if lab not in out:
+            out.append(lab)
+    return out
+
+
+def _req_in_registry(date: str, num: str, around: str) -> bool:
+    """Справочник нормативов: запись с тем же номером и датой И той же темой (≥ 2 общих значимых слова названия с
+    текстом вокруг реквизита)."""
+    try:
+        from ..normatives.engine import _registry
+        from ..output.docx_writer import _sig_words
+        reg = _registry()
+    except Exception:  # noqa: BLE001
+        return False
+    near = _sig_words(around) - _REQ_TOPIC_STOP
+    for it in (reg or {}).values():
+        if str(it.get("date") or "").strip() != date:
+            continue
+        if not re.search(r"(?:№|N)\s*" + re.escape(num) + r"(?![\w])", str(it.get("id") or ""), re.I):
+            continue
+        if len((_sig_words(str(it.get("title") or "")) - _REQ_TOPIC_STOP) & near) >= 2:   # тема — по названию
+            return True
+    return False
+
+
+# параметр источника выбросов в тексте ответа: «высота источника … № 6001 … 0,2 м» (Т13, №36: в томе 6.2 у ИЗА 6001
+# высота 5 м). Параметр и номер ИЗА — в одном предложении, значение с единицей — после слова параметра
+_IZA_PARAM_RX = re.compile(r"(высот|диаметр|скорост|температур|ширин)\w*", re.I)
+_IZA_NUM_RX = re.compile(r"(?:ИЗА|источник\w*(?:\s+выброс\w*)?)\s*(?:№\s*)?((?:\d{4}(?:\s*(?:,|и)\s*(?:№\s*)?)?)+)|"
+                         r"№\s*(\d{4})(?!\d)", re.I)
+_IZA_UNIT = {"высот": ("m",), "диаметр": ("m",), "ширин": ("m",), "скорост": ("ms",), "температур": ("deg",)}
+
+
+def _cn(x: str) -> str:
+    """Число для сравнения: «0,20» = «0.2» = «0,2»; «5,00» = «5»."""
+    x = re.sub(r"\s", "", x or "").replace(".", ",")
+    return x.rstrip("0").rstrip(",") if "," in x else x
+
+
+def iza_rows(num: str, text: str, limit: int = 3) -> list[list[str]]:
+    """Строки таблицы параметров источников: номер ИЗА, следом — название (слова, без цифр и «:») и числа: «6001
+    Автодорога 1 3 5 0,00 1,29 0,00 7,00 …» → [["1", "3", "5", "0,00", …]] (первые 14 чисел строки). Строки
+    результатов расчёта без названия («6001 3 0,1201279 …») и «Источник выбросов 6001 Город: Псков 2025» — не строки
+    параметров."""
+    out = []
+    for m in re.finditer(r"(?<![\d.,])" + re.escape(num) + r"\s+([А-ЯЁA-Z][^\d|:]{2,60}?)\s+(?=\d)", text or ""):
+        tail = text[m.end(): m.end() + 260]
+        nums = re.findall(r"(?<![\w.,])\d+(?:,\d+)?(?![\w])", tail)[:14]
+        if len(nums) >= 4:
+            out.append(nums)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def iza_param_conflicts(text: str, ctx: list[tuple[str, str]]) -> list[str]:
+    """v0.58b (Т13, п. 4, №36): значение параметра ИЗА в тексте ответа («высота источника … 0,2 м (источник № 6001)»)
+    противоречит строке этого ИЗА в таблице параметров тома / источников ответа (ctx — [(подпись, текст)]): строка
+    найдена, а такого числа в ней нет. Колонку таблица в тексте не даёт — сверяется «есть ли число в строке»: значение,
+    которого в строке нет вовсе, точно не из тома. → [«ИЗА 6001: высота 0,2 м — в строке ИЗА 6001 (том 6.2): 1 3 5 0,00
+    1,29 0,00 7,00»]."""
+    out: list[str] = []
+    for sent in re.split(r"(?<=[.;!?])\s+|\n", text or ""):
+        pm = _IZA_PARAM_RX.search(sent)
+        if not pm:
+            continue
+        nums_iza: list[str] = []
+        for im in _IZA_NUM_RX.finditer(sent):
+            nums_iza += re.findall(r"\d{4}", im.group(1) or im.group(2) or "")
+        nums_iza = list(dict.fromkeys(nums_iza))
+        if not nums_iza:
+            continue
+        fams = _IZA_UNIT.get(pm.group(1).lower(), ())
+        val = None
+        for nm in _NUM_TOK_RX.finditer(_mask_not_values(sent), pm.end()):
+            um = _UNIT_AFTER_RX.match(sent[nm.end(): nm.end() + 14])
+            if um and (um.lastgroup or "") in fams:
+                val = (nm.group(0), um.group(0).strip())
+                break
+        if not val:
+            continue
+        canon = _cn(val[0])
+        for n in nums_iza:
+            rows = [(lab, r) for lab, t in ctx for r in iza_rows(n, t)]
+            if not rows or any(canon in {_cn(x) for x in r} for _lab, r in rows):
+                continue
+            lab, r = rows[0]
+            msg = f"ИЗА {n}: {pm.group(0).lower()} {val[0]} {val[1]} — в строке ИЗА {n} ({lab}): {' '.join(r[:8])}"
+            if msg not in out:
+                out.append(msg)
+    return out
+
+
+_T13_FIELDS = ("shall_placeholder_wipes", "shall_data_in_sources", "missing_data_contradicts", "requisite_swaps",
+               "iza_param_conflicts", "shall_unsourced_conclusions")
+# ответ ПРЕДЛАГАЕТ значение («следует принять 2 м», «необходимо уточнить»), а не описывает том — не сверяется с томом
+_PROPOSE_RX = re.compile(r"следует|необходимо|требуется|должн|будет|будут|предлага|рекоменд|\bпринять\b|уточнить|"
+                         r"изменить|заменить|вместо", re.I)
+
+
+def _reflag_t13(project: str | None, a: dict, texts: dict[str, str], toks: list[str]) -> int:
+    """Флаги v0.58b (Т13) одного ответа → сколько полей изменилось. Поля: shall_placeholder_wipes, shall_data_in_sources,
+    missing_data_contradicts (текст), requisite_swaps, iza_param_conflicts, shall_unsourced_conclusions."""
+    src = source_texts(project, a)
+    new: dict = {f: [] for f in _T13_FIELDS}
+    new["missing_data_contradicts"] = ""
+    new["shall_placeholder_wipes"] = answer_wipes(a)
+    # данные для заглушки — не из окрестности самого «было» (ТОМ-АДРЕСАТ): её значения — затирание, а не «данные»
+    tps: list[set] = []
+    new["shall_data_in_sources"] = placeholder_data(
+        a, source_texts(project, a, skip_tags=("ТОМ-АДРЕСАТ",)),
+        confirm="\n".join([t for _l, t in src] + [texts.get(t) or "" for t in toks]), topics=tps)
+    new["missing_data_contradicts"] = missing_data_contradiction(a, new["shall_data_in_sources"], tps)
+    ve = a.get("volume_edits") or {}
+    top_was = (a.get("edit_was") or a.get("edit_was_unverified") or "").strip()
+    rec = _project_corpus(project) if project else {}
+    # новый реквизит подтверждают: замечание, источники ответа (полные страницы), том-адресат (реквизит, который в
+    # томе уже есть, не выдуман) и база проекта; справочник — в requisite_swaps (с темой)
+    basis_req = "\n".join([a.get("remark") or ""] + [t for _l, t in src] + [texts.get(t) or "" for t in toks]
+                          + [rec.get("text") or ""])
+    basis_concl = "\n".join([a.get("remark") or "", top_was, str(a.get("calc_task") or "")] + [t for _l, t in src]
+                            + [rec.get("text") or ""])
+    for tok, s, f in checked_shalls(a):
+        if not s.strip() or _expert_field(a, f):
+            continue
+        ed = ve.get(tok) if tok else None
+        was = (str(ed.get("edit_was") or ed.get("edit_was_unverified") or "").strip()
+               if isinstance(ed, dict) else "") or top_was
+        pre = f"том {tok}: " if tok and len(ve) > 1 else ""
+        for x in requisite_swaps(was, s, basis_req):
+            if pre + x not in new["requisite_swaps"]:
+                new["requisite_swaps"].append(pre + x)
+        for x in unsourced_conclusions(s, was, basis_concl):
+            if x not in new["shall_unsourced_conclusions"]:
+                new["shall_unsourced_conclusions"].append(x)
+    said = re.sub(r"^ПРАВКА НЕ ЗАВЕРШЕНА[^\n]*\n", "", a.get("answer") or "") + "\n" + (a.get("correction") or "")
+    said = "\n".join(x for x in re.split(r"(?<=[.;!?])\s+|\n", said) if not _PROPOSE_RX.search(x))
+    iza_ctx = src + [(f"том {t}", texts[t]) for t in toks if t in texts]
+    new["iza_param_conflicts"] = iza_param_conflicts(said, iza_ctx)
+    n = 0
+    for k, v in new.items():
+        if v != (a.get(k) if k in a else ("" if k == "missing_data_contradicts" else [])):
+            a[k] = v
+            n += 1
+    return n
+
+
 def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
     """ПЕРЕПРОВЕРКА ФЛАГОВ готовых ответов без ИИ (раунд 4, тестировщик №4): числа
     «стало» сверяются с ПОЛНЫМ текстом тома-адресата + фрагментами-источниками +
@@ -1149,6 +1805,14 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             if (vol_mm or why) and a.get("confidence") == "high":
                 a["confidence"] = "medium"
                 changed += 1
+        except Exception:  # noqa: BLE001 — проверка вторична
+            pass
+        # v0.58b (приёмка Т13) — заново на каждой перепроверке, до «ПРАВКА НЕ ЗАВЕРШЕНА» (её причина их называет):
+        # заглушка «стало» вместо значения «было» (п. 2), данные для заглушки в источниках ответа и «не хватает данных»
+        # против них (п. 3), замена реквизита «было» неподтверждённым, параметр ИЗА в ответе против строки ИЗА тома,
+        # вывод «не относится / не требуется» без опоры (п. 1, 4)
+        try:
+            changed += _reflag_t13(project, a, texts, toks)
         except Exception:  # noqa: BLE001 — проверка вторична
             pass
         # «ПРАВКА НЕ ЗАВЕРШЕНА» — по общему правилу (Т8, B3) после всех флагов: ставится и снимается
@@ -1524,6 +2188,19 @@ def _labelled_in_project(project: str | None, c: str, word: str, pk: str | None)
     return False
 
 
+def rounds_to(c: str, v: str) -> bool:
+    """v0.58b (Т13, №4: «3,827 км» в «стало» при «3.82705 км» в справке по ПК — ложная метка «число не подтверждено»):
+    c (канон «3.827») — округление v («3.82705») до знаков c; у v знаков после запятой больше, у c — от 3 значащих
+    цифр («0,2» из «0,213467» — не округление, а другое значение)."""
+    if not c or not v or c == v or not re.fullmatch(r"\d+(?:\.\d+)?", c) or not re.fullmatch(r"\d+(?:\.\d+)?", v):
+        return False
+    d = len(c.split(".")[1]) if "." in c else 0
+    dv = len(v.split(".")[1]) if "." in v else 0
+    if dv <= d or len(re.sub(r"\D", "", c).lstrip("0")) < 3:
+        return False
+    return abs(float(v) - float(c)) <= 0.5 * 10 ** -d + 1e-9
+
+
 def unsupported_numbers(text: str, context: str, *, strict_units: bool = True,
                         project: str | None = None) -> list[str]:
     """Числа из «стало», которых нет в источниках (фрагменты, паспорт, замечание):
@@ -1540,6 +2217,7 @@ def unsupported_numbers(text: str, context: str, *, strict_units: bool = True,
         t = re.sub(r"\s", "", t).replace(",", ".")
         return t.rstrip("0").rstrip(".") if "." in t else t
     ctx_nums, ctx_pairs = _num_unit_pairs(context or "")
+    own_pairs = set(ctx_pairs)                       # пары самого контекста ответа (для округления, v0.58b)
     if project:
         try:
             p_nums, p_pairs = project_number_pairs(project)
@@ -1594,6 +2272,10 @@ def unsupported_numbers(text: str, context: str, *, strict_units: bool = True,
             # «663,2 руб.» подтверждается и «663,2 руб./т»: сравниваем основу единицы
             base = fam.split("_")[0]
             if (c, fam) in ctx_pairs or any(cc == c and ff.split("_")[0] == base for cc, ff in ctx_pairs):
+                continue
+            # v0.58b (Т13, №4): округление значения из ИСТОЧНИКОВ ответа («3,827 км» при «3.82705 км» в справке по
+            # своему ПК) — то же значение, не выдумка; только по контексту ответа (не по всей базе) и от 3 значащих цифр
+            if any(ff.split("_")[0] == base and rounds_to(c, cc) for cc, ff in own_pairs):
                 continue
             label = f"{raw} {um.group(0).strip()}"
         else:

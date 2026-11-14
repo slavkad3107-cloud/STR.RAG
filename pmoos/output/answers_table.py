@@ -545,9 +545,71 @@ def _mark_numbers(text: str, a: dict) -> str:
 
 def mark_text(text: str, a: dict, *, numbers: bool = True) -> str:
     """Пометки сдаточного текста: выдумки (C1) и неподтверждённые/расчётные числа (C2). Т9: код ФККО после
-    «№» — не номер документа (fkko_not_number)."""
-    t = _mark_unconfirmed(fkko_not_number(text), a)
+    «№» — не номер документа (fkko_not_number). v0.58b (Т13): реквизит тома, заменённый неподтверждённым, и значение
+    параметра ИЗА, которого нет в строке ИЗА тома, — своими пометками (_mark_t13)."""
+    t = _mark_t13(_mark_unconfirmed(fkko_not_number(text), a), a)
     return _mark_numbers(t, a) if numbers else t
+
+
+# ─────────────── v0.58b (приёмка Т13): заглушки, данные в источниках, реквизиты, параметры ИЗА ───────────────
+MARK_SWAP = "[⚠ реквизит тома заменён — нет в источниках]"
+MARK_IZA = "[⚠ в строке ИЗА тома такого значения нет]"
+_SWAP_NEW_RX = re.compile(r"→\s*от\s+(\d{1,2}\.\d{1,2}\.\d{4})\s*№\s*(\S+?)\s*$")
+_IZA_CONFLICT_RX = re.compile(r"ИЗА\s+(\d{4}):\s+\S+\s+(\d+(?:[.,]\d+)?)\s+(\S+)\s+—")
+
+
+def _mark_t13(t: str, a: dict) -> str:
+    """№46: новый реквизит замены («от 18.02.2022 № 109») — MARK_SWAP; №36: значение ИЗА («0,2 м» во фразе с
+    «№6001»), которого нет в строке этого ИЗА тома, — MARK_IZA. Каждое вхождение, пометка — после реквизита/единицы."""
+    if not t:
+        return t
+    ins: list[tuple[int, str]] = []
+    for sw in a.get("requisite_swaps") or []:
+        m = _SWAP_NEW_RX.search(str(sw))
+        if not m:
+            continue
+        d, n = re.escape(m.group(1)), re.escape(m.group(2))
+        rx = re.compile(rf"от{_SP}+{d}{_SP}*(?:г\.?{_SP}*)?(?:№|N){_SP}*{n}(?![\w])|(?:№|N){_SP}*{n}[^\n]{{0,40}}?{d}", re.I)
+        ins += [(mm.end(), MARK_SWAP) for mm in rx.finditer(t)]
+    for c in a.get("iza_param_conflicts") or []:
+        m = _IZA_CONFLICT_RX.match(str(c))
+        if not m:
+            continue
+        num, val, unit = m.group(1), m.group(2), m.group(3)
+        rx = re.compile(r"(?<![\d.,])" + re.escape(val).replace(r"\,", "[.,]").replace(r"\.", "[.,]") +
+                        rf"{_SP}*" + re.escape(unit) + r"(?![А-Яа-яЁёA-Za-z])")
+        for mm in rx.finditer(t):
+            st = max(t.rfind(".", 0, mm.start() - 1), t.rfind("\n", 0, mm.start()))
+            en = t.find("\n", mm.end())
+            if num in t[st + 1: en if en >= 0 else len(t)]:   # фраза — про этот ИЗА
+                ins.append((mm.end(), MARK_IZA))
+    for pos, mark in sorted(set(ins), reverse=True):
+        t = _put_mark(t, pos, mark)
+    return t
+
+
+def t13_notes(a: dict) -> list[str]:
+    """Строки «что проверить» для колонки ОТВЕТ (под «стало»): заглушка вместо значения тома (п. 2), данные для
+    заглушки в источниках ответа (п. 3), реквизит тома заменён неподтверждённым, значение ИЗА против строки тома,
+    вывод без источника (п. 1, 4). Поля считает перепроверка (volumes._reflag_t13)."""
+    out = []
+    w = [str(x) for x in (a.get("shall_placeholder_wipes") or [])]
+    if w:
+        out.append("⚠ ЗАГЛУШКА ВМЕСТО ЗНАЧЕНИЯ ИЗ ТОМА: " + "; ".join(w[:4]) +
+                   (f" и ещё {len(w) - 4}" if len(w) > 4 else "") + " — «стало» как есть не принимать")
+    d = [str(x) for x in (a.get("shall_data_in_sources") or [])]
+    if d:
+        out.append("⚠ ДАННЫЕ ЕСТЬ В ИСТОЧНИКАХ ОТВЕТА: " + "; ".join(d[:3]) + " — подставить вместо заглушки")
+    sw = [str(x) for x in (a.get("requisite_swaps") or [])]
+    if sw:
+        out.append("⚠ РЕКВИЗИТ ТОМА ЗАМЕНЁН НЕПОДТВЕРЖДЁННЫМ: " + "; ".join(sw[:2]))
+    iz = [str(x) for x in (a.get("iza_param_conflicts") or [])]
+    if iz:
+        out.append("⚠ ЗНАЧЕНИЕ ИЗА В ОТВЕТЕ РАСХОДИТСЯ С ТОМОМ: " + "; ".join(iz[:2]))
+    cc = [str(x) for x in (a.get("shall_unsourced_conclusions") or [])]
+    if cc:
+        out.append("⚠ ВЫВОД БЕЗ ИСТОЧНИКА: " + "; ".join(f"«{x}»" for x in cc[:2]))
+    return out
 
 
 # ─────────────── КОД ФККО — НЕ РЕКВИЗИТ (Т9-А, сдаточные, №66) ───────────────
@@ -819,6 +881,15 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
         out.append("расчётные числа до расчёта")
     if calc_real(a):                           # Т9, п. 2: «Нет расчётных задач…» (№66) — не задание
         out.append("нужен расчёт")
+    # v0.58b (приёмка Т13): флаги перепроверки (volumes._reflag_t13) — и у «принятого» ответа
+    for k, lab in (("shall_placeholder_wipes", "заглушка вместо значения тома"),
+                   ("shall_data_in_sources", "данные есть в источниках ответа"),
+                   ("missing_data_contradicts", "«не хватает данных» против источников"),
+                   ("requisite_swaps", "реквизит тома заменён без источника"),
+                   ("iza_param_conflicts", "значение ИЗА расходится с томом"),
+                   ("shall_unsourced_conclusions", "вывод без источника")):
+        if a.get(k) and lab not in out:
+            out.append(lab)
     return out
 
 
@@ -856,7 +927,10 @@ def _edit_block(a: dict) -> str:
     if a.get("attachments"):
         parts.append("ПРИЛОЖИТЬ: " + "; ".join(mark_text(str(x), a) for x in a["attachments"]))
     if a.get("missing_data"):
-        parts.append(f"НЕ ХВАТАЕТ ДАННЫХ: {mark_text(str(a['missing_data']), a)}")
+        # v0.58b (Т13, п. 3): «данных нет», а в источниках ответа они есть (№12, 44) — пометка прямо здесь
+        contra = " [⚠ противоречит источникам ответа — см. ниже]" if a.get("missing_data_contradicts") else ""
+        parts.append(f"НЕ ХВАТАЕТ ДАННЫХ: {mark_text(str(a['missing_data']), a)}{contra}")
+    parts += t13_notes(a)
     return ("\n\n" + "\n".join(parts)) if parts else ""
 
 
@@ -938,7 +1012,10 @@ LEGEND = ("Пометки: «⚠НЕ ПРОВЕРЕН» — ответ не пр
           "в проектной документации; «ПРАВКА НЕ ЗАВЕРШЕНА — требуется: …» — что сделать, чтобы правку можно было "
           "внести в том; «____ (уточнить)» — реквизит или организация, которых нет в источниках; "
           f"«{MARK_ENT}» — норматив/ссылка без источника; «{MARK_NUM}» — числа нет в источниках; "
-          f"«{MARK_CALC}» — значение до выполнения расчёта. Перед сдачей пометки снять, данные уточнить.")
+          f"«{MARK_CALC}» — значение до выполнения расчёта; «{MARK_SWAP}» — реквизит тома заменён другим, "
+          f"которого нет в источниках; «{MARK_IZA}» — значение параметра источника выбросов расходится с томом; "
+          "«⚠ ЗАГЛУШКА ВМЕСТО ЗНАЧЕНИЯ ИЗ ТОМА» / «⚠ ДАННЫЕ ЕСТЬ В ИСТОЧНИКАХ ОТВЕТА» — «стало» затирает значение тома / "
+          "значение для заглушки найдено. Перед сдачей пометки снять, данные уточнить.")
 
 
 def _answers(project: str) -> dict[str, Any]:

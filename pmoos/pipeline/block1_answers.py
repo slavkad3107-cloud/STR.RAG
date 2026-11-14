@@ -463,6 +463,233 @@ def _num_labels_text(labels: list, shall: str, limit: int = 6) -> str:
     return ", ".join(dict.fromkeys(_num_label_text(x, shall) for x in labels[:limit]))
 
 
+# ─────────── v0.58b (приёмка Т13, п. 1): заявление «внесено/уточнено» при правке, которая его не держит ───────────
+# Т13: №4, 5, 16, 37, 47, 54, 64, 67, 73 — «уточнено/внесено/обосновано» без приставки: правило смотрело только на вид
+# «стало» (заглушки, служебный текст, числа без источника), а замена по подтверждённому «было» считалась готовой правкой,
+# даже если (а) меняет 1–2 слова, а замечание требует обоснования/сведений (№16: «ведомостей» → «проектных»); (б)
+# изменённый текст «стало» не о том, что ответ называет сделанным (№4: «уточнены сведения о водных объектах», а
+# добавлена протяжённость трассы; №64: «представлена информация о местах повторного использования» — её нет; №47/67:
+# «станции наблюдения … уточнены по СП 502…» — нет; №37: «включены ответы уполномоченных органов» — нет; №73: «уточнена
+# протяжённость трассы ПК 2» — нет); (в) ответ сам обещает доделать после данных (№54: «после получения актуальных
+# данных ПОС будут пересчитаны»), а «стало» выбрасывает значения «было» без замены (таблица шума → одни заголовки)
+_EDIT_CLAIM_RX = re.compile(
+    r"(?<![а-яa-z])(?:внесен|уточнен|пересчитан|добавлен|дополнен|откорректирован|скорректирован|исправлен|"
+    r"актуализирован|заменен|обновлен|переработан|представлен|включен|обоснован|отражен|учтен)[аоы]?(?![а-яa-z])", re.I)
+# слова-«каркас» заявления (по началу слова): по ним, о чём заявление, не понять («раздельный» — не «раздел»)
+_CLAIM_GENERIC_RX = re.compile(
+    r"^(?:пмоос|раздел(?!ьн)|подраздел|таблиц|страниц|прилож|замечан|эксперт|данн|сведен|информац|соответств|"
+    r"требован|проект|документ|ответ|правк|изменен|корректир|текст|норматив|постановл|правительств|федерал|закон|"
+    r"приказ|методик|ссылк|пояснен|материал|основан|конкретн|актуальн|необходим|действующ|получен|указан|приведен|"
+    r"согласн|услови|част|единиц|друг|вопрос|решени|значени|результат|выполн|учет|учтен|внесен|уточнен|добавлен|"
+    r"дополнен|включен|представлен|обоснован|отражен|заменен|обновлен|исправлен|пересчит|абзац|строк|пункт|"
+    r"подпункт|фраз|лист|сведени|раздела)")
+# заявление о величине («уточнено количество строителей») держит любое значение в изменённом тексте («работающих
+# 82 чел.»): синонимы предмета по основам не сверить
+_QTY_STEMS = ("колич", "численн", "объем", "протя", "высот", "площа", "расхо", "конце", "разме", "мощно", "интен",
+              "масса", "длина", "ширин", "диаме", "темпе", "скоро", "норма", "ставк", "величи")
+# замечание требует ДОБАВИТЬ содержание (обоснование, сведения, мероприятия), а не поправить формулировку
+_ADD_DEMAND_RX = re.compile(r"(?<![а-яa-z])(?:обосновать|представить|привести|дополнить|указать|предусмотреть|учесть|"
+                            r"включить|отразить|разработать)(?![а-яa-z])", re.I)
+
+
+def _stems(text: str, generic: bool = False) -> list[str]:
+    """Значимые слова текста по порядку → основы 5 букв (как docx_writer._sig_words: те же стоп-слова), ё → е;
+    generic=True — и без слов-«каркаса» заявлений (_CLAIM_GENERIC_RX)."""
+    from ..output.docx_writer import _STOP_PREF, _STOP_RU, _sig_words
+    _sig_words("")                                       # заполняет _STOP_PREF при первом вызове
+    out = []
+    for w in re.findall(r"[а-яa-z0-9]+", _yo(text or "").lower()):
+        if len(w) < 5 or w in _STOP_RU or w[:5] in _STOP_PREF or w.isdigit() or \
+                (generic and _CLAIM_GENERIC_RX.match(w)):
+            continue
+        out.append(w[:5])
+    return out
+
+
+def _was_of(a: dict, tok: str) -> str:
+    """Подтверждённое «было» для «стало» (правка по тому — своё, иначе верхнее; непроверенный пересказ — не «было»)."""
+    ed = (a.get("volume_edits") or {}).get(tok) if tok else None
+    if isinstance(ed, dict) and (ed.get("edit_was") or "").strip():
+        return ed["edit_was"]
+    return (a.get("edit_was") or "") if a.get("was_verified") or not tok else ""
+
+
+def _changed_text(a: dict) -> str:
+    """Изменённая часть «стало» ИИ: предложения проверяемых «стало», которых нет (буквы и цифры подряд) в их «было»;
+    «было» нет — всё «стало». «Стало» эксперта не в счёт (его решение)."""
+    from .volumes import checked_shalls, _expert_field
+    from ..output.docx_writer import _alnum_key
+    out: list[str] = []
+    for tok, s, f in checked_shalls(a):
+        if not s.strip() or _expert_field(a, f):
+            continue
+        wk = _alnum_key(_was_of(a, tok))
+        for sent in re.split(r"(?<=[.;!?])\s+|\n", s):
+            k = _alnum_key(sent)
+            if k and not (wk and k in wk):
+                out.append(sent)
+    return "\n".join(out)
+
+
+# v0.58b, доработка после проверки (прогон 6, №24/47): глагол ДОПОЛНЕНИЯ, у которого предмет — раздел/программа тома
+# («дополнена программа производственного экологического контроля»): предмет называет, КУДА добавлено, а не что;
+# что добавлено — в следующих заявлениях («В программу включен мониторинг состояния почв …»), они и сверяются
+_ADD_VERB_RX = re.compile(r"(?:дополнен|добавлен|включен|внесен)", re.I)
+# заголовок тома в «стало»: «7.3. Программа производственного …», «Таблица 7.3 …», «Раздел 5 …»
+_HEAD_LINE_RX = re.compile(r"^\s*(?:\d+(?:\.\d+)*\.?\s+[А-ЯЁA-Z«\"]|(?:Таблица|Приложение|Раздел|Подраздел|Глава)\s)")
+
+
+def _kept_heads(a: dict) -> set[str]:
+    """Основы слов ЗАГОЛОВКОВ тома, которые «стало» ИИ оставило как в «было» (строка-заголовок «стало» до 250 знаков,
+    её буквы и цифры подряд есть в «было»): то, что заявление «дополнен(а) …» называет местом добавления."""
+    from .volumes import checked_shalls, _expert_field
+    from ..output.docx_writer import _alnum_key
+    out: set[str] = set()
+    for tok, s, f in checked_shalls(a):
+        if not s.strip() or _expert_field(a, f):
+            continue
+        wk = _alnum_key(_was_of(a, tok))
+        if not wk:
+            continue
+        for ln in s.split("\n"):
+            k = _alnum_key(ln)
+            if k and len(ln) <= 250 and _HEAD_LINE_RX.match(ln) and k in wk:
+                out |= set(_stems(ln))
+    return out
+
+
+def _claim_object(sent: str, m: "re.Match") -> list[str]:
+    """О чём заявление: основы слов после глагола до конца части фразы (до «,;:(.»), а если там одни каркасные слова
+    («уточнены в соответствии с требованиями СП …») — перед глаголом от начала фразы («Конкретные объемы, станции
+    наблюдения и перечень наблюдаемых параметров уточнены …»). Номера, шифры нормативов — не предмет."""
+    post = re.split(r"[,;:(]|\.(?!\d)", sent[m.end():], maxsplit=1)[0]
+    post = re.split(r"\s(?:в\s+соответствии|согласно|на\s+основании|по\s+данным)\s", post, maxsplit=1)[0]
+    st = _stems(post, generic=True)
+    if not st:
+        st = _stems(re.sub(r"\([^()]*\)", " ", sent[: m.start()]), generic=True)
+    return st
+
+
+def unbacked_claim(a: dict, said: str | None = None) -> str:
+    """Заявление ответа/correction о сделанной правке, которого изменённый текст «стало» не держит → цитата заявления;
+    «» — нет. Заявление «держится», если главное слово его предмета (первое значимое) есть в изменённой части «стало»
+    или там есть хотя бы половина значимых слов предмета. Заявления о ссылках — правило _unbacked_refs; отрицание и
+    обещание («не внесены», «будут внесены») — не заявление (как _has_claim). «Дополнен(а) <раздел/программа>», где
+    предмет — заголовок тома, оставленный в «стало» как был (прогон 6, №24: «дополнена программа производственного
+    экологического контроля» при новых строках «Мониторинг …» в таблице 7.3), держится самим добавлением: что
+    добавлено, сверяют следующие заявления («В программу включен мониторинг состояния почв …»)."""
+    if said is None:
+        said = _draft_answer(a.get("answer") or "") + "\n" + (a.get("correction") or "")
+    ctext = _changed_text(a)
+    changed = set(_stems(ctext))
+    if not changed:
+        return ""
+    with_values = _has_values(ctext)
+    heads: set[str] | None = None
+    for sent in re.split(r"(?<=[.;!?])\s+(?=[А-ЯЁA-Z])|\n", _yo(said)):
+        for m in _EDIT_CLAIM_RX.finditer(sent):
+            w = sent[max(0, m.start() - 30): m.start()].lower()
+            if _NOT_DONE_BEFORE_RX.search(w.split(" ", 1)[1] if m.start() > 30 and " " in w else w):
+                continue
+            if re.match(r"\s+(?:[а-я]+\s+)?ссылк", sent[m.end():], re.I):
+                continue                                  # «внесены ссылки на …» — _unbacked_refs
+            obj = _claim_object(sent, m)
+            if len(obj) < 2:
+                continue
+            if with_values and len(obj) <= 3 and any(x.startswith(_QTY_STEMS) for x in obj):
+                continue                                  # «уточнено количество строителей» — «работающих 82 чел.»;
+                                                          # перечень («объемы, станции наблюдения и параметры») — нет
+            got = sum(1 for x in obj if x in changed)
+            if obj[0] not in changed and got * 2 < len(obj):
+                if _ADD_VERB_RX.fullmatch(m.group(0).rstrip("аоыАОЫ")):
+                    if heads is None:
+                        heads = _kept_heads(a)
+                    if obj[0] in heads or sum(1 for x in obj if x in heads) * 2 >= len(obj):
+                        continue                          # «дополнена программа ПЭК» — место добавления, не что
+                q = re.sub(r"\s+", " ", sent).strip()
+                return q if len(q) <= 120 else q[:117].rsplit(" ", 1)[0] + "…"
+    return ""
+
+
+def cosmetic_edit(a: dict) -> str:
+    """Замечание требует ДОБАВИТЬ (обосновать, представить, указать…), а замена по подтверждённому «было» меняет
+    1–2 слова без чисел (№16: «ведомостей объемов работ, удельным нормам» → «проектных объемов работ, удельных
+    норм») → «было» → «стало» изменённых слов; иначе «»."""
+    import difflib
+    from .volumes import checked_shalls, _expert_field, _dehyphen
+    if not _ADD_DEMAND_RX.search(a.get("remark") or ""):
+        return ""
+    parts = [(tok, s) for tok, s, f in checked_shalls(a) if s.strip() and not _expert_field(a, f)]
+    if len(parts) != 1:
+        return ""
+    tok, s = parts[0]
+    was = _was_of(a, tok)
+    if not was.strip() or not (a.get("was_verified") or tok):
+        return ""
+    wt = re.findall(r"[а-яa-z]+|\d+(?:[.,]\d+)*", _yo(_dehyphen(was)).lower())
+    st = re.findall(r"[а-яa-z]+|\d+(?:[.,]\d+)*", _yo(_dehyphen(s)).lower())
+    if sorted(x for x in wt if x[0].isdigit()) != sorted(x for x in st if x[0].isdigit()):
+        return ""                                          # числа меняются — правка по существу
+    key = lambda w: w[:max(4, min(6, len(w) - 2))]      # noqa: E731 — «удельным»/«удельных» — одно слово
+    wl, sl = [x for x in wt if len(x) >= 3], [x for x in st if len(x) >= 3]
+    ins: list[str] = []
+    dels: list[str] = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, [key(x) for x in wl], [key(x) for x in sl],
+                                                       autojunk=False).get_opcodes():
+        if tag in ("replace", "delete"):
+            dels += wl[i1:i2]
+        if tag in ("replace", "insert"):
+            ins += sl[j1:j2]
+    if not (ins or dels) or len(ins) > 2 or len(dels) > 2:
+        return ""
+    return f"«{' '.join(dels) or '—'}» → «{' '.join(ins) or '—'}»"
+
+
+def dropped_values(a: dict) -> list[str]:
+    """Замена по подтверждённому «было» выбрасывает его значения без замены (№54: таблица уровней шума 46,6; 41,6; …
+    → одни заголовки таблиц): в «было» ≥ 3 чисел-значений (≥ 2 цифр, не номера/даты/шифры), в «стало» ни одного из
+    них и вообще нет значений → эти числа (до 6); иначе []."""
+    from .volumes import checked_shalls, _expert_field, _mask_not_values, _NUM_TOK_RX
+    out: list[str] = []
+    for tok, s, f in checked_shalls(a):
+        if not s.strip() or _expert_field(a, f):
+            continue
+        was = _was_of(a, tok)
+        if not was.strip() or _PLACEHOLDER_RX.search(s) or _has_values(s):
+            continue
+        vals = [m.group(0) for m in _NUM_TOK_RX.finditer(_mask_not_values(was))
+                if len(re.sub(r"\D", "", m.group(0))) >= 2 and not re.fullmatch(r"(?:19|20)\d{2}", m.group(0))]
+        if len(set(vals)) < 3:
+            continue
+        sk = {re.sub(r"\s", "", m.group(0)).replace(",", ".") for m in _NUM_TOK_RX.finditer(s)}
+        if any(re.sub(r"\s", "", v).replace(",", ".") in sk for v in vals):
+            continue
+        out += [v for v in dict.fromkeys(vals) if v not in out][:6]
+    return out
+
+
+def _wipes_note(a: dict) -> str:
+    """Дополнение причины «заполнить поля / заменить служебный текст» находками v0.58b (Т13): реквизит тома заменён
+    неподтверждённым (№46 — у него и заглушки есть, а главное — это), параметр ИЗА в ответе против строки тома (№36),
+    заглушка вместо значения тома (п. 2), данные для заглушки в источниках ответа (п. 3)."""
+    parts = []
+    sw = [str(x) for x in (a.get("requisite_swaps") or [])]
+    if sw:
+        parts.append("реквизит тома заменён неподтверждённым: " + "; ".join(sw[:2]))
+    iz = [str(x) for x in (a.get("iza_param_conflicts") or [])]
+    if iz:
+        parts.append("в ответе значение ИЗА расходится с томом: " + "; ".join(x[:110] for x in iz[:1]))
+    w = [str(x) for x in (a.get("shall_placeholder_wipes") or [])]
+    if w:
+        parts.append("заглушка стоит вместо значения из тома («было»): " + "; ".join(w[:3]) +
+                     (f" и ещё {len(w) - 3}" if len(w) > 3 else "") +
+                     " — «Принять» затёрло бы его")
+    d = [str(x) for x in (a.get("shall_data_in_sources") or [])]
+    if d:
+        parts.append("данные есть в источниках ответа: " + "; ".join(d[:2]))
+    return ("; " + "; ".join(parts)) if parts else ""
+
+
 def overclaim_reason(a: dict) -> str:
     """ПРАВКА НЕ ЗАВЕРШЕНА? (Т8, B3) — причина-«что сделать» или «». Ответ/correction/«стало» заявляют о
     сделанном И правка — не готовый текст для тома: «стало» пустое; совпадает с томом (no_change /
@@ -519,9 +746,10 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
         return "составить текст правки — «стало» пустое"
     ph = _PLACEHOLDER_RX.search(shall)
     if ph:
-        return f"заполнить поля в «стало» («{ph.group(0)[:40]}»)"
+        # v0.58b (Т13, п. 2–3): заглушка на месте значения тома и данные для неё в источниках — в самой причине
+        return f"заполнить поля в «стало» («{ph.group(0)[:40]}»)" + _wipes_note(a)
     if service:
-        return f"заменить в «стало» {service} текстом для тома"
+        return f"заменить в «стало» {service} текстом для тома" + _wipes_note(a)
     if a.get("shall_unverified"):
         calc = [str(x) for x in (a.get("calc_numbers") or [])]
         if calc:
@@ -547,6 +775,16 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
             str(x) for x in a["foreign_pk_values"][:2])
     if expert_shall:
         return ""
+    # v0.58b (приёмка Т13, п. 1, 4) — правка ИИ формально готова (замена по «было», без заглушек), но:
+    swaps = [str(x) for x in (a.get("requisite_swaps") or [])]
+    if swaps:                                            # №46: верный приказ тома → неподтверждённый
+        return ("подтвердить реквизит — в «стало» реквизит тома заменён другим, которого нет в источниках ответа и "
+                "справочнике нормативов (того же содержания): " + "; ".join(swaps[:2]) +
+                "; вернуть реквизит тома или подтвердить документом")
+    concl = [str(x) for x in (a.get("shall_unsourced_conclusions") or [])]
+    if concl:                                            # №5: «ручьи не относятся к рыбохозяйственным» без документа
+        return (f"подтвердить документом вывод «{concl[0]}» — в источниках ответа его нет; или убрать вывод "
+                "из «стало»")
     gen = _generic_for_specific(a, shall)
     if gen:
         return (f"указать в «стало» конкретные места/организации, которых требует замечание, — в «стало» только "
@@ -554,12 +792,32 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
     ents = _novel_in_shall(a)
     if ents:
         return "подтвердить источник ссылок/реквизитов в «стало»: " + "; ".join(ents[:4])
+    md = (a.get("missing_data") or "").strip()
     if not _is_replacement(a):
         nums = [str(x) for x in (a.get("unsupported_numbers") or []) if "расчётное" not in str(x)]
         if nums:
             return "подтвердить по источникам числа добавляемого текста: " + _num_labels_text(nums, shall)
-        if (a.get("missing_data") or "").strip():
-            return "получить недостающие данные"
+        if md:
+            fm = _FUTURE_RX.search(_yo(said)) if _has_claim(said, _FUTURE_RX) else None
+            return (f"получить недостающие данные — ответ сам обещает доделать после их получения "
+                    f"(«{fm.group(0)[:60]}»)" if fm else "получить недостающие данные")
+    # v0.58b (Т13, п. 1): правка по виду готова, но заявлению ответа не отвечает
+    cosm = cosmetic_edit(a)
+    if cosm and _has_claim(said, _DONE_RX, _CLAIM_MORE_RX, _EDIT_MADE_RX):
+        return (f"по существу замечания правки нет — «стало» меняет только {cosm}, а замечание требует "
+                "дополнить текст тома; дополнить «стало» или убрать заявление из ответа")
+    dropped = dropped_values(a)
+    if dropped:                                          # №54: таблица со значениями → одни заголовки
+        return ("вернуть значения — «стало» убирает значения «было» без замены: " + "; ".join(dropped) +
+                ("…" if len(dropped) >= 6 else ""))
+    if md and _has_claim(said, _FUTURE_RX):              # №54: «после получения данных ПОС будут пересчитаны»
+        fm = _FUTURE_RX.search(_yo(said))
+        return ("получить недостающие данные — ответ сам обещает доделать после их получения" +
+                (f" («{fm.group(0)[:60]}»)" if fm else ""))
+    unb = unbacked_claim(a, said)
+    if unb:                                              # №4, 37, 47, 64, 67, 73: заявлено то, чего в «стало» нет
+        return (f"внести в «стало» то, что ответ называет сделанным («{unb}»), — в изменённом тексте «стало» "
+                "этого нет; или убрать это заявление из ответа")
     return ""
 
 
@@ -593,7 +851,10 @@ def ready_state(a: dict) -> dict:
     # Т9fix: «стало» — проверяемые (checked_shalls), без верхнего поля ИИ, которое в тома не идёт (№31, 54)
     edit = "\n".join([s for _t, s, _f in checked_shalls(a)] + [str(a.get("correction") or "")]).strip()
     ph = _PLACEHOLDER_RX.search(edit) if edit else None
-    if not (calc or (edit and (a.get("shall_unverified") or ph))):
+    # v0.58b (Т13, п. 1, 4): реквизит тома заменён неподтверждённым, вывод без опоры — правка не готова и без заявления
+    # «внесено» в ответе (их причину называет not_ready_reason; «стало» эксперта — его решение)
+    t13 = bool(a.get("requisite_swaps") or a.get("shall_unsourced_conclusions")) and not _expert_shall(a)
+    if not (calc or t13 or (edit and (a.get("shall_unverified") or ph))):
         return {"incomplete": False, "reason": "", "prefix": False}
     reason = not_ready_reason(a)
     if not reason and ph:

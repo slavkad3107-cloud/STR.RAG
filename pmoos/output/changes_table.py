@@ -12,26 +12,87 @@ from pathlib import Path
 from ..paths import project_paths
 
 
+_VOL_TOK_RX = re.compile(r"(?i)том\w*\s*№?\s*(\d+(?:\.\d+)+)")
+
+
+def _loc_for_volume(loc: str, tok: str) -> str:
+    """Т13, п.7: «где» верхней правки, адресованной нескольким томам («Том 6.1, п. 2.1.4; Том 6.2, п. 2.1.4; …»), —
+    только часть про этот том; если ответ называет другие тома, а этот нет — «Том 6.2 (в ответе: Том 6.1, п. 6.6)»."""
+    loc = (loc or "").strip()
+    if not loc or not tok:
+        return loc
+    named = set(_VOL_TOK_RX.findall(loc))
+    if not named:
+        return loc
+    if tok not in named:
+        return f"Том {tok} (в ответе: {loc})"
+    if len(named) == 1:
+        return loc
+    parts = [p.strip() for p in re.split(r";\s*(?=(?i:том))", loc) if p.strip()]
+    mine = [p for p in parts if tok in _VOL_TOK_RX.findall(p)]
+    return "; ".join(mine) or loc
+
+
+def _vol_status(st: dict | None) -> str:
+    """Статус строки перечня (КОРР_финал-проверка) для таблицы: «в томе: ⚠ заменено — …» / «в томе: вручную — причина»."""
+    if not st or not st.get("status"):
+        return ""
+    s = str(st["status"])
+    if s == "вручную":
+        why = re.sub(r"^в разделе ручного размещения;?\s*", "", str(st.get("note") or "")).strip()
+        # v0.58, Т13, п.2 (доработка): причина из частей («своя; противоречит правке №7 …») обрезалась на 220 знаках
+        # посреди слова («…противоречит правке №7 того ж») — теперь по границе части, как в выноске PDF
+        from .docx_writer import clip_phrases
+        s = "вручную" + (f" — {clip_phrases(why, 500)}" if why else "")
+    return "в томе: " + s[:520]
+
+
 def changes_rows(project: str) -> list[dict]:
     """Строки таблицы изменений из ответов Блока 1 (только где есть правка)."""
     from ..pipeline.block1_answers import load_answers
     from .answers_table import (_mark_unconfirmed, _reason, _status_ru, edit_incomplete, fkko_not_number, mark_text,
                                 plain_md, review_flags, ru_sections, volume_parts)
+    try:
+        from .docx_writer import volume_statuses
+        vst = volume_statuses(project)          # Т13, п.7: статус строки перечня — один источник истины
+    except Exception:  # noqa: BLE001 — без перечня таблица строится по ответам, как раньше
+        vst = {}
     rows: list[dict] = []
     for a in (load_answers(project) or {}).get("answers", []):
         if a.get("status") == "rejected":
             continue                      # отклонённое пользователем — не правка (ревью)
         was, shall = (a.get("edit_was") or "").strip(), (a.get("edit_shall") or "").strip()
         corr = (a.get("correction") or "").strip()
+        num = str(a.get("number", ""))
         # v0.58 (Т9–Т11): в тома идут правки по томам — строка на каждую (по тому: где / было / стало), верхнее
         # «стало» — только если оно само идёт в тома (answers_table.volume_parts — правило записи томов); раньше в
         # таблицу шло верхнее «стало», которого в томах нет
+        # Т13, п.7: верхняя правка, которая уходит в НЕСКОЛЬКО томов (№1, №5 — в 6.1/6.2/6.3), — тоже по строке на том
+        # (раньше одна строка «Том 6.1» с «было» тома 6.1, хотя в 6.2/6.3 исходник другой); статус — из перечня тома
         vp = volume_parts(a)
-        if any(p["volume"] for p in vp):
-            items = [(p["location"], p["was"], p["shall"],
-                      "Том " + ", ".join(p["volumes"]) if p["volumes"] else "") for p in vp]
+        items: list[tuple] = []
+        in_rep = vst.get(num) or {}
+
+        def _split(p: dict) -> list[str]:
+            # верхняя правка на несколько томов — по строке на том, если перечень (свежий) знает её в этих томах
+            vols_ = [str(t) for t in (p.get("volumes") or [])]
+            got = [t for t in vols_ if t in in_rep]
+            return got if not p["volume"] and len(got) >= 2 else []
+        if any(p["volume"] for p in vp) or any(_split(p) for p in vp):
+            for p in vp:
+                vols = [str(t) for t in (p.get("volumes") or [])]
+                per = _split(p)
+                if not per:
+                    items.append((p["location"], p["was"], p["shall"], "Том " + ", ".join(vols) if vols else "",
+                                  vols[0] if len(vols) == 1 else ""))
+                    continue
+                for t in per:
+                    st = in_rep.get(t) or {}
+                    items.append((_loc_for_volume(p["location"], t) if p["location"] else "",
+                                  (st.get("found") or p["was"]), p["shall"], f"Том {t}", t))
         elif was or shall or corr:
-            items = [((a.get("edit_location") or "").strip(), was, shall or corr, "")]
+            tv = [str(t) for t in (a.get("target_volumes") or [])]
+            items = [((a.get("edit_location") or "").strip(), was, shall or corr, "", tv[0] if len(tv) == 1 else "")]
         else:
             continue                      # ответ без правки текста — не в таблицу
         # выдумки — не в сдаточную таблицу (приёмка Т7, Б5): реквизиты и организации без источника →
@@ -42,15 +103,20 @@ def changes_rows(project: str) -> list[dict]:
         # block1_answers.ready_state); причина — отдельной колонкой «Что сделать»
         inc = edit_incomplete(a)
         why = _reason(a) if inc else ""
-        for loc0, was_i, shall_i, vol_lab in items:
+        for loc0, was_i, shall_i, vol_lab, vol_tok in items:
             shall_txt = mark_text(plain_md(shall_i), a) if shall_i else "—"
             if inc and shall_txt != "—":
                 shall_txt = "[ПРАВКА НЕ ЗАВЕРШЕНА] " + shall_txt
             loc = ru_sections(loc0)                                  # «раздел OOS» → «раздел ООС» (Т8, приёмка)
             if loc and vol_lab and not re.search(r"(?i)том\w*\s*" + re.escape(vol_lab.split()[-1]), loc):
                 loc = f"{vol_lab}: {loc}"                            # том правки виден и при «где» без тома
+            # статус строки перечня ЭТОГО тома (ответ в одном томе — статус единственной строки перечня)
+            per_vol = vst.get(num) or {}
+            st_v = per_vol.get(vol_tok) if vol_tok else (next(iter(per_vol.values())) if len(per_vol) == 1 else None)
             rows.append({
-                "number": str(a.get("number", "")),
+                "number": num,
+                "volume": vol_tok,
+                "vol_status": _vol_status(st_v),
                 "location": _mark_unconfirmed(loc, a) if loc else (vol_lab or (a.get("oos_volume") or "").strip()
                                                                    or "—"),
                 "was": was_i or "—",              # цитата тома — дословно
@@ -90,11 +156,14 @@ def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> P
              "edited": "правка", "rejected": "отклонён"}
     warn_fill = PatternFill("solid", fgColor="FDE3D6")
     for r in rows:
-        # статус и пометки проверки — те же, что в таблице ответов (Т8, C5)
+        # статус и пометки проверки — те же, что в таблице ответов (Т8, C5); Т13, п.7: и статус строки перечня тома
+        # («в томе: ⚠ заменено — …», «в томе: вручную — причина») — тот же, что в перечне, PDF и примечании Word
         ws.append([r["number"], r["location"], r["was"], r["shall"], r["attachments"],
-                   " · ".join([st_ru.get(r["status"], r["status"])] + list(r.get("flags") or [])),
+                   " · ".join([st_ru.get(r["status"], r["status"])] + list(r.get("flags") or [])
+                              + ([r["vol_status"]] if r.get("vol_status") else [])),
                    r.get("calc_task") or "", r.get("reason") or ""])
-        if r.get("flags") or r["status"] == "proposed":
+        if r.get("flags") or r["status"] == "proposed" or str(r.get("vol_status") or "").startswith("в томе: ⚠") \
+                or str(r.get("vol_status") or "").startswith("в томе: ✗"):
             ws.cell(row=ws.max_row, column=6).fill = warn_fill
     for col, width in zip("ABCDEFGH", (12, 30, 52, 52, 32, 22, 40, 40)):
         ws.column_dimensions[col].width = width
