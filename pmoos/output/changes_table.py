@@ -12,25 +12,11 @@ from pathlib import Path
 from ..paths import project_paths
 
 
-_VOL_TOK_RX = re.compile(r"(?i)том\w*\s*№?\s*(\d+(?:\.\d+)+)")
-
-
 def _loc_for_volume(loc: str, tok: str) -> str:
-    """Т13, п.7: «где» верхней правки, адресованной нескольким томам («Том 6.1, п. 2.1.4; Том 6.2, п. 2.1.4; …»), —
-    только часть про этот том; если ответ называет другие тома, а этот нет — «Том 6.2 (в ответе: Том 6.1, п. 6.6)»."""
-    loc = (loc or "").strip()
-    if not loc or not tok:
-        return loc
-    named = set(_VOL_TOK_RX.findall(loc))
-    if not named:
-        return loc
-    if tok not in named:
-        return f"Том {tok} (в ответе: {loc})"
-    if len(named) == 1:
-        return loc
-    parts = [p.strip() for p in re.split(r";\s*(?=(?i:том))", loc) if p.strip()]
-    mine = [p for p in parts if tok in _VOL_TOK_RX.findall(p)]
-    return "; ".join(mine) or loc
+    """Т13, п.7: «где» верхней правки для одного тома (v0.58, Т13в: правило — docx_writer.loc_for_volume, общее с
+    «Куда» ручного файла и «ГДЕ» выноски PDF)."""
+    from .docx_writer import loc_for_volume
+    return loc_for_volume(loc, tok)
 
 
 def _vol_status(st: dict | None) -> str:
@@ -42,9 +28,12 @@ def _vol_status(st: dict | None) -> str:
         why = re.sub(r"^в разделе ручного размещения;?\s*", "", str(st.get("note") or "")).strip()
         # v0.58, Т13, п.2 (доработка): причина из частей («своя; противоречит правке №7 …») обрезалась на 220 знаках
         # посреди слова («…противоречит правке №7 того ж») — теперь по границе части, как в выноске PDF
-        from .docx_writer import clip_phrases
-        s = "вручную" + (f" — {clip_phrases(why, 500)}" if why else "")
-    return "в томе: " + s[:520]
+        from .docx_writer import clip_phrases, dedup_reasons
+        # v0.58, Т13в, п.1: все причины ручной строки (их стало больше) — без повторов, до 1000 знаков
+        s = "вручную" + (f" — {clip_phrases(dedup_reasons(why), 1000)}" if why else "")
+        return "в томе: " + s
+    from .docx_writer import clip_phrases, dedup_reasons
+    return "в томе: " + clip_phrases(dedup_reasons(s), 1000)
 
 
 def changes_rows(project: str) -> list[dict]:
@@ -88,8 +77,10 @@ def changes_rows(project: str) -> list[dict]:
                     continue
                 for t in per:
                     st = in_rep.get(t) or {}
-                    items.append((_loc_for_volume(p["location"], t) if p["location"] else "",
-                                  (st.get("found") or p["was"]), p["shall"], f"Том {t}", t))
+                    # v0.58, Т13в, п.1: «где» — как в перечне этого тома (место, найденное в нём по «было», или «в ответе
+                    # указан том 6.1 — место в томе 6.2 определить вручную»); перечень старой версии — по «где» ответа
+                    loc_t = st.get("location") or (_loc_for_volume(p["location"], t) if p["location"] else "")
+                    items.append((loc_t, (st.get("found") or p["was"]), p["shall"], f"Том {t}", t))
         elif was or shall or corr:
             tv = [str(t) for t in (a.get("target_volumes") or [])]
             items = [((a.get("edit_location") or "").strip(), was, shall or corr, "", tv[0] if len(tv) == 1 else "")]

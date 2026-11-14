@@ -467,6 +467,11 @@ def _glued(t: str, s: int, e: int, unit_after: bool) -> bool:
     «МРР-2017», «ПК1». Размеры «445х435 м» — пометка у последнего размера, перед единицей."""
     b = t[s - 1] if s > 0 else ""
     nxt = t[e] if e < len(t) else ""
+    # v0.58, Т13в, п.4: число внутри формулы («8,72*0,000001*bэ», «(1,31/(1+Тог/273))») и шифра/имени файла
+    # («116-25С-ИЭИ.pdf») — не значение: пометка разрывала бы шифр и формулу. Число с единицей — значение (размер
+    # «445×435 м» — как раньше)
+    if not unit_after and _in_formula(t, s, e):
+        return True
     if nxt and nxt in _DIM and t[e + 1:e + 2].isdigit():
         return True
     if b and b in _DIM and s >= 2 and t[s - 2].isdigit():
@@ -475,7 +480,47 @@ def _glued(t: str, s: int, e: int, unit_after: bool) -> bool:
         return True
     if b in ("-", "–") and s >= 2 and t[s - 2].isalpha():
         return True
+    if _in_code(t, s, e):
+        return True
     return nxt.isalpha() and not unit_after
+
+
+# v0.58, Т13в, п.4: шифр документа и имя файла — слитная цепочка «букв/цифр» через «-», «/», «.», «_» с буквами в ней
+# («116-25С-ИЭИ.pdf», «117-24/С-ИЭИ», «У05-7460», «Тог/273»): число внутри — часть шифра, а не значение. Диапазон
+# «10-20 м» (одни цифры) — значения
+_CODE_TOKEN_RX = re.compile(r"[0-9A-Za-zА-Яа-яЁё]+(?:[-–/._][0-9A-Za-zА-Яа-яЁё]+)+")
+# знак формулы вплотную к числу: «Qог=8,72*0,000001*bэ*Рэ/(1,31/(1+Тог/273))» (не «т/год» — единица отдельно);
+# скобка — только вместе со знаком действия с другой стороны («(1,31/», «(1+Тог»): «(0,8)» — значение в скобках
+_FORMULA_OPS = "*/×^"
+
+
+def _in_code(t: str, s: int, e: int) -> bool:
+    """Число t[s:e] — внутри шифра/имени файла (см. _CODE_TOKEN_RX): в цепочке есть буквы, и число соединено с ней
+    знаком «-», «/», «.», «_» без пробела."""
+    if not ((s > 0 and t[s - 1] in "-–/._" and s >= 2 and t[s - 2].isalnum())
+            or (e < len(t) and t[e] in "-–/._" and t[e + 1:e + 2].isalnum())):
+        return False
+    lo = max(0, s - 60)
+    for m in _CODE_TOKEN_RX.finditer(t, lo, min(len(t), e + 60)):
+        if m.start() <= s and e <= m.end():
+            tok = m.group(0)
+            # «1,31» — запятая дробной части в цепочку не входит: само число — вплотную к цепочке
+            return bool(re.search(r"[A-Za-zА-Яа-яЁё]", tok)) and not re.fullmatch(r"[\d.,]+", tok)
+    return False
+
+
+def _in_formula(t: str, s: int, e: int) -> bool:
+    """Число t[s:e] стоит в формуле: вплотную к нему знак действия или скобка формулы («*0,000001*», «(1,31/(»,
+    «/273)»); «+» — только между числом и буквой/скобкой («1+Тог»), не пикет «73+00»."""
+    b = t[s - 1] if s > 0 else ""
+    n = t[e] if e < len(t) else ""
+    if (b and b in _FORMULA_OPS) or (n and n in _FORMULA_OPS):
+        return True
+    plus_r = n == "+" and bool(t[e + 1:e + 2]) and (t[e + 1].isalpha() or t[e + 1] == "(")
+    plus_l = b == "+" and s >= 2 and (t[s - 2].isalpha() or t[s - 2] in ")(")
+    if plus_r or plus_l:
+        return True
+    return b == "(" and n == "+"                   # «(1+2)…»; «(0,8)», «(10-20 м)» — значения
 
 
 def _mark_numbers(text: str, a: dict) -> str:
@@ -599,7 +644,9 @@ def t13_notes(a: dict) -> list[str]:
                    (f" и ещё {len(w) - 4}" if len(w) > 4 else "") + " — «стало» как есть не принимать")
     d = [str(x) for x in (a.get("shall_data_in_sources") or [])]
     if d:
-        out.append("⚠ ДАННЫЕ ЕСТЬ В ИСТОЧНИКАХ ОТВЕТА: " + "; ".join(d[:3]) + " — подставить вместо заглушки")
+        # v0.58, Т13в, п.5: при нескольких заглушках — к какой из них подсказка (№51)
+        from ..pipeline.volumes import data_hints_text
+        out.append("⚠ ДАННЫЕ ЕСТЬ В ИСТОЧНИКАХ ОТВЕТА: " + data_hints_text(a, d, 3) + " — подставить вместо заглушки")
     sw = [str(x) for x in (a.get("requisite_swaps") or [])]
     if sw:
         out.append("⚠ РЕКВИЗИТ ТОМА ЗАМЕНЁН НЕПОДТВЕРЖДЁННЫМ: " + "; ".join(sw[:2]))
@@ -890,7 +937,34 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
                    ("shall_unsourced_conclusions", "вывод без источника")):
         if a.get(k) and lab not in out:
             out.append(lab)
+    # v0.58, Т13в, п.2: связи с другими правками тома из перечня корректировки (только в сдаточных — _with_corr)
+    for x in a.get("_corr_notes") or []:
+        lab = f"⚠ {x}"
+        if lab not in out:
+            out.append(lab)
     return out
+
+
+def _corr_statuses(project: str) -> dict:
+    """v0.58, Т13в, п.2: статусы перечня корректировки по томам (docx_writer.volume_statuses — если перечень есть и
+    относится к текущим ответам); нет — {}."""
+    try:
+        from .docx_writer import volume_statuses
+        return volume_statuses(project)
+    except Exception:  # noqa: BLE001 — без перечня сдаточные строятся по ответам, как раньше
+        return {}
+
+
+def _with_corr(a: dict, vst: dict) -> dict:
+    """v0.58, Т13в, п.2 (№1, №7, №29: в корректировке «противоречит правке №N того же тома», в «Ответах» — «принято» без
+    ⚠): ответ для сдаточных — с «_corr_notes» (связи его правок с другими правками тома из перечня): они идут в
+    «Статус», пометку у номера и строку «⚠ КОРРЕКТИРОВКА ТОМОВ» колонки «Ответ». Файл ответов не меняется."""
+    try:
+        from .docx_writer import corr_notes
+        notes = corr_notes((vst or {}).get(str(a.get("number", ""))))
+    except Exception:  # noqa: BLE001
+        notes = []
+    return dict(a, _corr_notes=notes) if notes else a
 
 
 def _edit_block(a: dict) -> str:
@@ -931,6 +1005,11 @@ def _edit_block(a: dict) -> str:
         contra = " [⚠ противоречит источникам ответа — см. ниже]" if a.get("missing_data_contradicts") else ""
         parts.append(f"НЕ ХВАТАЕТ ДАННЫХ: {mark_text(str(a['missing_data']), a)}{contra}")
     parts += t13_notes(a)
+    cn = [str(x) for x in (a.get("_corr_notes") or [])]
+    if cn and a.get("status") != "rejected":
+        # v0.58, Т13в, п.2: то же, что в перечне корректировки и ТАБЛИЦЕ изменений
+        parts.append("⚠ КОРРЕКТИРОВКА ТОМОВ: " + "; ".join(cn) + " — согласуйте формулировки этих правок перед "
+                     "внесением в том")
     return ("\n\n" + "\n".join(parts)) if parts else ""
 
 
@@ -1015,7 +1094,9 @@ LEGEND = ("Пометки: «⚠НЕ ПРОВЕРЕН» — ответ не пр
           f"«{MARK_CALC}» — значение до выполнения расчёта; «{MARK_SWAP}» — реквизит тома заменён другим, "
           f"которого нет в источниках; «{MARK_IZA}» — значение параметра источника выбросов расходится с томом; "
           "«⚠ ЗАГЛУШКА ВМЕСТО ЗНАЧЕНИЯ ИЗ ТОМА» / «⚠ ДАННЫЕ ЕСТЬ В ИСТОЧНИКАХ ОТВЕТА» — «стало» затирает значение тома / "
-          "значение для заглушки найдено. Перед сдачей пометки снять, данные уточнить.")
+          "значение для заглушки найдено; «⚠ том N: противоречит правке №M» / «⚠ том N: та же тема в правке №M» — по "
+          "перечню корректировки томов правки одного тома говорят об одном по-разному (или правят один абзац) — "
+          "согласовать. Перед сдачей пометки снять, данные уточнить.")
 
 
 def _answers(project: str) -> dict[str, Any]:
@@ -1140,7 +1221,8 @@ def _out(project: str, out_path: str | Path | None, name: str) -> Path:
 
 def build_answers_table_docx(project: str, *, out_path: str | Path | None = None) -> Path:
     data = _answers(project)
-    rows = data.get("answers", [])
+    vst = _corr_statuses(project)                # v0.58, Т13в, п.2: противоречия правок тома — и в «Ответах»
+    rows = [_with_corr(a, vst) for a in data.get("answers", [])]
 
     doc = Document()
     set_default_font(doc, "Arial", 10)
@@ -1197,7 +1279,8 @@ def build_answers_table_xlsx(project: str, *, out_path: str | Path | None = None
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
     data = _answers(project)
-    rows = data.get("answers", [])
+    vst = _corr_statuses(project)                # v0.58, Т13в, п.2: противоречия правок тома — и в «Ответах»
+    rows = [_with_corr(a, vst) for a in data.get("answers", [])]
 
     wb = Workbook()
     ws = wb.active

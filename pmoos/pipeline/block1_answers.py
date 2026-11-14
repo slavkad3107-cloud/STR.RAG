@@ -317,6 +317,35 @@ def _has_values(text: str) -> bool:
     return any(ln.count("|") >= 2 and re.search(r"\d", ln) for ln in m.splitlines())
 
 
+# v0.58, Т13в, п.5: «стало» — только ссылка на таблицу/приложение/справку («… представлены в таблице 3.2 (справка
+# № 7795 от 04.12.2025)», №8, 30), а не текст с содержанием (№24 — строки таблицы мониторинга)
+_REF_WORD_RX = re.compile(r"представлен|приведен|указан|см\.|таблиц|приложени|справк|раздел", re.I)
+
+
+def _ref_only(shall: str) -> bool:
+    """«Стало» — короткая отсылка: до 4 непустых строк, и в каждой фразе — ссылка на таблицу/приложение/справку."""
+    lines = [ln for ln in (shall or "").splitlines() if ln.strip()]
+    if not lines or len(lines) > 4:
+        return False
+    sents = [x for x in re.split(r"(?<=[.!?])\s+(?=[А-ЯЁA-Z«])", " ".join(lines)) if x.strip()]
+    return bool(sents) and all(_REF_WORD_RX.search(x) for x in sents)
+
+
+def _claim_fragment(text: str, rx: "re.Pattern") -> str:
+    """Само заявление ответа (первое, без отрицания) — до 160 знаков, с концом предложения."""
+    t = _yo(text)
+    for m in rx.finditer(t):
+        w = t[max(0, m.start() - 30): m.start()].lower()
+        if m.start() > 30 and " " in w:
+            w = w.split(" ", 1)[1]
+        if _NOT_DONE_BEFORE_RX.search(w):
+            continue
+        st = max(t.rfind(".", 0, m.start()), t.rfind("\n", 0, m.start())) + 1
+        frag = (t[st:m.start()] + _sentence_tail(t, m.start())).strip()
+        return frag if len(frag) <= 160 else frag[:160].rsplit(" ", 1)[0] + "…"
+    return ""
+
+
 def _sentence_tail(text: str, start: int) -> str:
     """Предложение от start до точки/«;»/конца строки (точка в числе «2.2.2» — не конец)."""
     m = re.search(r"[;\n]|\.(?!\d)", text[start:])
@@ -686,7 +715,10 @@ def _wipes_note(a: dict) -> str:
                      " — «Принять» затёрло бы его")
     d = [str(x) for x in (a.get("shall_data_in_sources") or [])]
     if d:
-        parts.append("данные есть в источниках ответа: " + "; ".join(d[:2]))
+        # v0.58, Т13в, п.5: при нескольких заглушках — к какой из них подсказка (№51: 48 чел — для «<значение по ПОС>»,
+        # а не для объёмов «<значение по ведомостям объемов работ>», названных первыми)
+        from .volumes import data_hints_text
+        parts.append("данные есть в источниках ответа: " + data_hints_text(a, d, 2))
     return ("; " + "; ".join(parts)) if parts else ""
 
 
@@ -760,7 +792,14 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
         return ("выполнить расчёт по «Заданию расчётчику» — программа расчёт не выполняет, "
                 "«выполнено/пересчитано» не подтверждено")
     if _has_claim(said, _VALUES_CLAIM_RX) and not _has_values(shall):
-        return "внести в «стало» сами значения — в ответе заявлены обновлённые значения, в «стало» только ссылка"
+        if _ref_only(shall):
+            return "внести в «стало» сами значения — в ответе заявлены обновлённые значения, в «стало» только ссылка"
+        # v0.58, Т13в, п.5 (№24: в «стало» — строки таблицы 7.3 «Мониторинг состояния почв | 1 раз в 5 лет …», а не
+        # ссылка; ответ же заявляет «Конкретные объемы, станции наблюдения и перечень наблюдаемых параметров уточнены в
+        # соответствии с … СП …» — этого в «стало» нет): причина называет само заявление
+        cl = _claim_fragment(said, _VALUES_CLAIM_RX)
+        return (f"внести в «стало» то, что ответ называет уточнённым («{cl}»), — в «стало» этих значений нет; или "
+                "убрать это заявление из ответа")
     refs = _unbacked_refs(said, shall)
     if refs:
         return (f"внести в «стало» ссылки, заявленные в ответе («{refs}»), — в «стало» их нет; "

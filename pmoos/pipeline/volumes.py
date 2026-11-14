@@ -1144,6 +1144,68 @@ def _slot_words(shall: str, start: int, end: int, inner: str) -> tuple[set[str],
     return words, inner_w, fam
 
 
+# v0.58, Т13в, п.5: откуда заглушка велит взять значение («<значение по разделу 3>», «<… по ПОС>», «<… по ТКР.АД том
+# 3.1.1, стр. 24>») — подсказка «данные есть в источниках ответа» только из этого источника (№10: «<значение по разделу
+# 3>», а подсказка — 25 % / 75 % со стр. 337 самого тома 6.1, ООС: замечание как раз оспаривает эти данные тома)
+_SLOT_SRC_SPLIT_RX = re.compile(r"\s(?:по|из|согласно|в\s+соответствии\s+с)\s", re.I)
+_SRC_SECTION_RX = re.compile(r"раздел\w*\s*(?:ПД\s*)?№?\s*(\d{1,2})(?![\d.])", re.I)
+_SRC_VOLUME_RX = re.compile(r"том\w*\s*№?\s*(\d+(?:\.\d+)+)", re.I)
+_SRC_ABBR_RX = re.compile(r"(?<![А-ЯЁA-Zа-яёa-z])([А-ЯЁ]{2,6})(?![А-ЯЁа-яё])")
+_SRC_ABBR_GENERIC = {"РФ", "ГОСТ", "СП", "СНИП", "СН", "РД", "ПДК", "ИЗА", "ДЭС", "ГВС", "ПК", "ФККО", "ООПТ", "ЗВ",
+                     "ВРИ", "ТБО", "ТКО", "НВОС", "ЗК", "ВК", "ЛК", "ФЗ"}
+_LAB_VOL_RX = re.compile(r"(?i)том\s*(\d+(?:\.\d+)*)")
+
+
+def _slot_source_ok(inner: str, lab: str) -> bool | None:
+    """Источник, названный в заглушке, против подписи страницы-источника («том 6.1, стр. 337», «ПОС1_том 5.1.3, стр.
+    100»): раздел (первая цифра номера тома), том, сокращение раздела («ПОС», «ТКР»). True — тот источник, False —
+    другой, None — заглушка источника не называет (или называет то, что по подписи не проверить)."""
+    parts = _SLOT_SRC_SPLIT_RX.split(" " + (inner or "") + " ", maxsplit=1)
+    if len(parts) < 2:
+        return None
+    src = parts[1]
+    vm = _LAB_VOL_RX.search(lab or "")
+    lab_vol = vm.group(1) if vm else ""
+    checks: list[bool] = []
+    vols = _SRC_VOLUME_RX.findall(src)
+    if vols:
+        checks.append(any(lab_vol == v or lab_vol.startswith(v + ".") for v in vols))
+    else:
+        secs = _SRC_SECTION_RX.findall(src)
+        if secs:
+            checks.append(bool(lab_vol) and lab_vol.split(".")[0] in secs)
+    abbrs = [x for x in _SRC_ABBR_RX.findall(src) if x not in _SRC_ABBR_GENERIC]
+    if abbrs and not vols:
+        checks.append(any(x in (lab or "") for x in abbrs))
+    if not checks:
+        return None
+    return any(checks)
+
+
+# v0.58, Т13в, п.5: подпись числа в странице-источнике — слова от предыдущего числа (или начала фразы) до него
+# («Максимальное количество работающих 48 чел.», «доля грузовых … в транспортном потоке 25%»); у числа без подписи
+# перед ним («Рабочие 84,5% 41 чел.» — у 41 подпись «Рабочие» стоит перед 84,5 %) — слова после него до следующего
+# числа. Окно ±120 знаков брало подпись соседнего значения (№51: «41 чел.», «5 чел.» — рабочие и ИТР — при заглушке
+# «максимальное количество работающих»)
+_LABEL_CUT_RX = re.compile(r";|\.\s+(?=[А-ЯЁA-Z])")
+
+
+def _value_label(masked: str, s: int, e: int) -> str:
+    prev = None
+    for m in _NUM_TOK_RX.finditer(masked, max(0, s - 120), s):
+        prev = m
+    left = masked[(prev.end() if prev else max(0, s - 120)): s]
+    cuts = list(_LABEL_CUT_RX.finditer(left))
+    if cuts:
+        left = left[cuts[-1].end():]
+    if re.search(r"[А-Яа-яЁёA-Za-z]{3,}", left):
+        return left
+    nxt = _NUM_TOK_RX.search(masked, e, min(len(masked), e + 60))
+    right = masked[e: nxt.start() if nxt else min(len(masked), e + 60)]
+    cut = _LABEL_CUT_RX.search(right)
+    return right[:cut.start()] if cut else right
+
+
 def _num_in(c: str, text: str) -> bool:
     return any(_cn(m.group(0)) == _cn(c) for m in _NUM_TOK_RX.finditer(text or ""))
 
@@ -1190,6 +1252,10 @@ def placeholder_data(a: dict, src: list[tuple[str, str]], *, limit: int = 4, con
             best: list[tuple[int, str]] = []
             for lab, text in pool:
                 need = 1 if lab == "задание расчётчику" else 2
+                # v0.58, Т13в, п.5: заглушка называет источник («<значение по разделу 3>») — страница другого раздела
+                # не подсказка (задание расчётчику — о самом замечании, его числа сверены с источниками)
+                if need == 2 and _slot_source_ok(inner, lab) is False:
+                    continue
                 # заявление без значения («Высота … принята в соответствии с …») — только строки ИЗА: числа исходных
                 # данных («средняя высота 110 м над уровнем моря») — о другом; «<значение по расчёту>» — не ищется
                 if fam and len(topic) >= need and not novalue and not _CALC_SLOT_RX.search(inner):
@@ -1199,7 +1265,11 @@ def placeholder_data(a: dict, src: list[tuple[str, str]], *, limit: int = 4, con
                         if not nf or nf.split("_")[0] != fam.split("_")[0] or _num_in(nm.group(0), was_all) or \
                                 (need == 1 and confirm is not None and not _num_in(nm.group(0), confirm)):
                             continue
-                        k = len(_slot_keys(text[max(0, nm.start() - 120): nm.end() + 60]) & topic)
+                        # v0.58, Т13в, п.5: на странице-источнике тема — в ПОДПИСИ самого числа (_value_label), а не в
+                        # окне ±120 знаков (там подпись соседнего значения); в задании расчётчику — как раньше
+                        near = (text[max(0, nm.start() - 120): nm.end() + 60] if need == 1 else
+                                _value_label(masked, nm.start(), nm.end()))
+                        k = len(_slot_keys(near) & topic)
                         if k >= need:                     # задание расчётчику — первым: оно про это замечание
                             best.append((k + (20 if need == 1 else 0), f"{nm.group(0)} {unit} ({lab})"))
                 if name_slot and inner_w:
@@ -1238,6 +1308,48 @@ def missing_data_contradiction(a: dict, found: list[str], topics: list[set]) -> 
     mk = _slot_keys(md) - _SLOT_STOP - _SLOT_HEAD_STOP
     hits = [v for v, tp in zip(found, topics) if tp & mk]
     return ("«не хватает данных» противоречит источникам ответа — там есть: " + "; ".join(hits[:3])) if hits else ""
+
+
+def data_hint_slot(a: dict, hint: str) -> str:
+    """v0.58, Т13в, п.5 (повторная приёмка, №51): к какой заглушке «стало» относится подсказка «данные есть в
+    источниках ответа». У №51 три заглушки: объёмы отходов «<значение по ведомостям объемов работ>» (м³, т) и
+    «максимальному количеству работающих (<значение по ПОС> чел.)»; подсказка «48 чел (ПОС1_том 5.1.3, стр. 100)» —
+    ко второй («Максимальное количество работающих 48 чел.»), а в причине стояла сразу после «заполнить поля
+    («<значение по ведомостям объемов работ>»)» и читалась как «48 чел вместо объёмов». → текст заглушки той же
+    единицы, что у подсказки; «» — заглушка в «стало» одна (и так ясно), подсказка без числа с единицей (строка ИЗА,
+    марка), единицу не сопоставить или подходят разные заглушки."""
+    nm = _NUM_TOK_RX.match(str(hint or "").strip())
+    if not nm:
+        return ""
+    hf = _unit_fam_at(str(hint).strip(), nm.end())[0].split("_")[0]
+    if not hf:
+        return ""
+    rx = _ph_rx()
+    slots: list[tuple[str, str]] = []
+    for _tok, shall, f in checked_shalls(a):
+        if not shall.strip() or _expert_field(a, f):
+            continue
+        for m in rx.finditer(shall):
+            inner = m.group(0).strip("<>[]_ ")
+            slots.append((m.group(0).strip(), _slot_words(shall, m.start(), m.end(), inner)[2].split("_")[0]))
+    if len({t for t, _ in slots}) < 2:
+        return ""
+    hit = list(dict.fromkeys(t for t, fam in slots if fam == hf))
+    return hit[0] if len(hit) == 1 else ""
+
+
+def data_hints_text(a: dict, hints: list, n: int) -> str:
+    """Подсказки «данные есть в источниках ответа» для причины и сдаточных: первые n, у каждой — заглушка, к которой
+    она относится (data_hint_slot), если заглушек в «стало» несколько: «48 чел (ПОС1_том 5.1.3, стр. 100) — для
+    «<значение по ПОС>»»."""
+    out = []
+    for x in [str(h) for h in (hints or [])][:n]:
+        try:
+            slot = data_hint_slot(a, x)
+        except Exception:                                 # подпись — не повод терять подсказку
+            slot = ""
+        out.append(x + (f" — для «{slot[:60]}»" if slot else ""))
+    return "; ".join(out)
 
 
 def _alnum_key_v(t: str) -> str:

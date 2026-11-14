@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .docx_writer import clip_phrases as _clip_phrases, decode_garbled
+from .docx_writer import clip_phrases as _clip_phrases, decode_garbled, dedup_reasons as _dedup_reasons
 
 _WORD_RX = re.compile(r"[а-яёa-z0-9]+")
 
@@ -339,7 +339,8 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
             # статус финал-проверки уже начинается с «⚠» («⚠ заменено — проверить числа…»), а выноска сама пишет
             # «⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ:» — без второго значка (Т8, проверка R7: «…ВНЕСЕНИЕМ: ⚠ заменено…»)
             warn = re.sub(r"^\s*⚠\s*", "", str(it.get("warn") or ""))
-            warn = _clip_phrases(warn)
+            # v0.58, Т13в, п.1: все причины ручной строки (их стало больше) — без повторов и до 1200 знаков
+            warn = _clip_phrases(_dedup_reasons(warn), 1200)
             # Т8, Б-Т8-5: в тексте выноски «стало» — с пометками у неподтверждённых значений («[⚠ нет в источниках]»,
             # «[⚠ число не подтверждено]»); место ищется по чистому «стало»
             shall_show = (it.get("edit_shall_marked") or "").strip() or shall
@@ -349,7 +350,7 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                 # у «стало» со штампом листа: там место не «не по теме», а текст правки надо очистить (проверка R3)
                 why = str(it.get("place_why") or "") or "место правки в томе не подтверждено (не по теме замечания)"
                 loose.append((num, it.get("edit_location") or "—", was, shall_show,
-                              why + (f"; ⚠ {_clip_phrases(warn, 500)}" if warn else "")))
+                              why + (f"; ⚠ {_clip_phrases(warn, 1000)}" if warn else "")))
                 report.append({"number": num, "status": "сводка на стр. 1", "page": 1,
                                "note": f"{why} — см. сводку на первой странице"})
                 continue
@@ -439,7 +440,7 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                                    "note": f"{why}; выноска у «{label}», стр. {pno + 1}"})
                 else:
                     loose.append((num, it.get("edit_location") or "—", was, shall_show,
-                                  why + (f"; ⚠ {_clip_phrases(warn, 500)}" if warn else "")))
+                                  why + (f"; ⚠ {_clip_phrases(warn, 1000)}" if warn else "")))
                     report.append({"number": num, "status": "сводка на стр. 1", "page": 1,
                                    "note": f"{why}; место в PDF не определено — см. сводку на первой странице"})
                 continue
@@ -499,7 +500,7 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
             note = doc[0].add_text_annot(
                 fitz.Point(8, 30 + 22 * (k % 34)),
                 f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — МЕСТО ОПРЕДЕЛИТЬ ВРУЧНУЮ\n"
-                f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {_clip_phrases(why_s)}\n"
+                f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {_clip_phrases(_dedup_reasons(why_s), 1200)}\n"
                 f"ГДЕ: {loc}\n"
                 + (f"БЫЛО: {was[:400]}\n" if was else "") + f"СТАЛО / ДОБАВИТЬ: {shall[:1300]}",
                 icon="Help")
