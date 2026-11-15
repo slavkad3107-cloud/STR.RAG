@@ -193,3 +193,168 @@ def test_c01_index_cell_paths(DW):
     assert body and all(c == "" for c in body)
     in_tab = [c for c, t in zip(ix.cell, ix.text) if t in ("10", "8 12 201 01 20 5")]
     assert len(in_tab) == 2 and all(in_tab) and in_tab[0] != in_tab[1]
+
+
+# ───────────────────────── C-03: цитата стоит в томе дословно, а место не берётся ─────────────────────────
+# таблица 7.3 тома 6.1 (стр. 107) в томе из PDF: каждая ячейка — отдельная строка
+T73 = ["Наименование мероприятия", "Сроки проведения", "Организация, осуществля-", "ющая мониторинг", "Компонент",
+       "экосистемы", "Контроль за соблюдением границ отвода земель", "Постоянно", "Ответственное лицо строи-",
+       "тельной организации", "Земельные ресурсы", "Контроль периодичности вывоза хоз-бытовых (фекальных) от-", "ходов",
+       "Еженедельно", "Ответственное лицо подряд-", "ной организации", "Водная среда, почвы",
+       "Контроль состояния передвижной техники и концентраций за-", "грязняющих веществ в выхлопных газах",
+       "В соответствии с графиком ТО", "Главный механик строи-", "тельной организации", "Атмосферный воздух"]
+H73 = "7.3. Программа производственного экологического контроля"
+S73 = "Ежедневно в конце рабочей смены, с записью в журнале производственного экологического контроля"
+
+
+def _doc_lines(lines):
+    from docx import Document
+    d = Document()
+    for t in lines:
+        d.add_paragraph(t)
+    return d
+
+
+def _doc73():
+    return _doc_lines(["1. Общие сведения", LONG, LONG, H73, LONG, "Таблица 7.3."] + T73 + [LONG, LONG, "7.4. Плата", LONG])
+
+
+def test_c03_force_long_table_quote_names_real_reason(DW):
+    # «было» — 23 строки-ячейки таблицы, дословно как в томе. На main: «…место в томе не найдено: дословная цитата
+    # „было“ в томе не найдена» либо «найдена не дословно (сходство NN %) — примите место или поправьте „было“»
+    was = "\n".join(T73)
+    a = _ans("24", was, was.replace("Еженедельно", S73), remark="х", answer_overclaims=True,
+             edit_location="Том 6.1, п. 7.3, Таблица 7.3", force_apply={"6.1": True})
+    plan, _ = DW.plan_corrections(_doc73(), [a], "6.1")
+    e = plan[0]
+    assert e["mode"] == "manual" and e.get("force_failed") and not e.get("forced")
+    h = e["hint"]
+    assert h.startswith("отмечено «внести», но замена небезопасна: «было» — фрагмент таблицы (ячейки по строкам, "
+                        "строк тома: 23)"), h
+    assert "цитата в томе есть дословно" in h and "внести в таблицу вручную" in h
+    assert "не найдена" not in h and "сходство" not in h and "примите место" not in h, h
+    assert h.count("фрагмент таблицы (ячейки по строкам") == 1, "причина — один раз"
+    assert not e.get("candidate")
+
+
+def test_c03_normal_path_long_table_quote_reason_upfront(DW):
+    # без отметки: незавершённая правка сразу называет и вторую причину (раньше — «похожее место в томе: „…“» с
+    # обрывком той же таблицы либо ничего; отказ «цитата не найдена» эксперт получал только после «внести»)
+    was = "\n".join(T73)
+    a = _ans("24", was, was.replace("Еженедельно", S73), remark="х", answer_overclaims=True,
+             edit_location="Том 6.1, п. 7.3, Таблица 7.3")
+    e = DW.plan_corrections(_doc73(), [a], "6.1")[0][0]
+    assert e["mode"] == "manual"
+    assert "«было» — фрагмент таблицы (ячейки по строкам, строк тома: 23)" in e["hint"], e["hint"]
+    assert "похожее место в томе" not in e["hint"]
+    # чистый ответ (ни одной содержательной причины): причина — она же, а не «дословная цитата … не найдена»
+    a2 = _ans("25", was, was.replace("Еженедельно", S73), edit_location="Том 6.1, п. 7.3, Таблица 7.3",
+              remark="Уточнить программу производственного экологического контроля: периодичность вывоза хоз-бытовых "
+                     "отходов и контроль состояния передвижной техники.")
+    e2 = DW.plan_corrections(_doc73(), [a2], "6.1")[0][0]
+    assert e2["mode"] == "manual" and e2["hint"].startswith("«было» — фрагмент таблицы (ячейки по строкам"), e2["hint"]
+    assert not e2.get("candidate")
+
+
+def test_c03_long_plain_quote_reason(DW):
+    # длинный сплошной текст (не таблица): 13 строк тома подряд — причина про длину, без слова «таблица»
+    para = [f"Мероприятие номер {k}: организация сбора и своевременного вывоза образующихся отходов производства и "
+            f"потребления с площадки участка работ номер {k} специализированной организацией." for k in range(1, 14)]
+    d = _doc_lines(["1. Общие сведения", LONG, "5.4. Мероприятия по обращению с отходами"] + para + [LONG, LONG])
+    was = " ".join(para)
+    a = _ans("30", was, was.replace("своевременного", "ежедневного"), remark="х", answer_overclaims=True,
+             force_apply={"6.1": True})
+    e = DW.plan_corrections(d, [a], "6.1")[0][0]
+    assert e["mode"] == "manual" and e.get("force_failed")
+    assert "есть в томе дословно, но занимает строк тома подряд: 13" in e["hint"], e["hint"]
+    assert "не длиннее 11 строк" in e["hint"] and "фрагмент таблицы" not in e["hint"]
+
+
+def test_c03_absent_quote_keeps_old_reason(DW):
+    # цитаты в томе нет — причина прежняя (test_v059_apply::test_p2_was_not_found_forced_row_manual_with_reason)
+    a = _ans("8", "Этого предложения в томе нет вовсе, и программа его не найдёт никогда и нигде.",
+             "Новая редакция предложения о выбросах.", remark="х", answer_overclaims=True, force_apply={"6.1": True})
+    e = DW.plan_corrections(_doc73(), [a], "6.1")[0][0]
+    assert e["hint"].startswith("отмечено «внести», но место в томе не найдено: дословная цитата «было» в томе не найдена")
+    ix = DW._Index(_doc73())
+    assert DW._whole_was_reason(ix, "Этого предложения в томе нет вовсе, и программа его не найдёт никогда и нигде.") == ""
+    assert DW._whole_was_reason(ix, "Постоянно") == "", "короткая цитата — без этой причины"
+
+
+def test_c03_inexact_quote_no_accept_advice_without_candidate(DW):
+    # цитата похожа, но не дословна (сходство 50–80 %), кандидата места нет — совет «примите место» не печатается
+    base = ("Отходы накапливаются в металлических контейнерах с крышкой на специально оборудованной площадке с твердым "
+            "покрытием и вывозятся специализированной организацией по договору на размещение.")
+    d = _doc_lines(["1. Общие сведения", LONG, "5.3. Накопление отходов", LONG, base, LONG, LONG])
+    was = ("Отходы накапливаются в металлических контейнерах на площадке с покрытием из плит и передаются региональному "
+           "оператору по договору на обезвреживание и утилизацию отходов.")
+    a = _ans("31", was, was + " Вывоз ежедневный.", remark="х", answer_overclaims=True, force_apply={"6.1": True})
+    e = DW.plan_corrections(d, [a], "6.1")[0][0]
+    if "не дословно (сходство" in e["hint"]:
+        assert not e.get("candidate")
+        assert "примите место" not in e["hint"] and "поправьте «было» по тексту тома или внесите вручную" in e["hint"], e["hint"]
+    else:                                       # сходство ниже 50 % — прежняя причина «не найдена»
+        assert "дословная цитата «было» в томе не найдена" in e["hint"], e["hint"]
+
+
+def test_c03_table_rows_are_not_running_titles(DW):
+    # строка вещества повторяется в таблице выбросов по этапам 6 раз — это не колонтитул; настоящий повтор — остаётся
+    row = ["0301 Азота диоксид (Двуокись азота; пероксид азота)", "ПДК м/р 0,20000", "3", "0,3677651", "1,880935"]
+    lines = ["3.3. Воздействие на атмосферный воздух", LONG, "Таблица 3.4."]
+    for k in range(6):
+        lines += [f"Этап {k + 1}: земляные работы и перевозка грузов"] + row + ["Всего веществ: 13", "1,25", "6,41"]
+        lines += ["Поле максимальных концентраций и расчетные точки участка", LONG]
+    d = _doc_lines(lines)
+    ix = DW._Index(d)
+    i_row = [i for i, t in enumerate(ix.text) if t == row[0]]
+    i_ttl = [i for i, t in enumerate(ix.text) if t.startswith("Поле максимальных концентраций")]
+    assert len(i_row) == 6 and not (set(i_row) & ix.noise), "строка таблицы веществ не должна считаться колонтитулом"
+    assert len(i_ttl) == 6 and set(i_ttl) <= ix.noise, "обычная повторяющаяся строка — по-прежнему «шум»"
+    assert DW._table_line("ИТОГО отхода на объекте:") and DW._table_line("Лом и отходы (4 61 010 01 20 5)")
+    assert not DW._table_line("2045 год по данным расчёта") and not DW._table_line("Итоговая оценка воздействия")
+    # цитата строки таблицы теперь находится — и честно уходит вручную как фрагмент таблицы (на main: «не найдена»)
+    a = _ans("40", " ".join(row), " ".join(row).replace("1,880935", "1,990000"), remark="х", answer_overclaims=True,
+             force_apply={"6.1": True})
+    e = DW.plan_corrections(d, [a], "6.1")[0][0]
+    assert e["mode"] == "manual" and "фрагмент таблицы" in e["hint"] and "не найдена" not in e["hint"], e["hint"]
+
+
+def test_c03_word_table_cells_are_not_running_titles(DW):
+    # том с таблицами Word: одно и то же название вещества в ячейках шести таблиц — не колонтитул
+    from docx import Document
+    name = "Керосин (Керосин прямой перегонки; керосин дезодорированный)"
+    d = Document()
+    d.add_paragraph("3.3. Воздействие на атмосферный воздух")
+    d.add_paragraph(LONG)
+    for k in range(6):
+        d.add_paragraph(f"Таблица 3.{k + 4}. Перечень загрязняющих веществ, этап {k + 1}")
+        t = d.add_table(rows=2, cols=3)
+        for c, v in enumerate(("Код", "Наименование вещества", "Выброс, т/год")):
+            t.cell(0, c).text = v
+        for c, v in enumerate(("2732", name, f"0,5{k}")):
+            t.cell(1, c).text = v
+        d.add_paragraph(LONG)
+    ix = DW._Index(d)
+    idx = [i for i, t in enumerate(ix.text) if t == name]
+    assert len(idx) == 6 and not (set(idx) & ix.noise)
+    i, k, s = ix.find(name, set())
+    assert i in idx and s >= 0.99
+
+
+def test_c03_reason_when_quote_runs_over_repeated_lines(DW):
+    # короткая цитата (до 11 строк) дословно в томе, но по строке, принятой за колонтитул: причина называет это
+    ttl = "Расчетные точки на границе жилой застройки участка"
+    lines = ["8. Шум", LONG]
+    for k in range(6):
+        lines += [ttl, f"Уровень звука в расчетной точке номер {k + 1} не превышает допустимых значений для дневного времени."]
+        lines += [LONG]
+    d = _doc_lines(lines)
+    ix = DW._Index(d)
+    was = ttl + " Уровень звука в расчетной точке номер 3 не превышает допустимых значений для дневного времени."
+    why = DW._whole_was_reason(ix, was)
+    assert why.startswith("«было» есть в томе дословно, но часть его строк повторяется в томе пять и более раз"), why
+    assert "; " not in why, "причина — одной частью"
+    a = _ans("41", was, was.replace("дневного", "дневного и ночного"), remark="х", answer_overclaims=True,
+             force_apply={"6.1": True})
+    e = DW.plan_corrections(d, [a], "6.1")[0][0]
+    assert e.get("force_failed") and "повторяется в томе пять и более раз" in e["hint"] and "не найдена" not in e["hint"], e["hint"]
