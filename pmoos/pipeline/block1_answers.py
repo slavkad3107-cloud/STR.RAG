@@ -1286,10 +1286,27 @@ def _format_context(hits: list[dict], limit: int = 8,
                                   (pl.get("match") or ""), pos=h.get("hit_offset"))
         tag = pl.get("_tag") or ""
         lines.append(f"[{i}] {('{' + tag + '} ') if tag else ''}(раздел: {sec}; файл: {file}; место: {loc})\n{snippet}")
+        # v0.62 (A-01): выдержка для карточки — из того чанка, чья страница подписана (loc), а не начало склейки
+        # (обычно это предыдущий чанк с предыдущей страницы); текст фрагмента для ИИ (snippet выше) не меняется
+        _own = _own_part_text(h)
         srcs.append({"n": i, "file": file, "loc": loc, "section": sec, "tag": tag,
                      "score": round(float(h.get("rerank_score", h.get("rrf_score", h.get("score", 0.0)))), 4),
-                     "snippet": snippet[:300]})
+                     "snippet": (_center_snippet(_own, 300, (pl.get("match") or "")) if _own else snippet)[:300]})
     return "\n\n".join(lines), srcs
+
+
+def _own_part_text(h: dict) -> str:
+    """v0.62 (A-01): текст самого найденного чанка внутри склейки (часть с id находки) — его страница и стоит в подписи
+    источника. Не склейка / нет частей — «» (выдержка как раньше)."""
+    parts = h.get("parts")
+    if not isinstance(parts, list) or len(parts) < 2:
+        return ""
+    hid = str(h.get("id"))
+    text = h.get("text") or ""
+    for p in parts:
+        if str(p.get("id")) == hid:
+            return text[int(p.get("start") or 0): int(p.get("end") or 0)].strip()
+    return ""
 
 
 def _process(raw: str) -> dict:
@@ -2050,15 +2067,19 @@ def _regroup_pages(h: dict, chunks: list[dict], pages: set) -> dict:
         return h
     parts: list[str] = []
     off = hit_off = 0
+    meta: list[dict] = []                    # v0.62 (A-01): части склейки со своими страницами (метаданные)
     for c in sel:
         if parts:
             off += len("\n…\n")
         if c["chunk_index"] == ci0:
             hit_off = off
         parts.append(c.get("text") or "")
+        _pg = c.get("page") if isinstance(c.get("page"), int) else None
+        meta.append({"id": c["id"], "page": _pg, "start": off, "end": off + len(parts[-1]),
+                     "loc": (f"стр. {_pg}" + (" (таблица)" if c.get("is_table") else "")) if _pg is not None else ""})
         off += len(parts[-1])
     return dict(h, text="\n…\n".join(parts), expanded_from=[c["id"] for c in sel], hit_offset=hit_off, wide=True,
-                table_chunks=len(sel) if is_tab else 0)
+                table_chunks=len(sel) if is_tab else 0, parts=meta)
 
 
 def _hit_page(h: dict) -> int | None:
@@ -2770,9 +2791,54 @@ def _locate_in_hits(text: str, hits: list[dict], limit: int = 8) -> dict | None:
     pl = best.get("payload") or {}
     ht = _re.sub(r"\s+", " ", (best.get("text") or ""))
     lo = max(0, best_pos - 160)
-    return {"file": pl.get("file", ""), "loc": pl.get("loc", ""),
-            "section": pl.get("section", ""), "score": round(best_score, 2),
-            "snippet": ht[lo:lo + 600]}
+    out = {"file": pl.get("file", ""), "loc": pl.get("loc", ""),
+           "section": pl.get("section", ""), "score": round(best_score, 2),
+           "snippet": ht[lo:lo + 600]}
+    # v0.62 (A-01): находка — склейка соседних чанков (часто с соседних страниц), а подписана страницей найденного
+    # чанка: место цитаты — у той части склейки, где стоит её начало (№50: «стр. 94» при цитате на стр. 95)
+    if best_score >= 1.0:
+        loc, ok = _part_loc(best, ht, best_pos, t)
+        if loc:
+            out["loc"] = loc
+        if ok:
+            out["page_ok"] = True
+    return out
+
+
+def _part_loc(h: dict, ht: str, pos: int, t: str) -> tuple[str, bool]:
+    """v0.62 (A-01): (место цитаты, проверено ли) для точного вхождения цитаты t в находку h: ht — текст находки с
+    одиночными пробелами, pos — начало цитаты в нём. Находка без склейки — её собственное место (проверено). Склейка с
+    частями (hybrid.expand_hits / _regroup_pages → parts) — место той части, где стоит начало цитаты; цитата переходит в
+    следующую часть с другой страницей — «стр. 94–95». Склейка без частей (старые данные) — («», False): как раньше."""
+    pl = h.get("payload") or {}
+    parts = h.get("parts")
+    if not isinstance(parts, list) or not parts:
+        return ("", False) if h.get("expanded_from") else (str(pl.get("loc") or ""), True)
+    text = h.get("text") or ""
+    # границы частей в тексте с одиночными пробелами: длины частей (без крайних пробелов) + разделитель « … »
+    bounds: list[int] = []
+    acc = 0
+    for k, p in enumerate(parts):
+        bounds.append(acc)
+        seg = re.sub(r"\s+", " ", text[int(p.get("start") or 0): int(p.get("end") or 0)]).strip()
+        acc += len(seg) + len(" … ")
+
+    def _at(x: int) -> dict:
+        k = 0
+        for i, b in enumerate(bounds):
+            if x >= b:
+                k = i
+        return parts[k]
+    a = _at(pos)
+    loc = str(a.get("loc") or pl.get("loc") or "")
+    tail = t[-60:]
+    e = ht.lower().find(tail, pos) if len(t) > 80 else pos
+    if e >= 0 and abs((e + len(tail)) - (pos + len(t))) <= max(20, len(t) // 10):
+        b = _at(e + len(tail) - 1)
+        pa, pb = a.get("page"), b.get("page")
+        if isinstance(pa, int) and isinstance(pb, int) and pb > pa:
+            loc = f"стр. {pa}–{pb}"
+    return loc, True
 
 
 _EDIT_FIELDS = ("answer", "correction", "edit_location", "edit_was", "edit_shall",

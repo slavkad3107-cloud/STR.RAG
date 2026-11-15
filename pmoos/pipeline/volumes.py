@@ -1080,7 +1080,7 @@ def _wipes_at_place(project: str | None, a: dict, tok: str, ed: dict | None, was
         return labels
     vols = [tok] if tok else [str(t) for t in (a.get("target_volumes") or [])]
     files = [oos[v] for v in vols if v in oos]
-    place = _fill_place(a, ed if tok else None, files)
+    place = _fill_place(a, ed if tok else None, files, project)
     if not place or not place[2]:
         return labels
     pages = (_project_corpus(project).get("pages") or {})
@@ -1636,7 +1636,67 @@ def _seq_find(keys: list[str], seq: list[str]) -> list[int]:
     return [i for i in range(len(keys) - n + 1) if keys[i] == first and keys[i: i + n] == seq]
 
 
-def _fill_place(a: dict, ed: dict | None, files: list[str]) -> tuple[str, int, bool] | None:
+def _was_start_pages(project: str | None, was: str, file: str) -> list[int] | None:
+    """v0.62 (A-01): страницы файла, на которых стоит НАЧАЛО цитаты «было» (первые 8 слов подряд, без переносов) — по
+    кэшу страниц проекта. None — сверить нечем (нет проекта / кэша / страниц файла, цитата короче 4 слов)."""
+    if not project or not file:
+        return None
+    keys = [k for k, _a, _b in _wtoks(_dehyphen(was or ""))][:8]
+    if len(keys) < 4:
+        return None
+    rec = _project_corpus(project)
+    pages = rec.get("pages") or {}
+    if not pages:
+        return None
+    cache = rec.setdefault("_page_word_keys", {})
+    needle = " " + " ".join(keys) + " "
+    out: list[int] = []
+    seen = False
+    for (f, pg), chunks in pages.items():
+        if f != file:
+            continue
+        seen = True
+        ck = (f, pg)
+        if ck not in cache:
+            cache[ck] = " " + " ".join(k for k, _a, _b in _wtoks(_dehyphen("\n".join(chunks)))) + " "
+        if needle in cache[ck]:
+            out.append(pg)
+    return sorted(out) if seen else None
+
+
+def _fix_was_src_page(project: str | None, a: dict) -> bool:
+    """v0.62 (A-01): страница «было» сохранённого ответа взята со страницы найденного чанка, а цитата лежит в приклеенном
+    соседе (№50 на Опочке: «стр. 94» при цитате на стр. 95; №64: «стр. 78» при стр. 77). Если по кэшу страниц начало
+    цитаты стоит ровно на одной странице того же файла, и она СОСЕДНЯЯ (признак склейки; дальняя страница — другой
+    случай: абзац повторяется в томе, №11, это решает подстановка), — страница в edit_was_src и тот же номер в скобках
+    «где править» исправляются (прежнее место — в edit_was_src.page_fixed_from). Поле «где править», которое правил
+    эксперт, не трогается. → изменено ли."""
+    src = a.get("edit_was_src")
+    was = (a.get("edit_was") or "").strip()
+    if not isinstance(src, dict) or not was or src.get("page_ok"):
+        return False
+    loc = str(src.get("loc") or "").strip()
+    m = re.fullmatch(r"стр\. (\d+)", loc)
+    if not m:
+        return False
+    sp = _was_start_pages(project, was, str(src.get("file") or ""))
+    if not sp or len(sp) != 1 or abs(sp[0] - int(m.group(1))) != 1:
+        return False
+    new = f"стр. {sp[0]}"
+    src["page_fixed_from"] = loc
+    src["loc"] = new
+    src["page_ok"] = True
+    el = str(a.get("edit_location") or "")
+    if not _expert_field(a, "edit_location"):
+        for old in (f"({loc})", f"(«было»: {loc})"):
+            if old in el:
+                a["edit_location"] = el.replace(old, old.replace(loc, new))
+                break
+    return True
+
+
+def _fill_place(a: dict, ed: dict | None, files: list[str],
+                project: str | None = None) -> tuple[str, int, bool] | None:
     """(файл, страница, надёжно) места правки: надёжно — страница из edit_was_src (программа сама нашла «было» в томе):
     у правки по тому — её edit_was_src, а без своего «было» (пустое или то же, что верхнее — fill берёт верхнее «было»)
     — верхний edit_was_src; ненадёжно — «(стр. N)» из «где править» (текст ИИ; у правки по тому без своего «было» —
@@ -1655,6 +1715,14 @@ def _fill_place(a: dict, ed: dict | None, files: list[str]) -> tuple[str, int, b
         pm = _FILL_PAGE_RX.search(str(src.get("loc") or ""))
         f = str(src.get("file") or "")
         if pm and f in files:
+            # v0.62 (A-01): страница edit_was_src бралась у найденного чанка, а цитата могла лежать в приклеенном соседе с
+            # соседней страницы: начало «было» стоит не на ней, а ровно на одной СОСЕДНЕЙ странице — место там. Дальняя
+            # страница (абзац повторяется в томе, №11) — прежнее правило конфликта; сверить нечем — как раньше
+            if project and not src.get("page_ok"):
+                _own = (ed.get("edit_was") or "").strip() if isinstance(ed, dict) else ""
+                sp = _was_start_pages(project, _own or (a.get("edit_was") or ""), f)
+                if sp and len(sp) == 1 and abs(sp[0] - int(pm.group(1))) == 1:
+                    return f, sp[0], True
             return f, int(pm.group(1)), True
     pm = _FILL_PAGE_RX.search(loc)
     if pm and len(files) == 1:
@@ -2249,7 +2317,7 @@ def fill_placeholders(project: str | None, a: dict, texts: dict[str, str]) -> tu
             was = str(ed["edit_was"])
         vols = [tok] if tok else [str(t) for t in (a.get("target_volumes") or [])]
         files = [oos[v] for v in vols if v in oos]
-        place = _fill_place(a, ed if tok else None, files)       # v0.59b, Т14а: страница места правки (+ надёжна ли)
+        place = _fill_place(a, ed if tok else None, files, project)   # v0.59b, Т14а: страница места правки (+ надёжна ли)
         new, recs = _fill_from_was(a, tok, shall, was, project=project, calc=calc, files=files, place=place)
         new, recs2 = _fill_from_sources(a, tok, new, project=project, pool=pool, was_all=was_all, confirm=confirm,
                                         calc=calc, files=files, place=place[:2] if place else None)
@@ -2928,6 +2996,12 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         if (a.get("unsupported_numbers") or a.get("no_change")) and a.get("confidence") == "high":
             a["confidence"] = "medium" if not a.get("no_change") else "low"
             changed += 1
+        # v0.62 (A-01): страница «было» сохранённого ответа — у той страницы, где цитата стоит (не у соседнего чанка)
+        try:
+            if _fix_was_src_page(project, a):
+                changed += 1
+        except Exception:  # noqa: BLE001 — проверка вторична
+            pass
         # МЕСТО ПРАВКИ ПРОТИВ АДРЕСА ЗАМЕЧАНИЯ (v0.58) — заново на каждой перепроверке: чужой том (location_mismatch) и
         # пункт/таблица/приложение/страница вне адреса замечания (location_item_mismatch) с причиной; эксперт поправил
         # «где править» — флаг и причина уходят
