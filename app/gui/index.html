@@ -119,6 +119,16 @@ function toast(t, isErr) {
   el._t = setTimeout(() => el.style.opacity = 0, isErr ? 7000 : 3500);
 }
 const err = e => toast("Ошибка: " + e.message, true);
+/* D-17: кнопка долгого действия выключена на время запроса и включается в finally (двойное
+   «Сформировать» запускало два параллельных прохода по 174 с). Кнопки находим по onclick — разметка та же. */
+const _busy = {};
+function busyStart(key, onclickPrefix) {
+  if (_busy[key]) { toast("Уже выполняется — дождитесь окончания."); return null; }
+  _busy[key] = true;
+  const bs = [...document.querySelectorAll(`button[onclick^="${onclickPrefix}"]`)].filter(b => !b.disabled);
+  bs.forEach(b => b.disabled = true);
+  return () => { _busy[key] = false; bs.forEach(b => b.disabled = false); };
+}
 
 const TABS = ["ЗАГРУЗКА","БАЗА","ДАННЫЕ","ОТВЕТЫ","ВЫГРУЗКА","УПРЗА","СЕРВИС"];
 function buildTabs() {
@@ -136,7 +146,13 @@ function showTab(i) {
 
 /* ── шапка ── */
 async function boot() {
-  META = await api("meta");
+  try { META = await api("meta"); }
+  catch (e) {   // D-17: раньше — пустая страница без единого слова (ошибка только в консоли браузера)
+    $("main").innerHTML = `<div class="card"><div class="warn">Сервер ответил ошибкой: ${esc(e.message)} — ` +
+      `перезапустите СТРОЙРАГ.bat. Если повторяется — пришлите текст ошибки и файл gui_server.log из папки данных.</div></div>`;
+    toast("Сервер ответил ошибкой: " + e.message, true);
+    return;
+  }
   $("prj").innerHTML = META.projects.map(p => `<option>${esc(p)}</option>`).join("");
   P = localStorage.getItem("strrag_prj") || META.projects[0] || "";
   if (META.projects.includes(P)) $("prj").value = P; else P = META.projects[0] || "";
@@ -1115,6 +1131,9 @@ function blockedNotes(chs, cands) {
     .map(ch => `<div class="mut">Том ${esc(ch.volume)}: кнопка «Принять место» не предлагается — ${esc(ch.blocked || ch.hint)}.</div>`).join("");
 }
 async function checkPlacement() {
+  const unlock = busyStart("checkPlacement", "checkPlacement(");
+  if (!unlock) return;
+  try {
   toast("Анализ томов (десятки секунд)…");
   try {
     const r = await api("corr_preview", {project: P});
@@ -1136,6 +1155,7 @@ async function checkPlacement() {
     toast(`Размещение: по месту ${(r.stats.replace||0)+(r.stats.insert||0)}, вручную ${r.stats.manual||0}. Только ПРИНЯТЫЕ ответы.`);
     if (window._ansSel >= 0) showAns(window._ansSel);
   } catch (e) { err(e); }
+  } finally { unlock(); }
 }
 async function upRemarks(f) {
   if (!f) return;
@@ -1290,6 +1310,9 @@ function renderCorrReport(rep) {
         "<tr><td colspan=4 class='msg'>правок нет</td></tr>"}</tbody></table>`).join("")}`;
 }
 async function corrWrite() {
+  const unlock = busyStart("corrWrite", "corrWrite(");
+  if (!unlock) return;
+  try {
   $("corrBox").textContent = "Внесение правок в тома…";
   try {
     const r = await api("corr_write", {project: P});
@@ -1305,8 +1328,12 @@ async function corrWrite() {
       $("corrBox").appendChild(b);
     }
   } catch (e) { $("corrBox").textContent = ""; err(e); }
+  } finally { unlock(); }
 }
 async function doExport(kind) {
+  const unlock = busyStart("doExport", "doExport(");   // все сдаточные пишутся в одну папку out
+  if (!unlock) return;
+  try {
   $("expMsg").textContent = "Формирование…";
   try {
     const r = await api("export", {project: P, kind});
@@ -1315,17 +1342,19 @@ async function doExport(kind) {
       <button class="sec" id="expOpen">Открыть</button>`;
     $("expOpen").onclick = () => openPath(p1);
   } catch (e) { $("expMsg").textContent = ""; err(e); }
+  } finally { unlock(); }
 }
 async function openPath(p) {
   try { await api("open", {path: p}); } catch (e) { err(e); }
 }
 async function genStart() {
   if (!P) return toast("Объект не выбран.", true);
+  if ($("genStart")) $("genStart").disabled = true;   // D-17: до ответа сервера (дальше — по состоянию в pollGen)
   try {
     const r = await api("gen", {project: P, action: "start", target: $("tgt").value});
     toast(`Генерация раздела ${r.target} запущена (минуты — по главе за запрос к ИИ).`);
-    pollGen();
   } catch (e) { err(e); }
+  finally { pollGen(); }
 }
 async function genStop() {
   try { await api("gen", {project: P, action: "stop"}); toast("Остановка после текущей главы…"); }
