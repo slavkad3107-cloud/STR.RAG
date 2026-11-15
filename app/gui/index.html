@@ -977,7 +977,8 @@ function showAns(i) {
     ${a.was_kept_from_previous ? `<div class="msg">«Было» сохранено из прошлого прогона (тогда цитата была подтверждена по тому).</div>` : ""}
     ${a.location_mismatch ? `<div class="warn">⚠ «Где править» указывает на чужой том (не том-адресат) — уточните адрес правки в томе ООС.</div>` : ""}
     ${(a.location_item_mismatch && !a.location_mismatch) ? `<div class="warn">⚠ «Где править» не совпадает с адресом замечания${a.location_mismatch_reason ? ": " + esc(a.location_mismatch_reason) : ""} — сверьте пункт, таблицу или приложение.</div>` : ""}
-    ${Object.keys(a.location_struct||{}).length ? `<div class="warn">⚠ ${esc([...new Set(Object.values(a.location_struct))].join("; "))} — сверьте адрес правки по тому.</div>` : ""}
+    ${Object.keys(a.location_struct||{}).length ? `<div class="warn">⚠ ${esc(a.location_struct_text || [...new Set(Object.values(a.location_struct))].join("; "))} — сверьте адрес правки по тому.</div>` : ""}
+    ${(a.foreign_volume_soft||[]).length ? `<div class="mut">ℹ Ответ ссылается на ${esc(a.foreign_volume_soft.map(t => "том " + t).join(", "))}, а замечание — к ${esc((a.target_volumes||[]).length > 1 ? "томам " : "тому ")}${esc((a.target_volumes||[]).join(", "))}; пусковой комплекс томов по титулам не определён — проверьте, что ссылка верна (правка вносится обычным порядком).</div>` : ""}
     ${(a.foreign_volume_refs||[]).length ? `<div class="warn">⚠ Ответ ссылается на другой том ООС (${esc(a.foreign_volume_refs.map(t => "том " + t).join(", "))}), а замечание — к ${esc((a.target_volumes||[]).length > 1 ? "томам " : "тому ")}${esc((a.target_volumes||[]).join(", "))}. Если ссылка в «стало», правка в том автоматически не вносится; ссылка бывает законной — решение за вами («Проверено — внести»).</div>` : ""}
     <h3>КАК БЫЛО ${a.was_verified ? '<span class="badge g">цитата подтверждена в томе</span>' : (a.edit_was ? '<span class="badge w">не проверено</span>' : "")}</h3>${ta("edWas", a.edit_was, 3)}
     ${a.edit_was_unverified ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${esc(a.edit_was_unverified.slice(0,300))}» — впишите дословную цитату из тома или оставьте пустым.</div>` : ""}
@@ -1213,7 +1214,7 @@ async function checkPlacement() {
     if ($("placeWarn")) $("placeWarn").innerHTML = window._placeWarn;
     (window._ans||[]).forEach((a, i) => { const el = $("ansPl"+i); if (el && map[String(a.number)]) el.textContent = map[String(a.number)].slice(0, 60); });
     toast(`Размещение: по месту ${(r.stats.replace||0)+(r.stats.insert||0)}, вручную ${r.stats.manual||0}. Только ПРИНЯТЫЕ ответы.` +
-          (pw.length ? ` ${pw[0]}${pw.length > 1 ? ` (+${pw.length - 1})` : ""}` : ""), pw.length > 0);
+          (pw.length ? ` ${pw[0]}${pw.length > 1 ? ` (+${pw.length - 1})` : ""}` : "") + (r.pk_note ? ` Внимание: ${r.pk_note}.` : ""), pw.length > 0);
     if (window._ansSel >= 0) showAns(window._ansSel);
   } catch (e) { err(e); }
   } finally { unlock(); }

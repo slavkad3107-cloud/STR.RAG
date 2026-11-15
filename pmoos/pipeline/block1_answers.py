@@ -1232,7 +1232,7 @@ _USER_TMPL = (
     '  "answer": "текст ответа эксперту (что сделано/уточнено в ПМООС)",\n'
     '  "correction": "краткая суть правки одной фразой",\n'
     '  "edit_location": "ТОЧНЫЙ адрес правки: том, раздел, пункт, таблица/рисунок '
-    '(вид записи: Том <номер>, п. <номер>, Таблица <номер> — номера только из фрагментов). Если адрес не следует из '
+    '(вид записи: Том <номер>, п. <номер>, Таблица <номер>). Если адрес не следует из '
     'источников — пустая строка",\n'
     '  "edit_was": "как написано СЕЙЧАС — дословная цитата или близкий пересказ '
     'фрагмента, который надо заменить (пусто, если текста ещё нет и его надо '
@@ -1794,12 +1794,12 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
     vol_hits_by_idx: dict[int, dict[str, list[dict]]] = {}
     if oos_map:
         for _k, _r in enumerate(remarks):
-            tv = target_volumes(_r.text, oos_map)
+            tv = target_volumes(_r.text, oos_map, project)
             tv_by_idx[_k] = tv
             if len(tv) == 1:
                 oos_by_num[str(_r.number)] = oos_map[tv[0]]
-            pk = pk_of(tv[0]) if len(tv) == 1 else None
-            hits_per[_k] = pk_filter(hits_per[_k], pk, oos_files)
+            pk = pk_of(tv[0], project) if len(tv) == 1 else None      # v0.62 (A-10): ПК — по титулу тома
+            hits_per[_k] = pk_filter(hits_per[_k], pk, oos_files, project)
         # фрагменты тома-адресата: по одному запросу на (замечание, том). v0.58: у них свой бюджет (_select_context) —
         # раньше при общем лимите 8 у замечания к трём томам третий том получал 2 места, а источники — ни одного
         per_file: dict[tuple[str, int], list[int]] = {}
@@ -1960,12 +1960,12 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
                 _use = [c for c in _secs if c in _present]
                 if not _use:
                     continue
-                _pks = list(dict.fromkeys(pk_of(t) for t in _tvk)) if _tvk else [None]
+                _pks = list(dict.fromkeys(pk_of(t, project) for t in _tvk)) if _tvk else [None]
                 for _pk in _pks:
                     _fl = None
                     if _pk:
                         _fl = sorted({f for c in _use for f in _sec_files.get(c, [])
-                                      if pk_of(volume_token(f)) in (None, _pk)}) or None
+                                      if pk_of(volume_token(f), project) in (None, _pk)}) or None
                     _topic_jobs.append((_k, _qa, _label, _use, _fl, f"ПК {_pk}" if _pk and len(_pks) > 1 else ""))
         if _topic_jobs:
             retr4 = HybridRetriever(cfg, embedder=getattr(retr, 'embedder', None), reranker=getattr(retr, 'reranker', None))
@@ -1998,8 +1998,8 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
                     _pk = None
                     _tvk = tv_by_idx.get(_k, [])
                     if len(_tvk) == 1:
-                        _pk = pk_of(_tvk[0])
-                    _hs = pk_filter(_hs, _pk, set(oos_map.values())) if _pk else _hs
+                        _pk = pk_of(_tvk[0], project)
+                    _hs = pk_filter(_hs, _pk, set(oos_map.values()), project) if _pk else _hs
                     _hs = [h for h in _hs if not looks_like_toc(h.get("hit_text") or h.get("text") or "")]   # v0.58: не содержание
                     if _use is None and _files:
                         # тема в приложениях тома — страница находки и следующая, как у приложения из адреса (№11: шапка
@@ -2247,9 +2247,10 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         _own_pk = None
         if len(_tv) == 1:
             from .volumes import pk_of as _pk_of3
-            _own_pk = _pk_of3(_tv[0])
+            _own_pk = _pk_of3(_tv[0], project)
         _hits_sheet = [h for h in hits
-                       if (not _own_pk or pk_of(volume_token((h.get("payload") or {}).get("file", ""))) in (None, _own_pk))
+                       if (not _own_pk or pk_of(volume_token((h.get("payload") or {}).get("file", "")), project)
+                           in (None, _own_pk))
                        and (h.get("payload") or {}).get("file", "") not in set(oos_map.values())]
         _pl_lines = "\n".join(ln for ln in passport.splitlines() if not _own_pk or f"ПК {_own_pk} " in ln) if passport else ""
         _sheet = _data_sheet(_hits_sheet, _pl_lines)
@@ -2397,7 +2398,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             # Т8, B6: правки по томам — своим ПК; сводное «стало» — для томов, куда оно уйдёт
             foreign_pk = foreign_pk_flags({"target_volumes": tv_by_idx.get(idx, []),
                                            "edit_shall": data.get("edit_shall", ""),
-                                           "volume_edits": clean_vol_edits}, _passport(project))
+                                           "volume_edits": clean_vol_edits}, _passport(project), project)
         except Exception:  # noqa: BLE001 — проверка вторична
             foreign_pk = []
         shall_unverified = bool(unsupported_nums) and requires_docs
@@ -2421,7 +2422,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             _tvc = tv_by_idx.get(idx, [])
             try:
                 calc_numbers = calc_guesses(_all_shall, known=_known, toks=list(_vtexts), texts=_vtexts,
-                                            project=project, pk=_pk_c(str(_tvc[0])) if len(_tvc) == 1 else None)
+                                            project=project, pk=_pk_c(str(_tvc[0]), project) if len(_tvc) == 1 else None)
             except Exception:  # noqa: BLE001 — сверка вторична: без неё все числа с единицей — догадки, как раньше
                 from .volumes import calc_candidates
                 calc_numbers = calc_candidates(_all_shall)

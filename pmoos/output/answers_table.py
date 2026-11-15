@@ -628,26 +628,29 @@ def mark_text(text: str, a: dict, *, numbers: bool = True) -> str:
 
 
 MARK_FVOL = "[⚠ другой том ООС]"
+MARK_FVOL_SOFT = "[? другой том — проверить ссылку]"     # R-A-07: ПК томов по титулам не известен
 _FVOL_NUM = r"\d+(?:\.\d+)+"
-_FVOL_CHAIN_RX = re.compile(r"(?<![А-Яа-яЁё])[Тт]ом(?:ах|ами|ам|ов|[аеу])?\s*№?\s*(" + _FVOL_NUM +
+_FVOL_CHAIN_RX = re.compile(r"(?<![А-Яа-яЁё])[Тт]ом(?:ах|ами|ам|ов|[аеу])?\s*(?:№\s*)?(" + _FVOL_NUM +
                             r"(?:\s*(?:,|;|и|[-–—])\s*" + _FVOL_NUM + r")*)")
 
 
 def _mark_fvol(t: str, a: dict) -> str:
     """v0.62 (A-03): «Том 6.2 [⚠ другой том ООС], приложение 4.2» — после номера тома ООС из foreign_volume_refs
-    ответа (не том-адресат и не том замечания). Поля нет (ответ прежней версии) — текст как есть."""
+    ответа (не том-адресат и не том замечания). Поля нет (ответ прежней версии) — текст как есть.
+    Доработка R-A-07: том с неизвестным ПК (foreign_volume_soft) — мягкая пометка MARK_FVOL_SOFT."""
     refs = {str(x) for x in (a.get("foreign_volume_refs") or [])}
-    if not t or not refs:
+    soft = {str(x) for x in (a.get("foreign_volume_soft") or [])} - refs
+    if not t or not (refs or soft):
         return t
-    ins: list[int] = []
+    ins: dict[int, str] = {}
     for m in _FVOL_CHAIN_RX.finditer(t):
         base = m.start(1)
         for nm in re.finditer(r"(?<![\d.])" + _FVOL_NUM + r"(?![\d])", m.group(1)):
-            if nm.group(0) in refs:
-                ins.append(base + nm.end())
-    for pos in sorted(set(ins), reverse=True):
-        if not t[pos:].startswith(" " + MARK_FVOL):
-            t = t[:pos] + " " + MARK_FVOL + t[pos:]
+            if nm.group(0) in refs or nm.group(0) in soft:
+                ins[base + nm.end()] = MARK_FVOL if nm.group(0) in refs else MARK_FVOL_SOFT
+    for pos in sorted(ins, reverse=True):
+        if not t[pos:].startswith(" " + ins[pos]):
+            t = t[:pos] + " " + ins[pos] + t[pos:]
     return t
 
 
@@ -1166,6 +1169,8 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
         out.append("адрес правки не сходится с томом")   # v0.62 (A-04): пункта/таблицы нет, таблица/«было» вне пункта
     if a.get("foreign_volume_refs"):
         out.append("ссылка на другой том ООС: " + ", ".join(f"том {x}" for x in a["foreign_volume_refs"]))   # A-03
+    if a.get("foreign_volume_soft"):             # R-A-07: ПК томов по титулам не известен — проверить ссылку
+        out.append("проверить ссылку на другой том: " + ", ".join(f"том {x}" for x in a["foreign_volume_soft"]))
     miss = missing_volumes(a)
     if miss:                                     # v0.62 (A-07): «где править» называет не все тома замечания
         out.append("в «где править» нет " + ("тома " if len(miss) == 1 else "томов ") + ", ".join(miss))
@@ -1411,6 +1416,7 @@ LEGEND = ("Пометки: «⚠НЕ ПРОВЕРЕН» — ответ не пр
           f"«{MARK_CALC}» — значение до выполнения расчёта; «{MARK_SWAP}» — реквизит тома заменён другим, "
           f"которого нет в источниках; «{MARK_IZA}» — значение параметра источника выбросов расходится с томом; "
           f"«{MARK_FVOL}» — ссылка на том ООС, к которому замечание не относится (проверить); "
+          f"«{MARK_FVOL_SOFT}» — ссылка на другой том ООС, пусковой комплекс томов по титулам не определён; "
           "«стр. N» — номер страницы PDF-файла по порядку, а не номер листа в штампе (они могут отличаться); "
           "«⚠ ЗАГЛУШКА ВМЕСТО ЗНАЧЕНИЯ ИЗ ТОМА» / «⚠ ДАННЫЕ ЕСТЬ В ИСТОЧНИКАХ ОТВЕТА» — «стало» затирает значение тома / "
           "значение для заглушки найдено; «[◈ подставлено из … — проверить]» / «◈ ПОДСТАВЛЕНО ПРОГРАММОЙ» — значение "

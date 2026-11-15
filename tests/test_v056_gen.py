@@ -8,6 +8,7 @@ import re
 from types import SimpleNamespace
 
 import pytest
+pytestmark = pytest.mark.usefixtures("opochka_title_pks")   # v0.62 (A-10): ПК томов — по титулам Опочки
 
 
 @pytest.fixture()
@@ -85,7 +86,8 @@ def test_pk_token_and_indicator_lines(G, tmp_path, monkeypatch):
     monkeypatch.setenv("PMOOS_DATA_DIR", str(tmp_path))
     assert G._pk_from_token("5.1.1.2") == "1"            # СВСУ ПК 1, а не ПК 2
     assert G._pk_from_token("2.3") == "3" and G._pk_from_token("3.1.3") == "3"
-    assert G._pk_from_token("3.9") is None and G._pk_from_token("10.2") is None
+    # v0.62 (A-10): ПК — по титулу тома: ЖД «том 3.9» — III пусковой комплекс (раньше по номеру — «без ПК»)
+    assert G._pk_from_token("3.9") == "3" and G._pk_from_token("10.2") is None
     from pmoos.projects import register_project
     register_project("ПокПК")
     G._corpus_pages("ПокПК", corpus=SimpleNamespace(

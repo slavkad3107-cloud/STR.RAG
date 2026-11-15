@@ -4,6 +4,7 @@
 import json
 
 import pytest
+pytestmark = pytest.mark.usefixtures("opochka_title_pks")   # v0.62 (A-10): ПК томов — по титулам Опочки
 
 
 # ───────────── п. 3: числа перед точкой/запятой ─────────────

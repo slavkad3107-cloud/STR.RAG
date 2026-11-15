@@ -773,7 +773,7 @@ def test_missing_docs_and_reask(tmp_path, monkeypatch):
     assert a["3"]["needs_ai"] is True and a["3"]["status"] == "proposed" and a["4"].get("needs_ai") is None
 
 
-def test_unsupported_numbers_location_and_normatives(tmp_path, monkeypatch):
+def test_unsupported_numbers_location_and_normatives(tmp_path, monkeypatch, opochka_title_pks):
     # v0.55 раунд 2 (тестировщик №2): сочинённые числа в «стало», адрес правки
     # из замечания, справка об устаревших нормативах, расхождения в паспорте
     monkeypatch.setenv("PMOOS_DATA_DIR", str(tmp_path))
@@ -885,7 +885,7 @@ def test_answer_pack_end_to_end_with_stubs(tmp_path, monkeypatch):
     assert topic_rx.search("высоту источников выбросов № 6509 принять по пособию") and not topic_rx.search("уточнить категорию земель")
 
 
-def test_volumes_pk_binding_and_was_contract(tmp_path, monkeypatch):
+def test_volumes_pk_binding_and_was_contract(tmp_path, monkeypatch, opochka_title_pks):
     # v0.55 (проверка на ОПОЧКЕ): том-адресат из замечания, ПК из номера тома,
     # фрагменты чужого ПК вон, «было» — только дословная цитата из тома
     import json as _json

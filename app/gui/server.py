@@ -472,6 +472,17 @@ def _card_texts(project: str) -> "dict | None":
     return None
 
 
+def _location_struct_text(a: dict) -> str:
+    """v0.62 (R-A-12): причина «адрес правки не сходится с томом» одной строкой (volumes.location_struct_text: по томам
+    без повторов); сбой — «»."""
+    try:
+        from pmoos.pipeline.volumes import location_struct_text
+        return location_struct_text(a)
+    except Exception as e:  # noqa: BLE001
+        _log(f"[answers] №{a.get('number')}: причина адреса: {e}")
+        return ""
+
+
 def api_answers(q, body):
     from pmoos.pipeline.block1_answers import load_answers
     from pmoos.output.answers_table import review_flags, ready_info
@@ -509,8 +520,11 @@ def api_answers(q, body):
                "location_mismatch_reason": a.get("location_mismatch_reason") or "",
                # v0.62 (A-04): «где править» не сходится с самим томом — {том: причина}
                "location_struct": a.get("location_struct") or {},
-               # v0.62 (A-03): тома ООС, на которые ссылается ответ, хотя замечание не к ним
+               "location_struct_text": _location_struct_text(a),      # R-A-12: одна причина на ответ
+               # v0.62 (A-03): тома ООС, на которые ссылается ответ, хотя замечание не к ним (другой ПК); ПК томов не
+               # известен — мягкая пометка (foreign_volume_soft, правка не уходит в ручные)
                "foreign_volume_refs": a.get("foreign_volume_refs") or [],
+               "foreign_volume_soft": a.get("foreign_volume_soft") or [],
                "unsupported_numbers": a.get("unsupported_numbers") or [],
                "shall_unverified": bool(a.get("shall_unverified")),
                "no_change": bool(a.get("no_change")),

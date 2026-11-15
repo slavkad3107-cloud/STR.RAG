@@ -63,7 +63,7 @@ def _doc_5(rec):
                  LONG, LONG, H67, rec, NXT, "- ведение работ строго в границах отводимой территории;", LONG, LONG])
 
 
-def test_p1_manual_row_lists_all_reasons(monkeypatch):
+def test_p1_manual_row_lists_all_reasons(monkeypatch, opochka_title_pks):
     # №5 (6.2): ответ «ПРАВКА НЕ ЗАВЕРШЕНА» — раньше только эта причина; теперь и одно «стало» на тома разных ПК, чужой
     # ПК (I ПК в томе II ПК), заголовок пункта 6.7 внутри «стало» и повтор текста тома (критерии из п. 6.6)
     DW = _no_project(monkeypatch)
@@ -95,7 +95,7 @@ def test_p1_overclaim_row_names_cosmetic_edit(monkeypatch):
         "правка не отвечает на замечание по существу" in h and "«ведомостей» → «проектных»" in h, h
 
 
-def test_p1_shared_top_not_for_own_volume_edits(tmp_path):
+def test_p1_shared_top_not_for_own_volume_edits(tmp_path, opochka_title_pks):
     # №70: у каждого тома своя правка «для ПК N: <значение…>» (заглушка совпадала с _META_RX) — не «одно стало»
     from pmoos.output import docx_writer as DW
     s1, s2 = tmp_path / "Том 6.1.docx", tmp_path / "Том 6.2.docx"
@@ -134,7 +134,7 @@ def test_p1_where_for_volume_and_dedup():
     assert DW.dedup_reasons(s2) == "одно «стало» (6.1, 6.2) с данными («I ПК»; «ПК 0+00»); чужой ПК («I ПК»; «ПК 0+00»)"
 
 
-def test_p1_manual_file_where_is_own_volume(tmp_path, monkeypatch):
+def test_p1_manual_file_where_is_own_volume(tmp_path, monkeypatch, opochka_title_pks):
     from docx import Document
     from pmoos.output import docx_writer as DW
     s1, s2 = tmp_path / "Том 6.1.docx", tmp_path / "Том 6.2.docx"

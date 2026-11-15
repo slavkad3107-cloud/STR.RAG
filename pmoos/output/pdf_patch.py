@@ -177,7 +177,7 @@ def page_lines(doc) -> list[list[tuple[str, tuple[float, float, float, float]]]]
     return out
 
 
-_LOC_APP_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])приложени[а-яё]{0,3}\s*№?\s*(\d+(?:\.\d+)*|[АБВГДЕЖИКЛМНПРСТУФХЦШЩЭЮЯ](?:\.\d+)*)"
+_LOC_APP_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])приложени[а-яё]{0,3}\s*(?:№\s*)?(\d+(?:\.\d+)*|[АБВГДЕЖИКЛМНПРСТУФХЦШЩЭЮЯ](?:\.\d+)*)"
                          r"(?![А-Яа-яЁёA-Za-z0-9])", re.I)
 
 
@@ -239,7 +239,7 @@ def find_location(doc, location: str, lines: list | None = None):
     # v0.62 (A-09): «Приложение 4.2» — заголовок приложения (после пунктов и таблиц: они точнее)
     for m in _LOC_APP_RX.finditer(loc):
         targets.append((f"приложение {m.group(1)}",
-                        re.compile(r"^\s*приложение\s*№?\s*" + re.escape(m.group(1)) + r"\.?(?![\d]|\.\d)", re.I)))
+                        re.compile(r"^\s*приложение\s*(?:№\s*)?" + re.escape(m.group(1)) + r"\.?(?![\d]|\.\d)", re.I)))
 
     def _hits(label: str, rx) -> list[tuple[int, tuple]]:
         out_h: list[tuple[int, tuple]] = []

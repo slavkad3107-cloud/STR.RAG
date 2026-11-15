@@ -271,7 +271,7 @@ def _volume_tokens(text: str) -> set[str]:
     # после слова «том/тома» — ЦЕПОЧКА номеров: «6.1, 6.2 и 6.3», «6.1–6.3»
     # (ревью: «тома 6.1 и 6.2» давало только 6.1)
     # v0.62 (A-02): «в томах 6.1, 6.2», «томов 6.1 и 6.3», «томам 6.1–6.3» — те же перечни томов
-    for m in _re.finditer(r"том(?:ах|ами|ам|ов|[аеу])?\s*№?\s*(" + num + r"(?:\s*(?:,|;|и|[-–—])\s*" + num + r")*)", low):
+    for m in _re.finditer(r"том(?:ах|ами|ам|ов|[аеу])?\s*(?:№\s*)?(" + num + r"(?:\s*(?:,|;|и|[-–—])\s*" + num + r")*)", low):
         chain = m.group(1)
         parts = _re.split(r"\s*(?:,|;|и)\s*", chain)
         for part in parts:
@@ -933,16 +933,14 @@ def pk_ranges(ix: "_Index") -> dict[str, tuple[float, float]]:
 
 
 def _own_pk(vol_token: str) -> str:
-    """Номер ПК тома по номеру тома (6.2 → «2»); без составного номера — «».
-    v0.62 (A-10): у объекта без признака пусковых комплексов (схема «none») — «»: проверки чужого ПК не применяются."""
+    """Номер ПК тома — по его ТИТУЛУ (v0.62, A-10: volumes.pk_of, схема пусковых комплексов проекта корректировки;
+    последняя цифра номера тома ПК не считается); ПК в титуле не назван — «»: проверки чужого ПК не применяются."""
     try:
-        from ..pipeline.volumes import active_pk_mode
-        if active_pk_mode() == "none":
-            return ""
-    except Exception:  # noqa: BLE001
-        pass
-    tok = (vol_token or "").strip()
-    return tok.split(".")[-1] if "." in tok and tok.split(".")[-1].isdigit() else ""
+        from ..pipeline.volumes import pk_of, current_project
+        return pk_of((vol_token or "").strip(), current_project() or _PLAN_PROJECT.get("name") or None) or ""
+    except Exception as e:  # noqa: BLE001
+        print(f"[m5] ПК тома {vol_token}: {e}", flush=True)
+        return ""
 
 
 def _foreign_pk_reason(ix: "_Index | None", found: str, shall: str, own: str) -> str:
@@ -1442,12 +1440,14 @@ def _loc_reason(a: dict, loc: str) -> str:
 
 def _struct_reason(a: dict, tok: str) -> str:
     """v0.62 (A-04): причина «адрес правки не сходится с томом» для тома tok (перепроверка: volumes.location_struct_check
-    → поле ответа location_struct); поля нет — «»."""
+    → поле ответа location_struct); поля нет — «». Сбой проверки — правка вручную с причиной (R-A-10: защита не
+    снимается молча)."""
     try:
         from ..pipeline.volumes import location_struct_text
         return location_struct_text(a, tok)
-    except Exception:  # noqa: BLE001 — причина вторична
-        return ""
+    except Exception as e:  # noqa: BLE001
+        print(f"[m5] №{a.get('number')}: адрес правки не сверен с томом {tok}: {e}", flush=True)
+        return f"{ADDR_CHECK_FAILED}: {str(e)[:120]}"
 
 
 def _fvol_reason(a: dict, shall: str, tok: str) -> str:
@@ -1457,8 +1457,12 @@ def _fvol_reason(a: dict, shall: str, tok: str) -> str:
         from ..pipeline.volumes import foreign_volume_in_shall, foreign_volume_reason
         vols = foreign_volume_in_shall(a, shall, tok)
         return foreign_volume_reason(a, vols, tok) if vols else ""
-    except Exception:  # noqa: BLE001 — причина вторична
-        return ""
+    except Exception as e:  # noqa: BLE001
+        print(f"[m5] №{a.get('number')}: ссылки «стало» на другие тома не проверены ({tok}): {e}", flush=True)
+        return f"{ADDR_CHECK_FAILED}: ссылки на другие тома не проверены ({str(e)[:120]}) — проверьте и внесите вручную"
+
+
+ADDR_CHECK_FAILED = "проверка адреса не выполнена"     # v0.62 (R-A-10): сбой проверки адреса — правка вручную
 
 
 def _struct_to_hint(e: dict, demote: bool = False) -> None:
@@ -2854,7 +2858,7 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
     e.pop("occurrences", None)
 
 
-_VOL_IN_LOC_RX = re.compile(r"(?i)том\w*\s*№?\s*(\d+(?:\.\d+)+)")
+_VOL_IN_LOC_RX = re.compile(r"(?i)том\w*\s*(?:№\s*)?(\d+(?:\.\d+)+)")    # v0.62 (R-A-06): без перебора
 
 
 # v0.62 (A-13): пустой адрес правки — одними словами во всех документах (было: «место в замечании не указано» в ручном
@@ -2862,7 +2866,7 @@ _VOL_IN_LOC_RX = re.compile(r"(?i)том\w*\s*№?\s*(\d+(?:\.\d+)+)")
 NO_PLACE_TEXT = "место правки не указано"
 
 # v0.62 (A-05): страница цитаты «было» в адресе на несколько томов — с номером своего тома
-_WAS_VOL_NOTE_RX = re.compile(r"\s*\(«было»:\s*том\s+(\d+(?:\.\d+)*),\s*стр\.[^()]{0,30}\)")
+_WAS_VOL_NOTE_RX = re.compile(r"\(«было»:\s*том\s+(\d+(?:\.\d+)*),\s*стр\.[^()]{0,30}\)")   # R-A-06: без «\s*» в начале
 
 
 def _loc_volumes(loc: str) -> set[str]:
@@ -2882,7 +2886,7 @@ def loc_for_volume(loc: str, tok: str) -> str:
     # тома она остаётся, у других не показывается (раньше «(стр. 70)» тома 6.1 стояла и в строках томов 6.2 и 6.3)
     wm = _WAS_VOL_NOTE_RX.search(loc)
     if wm:
-        core = (loc[:wm.start()] + loc[wm.end():]).strip()
+        core = (loc[:wm.start()].rstrip() + loc[wm.end():]).strip()
         part = loc_for_volume(core, tok)
         return f"{part} {wm.group(0).strip()}" if wm.group(1) == str(tok) and \
             not part.startswith(f"Том {tok} (в ответе:") else part
@@ -3530,7 +3534,9 @@ def _mark_src(a: dict, was: str, tok: str = "") -> dict:
             "iza_param_conflicts": [str(x) for x in (a.get("iza_param_conflicts") or [])],
             "filled_values": filled_for(a, tok),
             # v0.62 (A-03): ссылка на другой том ООС — пометка у неё в ручном файле, перечне и PDF
-            "foreign_volume_refs": [str(x) for x in (a.get("foreign_volume_refs") or []) if str(x) != str(tok)]}
+            "foreign_volume_refs": [str(x) for x in (a.get("foreign_volume_refs") or []) if str(x) != str(tok)],
+            # R-A-07: ПК томов по титулам не известен — мягкая пометка «проверить ссылку» (правка не уходит в ручные)
+            "foreign_volume_soft": [str(x) for x in (a.get("foreign_volume_soft") or []) if str(x) != str(tok)]}
 
 
 def _marked(text: str, e: dict, numbers: bool = True) -> str:
@@ -6230,7 +6236,7 @@ def _answers_key(answers: list[dict]) -> tuple:
         # v0.59: решение эксперта «Проверено — внести» и значения, подставленные программой, — только если они есть
         # (отпечаток ответов без них прежний: перечень прошлой версии не считается устаревшим)
         for f in ("force_apply", "filled_values", "filled_values_volume", "_filled", "location_struct",
-                  "foreign_volume_refs"):
+                  "foreign_volume_refs", "foreign_volume_soft"):
             if a.get(f):
                 h.update(f"{f}=".encode() + json.dumps(a.get(f), ensure_ascii=False, sort_keys=True,
                                                        default=str).encode("utf-8", "replace"))
@@ -6249,9 +6255,10 @@ def _use_pk_scheme(project: str) -> None:
 
 
 def _pk_mode_key() -> str:
+    """v0.62 (A-10): ПК томов проекта по титулам — в ключе кэша плана (изменилась схема — план заново)."""
     try:
-        from ..pipeline.volumes import active_pk_mode
-        return str(active_pk_mode() or "")
+        from ..pipeline.volumes import volume_pk_map, current_project
+        return repr(sorted(volume_pk_map(current_project() or _PLAN_PROJECT.get("name") or None).items()))
     except Exception:  # noqa: BLE001
         return ""
 
@@ -6450,6 +6457,11 @@ def preview_corrections(project: str, sources: list) -> dict:
     srcs = [Path(s) for s in sources if s]
     result = {"volumes": [], "total": 0, "accepted": len(answers),
               "stats": {"replace": 0, "insert": 0, "manual": 0, "skip": 0}}
+    try:                                          # v0.62 (A-10): ПК по титулам не найдены — строка в предпросмотре
+        from ..pipeline.volumes import pk_note
+        result["pk_note"] = pk_note(project)
+    except Exception:  # noqa: BLE001
+        result["pk_note"] = ""
     for si, src in enumerate(srcs):
         mine = _volume_answers(answers, srcs, si, src)
         vol = {"volume": src.name, "changes": [], "answers": len(mine)}
