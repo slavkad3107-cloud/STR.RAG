@@ -408,6 +408,16 @@ def _ve_override(a: dict) -> list[str]:
     return out
 
 
+def _force_placeholders(a: dict) -> dict:
+    """Ревью v0.59b (F1): docx_writer.force_shall_placeholders — заглушки «стало» по томам так, как их увидит запись
+    («____ (уточнить)» сторожа новизны включительно); сбой — {} (карточка тогда считает по сырому тексту)."""
+    try:
+        from pmoos.output.docx_writer import force_shall_placeholders
+        return force_shall_placeholders(a)
+    except Exception:  # noqa: BLE001 — предупреждение в карточке вторично
+        return {}
+
+
 def api_answers(q, body):
     from pmoos.pipeline.block1_answers import load_answers
     from pmoos.output.answers_table import review_flags, ready_info
@@ -470,6 +480,10 @@ def api_answers(q, body):
                "filled_values_volume": {str(t): [f for f in (v or []) if isinstance(f, dict)]
                                         for t, v in (a.get("filled_values_volume") or {}).items()}
                if isinstance(a.get("filled_values_volume"), dict) else {},
+               # ревью v0.59b (F1, п.1): заглушки, которые останутся в «стало» каждого тома при записи (в т. ч.
+               # «____ (уточнить)», которое ставит сама программа вместо неподтверждённого реквизита — №37) — карточка
+               # предупреждает у галочки «Проверено — внести» по ним, а не по регэкспу на сыром тексте
+               "force_placeholders": _force_placeholders(a),
                "attachments": a.get("attachments") or [],
                "edit_was_src": a.get("edit_was_src") or {},
                "sources": [{"file": s.get("file", ""), "loc": s.get("loc", ""),
@@ -561,12 +575,14 @@ def _force_map(raw) -> dict:
     return {str(t): True for t, v in raw.items() if v and str(t).strip()}
 
 
-def set_force_apply(project: str, number: str, volume: str, on: bool) -> dict:
+def set_force_apply(project: str, number: str, volume: str, on: bool, recheck: bool = True) -> dict:
     """v0.59, п.1: «ПРОВЕРЕНО — ВНЕСТИ» (решение эксперта): отметка force_apply[том] ответа — правка этого тома при записи
     вносится, даже если программа увела её вручную содержательным правилом (чужой ПК, противоречие, заглушка, косметика,
     подставленные значения…); структурные защиты остаются. volume «*» — все тома. Снятие галочки — убрать отметку.
     block1_answers.edit_answer новое поле не пропускает (_EDIT_FIELDS) — пишем прямо в answers.json его же атомарной
-    записью (_save: tmp + replace) и, как другие решения, строкой в decisions.jsonl."""
+    записью (_save: tmp + replace) и, как другие решения, строкой в decisions.jsonl.
+    recheck=False (ревью v0.59b, F14): флаги не пересчитывать — вызывающий сделает это сам один раз (api_answer_edit:
+    несколько галочек + правка полей = одна перепроверка, а не по одной на каждую)."""
     from pmoos.pipeline.block1_answers import _audit_entry, _save, load_answers
     from pmoos.paths import project_paths
     tok = str(volume or "").strip() or "*"
@@ -585,6 +601,14 @@ def set_force_apply(project: str, number: str, volume: str, on: bool) -> dict:
         a["force_apply"] = fa
     else:
         a.pop("force_apply", None)
+    # v0.59b, Т14а, п.5: флаги ответа — заново, как после правки эксперта (edit_answer → volumes._reflag): отметка
+    # снимает «значения подставлены программой» (volumes.filled_unreviewed), а сохранённая причина «ПРАВКА НЕ
+    # ЗАВЕРШЕНА» (overclaim_reason) без пересчёта продолжала бы требовать «проверить значения, подставленные
+    # программой»; снятие отметки — причина возвращается
+    if recheck:
+        _recheck_answer_flags(project, a)
+    else:
+        a["flags_stale"] = True              # до перепроверки вызывающим
     _save(project, data)
     what = ("отмечено" if on else "снято") + " «Проверено — внести»" + (" (все тома)" if tok == "*" else f", том {tok}")
     try:
@@ -595,6 +619,29 @@ def set_force_apply(project: str, number: str, volume: str, on: bool) -> dict:
     except OSError as ex:  # noqa: BLE001 — журнал решений не должен ронять саму отметку
         print(f"[m4] decisions.jsonl: {ex}", flush=True)
     return {"ok": True, "number": str(number), "force_apply": fa}
+
+
+def _recheck_answer_flags(project: str, a: dict) -> None:
+    """v0.59b, Т14а, п.5: перепроверка флагов ОДНОГО ответа без ИИ после отметки «Проверено — внести» — та же, что
+    делает block1_answers.edit_answer (volumes._reflag по текстам томов); томов нет — хотя бы приставка «ПРАВКА НЕ
+    ЗАВЕРШЕНА» и её причина (recheck_overclaim). Сбой перепроверки отметку не роняет: flags_stale."""
+    from datetime import datetime
+    try:
+        from pmoos.pipeline.volumes import _reflag, volume_texts
+        texts = volume_texts(project)
+        if texts:
+            _reflag(project, [a], texts)
+            a["flags_rechecked_at"] = datetime.now().isoformat(timespec="seconds")
+            a.pop("flags_stale", None)
+            return
+    except Exception as ex:  # noqa: BLE001 — перепроверка вторична, отметка сохраняется
+        print(f"[m4] перепроверка флагов №{a.get('number')} после отметки не выполнена: {ex}", flush=True)
+    try:
+        from pmoos.pipeline.block1_answers import recheck_overclaim
+        recheck_overclaim(a)
+        a["flags_rechecked_at"] = datetime.now().isoformat(timespec="seconds")
+    except Exception:  # noqa: BLE001
+        a["flags_stale"] = True
 
 
 def api_corr_force(q, body):
@@ -645,10 +692,16 @@ def api_answer_edit(q, body):
     fa_req = fields.pop("force_apply", None)
     before = next((a for a in (load_answers(p) or {}).get("answers", []) if str(a.get("number")) == num), {})
     top_before = str(before.get("edit_shall") or "")
+    # ревью v0.59b (F14, п.5): отметки — ДО правки полей и без своей перепроверки: флаги считаются один раз — в
+    # edit_answer (volumes._reflag по текстам томов, ~30 с на первой загрузке томов), а не по разу на каждую галочку и ещё
+    # раз за правку; без правки полей перепроверяет последняя отметка
+    if isinstance(fa_req, dict) and fa_req:
+        items = list(fa_req.items())
+        will = any(k in fields for k in ("edit_shall", "edit_was", "answer", "attachments", "correction", "volume_edits"))
+        for i, (tok, on) in enumerate(items):
+            set_force_apply(p, num, str(tok), bool(on), recheck=(i == len(items) - 1) and not will)
     res = edit_answer(p, num, fields) if (fields or fa_req is None) else (before, [])
     if isinstance(fa_req, dict):
-        for tok, on in fa_req.items():
-            set_force_apply(p, num, str(tok), bool(on))
         if isinstance(res, tuple):
             res = (next((a for a in (load_answers(p) or {}).get("answers", []) if str(a.get("number")) == num), res[0]),) \
                 + tuple(res[1:])

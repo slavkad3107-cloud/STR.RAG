@@ -272,10 +272,17 @@ def test_p2_corr_notes_in_answers_tables(tmp_path, monkeypatch):
     # ответы изменились после корректировки (отпечаток не тот, хотя файл перечня новее) — статусы перечня не берутся
     data = json.loads(pp["answers"].read_text(encoding="utf-8"))
     data["answers"][1]["edit_shall"] = S52.replace("промышленности", "населённых пунктов")
+    for a in data["answers"]:                 # ревью v0.59b (F21): изменённость — по отпечатку каждого ответа; меняем все
+        a["remark"] = (a.get("remark") or "") + " (уточнено)"
     pp["answers"].write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     old = time.time() - 100
     os.utime(pp["answers"], (old, old))
-    assert DW.volume_statuses("L2") == {}
+    # v0.59b, Т14а, п.6: статусы не прячутся, а идут с пометкой «по записи томов от …» (все ответы менялись — у всех
+    # строк по отпечатку); «Ответы» строки с пометкой не берут — как раньше при {}
+    vs = DW.volume_statuses("L2")
+    assert vs and all(d.get("stale") for per in vs.values() for d in per.values())
+    from pmoos.output.answers_table import _corr_statuses
+    assert _corr_statuses("L2") == {}
     ws = load_workbook(str(build_answers_table_xlsx("L2"))).active
     assert not any("противоречит правке" in str(r[6]) for r in ws.iter_rows(min_row=2, values_only=True))
 

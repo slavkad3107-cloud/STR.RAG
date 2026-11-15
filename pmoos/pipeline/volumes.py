@@ -1357,8 +1357,9 @@ def _alnum_key_v(t: str) -> str:
 
 
 # ─────────── v0.59 (приёмка Т13, «fill»): ПОДСТАНОВКА ЗНАЧЕНИЙ ВМЕСТО ЗАГЛУШЕК ИИ — без ИИ, на перепроверке ───────────
-# Т13а: ИИ ставит заглушку «<…>» там, где значение ЕСТЬ — в самом «было» (№11: «РОСС RU.CG04.H00023», «4.70»; №23:
-# «от 28.02.2019 № 206»; №17: «27 м3») или в источниках ответа (№12: Qог 0,213467 м3/с из приложения 3.1 тома). Флаги
+# Т13а: ИИ ставит заглушку «<…>» там, где значение ЕСТЬ — в самом «было» (№11: «РОСС RU.CG04.H00023», версия программы
+# — на странице места правки «4.6», см. v0.59b ниже; №23: «от 28.02.2019 № 206»; №17: «27 м3») или в источниках ответа
+# (№12: Qог 0,213467 м3/с из приложения 3.1 тома; №61: Свх 4500 мг/л / Свых 200 мг/л со стр. 70 тома 6.3). Флаги
 # shall_placeholder_wipes / shall_data_in_sources это показывали, а подставлять приходилось эксперту. Теперь программа
 # подставляет сама — только уверенные случаи, — записывает что/откуда (filled_values / filled_values_volume), хранит
 # исходное «стало» ИИ (edit_shall_ai) и держит правку «не завершённой», пока эксперт подставленное не проверит.
@@ -1401,13 +1402,16 @@ def _value_start(w: str, reg: list) -> int:
     return st0
 
 
-def _fill_pairs_was(was: str, shall: str, *, calc: bool = False) -> dict[int, tuple[str, str]]:
+def _fill_pairs_was(was: str, shall: str, *, calc: bool = False,
+                    ctx: dict[int, tuple[list[str], list[str], str]] | None = None) -> dict[int, tuple[str, str]]:
     """Какие заглушки «стало» (индекс по порядку _ph_rx) стоят ОДИН К ОДНОМУ на месте значения/реквизита «было» →
     {индекс: (значение, семейство единицы)}. Правило — то же, что у placeholder_wipes (короткий участок: ≤ 3 слова,
     ≤ 40 знаков, с цифрой, не ссылка «таблице 5.4», не однозначный номер строки без единицы), и строже: участок «стало»
     — одна заглушка и ничего больше (иначе ИИ переписал участок, а не стёр значение), заглушка не велит взять другое
     значение (_FILL_NEW_RX), в расчётном ответе результат расчёта (единица из _FILL_RESULT_FAMS) не возвращается, если
-    заглушка называет источник или «значение»."""
+    заглушка называет источник или «значение».
+    v0.59b, Т14а: ctx (если передан словарь) получает окружение значения в «было» — {индекс: (до 3 слов перед значением,
+    слова самого значения, слово после)} в ключах _wtoks — для сверки с текстом страницы места правки."""
     if not (was or "").strip() or not (shall or "").strip():
         return {}
     rx = _ph_rx()
@@ -1424,10 +1428,11 @@ def _fill_pairs_was(was: str, shall: str, *, calc: bool = False) -> dict[int, tu
     sm = difflib.SequenceMatcher(None, [k for k, _a, _b in wt], [k for k, _a, _b in st], autojunk=False)
     out: dict[int, tuple[str, str]] = {}
 
-    def _one(idx: int, reg: list, last: bool, strict: bool = False) -> None:
+    def _one(idx: int, reg: list, last: bool, strict: bool = False, at: int = 0) -> None:
         """Одна заглушка (idx) против участка «было» reg (слова); last — за участком в «было» и «стало» одно слово;
         strict (несколько заглушек подряд, «<значение> <значение> <значение>» ← строка таблицы «12800 4380 6,35»):
-        голое число без единицы — только под заглушкой «номер/дата/год/версия» («№ <номер>» ← «№ 206»)."""
+        голое число без единицы — только под заглушкой «номер/дата/год/версия» («№ <номер>» ← «№ 206»); at — номер
+        первого слова reg в «было» (для окружения ctx)."""
         if idx >= len(phs) or not reg or len(reg) > 3 or not any(re.search(r"\d", k) for k, _a, _b in reg):
             return
         inner = phs[idx].strip("<>[]_ ")
@@ -1478,6 +1483,10 @@ def _fill_pairs_was(was: str, shall: str, *, calc: bool = False) -> dict[int, tu
         val = _fill_value_text(seg_w)
         if val:
             out[idx] = (val, fam)
+            if ctx is not None:
+                nxt = at + len(reg)
+                ctx[idx] = ([k for k, _a, _b in wt[max(0, at - 3): at]], [k for k, _a, _b in reg],
+                            wt[nxt][0] if nxt < len(wt) else "")
 
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag != "replace" or not all(k.startswith("\x00") for k, _a, _b in st[j1:j2]):
@@ -1485,10 +1494,10 @@ def _fill_pairs_was(was: str, shall: str, *, calc: bool = False) -> dict[int, tu
         idxs = [int(k.strip("\x00")) for k, _a, _b in st[j1:j2]]
         same_after = i2 < len(wt) and j2 < len(st) and wt[i2][0] == st[j2][0]
         if len(idxs) == 1:
-            _one(idxs[0], wt[i1:i2], same_after)          # одна заглушка — на месте значения из ≤ 3 слов
+            _one(idxs[0], wt[i1:i2], same_after, at=i1)   # одна заглушка — на месте значения из ≤ 3 слов
         elif len(idxs) == i2 - i1:
             for n_, idx in enumerate(idxs):               # «от <дата> № <номер>» ← «от 28.02.2019 № 206»: по одному
-                _one(idx, wt[i1 + n_: i1 + n_ + 1], same_after and n_ == len(idxs) - 1, strict=True)
+                _one(idx, wt[i1 + n_: i1 + n_ + 1], same_after and n_ == len(idxs) - 1, strict=True, at=i1 + n_)
     return out
 
 
@@ -1504,30 +1513,176 @@ def _page_of_text(project: str | None, probe: str, files: list[str]) -> int | st
     return hits[0] if len(hits) == 1 else ""
 
 
-def _pages_with_number(project: str | None, num: str, fam: str, files: list[str],
-                       topic: set | None = None) -> list[tuple[str, int]]:
-    """(файл, страница) кэша поиска, где стоит число num («0,213467» = «0.213467») С ТОЙ ЖЕ единицей (и в скобках:
-    «0.213467 [м3/с]») и рядом (±120 знаков) хоть одно слово темы заглушки — для записи «откуда» у значения из задания
-    расчётчику; без единицы/темы страница не засчитывается («26» найдётся на любой странице)."""
+# ─────────── v0.59b, Т14а (п. 1): значение из «было» — только если оно стоит в томе НА СТРАНИЦЕ МЕСТА ПРАВКИ ───────────
+# №11: «было» ИИ — дословный абзац со стр. 35 тома 6.1 (период эксплуатации, «версия 4.70»), а место правки — стр. 29
+# (период реконструкции, «версия 4.6»); verify_was (3-граммы, 0,91) и _locate_in_hits (первые 80 знаков) этого не видят,
+# и программа подставила «4.70» без страницы (текст «было» нашёлся на двух страницах). Теперь: страница места —
+# edit_was_src («стр. 29») или единственная страница, где «было» стоит дословно; значение подставляется, если оно есть
+# на этой странице в том же окружении (1–3 слова перед ним и слово после); если «было» не дословное — берётся значение с
+# той же страницы по тем же словам-окружению («МРР-2017 œ версия» → «4.6»), когда оно там одно; иначе заглушка остаётся.
+# Доработка после двух проверок v0.59b (R13, R3, R9): «было» ИИ, стоящее ДОСЛОВНО на одной странице, но не на странице
+# места (№11 на Опочке: «было» = абзац стр. 35 целиком, место — стр. 29) — КОНФЛИКТ: значение «было», которого на
+# странице места нет, не подставляется и не заменяется по окружению (у №11 «<версия программы>» остаётся заглушкой, три
+# остальных значения стоят и на стр. 29 — подставляются со стр. 29); замена по окружению — только когда «было» не
+# дословное ни на одной странице и страница места — из edit_was_src (не из текста ИИ «где править»); «(стр. N)» из
+# «где править» слабее дословной страницы «было» (ИИ пишет номер листа вместо страницы PDF); правка по тому без своего
+# «было» берёт страницу места верхнего «было» (как берёт и само «было»).
+def _fill_page_toks(project: str | None, file: str, pg: int) -> tuple[str, list[tuple[str, int, int]]]:
+    """Текст страницы кэша поиска без переносов (как «было» в _fill_pairs_was) и его слова (_wtoks)."""
+    pages = (_project_corpus(project).get("pages") or {}) if project else {}
+    text = _dehyphen("\n".join(pages.get((file, pg)) or []))
+    return text, _wtoks(text)
+
+
+def _seq_find(keys: list[str], seq: list[str]) -> list[int]:
+    """Начала всех вхождений последовательности слов seq в keys."""
+    if not seq or len(seq) > len(keys):
+        return []
+    first, n = seq[0], len(seq)
+    return [i for i in range(len(keys) - n + 1) if keys[i] == first and keys[i: i + n] == seq]
+
+
+def _fill_place(a: dict, ed: dict | None, files: list[str]) -> tuple[str, int, bool] | None:
+    """(файл, страница, надёжно) места правки: надёжно — страница из edit_was_src (программа сама нашла «было» в томе):
+    у правки по тому — её edit_was_src, а без своего «было» (пустое или то же, что верхнее — fill берёт верхнее «было»)
+    — верхний edit_was_src; ненадёжно — «(стр. N)» из «где править» (текст ИИ; у правки по тому без своего «было» —
+    верхнее «где править»); файл — том правки (files); нет — None."""
+    src, loc = None, ""
+    if isinstance(ed, dict):
+        src, loc = ed.get("edit_was_src"), str(ed.get("edit_location") or "")
+        own_was = (ed.get("edit_was") or "").strip()
+        if not own_was or own_was == (a.get("edit_was") or "").strip():
+            if not isinstance(src, dict):
+                src = a.get("edit_was_src")
+            loc = loc or str(a.get("edit_location") or "")
+    else:
+        src, loc = a.get("edit_was_src"), str(a.get("edit_location") or "")
+    if isinstance(src, dict):
+        pm = _FILL_PAGE_RX.search(str(src.get("loc") or ""))
+        f = str(src.get("file") or "")
+        if pm and f in files:
+            return f, int(pm.group(1)), True
+    pm = _FILL_PAGE_RX.search(loc)
+    if pm and len(files) == 1:
+        return files[0], int(pm.group(1)), False
+    return None
+
+
+def _was_verbatim_pages(project: str | None, was_keys: list[str],
+                        files: list[str]) -> tuple[list[tuple[str, int]], list[tuple[str, int]]]:
+    """Страницы томов files, где стоит «было»: (где стоит его НАЧАЛО — первые 8 слов подряд; длинное «было» может
+    переходить на следующую страницу — целиком его на одной странице нет, где стоит ДОСЛОВНО целиком). №11: абзац
+    повторяется в периодах реконструкции (стр. 29) и эксплуатации (стр. 35) — начало на двух страницах, целиком — на одной.
+    Короче 4 слов — ([], [])."""
+    if not project or len(was_keys) < 4:
+        return [], []
+    pages = (_project_corpus(project).get("pages") or {})
+    pref = was_keys[:8]
+    out, full = [], []
+    for (f, pg) in sorted(pages):
+        if f not in files:
+            continue
+        _t, toks = _fill_page_toks(project, f, pg)
+        keys = [k for k, _a, _b in toks]
+        if _seq_find(keys, pref):
+            out.append((f, pg))
+            if _seq_find(keys, was_keys):
+                full.append((f, pg))
+    return out, full
+
+
+def _was_on_page(keys: list[str], before: list[str], val: list[str], after: str) -> bool:
+    """Значение val (слова) стоит на странице (keys) в том же окружении: с 1–3 словами перед ним (и словом после,
+    если оно есть в «было»); значение в начале «было» — только по слову после."""
+    tail = [after] if after else []
+    for n in range(min(3, len(before)), 0, -1):
+        if _seq_find(keys, before[-n:] + val + tail):
+            return True
+    return bool(not before and tail and _seq_find(keys, val + tail))
+
+
+def _value_by_ctx(text: str, toks: list[tuple[str, int, int]], before: list[str], val: list[str], after: str,
+                  orig: str) -> str:
+    """Значение с страницы места по тем же словам-окружению: за словами before (сначала 3, потом 2, потом 1 — к меньшему
+    окружению переход, пока годного кандидата нет: «версия X.Y» без цифры не считается) стоят len(val) слов (и слово
+    after, если было), того же вида, что orig (с цифрой; реквизит ↔ реквизит; голое число ↔ голое число; ≤ 40 знаков) —
+    и такое значение на странице ОДНО (два разных — «», меньшее окружение их не разведёт); иначе «»."""
+    if not before or not val:
+        return ""
+    keys = [k for k, _a, _b in toks]
+    n = len(val)
+    for m in range(min(3, len(before)), 0, -1):
+        starts = _seq_find(keys, before[-m:])
+        if not starts:
+            continue
+        cands: set[str] = set()
+        for p in starts:
+            s0, e0 = p + m, p + m + n
+            if e0 > len(toks) or (after and (e0 >= len(toks) or keys[e0] != after)):
+                continue
+            seg = text[toks[s0][1]: toks[e0 - 1][2]]
+            cand = _fill_value_text(seg)
+            if not cand or len(cand) > 40 or not re.search(r"\d", cand):
+                continue
+            if bool(_WIPE_REQ_RX.search(cand)) != bool(_WIPE_REQ_RX.search(orig)):
+                continue
+            if _NUM_TOK_RX.fullmatch(orig) and not _NUM_TOK_RX.fullmatch(cand):
+                continue
+            cands.add(cand)
+        if len(cands) == 1:
+            return cands.pop()
+        if len(cands) > 1:
+            return ""
+    return ""
+
+
+def _fill_rec(placeholder: str, value: str, source: str, page, how: str, was_value: str | None = None) -> dict:
+    """Запись подстановки — всегда с ключами placeholder, value, source, page (int или «»), how (потребители:
+    карточка, сдаточные, «Проверено — внести» читают только их). Необязательный was_value (доработка после проверки,
+    R6): значение взято с страницы места по словам-окружению, а в «было» ИИ стояло ДРУГОЕ («4.6» при «было» «4.70») —
+    для пометки «в «было» ИИ — «4.70»», чтобы «из «было»» не спорило с «было», которое эксперт видит рядом."""
+    rec = {"placeholder": str(placeholder or ""), "value": str(value or ""), "source": str(source or ""),
+           "page": page if isinstance(page, int) else (int(page) if str(page or "").isdigit() else ""),
+           "how": str(how or "")}
+    if was_value and str(was_value) != rec["value"]:
+        rec["was_value"] = str(was_value)
+    return rec
+
+
+def _number_page_hits(project: str | None, num: str, fam: str, files: list[str],
+                      topic: set | None = None) -> list[tuple[str, int, str]]:
+    """(файл, страница, окрестность) кэша поиска — каждое место, где стоит число num («0,213467» = «0.213467») С ТОЙ ЖЕ
+    единицей (и в скобках: «0.213467 [м3/с]») на странице, где есть хоть одно слово темы заглушки."""
     if not project or not num:
         return []
     c = _cn(num)
     rx = re.compile(r"(?<![\d.,])" + re.escape(c).replace(",", "[.,]") + r"0*(?![\d])")
     pages = (_project_corpus(project).get("pages") or {})
-    out: list[tuple[str, int]] = []
+    out: list[tuple[str, int, str]] = []
     for (f, pg), chunks in pages.items():
         if f not in files:
             continue
         text = "\n".join(chunks)
+        if topic and not (_slot_keys(text) & topic):      # страница — о том же (лист расчёта ДЭС: «Объёмный расход»)
+            continue
+        masked = None
         for m in rx.finditer(text):
             after = re.sub(r"^\s*\[\s*", " ", text[m.end(): m.end() + 18])
             if _fill_fam(after, 0) != fam:
                 continue
-            if topic and not (_slot_keys(text) & topic):      # страница — о том же (лист расчёта ДЭС: «Объёмный расход»)
-                continue
-            out.append((f, pg))
-            break
-    return sorted(out)
+            # подпись самого числа (_value_label: от предыдущего числа / начала фразы), а не окно ±120 знаков — в окно
+            # попадает подпись соседней строки («…в смываемой… 4500 мг/л; …в очищенной воде… 200 мг/л»)
+            masked = _mask_not_values(text) if masked is None else masked
+            out.append((f, pg, _value_label(masked, m.start(), m.end())))
+    return sorted(out, key=lambda x: (x[0], x[1]))
+
+
+def _pages_with_number(project: str | None, num: str, fam: str, files: list[str],
+                       topic: set | None = None) -> list[tuple[str, int]]:
+    """(файл, страница) кэша поиска, где стоит число num («0,213467» = «0.213467») С ТОЙ ЖЕ единицей (и в скобках:
+    «0.213467 [м3/с]») и рядом (±120 знаков) хоть одно слово темы заглушки — для записи «откуда» у значения из задания
+    расчётчику; без единицы/темы страница не засчитывается («26» найдётся на любой странице)."""
+    return sorted({(f, pg) for f, pg, _near in _number_page_hits(project, num, fam, files, topic)})
 
 
 # «куб.м/с», «куб. м/час», «куб.м/сут» — те же единицы, что «м3/с», «м3/ч», «м3/сут» (общий _UNIT_FAMILIES видит в них
@@ -1546,25 +1701,62 @@ def _fill_fam(text: str, pos: int) -> str:
 
 
 def _fill_from_was(a: dict, tok: str, shall: str, was: str, *, project: str | None, calc: bool,
-                   files: list[str]) -> tuple[str, list[dict]]:
-    """Подстановка п. 1 (из «было»): → (новое «стало», записи filled_values)."""
-    pairs = _fill_pairs_was(was, shall, calc=calc)
+                   files: list[str], place: tuple[str, int, bool] | None = None) -> tuple[str, list[dict]]:
+    """Подстановка п. 1 (из «было»): → (новое «стало», записи filled_values).
+    v0.59b, Т14а: значение подставляется, только если оно стоит в томе на странице места правки в том же окружении;
+    у каждой записи — страница. Страница места (place — (файл, страница, надёжно) из _fill_place):
+      · надёжная (edit_was_src) — она и есть место; «было», стоящее дословно целиком на ОДНОЙ ДРУГОЙ странице (№11:
+        абзац стр. 35 при месте стр. 29), — конфликт: значения, которых на странице места нет, не подставляются и не
+        заменяются (заглушка остаётся — эксперт решит сам), остальные (стоят на обеих) — со страницы места;
+      · ненадёжная («(стр. N)» из текста ИИ) — уступает странице, где «было» стоит дословно (целиком, иначе — началом);
+      · нет — единственная страница, где «было» дословно (целиком, иначе — началом); нет и её — не подставляется.
+    «Было» не дословное ни на одной странице (смесь двух мест) при надёжной странице места — значение с страницы места
+    по тем же словам-окружению («версия 4.70» → «версия 4.6»), если оно там одно, в записи was_value = значение «было».
+    Без кэша страниц тома (нет проекта / bm25_corpus.pkl / страниц файла) сверить нечем — как раньше, страница «»."""
+    ctx: dict[int, tuple[list[str], list[str], str]] = {}
+    pairs = _fill_pairs_was(was, shall, calc=calc, ctx=ctx)
     if not pairs:
         return shall, []
     rx = _ph_rx()
     tv = [str(t) for t in (a.get("target_volumes") or [])]
     src = f"том {tok}" if tok else ("том " + ", ".join(tv) if tv else "«было» тома")
-    page = _page_of_text(project, was, files) if files else ""
+    pages = (_project_corpus(project).get("pages") or {}) if (project and files) else {}
+    has_corpus = any(f in files for f, _pg in pages)
+    page_hit: tuple[str, int] | None = None
+    by_ctx = False                                        # замена значения «было» по словам-окружению допустима
+    if has_corpus:
+        pref, full = _was_verbatim_pages(project, [k for k, _a, _b in _wtoks(_dehyphen(was))], files)
+        verb = full[0] if len(full) == 1 else (pref[0] if not full and len(pref) == 1 else None)
+        if place is None:
+            page_hit = verb
+        elif not place[2]:
+            page_hit = verb or place[:2]
+        else:
+            page_hit = place[:2]
+            by_ctx = not full                             # «было» дословно нигде не стоит — смесь мест, окружение решает
+        if page_hit is None:
+            return shall, []                              # страница места неизвестна — сверить нечем, не подставляется
+        text, toks = _fill_page_toks(project, page_hit[0], page_hit[1])
+        keys = [k for k, _a, _b in toks]
+        src = f"том {volume_token(page_hit[0])}" if volume_token(page_hit[0]) else src
     out: list[str] = []
     recs: list[dict] = []
     pos = 0
     for i, m in enumerate(rx.finditer(shall)):
         if i not in pairs:
             continue
+        val, page, was_val = pairs[i][0], "", None
+        if has_corpus:
+            before, vkeys, after = ctx.get(i) or ([], [], "")
+            if not _was_on_page(keys, before, vkeys, after):
+                was_val, val = val, (_value_by_ctx(text, toks, before, vkeys, after, val) if by_ctx else "")
+                if not val:
+                    continue                              # значения «было» на странице места нет и замены ему нет
+            page = page_hit[1]
         out.append(shall[pos: m.start()])
-        out.append(pairs[i][0])
+        out.append(val)
         pos = m.end()
-        recs.append({"placeholder": m.group(0), "value": pairs[i][0], "source": src, "page": page, "how": FILL_HOW_WAS})
+        recs.append(_fill_rec(m.group(0), val, src, page, FILL_HOW_WAS, was_value=was_val))
     out.append(shall[pos:])
     return "".join(out), recs
 
@@ -1577,8 +1769,97 @@ def _lab_pk_page(lab: str) -> tuple[str | None, int | str]:
     return (pk_of(vm.group(1)) if vm else None), (int(pm.group(1)) if pm else "")
 
 
+# v0.59b, Т14а (п. 2): отличительные слова входа и выхода очистки — для пар заглушек «на входе … / на выходе …» против
+# подписей значений в томе («в смываемой с автомобиля воде — не более 4500 мг/л», «в очищенной воде — не более 200 мг/л»)
+_FILL_SIDE_RXS = {
+    "\x01вход": re.compile(r"(?<![а-яё])(?:вход\w*|смыва\w*|поступа\w*|неочищ\w*)|до\s+очист", re.I),
+    "\x01выход": re.compile(r"(?<![а-яё])(?:выход\w*|очищенн\w*|оборотн\w*)|после\s+очист", re.I),
+}
+
+
+def _fill_marks(text: str) -> set[str]:
+    """Метки текста для сопоставления заглушек с кандидатами: сторона очистки (вход/выход) и ключи слов."""
+    return {k for k, rx in _FILL_SIDE_RXS.items() if rx.search(text or "")} | _slot_keys(text)
+
+
+def _fill_choose(cands: list[tuple[int, str, str, str, str]], fam: str, topic: set, *, project: str | None,
+                 files: list[str], own_pk: str | None, own_vol: str, place: tuple[str, int] | None = None) -> dict | None:
+    """Откуда взять кандидата (все cands — одно значение; кандидат — (вес, число, единица, подпись источника, подпись
+    числа)): из задания расчётчику — страница своего тома, где число стоит с той же единицей (предпочтительно страница
+    места правки place); со страницы-источника — свой ПК (или общий документ без тома) и известная страница.
+    → {source, page, num, unit, labels} (labels — подписи числа в выбранном месте) или None."""
+    for _k, num, unit, lab, _near in sorted(cands, key=lambda x: -x[0]):
+        if lab == "задание расчётчику":
+            hits = _number_page_hits(project, num, fam, files, topic)
+            if not hits:
+                continue
+            at = [h for h in hits if place and (h[0], h[1]) == place] or hits
+            f0, pg0 = at[0][0], at[0][1]
+            # доработка после проверки (R4): у верхнего «стало» на несколько томов (own_vol «») — тоже «том 6.3», не «6.3»
+            vol_src = f"том {own_vol}" if own_vol else (f"том {volume_token(f0)}" if volume_token(f0) else f0)
+            return {"source": vol_src, "page": pg0, "num": num, "unit": unit,
+                    "labels": [near for f, pg, near in hits if (f, pg) == (f0, pg0)]}
+        pk, page = _lab_pk_page(lab)
+        if page == "" or (pk is not None and own_pk is not None and pk != own_pk) or \
+                (pk is not None and own_pk is None):
+            continue
+        return {"source": re.sub(r",\s*стр\..*$", "", lab), "page": page, "num": num, "unit": unit,
+                "labels": [c[4] for c in cands if c[3] == lab]}
+    return None
+
+
+def _fill_src_value(s: dict, chosen: dict) -> tuple[str, dict]:
+    val = chosen["num"] if s["unit_after"] else f"{chosen['num']} {chosen['unit']}".strip()
+    return val, _fill_rec(s["ph"], val, chosen["source"], chosen["page"], FILL_HOW_SRC)
+
+
+# слова сравнения в подписи числа — не предмет («не более 4500 мг/л»): по ним две подписи «об одном» не считаются
+_FILL_NOSUBJ = {"более", "менее", "превы", "около", "поряд", "свыше", "соста", "равно"}
+
+
+def _fill_match_group(grp: list[dict], chosen_by: dict[str, dict]) -> dict[int, str]:
+    """Группа заглушек одной единицы с одним набором кандидатов (№61: Свх/Свых ← 4500 мг/л, 200 мг/л): {номер заглушки
+    в grp: значение}, если каждой заглушке соответствует свой кандидат по ОТЛИЧИТЕЛЬНЫМ словам (метки заглушки, которых
+    нет у других заглушек группы — «вход» / «выход») и такое взаимно однозначное соответствие ЕДИНСТВЕННОЕ; иначе {}.
+    Доработка после проверки (R2 — «кандидат принимался по исключению»): кандидат подходит заглушке по СОБСТВЕННОЙ
+    подписи — хоть одно его место на странице подписано меткой этой заглушки и ни одной меткой других заглушек группы
+    («взвешенные вещества в очищенной воде — не более 200 мг/л» — только выход; число 200 у нефтепродуктов «в смываемой
+    воде» — другое место, оно подходит входу); и выбранные места — ОБ ОДНОМ: их подписи делят значимое слово
+    («взвешенные», «вещества»), которого нет ни в одном невыбранном месте этих чисел (иначе 4500 взвешенных на входе и
+    200 нефтепродуктов на выходе сошлись бы за пару — проверка на синтетике: взвешенные 4500/150, нефтепродукты 200/200)."""
+    from itertools import permutations, product
+    marks = [_fill_marks(s["inner"]) for s in grp]
+    own = [m - set().union(*[o for j, o in enumerate(marks) if j != n_]) for n_, m in enumerate(marks)]
+    if any(not o for o in own):
+        return {}
+    vals = sorted(chosen_by)
+    occ = {v: [(_fill_marks(x), _slot_keys(x) - _SLOT_STOP - _FILL_NOSUBJ) for x in (chosen_by[v].get("labels") or [])]
+           for v in vals}
+
+    def fits(n_: int, v: str) -> list[int]:
+        """Места числа v (индексы occ[v]), подписанные меткой заглушки n_ и ни одной меткой других заглушек группы."""
+        return [k for k, (mk, _ks) in enumerate(occ[v])
+                if own[n_] & mk and not any(own[j] & mk for j in range(len(grp)) if j != n_)]
+    good: list[tuple] = []
+    for p in permutations(range(len(vals))):
+        picks = [fits(n_, vals[p[n_]]) for n_ in range(len(grp))]
+        if any(not pk for pk in picks):
+            continue
+        for combo in product(*picks):
+            common = set.intersection(*[occ[vals[p[n_]]][k][1] for n_, k in enumerate(combo)])
+            rest = set().union(*[ks for n_, k0 in enumerate(combo) for k, (_mk, ks) in enumerate(occ[vals[p[n_]]])
+                                 if k != k0])
+            if common - rest:
+                good.append(p)
+                break
+    if len(good) != 1:
+        return {}
+    return {n_: vals[good[0][n_]] for n_ in range(len(grp))}
+
+
 def _fill_from_sources(a: dict, tok: str, shall: str, *, project: str | None, pool: list[tuple[str, str]],
-                       was_all: str, confirm: str, calc: bool, files: list[str]) -> tuple[str, list[dict]]:
+                       was_all: str, confirm: str, calc: bool, files: list[str],
+                       place: tuple[str, int] | None = None) -> tuple[str, list[dict]]:
     """Подстановка п. 2 (из источников ответа): кандидаты — как у placeholder_data (число той же единицы, подпись
     которого содержит ключи темы заглушки: ≥ 2 на странице-источнике, ≥ 1 в задании расчётчику, и оно подтверждено
     источниками/томом), но подставляется ТОЛЬКО когда все кандидаты — одно и то же значение, источник — свой ПК (том
@@ -1593,6 +1874,7 @@ def _fill_from_sources(a: dict, tok: str, shall: str, *, project: str | None, po
     own_pk = pk_of(tok) if tok else (pk_of(tv[0]) if len(tv) == 1 else None)
     own_vol = tok or (tv[0] if len(tv) == 1 else "")
     fills: dict[int, tuple[str, dict]] = {}
+    slots: list[dict] = []
     for i, m in enumerate(rx.finditer(shall)):
         inner = m.group(0).strip("<>[]_ ")
         if _CALC_SLOT_RX.search(inner) or (inner and _NAME_SLOT_RX.search(inner)):
@@ -1620,29 +1902,41 @@ def _fill_from_sources(a: dict, tok: str, shall: str, *, project: str | None, po
                         _value_label(masked, nm.start(), nm.end()))
                 k = len(_slot_keys(near) & topic)
                 if k >= need:
-                    cands.append((k + (20 if need == 1 else 0), nm.group(0), unit, lab))
-        if not cands or len({_cn(c[1]) for c in cands}) != 1:
-            continue                                      # нет кандидатов или разные значения — остаётся подсказка
-        chosen: dict | None = None
-        for _k, num, unit, lab in sorted(cands, key=lambda x: -x[0]):
-            if lab == "задание расчётчику":
-                hits = _pages_with_number(project, num, fam, files, topic)
-                if not hits:
-                    continue
-                vol_src = f"том {own_vol}" if own_vol else volume_token(hits[0][0])
-                chosen = {"source": vol_src, "page": hits[0][1], "num": num, "unit": unit}
-            else:
-                pk, page = _lab_pk_page(lab)
-                if page == "" or (pk is not None and own_pk is not None and pk != own_pk) or \
-                        (pk is not None and own_pk is None):
-                    continue
-                chosen = {"source": re.sub(r",\s*стр\..*$", "", lab), "page": page, "num": num, "unit": unit}
-            break
-        if not chosen:
+                    cands.append((k + (20 if need == 1 else 0), nm.group(0), unit, lab, near))
+        if not cands:
+            continue                                      # нет кандидатов — остаётся подсказка
+        slots.append({"i": i, "ph": m.group(0), "inner": inner, "inner_w": inner_w, "fam": fam, "topic": topic,
+                      "unit_after": unit_after, "cands": cands, "vals": {_cn(c[1]) for c in cands}})
+    pick = dict(project=project, files=files, own_pk=own_pk, own_vol=own_vol, place=place)
+    groups: dict[tuple[str, frozenset], list[dict]] = {}
+    for s in slots:
+        if len(s["vals"]) == 1:                           # одно значение у всех кандидатов — как в v0.59
+            chosen = _fill_choose(s["cands"], s["fam"], s["topic"], **pick)
+            if chosen:
+                fills[s["i"]] = _fill_src_value(s, chosen)
+        elif s["inner_w"]:                                # несколько значений — только парами с другими заглушками
+            groups.setdefault((s["fam"], frozenset(s["vals"])), []).append(s)
+    # v0.59b, Т14а (п. 2, №61): «Свх = <… на входе …, мг/л>, Свых = <… на выходе …, мг/л>» при двух кандидатах одной
+    # единицы (4500 мг/л и 200 мг/л): каждой заглушке — свой кандидат по отличительным словам (вход/смываемой ↔
+    # выход/очищенной), соответствие взаимно однозначное и единственное, страница своя; иначе — не подставлять
+    for (_fam, vals), grp in groups.items():
+        if len(grp) != len(vals) or len(grp) > 3:
             continue
-        val = chosen["num"] if unit_after else f"{chosen['num']} {chosen['unit']}".strip()
-        fills[i] = (val, {"placeholder": m.group(0), "value": val, "source": chosen["source"],
-                          "page": chosen["page"], "how": FILL_HOW_SRC})
+        chosen_by: dict[str, dict] = {}
+        for v in vals:
+            ch = None
+            for s in grp:
+                ch = _fill_choose([c for c in s["cands"] if _cn(c[1]) == v], s["fam"], s["topic"], **pick)
+                if ch:
+                    break
+            if not ch:
+                break
+            chosen_by[v] = ch
+        if len(chosen_by) != len(vals):
+            continue
+        match = _fill_match_group(grp, chosen_by)
+        for n_, v in match.items():
+            fills[grp[n_]["i"]] = _fill_src_value(grp[n_], chosen_by[v])
     if not fills:
         return shall, []
     out: list[str] = []
@@ -1659,20 +1953,109 @@ def _fill_from_sources(a: dict, tok: str, shall: str, *, project: str | None, po
     return "".join(out), recs
 
 
+def _force_fn(a: dict):
+    """Том отмечен «Проверено — внести» (force_apply {"6.1": true} / {"*": true} / true): forced(том) → bool; forced("")
+    — верхнее «стало» (все тома, куда оно идёт, отмечены). Одно правило для fill_placeholders и filled_unreviewed."""
+    fa = a.get("force_apply")
+    fa = fa if isinstance(fa, dict) else ({"*": True} if fa is True else {})
+    own = {t for t, _s, _f in shall_parts(a) if t}
+    top_vols = [str(t) for t in (a.get("target_volumes") or []) if str(t) not in own]   # куда идёт верхнее «стало»
+
+    def forced(t: str) -> bool:
+        if fa.get("*"):
+            return True
+        if t:
+            return bool(fa.get(str(t)))
+        return bool(top_vols) and all(bool(fa.get(v)) for v in top_vols)
+    return forced
+
+
+def _fill_reconstruct(ai: str, recs: list) -> str:
+    """Заполненное «стало» по исходному «стало» ИИ и записям подстановки: каждая заглушка → значение первой ещё не
+    использованной записи с той же заглушкой (без записи — остаётся); запись без своей заглушки — текст не
+    восстановить → «»."""
+    rx = _ph_rx()
+    used = [False] * len(recs)
+    out: list[str] = []
+    pos = 0
+    for m in rx.finditer(ai or ""):
+        out.append(ai[pos: m.start()])
+        pos = m.end()
+        for k, r in enumerate(recs):
+            if not used[k] and isinstance(r, dict) and str(r.get("placeholder") or "") == m.group(0):
+                used[k] = True
+                out.append(str(r.get("value") or ""))
+                break
+        else:
+            out.append(m.group(0))
+    out.append((ai or "")[pos:])
+    return "".join(out) if all(used) else ""
+
+
+def _refill_unpaged(a: dict, tok: str, shall: str, recs: list, files: list[str], pages: dict) -> bool:
+    """Доработка после проверки (R1): записи «из «было»» БЕЗ СТРАНИЦЫ (v0.59.0 на Опочке: №11 «4.70», стр. «» ×4; №36)
+    сделаны без сверки со страницей места — когда кэш страниц тома теперь есть, «стало» возвращается к исходному ИИ
+    (edit_shall_ai), записи снимаются, и подстановка идёт заново по правилу v0.59b. Только если текущее «стало» — ровно
+    исходное с этими записями (ничто другое его не меняло; «стало» эксперта и отмеченные «Проверено — внести» сюда не
+    попадают). → откатили ли."""
+    if not any(isinstance(r, dict) and str(r.get("how") or "") == FILL_HOW_WAS and r.get("page") in ("", None)
+               for r in recs):
+        return False
+    if not any(f in files for f, _pg in pages):
+        return False
+    holder = (a.get("volume_edits") or {}).get(tok) if tok else a
+    if not isinstance(holder, dict):
+        return False
+    ai = str(holder.get("edit_shall_ai") or "")
+    if not ai or _fill_reconstruct(ai, recs) != shall:
+        return False
+    holder["edit_shall"] = ai
+    if tok:
+        fvv = a.get("filled_values_volume")
+        if isinstance(fvv, dict):
+            fvv.pop(str(tok), None)
+            if not fvv:
+                a.pop("filled_values_volume", None)
+    else:
+        a.pop("filled_values", None)
+    return True
+
+
 def fill_placeholders(project: str | None, a: dict, texts: dict[str, str]) -> tuple[int, list[str]]:
     """v0.59: подставить значения вместо заглушек во всех проверяемых «стало» ИИ ответа (checked_shalls; «стало»
     эксперта не трогается). Исходное «стало» ИИ — в edit_shall_ai (и volume_edits[том].edit_shall_ai; хранится первое,
     повторная перепроверка его не перезаписывает), записи — в filled_values (верхнее «стало») / filled_values_volume[том]
     ({placeholder, value, source, page, how}). → (сколько «стало» изменено, тексты страниц-источников подстановок — для
-    контекста сверки чисел). Повторный вызов на уже заполненном ответе ничего не меняет."""
+    контекста сверки чисел). Повторный вызов на уже заполненном ответе ничего не меняет.
+    Доработка после проверки (R5): «стало» тома, отмеченного «Проверено — внести» (force_apply), не трогается, как и
+    «стало» эксперта — иначе одобренный текст менялся бы молча и уходил в том «по решению эксперта»."""
     if a.get("needs_ai") and not (a.get("edit_shall") or "").strip():
         return 0, []
     rx = _ph_rx()
-    parts = [(t, s, f) for t, s, f in checked_shalls(a) if s.strip() and not _expert_field(a, f) and rx.search(s)]
-    if not parts and not filled_records(a):
-        return 0, []
-    calc = calc_real(a.get("calc_task"))
+    forced = _force_fn(a)
+    try:
+        oos = oos_volumes(project, "OOS") if project else {}
+    except Exception:  # noqa: BLE001
+        oos = {}
+    pages = (_project_corpus(project).get("pages") or {}) if project else {}
     ve = a.get("volume_edits") or {}
+    changed = 0
+    # записи v0.59.0 без страницы — откат к исходному «стало» ИИ и подстановка заново (R1)
+    for tok, shall, f in checked_shalls(a):
+        if _expert_field(a, f) or forced(tok):
+            continue
+        vols = [tok] if tok else [str(t) for t in (a.get("target_volumes") or [])]
+        files = [oos[v] for v in vols if v in oos]
+        fvv = a.get("filled_values_volume")
+        recs = list((fvv.get(str(tok)) if isinstance(fvv, dict) else None) or []) if tok else \
+            list(a.get("filled_values") or [])
+        if recs and _refill_unpaged(a, tok, shall, recs, files, pages):
+            changed += 1
+    parts = [(t, s, f) for t, s, f in checked_shalls(a)
+             if s.strip() and not _expert_field(a, f) and not forced(t) and rx.search(s)]
+    if not parts and not filled_records(a):
+        return changed, []
+    calc = calc_real(a.get("calc_task"))
     top_was = (a.get("edit_was") or "").strip() if a.get("was_verified") or not a.get("edit_was_unverified") else ""
     src_all = source_texts(project, a) if project else []
     src = source_texts(project, a, skip_tags=("ТОМ-АДРЕСАТ",)) if project else []
@@ -1682,11 +2065,6 @@ def fill_placeholders(project: str | None, a: dict, texts: dict[str, str]) -> tu
     pool = ([("задание расчётчику", calc_txt)] if calc_txt.strip() and calc else []) + src
     was_all = "\n".join([str(a.get("edit_was") or "")] +
                         [str(ed.get("edit_was") or "") for ed in ve.values() if isinstance(ed, dict)])
-    try:
-        oos = oos_volumes(project, "OOS") if project else {}
-    except Exception:  # noqa: BLE001
-        oos = {}
-    changed = 0
     ctx: list[str] = []
     for tok, shall, f in parts:
         ed = ve.get(tok) if tok else None
@@ -1695,9 +2073,10 @@ def fill_placeholders(project: str | None, a: dict, texts: dict[str, str]) -> tu
             was = str(ed["edit_was"])
         vols = [tok] if tok else [str(t) for t in (a.get("target_volumes") or [])]
         files = [oos[v] for v in vols if v in oos]
-        new, recs = _fill_from_was(a, tok, shall, was, project=project, calc=calc, files=files)
+        place = _fill_place(a, ed if tok else None, files)       # v0.59b, Т14а: страница места правки (+ надёжна ли)
+        new, recs = _fill_from_was(a, tok, shall, was, project=project, calc=calc, files=files, place=place)
         new, recs2 = _fill_from_sources(a, tok, new, project=project, pool=pool, was_all=was_all, confirm=confirm,
-                                        calc=calc, files=files)
+                                        calc=calc, files=files, place=place[:2] if place else None)
         recs += recs2
         if not recs or new == shall:
             continue
@@ -1714,10 +2093,16 @@ def fill_placeholders(project: str | None, a: dict, texts: dict[str, str]) -> tu
             a["edit_shall"] = new
             a["filled_values"] = list(a.get("filled_values") or []) + recs
         changed += 1
+    # v0.59b, Т14а (п. 3): у каждой записи — все ключи (потребители читают их без проверок); старые записи без ключа
+    # дополняются пустым значением, полные не меняются
+    for lst in [a.get("filled_values")] + (list(a["filled_values_volume"].values())
+                                           if isinstance(a.get("filled_values_volume"), dict) else []):
+        for r in (lst or []):
+            if isinstance(r, dict):
+                for k in ("placeholder", "value", "source", "page", "how"):
+                    r.setdefault(k, "")
     # страницы, откуда взяты значения (все записи ответа, не только этого прохода — иначе на повторной перепроверке
     # контекст сверки чисел другой и флаги «плавают»)
-    pages = (_project_corpus(project).get("pages") or {}) if project else {}
-    inv = {v: k for k, v in oos.items()}
     for r in filled_records(a):
         if str(r.get("how") or "") != FILL_HOW_SRC:
             continue
@@ -1755,18 +2140,9 @@ def filled_records(a: dict) -> list[dict]:
 def filled_unreviewed(a: dict) -> list[dict]:
     """Записи подстановки, «стало» которых эксперт ещё НЕ правил (expert_fields) и том не отмечен «проверено — внести»
     (force_apply {"6.1": true} / {"*": true}): пока они есть — правка «не завершена: значения подставлены программой —
-    проверьте». Верхнее «стало» считается, пока оно участвует в проверке (checked_shalls)."""
-    fa = a.get("force_apply")
-    fa = fa if isinstance(fa, dict) else ({"*": True} if fa is True else {})
-    own = {t for t, _s, _f in shall_parts(a) if t}
-    top_vols = [str(t) for t in (a.get("target_volumes") or []) if str(t) not in own]   # куда идёт верхнее «стало»
-
-    def forced(t: str) -> bool:
-        if fa.get("*"):
-            return True
-        if t:
-            return bool(fa.get(str(t)))
-        return bool(top_vols) and all(bool(fa.get(v)) for v in top_vols)
+    проверьте». Верхнее «стало» считается, пока оно участвует в проверке (checked_shalls). Отметка — _force_fn (одно
+    правило с fill_placeholders: отмеченное «стало» программа не заполняет)."""
+    forced = _force_fn(a)
     out: list[dict] = []
     chk = {f for _t, _s, f in checked_shalls(a)}
     if "edit_shall" in chk and not _expert_field(a, "edit_shall") and not forced(""):
@@ -1780,13 +2156,18 @@ def filled_unreviewed(a: dict) -> list[dict]:
 
 
 def filled_text(recs: list, n: int = 3) -> str:
-    """«<номер сертификата>» → «РОСС RU.CG04.H00023» (из «было», том 6.1, стр. 29); … — для причины и сдаточных."""
+    """«<номер сертификата>» → «РОСС RU.CG04.H00023» (из «было», том 6.1, стр. 29); … — для причины и сдаточных.
+    Запись с was_value (значение взято с страницы места, в «было» ИИ — другое): «… (из «было», том 6.1, стр. 29; в
+    «было» ИИ — «4.70»)»."""
     parts = []
     for r in recs[:n]:
         src = str(r.get("source") or "").strip()
         pg = str(r.get("page") or "").strip()
         how = str(r.get("how") or "").strip()
+        wv = str(r.get("was_value") or "").strip()
         where = ", ".join(x for x in (how, src, f"стр. {pg}" if pg else "") if x)
+        if wv:
+            where = (where + "; " if where else "") + f"в «было» ИИ — «{wv[:40]}»"
         parts.append(f"«{str(r.get('placeholder') or '')[:40]}» → «{str(r.get('value') or '')[:60]}»" +
                      (f" ({where})" if where else ""))
     return "; ".join(parts) + (f" и ещё {len(recs) - n}" if len(recs) > n else "")

@@ -392,9 +392,18 @@ def test_p7_status_is_one_source_of_truth(tmp_path, monkeypatch):
     import os
     import time
     pa = DW.project_paths("P7")["answers"]
+    # ревью v0.59b (F21): изменённость — по отпечатку ответа в строке перечня, не по времени файла: меняем сами ответы
+    data = json.loads(pa.read_text(encoding="utf-8"))
+    for a in data["answers"]:
+        a["edit_shall"] = (a.get("edit_shall") or "") + " Дополнено."
+    pa.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     os.utime(pa, (time.time() + 5, time.time() + 5))
-    assert DW.volume_statuses("P7") == {}
-    assert len([r for r in changes_rows("P7") if r["number"] == "1"]) == 1
+    # v0.59b, Т14а, п.6: статусы устаревшего перечня показываются с пометкой «по записи томов от …», а не прячутся
+    vs = DW.volume_statuses("P7")
+    assert vs and all("по записи томов" in d.get("stale", "") for per in vs.values() for d in per.values())
+    assert all("(по записи томов" in r["vol_status"] for r in changes_rows("P7") if r.get("vol_status"))
+    # строки по томам — как при свежем перечне (раньше при устаревшем верхняя правка схлопывалась в одну строку)
+    assert [r["volume"] for r in changes_rows("P7") if r["number"] == "1"] == ["6.1", "6.2"]
 
 
 def test_p7_pdf_finds_replaced_text_of_volume(tmp_path):

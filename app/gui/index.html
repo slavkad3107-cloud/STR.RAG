@@ -700,13 +700,43 @@ function forceVolumes(a) {
   return [...s].filter(t => t.trim()).sort();
 }
 function forceOn(a, tok) { const fa = a.force_apply || {}; return !!(fa["*"] || fa[String(tok)]); }
+/* v0.59b, Т14а, п.1: заглушки, оставшиеся в «стало» («<5920 м>», «____ (уточнить)», «[Название …]») — тот же распознаватель,
+   что у «ПРАВКА НЕ ЗАВЕРШЕНА» (block1_answers._PLACEHOLDER_RX) + «[… уточнить …]»/«(уточнить)»; с ними правка при записи не
+   вносится и по отметке «Проверено — внести» (docx_writer.shall_placeholders) */
+function phRx() {
+  return /<[^<>\n]{2,80}>|_{3,}(?:\s*\(\s*уточнить\s*\))?|(?<![А-Яа-яA-Za-z])(?:ХХ+|XX+)(?![А-Яа-яA-Za-z])|\[[^\[\]\n]{0,40}(?:назван|наименован|номер|дат[аы]|значени|адрес|указать|уточнить)[^\[\]\n]{0,40}\]|\(\s*уточнить\s*\)/gi;
+}
+function shallPlaceholders(text) {
+  const out = [];
+  for (const m of String(text || "").matchAll(phRx())) { const t = m[0].replace(/\s+/g, " ").trim(); if (t && !out.includes(t)) out.push(t); }
+  return out;
+}
+function placeholderWarn(phs) {
+  if (!phs.length) return "";
+  return `<span class="warn">⚠ в «стало» остались заглушки: «${esc(phs.slice(0, 4).join("», «"))}»${phs.length > 4 ? ` и ещё ${phs.length - 4}` : ""} — при записи правка не внесётся и по отметке: впишите значения и отметьте снова</span>`;
+}
+function forceShall(a, tok) {
+  const ve = (a.volume_edits || {})[String(tok)];
+  const own = ve && String(ve.edit_shall || "").trim();
+  return own && !/см\.\s*поле|edit_shall/i.test(own) ? own : String(a.edit_shall || "");
+}
+/* ревью v0.59b (F1): заглушки «стало» этого тома — КАК ИХ УВИДИТ ЗАПИСЬ (сервер, api_answers.force_placeholders =
+   docx_writer.force_shall_placeholders: с «____ (уточнить)», которое программа ставит вместо неподтверждённого реквизита —
+   у №37 в сыром «стало» заглушек нет, а запись отказывает); сервер поля не дал — по сырому тексту (shallPlaceholders) */
+function forcePlaceholders(a, tok) {
+  const fp = a.force_placeholders;
+  if (fp && typeof fp === "object" && Array.isArray(fp[String(tok)])) return fp[String(tok)];
+  return shallPlaceholders(tok === "*" ? a.edit_shall : forceShall(a, tok));
+}
 function forceBox(a) {
   if (a.status === "rejected") return "";
   if (!String(a.edit_shall || "").trim() && !Object.values(a.volume_edits || {}).some(e => e && String(e.edit_shall || "").trim())) return "";
   const vols = forceVolumes(a);
   const toks = vols.length ? vols : ["*"];
-  return `<div class="mut" style="margin-top:4px"><b>ПРОВЕРЕНО — ВНЕСТИ</b> (ваше решение: правка вносится в том при записи, даже если программа увела её вручную — чужой ПК, противоречие с другой правкой, заглушка, косметика, подставленные значения; защиты структуры тома остаются; в документах — «⚠ внесено по решению эксперта»):</div>` +
-    toks.map(t => `<label style="display:inline-block;margin-right:12px"><input type="checkbox" data-force="${esc(t)}" ${forceOn(a, t) ? "checked" : ""}> внести в ${t === "*" ? "все тома" : "том " + esc(t)}</label>`).join("");
+  return `<div class="mut" style="margin-top:4px"><b>ПРОВЕРЕНО — ВНЕСТИ</b> (ваше решение: правка вносится в том при записи, даже если программа увела её вручную — чужой ПК, противоречие с другой правкой, косметика, подставленные значения; защиты структуры тома и запрет на заглушки «<…>»/«____» в «стало» остаются; в документах — «⚠ внесено по решению эксперта»):</div>` +
+    toks.map(t => `<label style="display:inline-block;margin-right:12px"><input type="checkbox" data-force="${esc(t)}" ${forceOn(a, t) ? "checked" : ""}> внести в ${t === "*" ? "все тома" : "том " + esc(t)}</label>` +
+                  (t === "*" ? "" : placeholderWarn(forcePlaceholders(a, t)))).join("") +
+    (toks.length === 1 && toks[0] === "*" ? placeholderWarn(forcePlaceholders(a, "*")) : "");
 }
 /* v0.59, п.3: значения, которые программа подставила вместо заглушек ИИ (filled_values / filled_values_volume:
    {placeholder, value, source, page, how}) — ««<номер>» → «206» (из ПОС, стр. 12)» */
@@ -715,8 +745,11 @@ function filledNote(list) {
   for (const f of list || []) {
     const v = String((f && f.value) || "").trim();
     if (!v) continue;
-    const src = String(f.source || "").trim() || (String(f.how || "").includes("было") ? "«было» тома" : "источника ответа");
-    const s = (f.placeholder ? `«${String(f.placeholder).slice(0, 50)}» → ` : "") + `«${v.slice(0, 60)}» (из ${src}${f.page ? `, стр. ${f.page}` : ""})`;
+    // v0.59b, Т14а, п.3: источник — в том же виде, что в сдаточных (answers_table.fill_source_text): «из «было»: том 6.1,
+    // стр. 101» / «из источника ответа: ПОС, стр. 12»
+    const how = String(f.how || "").includes("было") ? "«было»" : "источника ответа";
+    const src = String(f.source || "").replace(/\s+/g, " ").trim();
+    const s = (f.placeholder ? `«${String(f.placeholder).slice(0, 50)}» → ` : "") + `«${v.slice(0, 60)}» (из ${how}${src ? `: ${src}` : ""}${f.page ? `, стр. ${f.page}` : ""})`;
     if (!seen.has(s)) { seen.add(s); out.push(s); }
   }
   return out.join("; ");
@@ -750,7 +783,9 @@ function previewBlock(ch, cands) {
   let h = `<div style="margin:4px 0;padding:4px 6px;border-left:3px solid var(--b)">` +
     `<div class="mut"><b>том ${esc(ch.volume)}</b> · ${esc(ruSec(ch.placed || ""))}${forcedTag}${ch.hint && !hintNoted ? ` <span class="warn">(${esc(ch.hint)})</span>` : ""}</div>` +
     ((ch.filled || []).length ? `<div class="mut">◈ подставлено программой (проверить): ${esc(filledNote(ch.filled))}</div>` : "") +
-    (ch.mode === "manual" && shall ? `<div><label><input type="checkbox" data-force="${esc(ch.volume)}" ${ch.force_apply ? "checked" : ""}> Проверено — внести в том ${esc(ch.volume)}${ch.force_apply ? " (отмечено; внести не удалось — см. причину выше)" : ""}</label></div>` : "");
+    (ch.mode === "manual" && shall ? `<div><label><input type="checkbox" data-force="${esc(ch.volume)}" ${ch.force_apply ? "checked" : ""}> Проверено — внести в том ${esc(ch.volume)}${ch.force_apply ? " (отмечено; внести не удалось — см. причину выше)" : ""}</label>` +
+                                     // v0.59b, Т14а, п.1: то же предупреждение о заглушках у галочки предпросмотра
+                                     `${placeholderWarn(shallPlaceholders(shall))}</div>` : "");
   if (was && shall) {
     const d = diffHtml(was, shall);
     h += clipBox("Было / найдено в томе (удалённое зачёркнуто):", d.was, was.length) +
@@ -921,10 +956,18 @@ function showAns(i) {
   $("ansDetail").querySelectorAll("[data-force]").forEach(cb => cb.onchange = async () => {
     const tok = cb.dataset.force, on = cb.checked;
     const where = tok === "*" ? "все тома" : `том ${tok}`;
+    // v0.59b, Т14а, п.1: заглушки в «стало» — отметка сохранится, но при записи правка не внесётся: предупредить сразу
+    const phs = forcePlaceholders(a, tok);                 // ревью v0.59b (F1): как при записи, с «____ (уточнить)»
+    if (on && phs.length && !confirm(`Ответ №${a.number} — в «стало» остались заглушки: «${phs.slice(0, 4).join("», «")}».\n\n` +
+        "С заглушками правка при записи в том НЕ внесётся и по вашей отметке (вручную с причиной «отмечено «внести», но в «стало» " +
+        "остались заглушки»). Впишите значения в «стало» и отметьте снова. Всё равно поставить отметку?")) { cb.checked = false; return; }
     if (on && flagged(a) && !confirm(`Ответ №${a.number} — пометки проверки: ${a.review_flags.join("; ")}.\n\n` +
         `Внести правку в ${where} по вашему решению? Программа сама её не внесла бы; в документах статус будет ` +
         "«⚠ внесено по решению эксперта», защиты структуры тома (таблица, список, граница пункта) остаются.")) { cb.checked = false; return; }
     try {
+      // ревью v0.59b (F14): сервер после отметки перепроверяет флаги ответа по текстам томов (первый раз — загрузка томов,
+      // до полминуты) — сказать об этом сразу, а не молчать
+      toast(`Сохраняю отметку (${where}) и перепроверяю флаги ответа №${a.number} — первый раз это может занять до полуминуты…`);
       await api("corr_force", {project: P, number: a.number, volume: tok, on});
       toast(on ? `Отмечено «Проверено — внести» (${where}). Нажмите «🔎 Проверить размещение» — правка встанет в том при записи.`
                : `Отметка «Проверено — внести» (${where}) снята.`);

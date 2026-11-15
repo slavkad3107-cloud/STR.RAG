@@ -70,18 +70,18 @@ def test_force_for_and_filled_for(DW):
     assert DW.filled_for(a2, "6.1")[0]["value"] == "206" and DW.filled_for(a2, "6.2")[0]["value"] == "7"
     assert DW.filled_for({"_filled": [{"value": ""}, {"value": "5"}]}, "6.1") == \
         [{"placeholder": "", "value": "5", "source": "", "page": "", "how": ""}]
-    assert DW.filled_note(f) == "«<номер>» → «206» (из ПОС, стр. 12)"
+    assert DW.filled_note(f) == "«<номер>» → «206» (из источника ответа: ПОС, стр. 12)"
 
 
 def test_filled_mark_marks_value_once_by_word_boundary(DW):
     f = [{"placeholder": "<номер>", "value": "206", "source": "ПОС", "page": 12}]
     t = DW.filled_mark("Разрешение № 206 от 2061 года, 206 м", f)
-    assert t.count("[◈ подставлено из ПОС, стр. 12 — проверить]") == 1 and t.startswith("Разрешение № 206 [◈")
+    assert t.count("[◈ подставлено из источника ответа: ПОС, стр. 12 — проверить]") == 1 and t.startswith("Разрешение № 206 [◈")
     assert "2061 [◈" not in t                                            # граница слова
     assert DW.filled_mark(t, f) == t                                     # повторно не помечается
     # пометка «[⚠ …]» у того же значения остаётся перед «◈»
     t2 = DW.filled_mark("длина 500 м [⚠ число не подтверждено] далее", [{"value": "500 м", "source": "ПОС"}])
-    assert "500 м [⚠ число не подтверждено] [◈ подставлено из ПОС — проверить] далее" in t2
+    assert "500 м [⚠ число не подтверждено] [◈ подставлено из источника ответа: ПОС — проверить] далее" in t2
     assert DW.filled_mark("текст", []) == "текст" and DW.filled_mark("", f) == ""
 
 
@@ -189,7 +189,7 @@ def test_p3_filled_values_without_force_manual_with_force_replace(DW):
     plan, _ = DW.plan_corrections(_doc16(), [a], "6.1")
     e = plan[0]
     assert e["mode"] == "manual" and e["filled"] == DW.filled_for(a, "6.1")
-    assert e["hint"].startswith("значения подставлены программой («<значение по ПОС>» → «206» (из ПОС, том 5.1, стр. 12))"
+    assert e["hint"].startswith("значения подставлены программой («<значение по ПОС>» → «206» (из источника ответа: ПОС, том 5.1, стр. 12))"
                                 " — проверьте и отметьте «Проверено — внести»"), e["hint"]
     plan, _ = DW.plan_corrections(_doc16(), [dict(a, force_apply={"6.1": True})], "6.1")
     e = plan[0]
@@ -224,7 +224,7 @@ def test_p3_filled_values_volume_without_volume_edit_not_lost(DW):
     # план без отметки — вручную с причиной про подставленные значения; с отметкой — замена и причина в forced_warn
     plan, _ = DW.plan_corrections(_doc16(), vol, "6.1")
     assert plan[0]["mode"] == "manual" and "значения подставлены программой" in plan[0]["hint"]
-    assert "привозной водой [◈ подставлено из ПОС, том 5.1.1.1, стр. 12 — проверить]" in DW.filled_mark(
+    assert "привозной водой [◈ подставлено из источника ответа: ПОС, том 5.1.1.1, стр. 12 — проверить]" in DW.filled_mark(
         vol[0]["edit_shall"], plan[0]["filled"])
     vol_f = DW._volume_answers([dict(a, force_apply={"6.1": True})], [s61, s62], 0, s61)
     plan, _ = DW.plan_corrections(_doc16(), vol_f, "6.1")
@@ -271,7 +271,7 @@ def test_p4_write_report_table_and_word_note(tmp_path, monkeypatch):
     assert rows["16"]["forced"] and "внесено по решению эксперта («Проверено — внести»)" in rows["16"]["note"]
     assert rows["9"]["status"].startswith("⚠ вставлено по решению эксперта") and rows["9"]["forced"]
     assert rows["23"]["status"] == "вручную" and "значения подставлены программой" in rows["23"]["note"]
-    assert rows["23"]["filled"] == FILLED and "206 [◈ подставлено из ПОС, том 5.1, стр. 12 — проверить]" in rows["23"]["shall"]
+    assert rows["23"]["filled"] == FILLED and "206 [◈ подставлено из источника ответа: ПОС, том 5.1, стр. 12 — проверить]" in rows["23"]["shall"]
     assert rep["stats"]["forced"] == 2 and rep["stats"]["replace"] == 1 and rep["stats"]["insert"] == 1
     # тело тома — без пометки «◈» (правка №23 вручную — её текст только в «_РУЧНЫХ_ПРАВКАХ» с пометкой)
     from docx import Document
@@ -279,7 +279,7 @@ def test_p4_write_report_table_and_word_note(tmp_path, monkeypatch):
     assert "◈" not in body and S16 in body
     manual = next(p for p in pp["out"].glob("*_РУЧНЫЕ_ПРАВКИ.docx"))
     mt = "\n".join(p.text for p in Document(str(manual)).paragraphs)
-    assert "206 [◈ подставлено из ПОС, том 5.1, стр. 12 — проверить]" in mt
+    assert "206 [◈ подставлено из источника ответа: ПОС, том 5.1, стр. 12 — проверить]" in mt
     # примечание Word у внесённой по решению эксперта — «⚠ ПРОВЕРИТЬ: внесено по решению эксперта — …»
     import zipfile
     with zipfile.ZipFile(str(outs[0])) as z:
@@ -292,9 +292,9 @@ def test_p4_write_report_table_and_word_note(tmp_path, monkeypatch):
     from pmoos.output.changes_table import changes_rows
     cr = {r["number"]: r for r in changes_rows("Т")}
     assert cr["16"]["vol_status"].startswith("в томе: ⚠ внесено по решению эксперта — ответ помечен")
-    assert "подставлено программой: «<значение по ПОС>» → «206» (из ПОС, том 5.1, стр. 12)" in cr["23"]["vol_status"] \
+    assert "подставлено программой: «<значение по ПОС>» → «206» (из источника ответа: ПОС, том 5.1, стр. 12)" in cr["23"]["vol_status"] \
         or "значения подставлены программой" in cr["23"]["vol_status"]
-    assert "206 [◈ подставлено из ПОС, том 5.1, стр. 12 — проверить]" in cr["23"]["shall"]
+    assert "206 [◈ подставлено из источника ответа: ПОС, том 5.1, стр. 12 — проверить]" in cr["23"]["shall"]
     # volume_statuses несёт признаки
     vs = DW.volume_statuses("Т")
     assert vs["16"]["6.1"]["forced"] and vs["23"]["6.1"]["filled"] == FILLED
@@ -324,7 +324,7 @@ def test_p2_pdf_annotation_marks_forced_and_filled(tmp_path):
     from pmoos.output.pdf_patch import annotate_pdf
     items = [{"number": "16", "edit_was": "Kolichestvo othodov chernykh metallov 206 t.", "edit_shall": "Novyi tekst 206 t.",
               "edit_location": "п. 5.1", "warn": "⚠ внесено по решению эксперта — косметика", "forced": True,
-              "filled_note": "«<x>» → «206» (из ПОС, стр. 12)", "edit_shall_marked": "Novyi tekst 206 [◈ подставлено из ПОС, стр. 12 — проверить] t.",
+              "filled_note": "«<x>» → «206» (из источника ответа: ПОС, стр. 12)", "edit_shall_marked": "Novyi tekst 206 [◈ подставлено из источника ответа: ПОС, стр. 12 — проверить] t.",
               "applied": True}]
     out = tmp_path / "o.pdf"
     annotate_pdf(src, items, out)
@@ -336,8 +336,8 @@ def test_p2_pdf_annotation_marks_forced_and_filled(tmp_path):
     # проверка R-apply: правка уже внесена — «перед внесением» ей не подходит
     assert "⚠ ПРОВЕРИТЬ ВНЕСЁННОЕ: внесено по решению эксперта — косметика" in t
     assert "ПЕРЕД ВНЕСЕНИЕМ" not in t
-    assert "◈ ПОДСТАВЛЕНО ПРОГРАММОЙ (проверить): «<x>» → «206» (из ПОС, стр. 12)" in t
-    assert "[◈ подставлено из ПОС, стр. 12 — проверить]" in t
+    assert "◈ ПОДСТАВЛЕНО ПРОГРАММОЙ (проверить): «<x>» → «206» (из источника ответа: ПОС, стр. 12)" in t
+    assert "[◈ подставлено из источника ответа: ПОС, стр. 12 — проверить]" in t
 
 
 def test_p2_pdf_wording_forced_vs_plain_and_loose_summary(tmp_path):
@@ -376,8 +376,8 @@ def test_p2_pdf_items_carry_forced_status_before_write(DW):
     a2 = _ans("23", W16, W16 + " Принято 206 т.", filled_values=FILLED)
     plan, ix = DW.plan_corrections(_doc16(), [a2], "6.1")
     it = DW._pdf_items(plan, ix)[0]
-    assert it["filled_note"] == "«<значение по ПОС>» → «206» (из ПОС, том 5.1, стр. 12)"
-    assert "206 [◈ подставлено из ПОС, том 5.1, стр. 12 — проверить]" in it["edit_shall_marked"]
+    assert it["filled_note"] == "«<значение по ПОС>» → «206» (из источника ответа: ПОС, том 5.1, стр. 12)"
+    assert "206 [◈ подставлено из источника ответа: ПОС, том 5.1, стр. 12 — проверить]" in it["edit_shall_marked"]
 
 
 # ───────────── п.1: сервер ─────────────
@@ -475,7 +475,7 @@ def test_p1_ui_script_parses_and_has_force_checkbox(tmp_path):
 
 
 def test_p1_ui_force_box_and_filled_note_in_node(tmp_path):
-    o = _node(tmp_path, _js_functions("forceVolumes", "forceOn", "forceBox", "filledNote", "filledBox") + r"""
+    o = _node(tmp_path, _js_functions("phRx", "shallPlaceholders", "placeholderWarn", "forceShall", "forceVolumes", "forceOn", "forcePlaceholders", "forceBox", "filledNote", "filledBox") + r"""
 const a = {status: "accepted", edit_shall: "x", target_volumes: ["6.1", "6.2"], volume_edits: {"6.3": {edit_shall: "y"}},
            force_apply: {"6.1": true}, filled_values: [{placeholder: "<номер>", value: "206", source: "ПОС", page: 12}],
            filled_values_volume: {"6.2": [{value: "7", how: "из «было»"}]}};
@@ -489,15 +489,15 @@ console.log(JSON.stringify({vols: forceVolumes(a), on61: forceOn(a, "6.1"), on62
     assert 'data-force="6.1" checked' in o["box"] and 'data-force="6.2" >' in o["box"] and "внести в том 6.3" in o["box"]
     assert "ПРОВЕРЕНО — ВНЕСТИ" in o["box"] and o["rej"] == "" and o["empty"] == ""
     assert 'data-force="*"' in o["noVols"] and "все тома" in o["noVols"]
-    assert o["note"] == "«<номер>» → «206» (из ПОС, стр. 12)"
-    assert "◈ Программа подставила значения" in o["fb"] and "том 6.2: «7» (из «было» тома)" in o["fb"]
+    assert o["note"] == "«<номер>» → «206» (из источника ответа: ПОС, стр. 12)"
+    assert "◈ Программа подставила значения" in o["fb"] and "том 6.2: «7» (из «было»)" in o["fb"]
 
 
 def test_p1_ui_preview_block_shows_forced_and_checkbox_in_node(tmp_path):
     js = _js()
     sec = re.search(r"^const SEC_RU = .*?;\n", js, re.S | re.M).group(0) + re.search(r"^const SEC_LAT_RX = .*?;\n", js, re.S | re.M).group(0)
     o = _node(tmp_path, sec + _js_functions("ruSec", "diffTokens", "joinWords", "diffWords", "diffHtml", "clipBox",
-                                            "filledNote", "previewBlock") + r"""
+                                            "phRx", "shallPlaceholders", "placeholderWarn", "filledNote", "previewBlock") + r"""
 const forced = previewBlock({volume: "6.1", placed: "ЗАМЕНА", mode: "replace", forced: true, was: "a b", shall: "a c", hint: "⚠ внесено по решению эксперта — косметика"}, []);
 const manual = previewBlock({volume: "6.1", placed: "в конец тома", mode: "manual", was: "", shall: "новый", hint: "косметика",
                              filled: [{placeholder: "<x>", value: "206", source: "ПОС"}]}, []);
@@ -508,6 +508,6 @@ console.log(JSON.stringify({forced, manual, failed, plain}));
 """)
     assert "⚠ внесено по решению эксперта («Проверено — внести»)" in o["forced"]
     assert 'data-force="6.1" >' in o["manual"] and "Проверено — внести в том 6.1" in o["manual"]
-    assert "◈ подставлено программой (проверить): «&lt;x&gt;» → «206» (из ПОС)" in o["manual"]   # esc() экранирует «<»
+    assert "◈ подставлено программой (проверить): «&lt;x&gt;» → «206» (из источника ответа: ПОС)" in o["manual"]   # esc() экранирует «<»
     assert 'data-force="6.2" checked' in o["failed"] and "внести не удалось" in o["failed"]
     assert "data-force" not in o["plain"] and "по решению эксперта" not in o["plain"]

@@ -188,7 +188,7 @@ def test_ready_state_and_flags_until_expert_checks():
     a = _filled_answer()
     rs = B.ready_state(a)
     assert rs["incomplete"] and rs["reason"].startswith("проверить значения, подставленные программой")
-    assert "«<дата>» → «28.02.2019» (из «было», том 6.1)" in rs["reason"]
+    assert "«<дата>» → «28.02.2019» (из «было»: том 6.1)" in rs["reason"]   # v0.59b, F13: один вид источника
     assert "значения подставлены программой" in T.review_flags(a)
     notes = T.t13_notes(a)
     assert any(x.startswith("◈ ПОДСТАВЛЕНО ПРОГРАММОЙ ВМЕСТО ЗАГЛУШЕК ИИ") and "проверить" in x for x in notes)

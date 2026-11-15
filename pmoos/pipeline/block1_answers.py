@@ -728,11 +728,18 @@ def _wipes_note(a: dict) -> str:
 def _filled_note(a: dict, lead: str = "значения подставлены программой вместо заглушек ИИ — проверить: ") -> str:
     """v0.59 (fill): «значения подставлены программой вместо заглушек — проверить: «<…>» → «…» (из «было», том 6.1,
     стр. 29)…» для записей, которых эксперт ещё не проверил (volumes.filled_unreviewed); «» — нечего."""
-    from .volumes import filled_unreviewed, filled_text
+    from .volumes import filled_unreviewed
     recs = filled_unreviewed(a)
     if not recs:
         return ""
-    return lead + filled_text(recs, 3)
+    # ревью v0.59b (F13, п.3): источник в одном виде со всеми сдаточными («из «было»: том 6.1, стр. 29» —
+    # answers_table.filled_records_text), а не volumes.filled_text с запятой
+    try:
+        from ..output.answers_table import filled_records_text
+        return lead + filled_records_text(recs, 3)
+    except Exception:  # noqa: BLE001 — запасной вариант
+        from .volumes import filled_text
+        return lead + filled_text(recs, 3)
 
 
 def overclaim_reason(a: dict) -> str:
@@ -893,6 +900,16 @@ def overclaim_text(a: dict, reason: str) -> str:
     return f"{_PREFIX} — требуется: {need}. После получения данных правка вносится в: {loc}.\n{_DRAFT_MARK}{draft}"
 
 
+def _fill_src_legacy(text: str) -> str:
+    """Ревью v0.59b (F13): сохранённая причина v0.59.0 «(из «было», том 6.1, стр. 101)» → общий вид с двоеточием
+    (answers_table.fill_source_legacy); сбой импорта — текст как есть."""
+    try:
+        from ..output.answers_table import fill_source_legacy
+        return fill_source_legacy(text)
+    except Exception:  # noqa: BLE001
+        return text
+
+
 def ready_state(a: dict) -> dict:
     """ЕДИНАЯ ПОДПИСЬ «правка не завершена» (Т9, для answers_table и сервера): {incomplete, reason, prefix}.
     prefix — в ответе стоит приставка «ПРАВКА НЕ ЗАВЕРШЕНА» (answer_overclaims; её ведёт recheck_overclaim), reason —
@@ -904,8 +921,14 @@ def ready_state(a: dict) -> dict:
     учитывается (отклонённый — решает вызывающий)."""
     from .volumes import checked_shalls, expert_shall as _expert_shall
     if a.get("answer_overclaims"):
-        reason = str(a.get("overclaim_reason") or "").strip() or not_ready_reason(a) or "см. ответ"
-        return {"incomplete": True, "reason": reason, "prefix": True}
+        reason = str(a.get("overclaim_reason") or "").strip()
+        # v0.59b, Т14а, п.5: часть причины о подставленных значениях живёт по volumes.filled_unreviewed — отметка
+        # «Проверено — внести» (или её снятие) без перепроверки ответа не должна оставлять в карточке и сдаточных
+        # устаревшее «проверить значения, подставленные программой» (№28 после отметки) или прятать вернувшееся
+        if reason and ("подставлен" in reason) != bool(_filled_note(a)):
+            reason = not_ready_reason(a)
+        reason = reason or not_ready_reason(a) or "см. ответ"
+        return {"incomplete": True, "reason": _fill_src_legacy(reason), "prefix": True}
     calc = calc_task_real(a.get("calc_task")) and not _expert_shall(a)
     # Т9fix: «стало» — проверяемые (checked_shalls), без верхнего поля ИИ, которое в тома не идёт (№31, 54)
     edit = "\n".join([s for _t, s, _f in checked_shalls(a)] + [str(a.get("correction") or "")]).strip()
@@ -2830,6 +2853,7 @@ def edit_answer(project: str, number: str, fields: dict) -> dict:
                 _verify_ve_was(a, _ve_fields, _texts)
                 _reflag(project, [a], _texts)
                 a["flags_rechecked_at"] = datetime.now().isoformat(timespec="seconds")
+                a.pop("flags_stale", None)   # ревью v0.59b (F14): отметки до правки ставились без своей перепроверки
         except Exception:  # noqa: BLE001 — перепроверка вторична, правка сохраняется
             a["flags_stale"] = True
     _save(project, data)

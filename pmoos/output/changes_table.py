@@ -39,6 +39,8 @@ def _vol_status(st: dict | None) -> str:
     from .docx_writer import clip_phrases, dedup_reasons
     s = str(st["status"])
     fill = _filled_src_note(st)
+    # v0.59b, Т14а, п.6: перечень старше ответов — статус показывается с пометкой «по записи томов от …», а не прячется
+    stale = f" ({st['stale']})" if st.get("stale") else ""
     if s == "вручную":
         why = re.sub(r"^в разделе ручного размещения;?\s*", "", str(st.get("note") or "")).strip()
         # v0.58, Т13, п.2 (доработка): причина из частей («своя; противоречит правке №7 …») обрезалась на 220 знаках
@@ -47,10 +49,21 @@ def _vol_status(st: dict | None) -> str:
         if fill and "подставлены программой" not in why:
             why = (why + "; " if why else "") + fill
         s = "вручную" + (f" — {clip_phrases(dedup_reasons(why), 1000)}" if why else "")
-        return "в томе: " + s
+        return "в томе: " + s + stale
+    if s == "пропуск":
+        # v0.59b, Т14а, п.4 (№11/№36): причина пропуска — та же, что в перечне («менять нечего: после подстановки
+        # значений программой «стало» совпало с томом — правка ИИ пустая, составьте изменение по замечанию») — ТОЛЬКО
+        # у пропуска после подстановки (filled_skip; у перечня без признака — по тексту причины). Обычный пропуск
+        # (нет «стало» / «стало» = «было») — как до v0.59b: «в томе: пропуск» (ревью v0.59b, F2)
+        why = str(st.get("note") or "").strip()
+        if not (st.get("filled_skip") or (fill and "подстановк" in why)):
+            return "в томе: пропуск" + stale
+        if fill and "подставлен" not in why:
+            why = (why + "; " if why else "") + fill
+        return "в томе: пропуск" + (f" — {clip_phrases(dedup_reasons(why), 1000)}" if why else "") + stale
     if fill and "подставлен" not in s:
         s = s + "; " + fill
-    return "в томе: " + clip_phrases(dedup_reasons(s), 1000)
+    return "в томе: " + clip_phrases(dedup_reasons(s), 1000) + stale
 
 
 def changes_rows(project: str) -> list[dict]:
@@ -147,6 +160,20 @@ def changes_rows(project: str) -> list[dict]:
     return rows
 
 
+def statuses_warning(project: str) -> str:
+    """v0.59b, Т14а, п.6: общая строка-предупреждение для ТАБЛИЦЫ, когда перечень корректировки старше ответов, а КАКИЕ
+    ответы менялись, по decisions.jsonl определить нельзя (тогда пометка стоит у всех строк) — «статусы «в томе» — по
+    записи томов от ДД.ММ ЧЧ:ММ; ответы менялись позже — перезапишите тома»; «» — перечень свежий или пометки у строк."""
+    try:
+        from .docx_writer import volume_statuses_meta
+        meta = volume_statuses_meta(project)
+    except Exception:  # noqa: BLE001
+        return ""
+    if not meta.get("stale") or meta.get("changed"):
+        return ""
+    return "⚠ статусы «в томе» — " + str(meta.get("note") or "по записи томов; ответы менялись позже — перезапишите тома")
+
+
 def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> Path:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
@@ -167,6 +194,11 @@ def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> P
     st_ru = {"proposed": "не проверен", "accepted": "принят",
              "edited": "правка", "rejected": "отклонён"}
     warn_fill = PatternFill("solid", fgColor="FDE3D6")
+    sw = statuses_warning(project)
+    if sw:
+        # v0.59b, Т14а, п.6: перечень старше ответов, изменённые ответы не определить — предупреждение первой строкой
+        ws.append(["⚠", "", "", "", "", sw, "", ""])
+        ws.cell(row=ws.max_row, column=6).fill = warn_fill
     for r in rows:
         # статус и пометки проверки — те же, что в таблице ответов (Т8, C5); Т13, п.7: и статус строки перечня тома
         # («в томе: ⚠ заменено — …», «в томе: вручную — причина») — тот же, что в перечне, PDF и примечании Word

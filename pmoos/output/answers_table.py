@@ -315,9 +315,8 @@ def _bound_label(lab) -> tuple[str, str, str] | None:
 
 def _bound_spots(t: str, masked: str, a: dict) -> list[int]:
     """Концы чисел с подписью и пикетов из меток детектора — места пометки «[⚠ число не подтверждено]»."""
-    labs = [lab for lab in a.get("unsupported_numbers") or []]
-    side = a.get("unsupported_numbers_side") or {}
-    for lst in (side.values() if isinstance(side, dict) else []):
+    labs, side = _labels_wo_filled(a)                 # v0.59b, Т14а, п.2: без чисел, подставленных программой
+    for lst in side.values():
         labs += list(lst or [])
     out: list[int] = []
     low = t.lower().replace("ё", "е")
@@ -398,7 +397,8 @@ def _number_labels(a: dict) -> tuple[set, set]:
         return _canon_num(m.group(0)), ((um.lastgroup or "") if um else "")
     unconf: set = set()
     calc: set = set()
-    for lab in a.get("unsupported_numbers") or []:
+    uns, side = _labels_wo_filled(a)                  # v0.59b, Т14а, п.2: без чисел, подставленных программой (№12)
+    for lab in uns:
         s = str(lab).strip()
         if s.endswith(_CALC_SUFFIX):
             p = parse(s[:-len(_CALC_SUFFIX)])
@@ -410,8 +410,7 @@ def _number_labels(a: dict) -> tuple[set, set]:
             p = parse(s)
             if p:
                 unconf.add(p)
-    side = a.get("unsupported_numbers_side") or {}
-    for lst in (side.values() if isinstance(side, dict) else []):
+    for lst in side.values():
         for lab in lst or []:
             if _bound_label(lab):
                 continue
@@ -535,9 +534,8 @@ def _mark_numbers(text: str, a: dict) -> str:
     if not text:
         return text
     unconf, calc = _number_labels(a)
-    side = a.get("unsupported_numbers_side") or {}
-    bound = any(_bound_label(x) for x in list(a.get("unsupported_numbers") or []) +
-                [y for lst in (side.values() if isinstance(side, dict) else []) for y in (lst or [])])
+    uns_, side = _labels_wo_filled(a)                 # v0.59b, Т14а, п.2: без чисел, подставленных программой
+    bound = any(_bound_label(x) for x in uns_ + [y for lst in side.values() for y in (lst or [])])
     if not (unconf or calc or bound):
         return text
     try:
@@ -600,11 +598,89 @@ def mark_text(text: str, a: dict, *, numbers: bool = True) -> str:
 MARK_FILL = "[◈ подставлено из {src} — проверить]"
 
 
-def _fill_mark(r: dict) -> str:
-    src = str(r.get("source") or "").strip() or ("«было» тома" if "было" in str(r.get("how") or "") else "источника")
-    pg = str(r.get("page") or "").strip()
+def fill_source_text(r: dict) -> str:
+    """v0.59b, Т14а, п.3: ОДИН формат источника подставленного значения во всех сдаточных («Ответы», ТАБЛИЦА, перечень,
+    «_РУЧНЫЕ_ПРАВКИ», выноски PDF, карточка): «из «было»: том 6.1, стр. 101» / «из источника ответа: ПОС1_том 5.1.3,
+    стр. 100»; без страницы — без «, стр.»; без имени источника — только вид («из «было»»). Раньше docx_writer писал
+    «из том 6.1, стр. 101» (без вида, с ошибкой падежа), answers_table — «из «было»: том 6.1, стр. 101»."""
     how = "«было»" if "было" in str(r.get("how") or "") else "источника ответа"
-    return MARK_FILL.format(src=f"{how}: {src}" + (f", стр. {pg}" if pg else ""))
+    src = re.sub(r"\s+", " ", str(r.get("source") or "")).strip()[:90]
+    pg = str(r.get("page") or "").strip()
+    return how + (f": {src}" if src else "") + (f", стр. {pg}" if pg else "")
+
+
+def fill_mark_text(r: dict) -> str:
+    """«[◈ подставлено из «было»: том 6.1, стр. 101 — проверить]» — пометка у подставленного значения (общая)."""
+    return MARK_FILL.format(src=fill_source_text(r))
+
+
+def _fill_mark(r: dict) -> str:
+    return fill_mark_text(r)
+
+
+_FILL_SRC_LEGACY_RX = re.compile(r"\(из («было»|источника ответа), ")
+
+
+def fill_source_legacy(text: str) -> str:
+    """Ревью v0.59b (F13): тексты, СОХРАНЁННЫЕ в answers.json перепроверкой v0.59.0 (приставка «ПРАВКА НЕ ЗАВЕРШЕНА —
+    требуется: …» в ответе, overclaim_reason), писали источник через запятую — «(из «было», том 6.1, стр. 101)»; на
+    выходе (Ответы, ТАБЛИЦА, карточка) приводятся к общему виду «(из «было»: том 6.1, стр. 101)». Новые тексты
+    программа пишет сразу в общем виде (filled_records_text)."""
+    return _FILL_SRC_LEGACY_RX.sub(lambda m: "(из " + m.group(1) + ": ", text) if text else text
+
+
+def filled_records_text(recs: list, n: int = 3) -> str:
+    """Ревью v0.59b (F13, п.3): ««<номер сертификата>» → «РОСС RU.CG04.H00023» (из «было»: том 6.1, стр. 29); …» —
+    записи подстановки для причины «правка не завершена», «Что сделать» ТАБЛИЦЫ и строки «◈ ПОДСТАВЛЕНО ПРОГРАММОЙ»
+    в «Ответах» — источник в том же виде (fill_source_text), что у пометки «[◈ …]», статуса «в томе», перечня и PDF
+    (docx_writer.filled_note). Раньше здесь был volumes.filled_text — «(из «было», том 6.1, стр. 29)» через запятую,
+    и в одной строке ТАБЛИЦЫ стояли оба написания."""
+    parts = []
+    for r in recs[:n]:
+        if not isinstance(r, dict):
+            continue
+        src = fill_source_text(r)
+        parts.append(f"«{str(r.get('placeholder') or '')[:40]}» → «{str(r.get('value') or '')[:60]}»" +
+                     (f" (из {src})" if src else ""))
+    return "; ".join(parts) + (f" и ещё {len(recs) - n}" if len(recs) > n else "")
+
+
+def filled_numbers(a: dict) -> set[str]:
+    """v0.59b, Т14а, п.2 (6.1 №12): канонические числа значений, которые программа подставила вместо заглушек ИИ
+    (filled_values / filled_values_volume). Они стоят в томе или в источнике на указанной странице — «не
+    подтверждёнными» быть не могут; метки детектора на них (у №12 «0,213467 м3/с» осталось в unsupported_numbers_side
+    задания расчётчику — перепроверка снимает их только у списка «стало») при пометках и флагах не учитываются.
+    Иначе рядом стояли «[◈ подставлено из … — проверить]» и «[⚠ число не подтверждено]» у одного числа."""
+    try:
+        from ..pipeline.volumes import _NUM_TOK_RX, filled_records
+    except Exception:  # noqa: BLE001
+        return set()
+    out: set[str] = set()
+    for r in filled_records(a):
+        m = _NUM_TOK_RX.match(_nz(str(r.get("value") or "")).strip())
+        if m:
+            out.add(_canon_num(m.group(0)))
+    return out
+
+
+def _labels_wo_filled(a: dict) -> tuple[list, dict]:
+    """Метки детектора чисел ответа (unsupported_numbers, unsupported_numbers_side) без чисел, подставленных программой
+    (filled_numbers) — для пометок «[⚠ число не подтверждено]» и флага «числа без источника»."""
+    uns = list(a.get("unsupported_numbers") or [])
+    side_raw = a.get("unsupported_numbers_side") or {}
+    side = {str(k): list(v or []) for k, v in side_raw.items()} if isinstance(side_raw, dict) else {}
+    fn = filled_numbers(a)
+    if not fn:
+        return uns, side
+    try:
+        from ..pipeline.volumes import _NUM_TOK_RX
+    except Exception:  # noqa: BLE001
+        return uns, side
+
+    def keep(lab) -> bool:
+        m = _NUM_TOK_RX.match(_nz(str(lab)).strip())
+        return not (m and _canon_num(m.group(0)) in fn)
+    return [x for x in uns if keep(x)], {k: [x for x in v if keep(x)] for k, v in side.items()}
 
 
 def filled_positions(ai: str, filled: str) -> list[tuple[int, int, str]]:
@@ -758,10 +834,10 @@ def t13_notes(a: dict) -> list[str]:
         out.append("⚠ ВЫВОД БЕЗ ИСТОЧНИКА: " + "; ".join(f"«{x}»" for x in cc[:2]))
     # v0.59 (fill): что программа подставила вместо заглушек ИИ и откуда; «— проверить», пока эксперт «стало» не правил
     try:
-        from ..pipeline.volumes import filled_records, filled_unreviewed, filled_text
+        from ..pipeline.volumes import filled_records, filled_unreviewed
         fr = filled_records(a)
         if fr:
-            out.append("◈ ПОДСТАВЛЕНО ПРОГРАММОЙ ВМЕСТО ЗАГЛУШЕК ИИ: " + filled_text(fr, 6) +
+            out.append("◈ ПОДСТАВЛЕНО ПРОГРАММОЙ ВМЕСТО ЗАГЛУШЕК ИИ: " + filled_records_text(fr, 6) +
                        (" — проверить (исходное «стало» ИИ сохранено)" if filled_unreviewed(a) else
                         " (проверено экспертом)"))
     except Exception:  # noqa: BLE001 — строка вторична
@@ -832,7 +908,8 @@ def _mark_answer(ans: str, a: dict) -> str:
     head, draft = _split_prefix(ans)
     if not head:
         return mark_text(ans, a)
-    return _mark_unconfirmed(fkko_not_number(head), a) + mark_text(draft, a)
+    # ревью v0.59b (F13): источник подставленного значения в сохранённой приставке — в общем виде
+    return _mark_unconfirmed(fkko_not_number(fill_source_legacy(head)), a) + mark_text(draft, a)
 
 
 def _answer_texts(a: dict) -> str:
@@ -1067,9 +1144,17 @@ def _corr_statuses(project: str) -> dict:
     относится к текущим ответам); нет — {}."""
     try:
         from .docx_writer import volume_statuses
-        return volume_statuses(project)
+        vst = volume_statuses(project)
     except Exception:  # noqa: BLE001 — без перечня сдаточные строятся по ответам, как раньше
         return {}
+    # v0.59b, Т14а, п.6: строки перечня, устаревшие после правки ответа (d["stale"]), в «Ответы» не идут — как раньше,
+    # когда весь перечень считался устаревшим; ТАБЛИЦА изменений показывает их с пометкой
+    out: dict = {}
+    for num, per in (vst or {}).items():
+        fresh = {t: d for t, d in (per or {}).items() if not d.get("stale")}
+        if fresh:
+            out[num] = fresh
+    return out
 
 
 def _with_corr(a: dict, vst: dict) -> dict:

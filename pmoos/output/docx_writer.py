@@ -1419,12 +1419,17 @@ def filled_for(a: dict, tok: str = "") -> list[dict]:
 
 
 def _filled_src(f: dict) -> str:
-    """«ПОС, том 5.1.2, стр. 125» — откуда программа взяла подставленное значение."""
-    src = str(f.get("source") or "").strip()
-    if not src:
-        src = "«было» тома" if "было" in str(f.get("how") or "") else "источника ответа"
-    pg = str(f.get("page") or "").strip()
-    return src[:90] + (f", стр. {pg}" if pg else "")
+    """«источника ответа: ПОС, том 5.1.2, стр. 125» / ««было»: том 6.1, стр. 101» — откуда программа взяла подставленное
+    значение. v0.59b, Т14а, п.3: формат ОДИН на все сдаточные — answers_table.fill_source_text (раньше здесь было «из том
+    6.1, стр. 101», в «Ответах» — «из «было»: том 6.1, стр. 101»)."""
+    try:
+        from .answers_table import fill_source_text
+        return fill_source_text(f)
+    except Exception:  # noqa: BLE001 — запасной вариант того же вида
+        how = "«было»" if "было" in str(f.get("how") or "") else "источника ответа"
+        src = str(f.get("source") or "").strip()[:90]
+        pg = str(f.get("page") or "").strip()
+        return how + (f": {src}" if src else "") + (f", стр. {pg}" if pg else "")
 
 
 def filled_note(filled) -> str:
@@ -1460,7 +1465,130 @@ def filled_mark(text: str, filled) -> str:
         end += tail.end() if tail else 0
         if re.match(r"\s*\[◈", out[end:]):
             continue                         # уже помечено (то же значение у другой заглушки или повторный вызов)
+        # v0.59b, Т14а, п.3: текст пометки — общий с «Ответами» (answers_table.fill_mark_text)
         out = out[:end] + f" [◈ подставлено из {_filled_src(f)} — проверить]" + out[end:]
+    return out
+
+
+FILLED_SKIP_HINT = ("менять нечего: после подстановки значений программой «стало» совпало с томом — правка ИИ пустая, "
+                    "составьте изменение по замечанию")
+# v0.59b, Т14а, п.1: заглушка в «стало», с которой правка по решению эксперта в том не вносится, — распознаватель тот
+# же, что у «ПРАВКА НЕ ЗАВЕРШЕНА» (block1_answers._PLACEHOLDER_RX: «<…>», «____», «ХХ», «[Название …]»), плюс
+# «[… уточнить …]» и «(уточнить)» (сторож новизны ставит «____ (уточнить)» вместо неподтверждённого реквизита)
+_PH_EXTRA_RX = re.compile(r"\[[^\[\]\n]{0,60}уточнить[^\[\]\n]{0,60}\]|\(\s*уточнить\s*\)", re.I)
+
+
+def shall_placeholders(shall: str) -> list[str]:
+    """v0.59b, Т14а, п.1: заглушки, оставшиеся в «стало» (после подстановок программы): «<5920 м>», «____ (уточнить)»,
+    «[Название документа]» — без повторов, в порядке текста; [] — заглушек нет."""
+    t = shall or ""
+    if not t:
+        return []
+    try:
+        from ..pipeline.block1_answers import _PLACEHOLDER_RX as rx
+    except Exception:  # noqa: BLE001
+        rx = re.compile(r"<[^<>\n]{2,80}>|_{3,}", re.I)
+    spans: list[tuple[int, int]] = []
+    for m in rx.finditer(t):
+        s, e = m.span()
+        tail = re.match(r"\s*\(\s*уточнить\s*\)", t[e:])
+        if tail:
+            e += tail.end()
+        spans.append((s, e))
+    for m in _PH_EXTRA_RX.finditer(t):
+        if not any(s <= m.start() < e for s, e in spans):
+            spans.append(m.span())
+    out: list[str] = []
+    for s, e in sorted(spans):
+        tok = re.sub(r"\s+", " ", t[s:e]).strip()
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+
+_SVC_NOTE_RX = re.compile(r"см\.\s*поле|edit_shall|edit_was", re.I)
+
+
+def force_shall_placeholders(a: dict) -> dict[str, list[str]]:
+    """Ревью v0.59b (F1, п.1): заглушки, которые ОСТАНУТСЯ в «стало» каждого тома при записи, — так, как их увидит
+    _force_one: после _clean_shall, обезвреживания неподтверждённых реквизитов (сторож новизны / unsupported_requisites →
+    «____ (уточнить)» — его ставит сама программа, в сыром «стало» карточки его нет: 6.2 №37) и снятия указаний
+    исполнителю. {том: [заглушки], "*": [по верхнему «стало»]} — для карточки (api_answers → force_placeholders):
+    предупреждение у галочки «Проверено — внести» и confirm совпадают с причиной отказа при записи. Без тома (индекса)
+    сторож новизны сам сущности не ищет — берётся список перепроверки unsupported_entities_shall, как в плане."""
+    out: dict[str, list[str]] = {}
+    if not isinstance(a, dict):
+        return out
+    was_top = decode_garbled((a.get("edit_was") or "").strip())
+    ve_all = a.get("volume_edits") if isinstance(a.get("volume_edits"), dict) else {}
+    toks = [str(t) for t in (a.get("target_volumes") or []) if str(t).strip()]
+    toks += [str(t) for t in ve_all if str(t).strip() and str(t) not in toks]
+    fa = a.get("force_apply") if isinstance(a.get("force_apply"), dict) else {}
+    toks += [str(t) for t in fa if str(t).strip() and str(t) != "*" and str(t) not in toks]
+
+    def one(shall_raw: str, was: str) -> list[str]:
+        shall = decode_garbled((shall_raw or "").strip()).replace("\\n", "\n").replace("\\t", " ")
+        shall = _clean_shall(shall)
+        if not shall or _SVC_NOTE_RX.search(shall):
+            return []                        # служебная пометка вместо текста — отказ по другой причине
+        novel = [str(x) for x in (a.get("unsupported_entities_shall") or [])
+                 if _entity_in(str(x), shall) and not _entity_in(str(x), was)]
+        if novel:
+            shall = _defuse_requisites(shall, novel)[0]
+        left = [str(x) for x in (a.get("unsupported_requisites") or []) if str(x).strip() and str(x).strip() in shall]
+        if left:
+            shall = _defuse_requisites(shall, left)[0]
+        sw, instr = _strip_instructions(shall)
+        if instr and len(_norm(sw)) >= 30:
+            shall = sw
+        return shall_placeholders(shall)
+    top = str(a.get("edit_shall") or a.get("correction") or "")
+    try:
+        out["*"] = one(top, was_top)
+    except Exception:  # noqa: BLE001 — предупреждение в карточке вторично
+        out["*"] = shall_placeholders(top)
+    for t in toks:
+        ve = ve_all.get(t) if isinstance(ve_all.get(t), dict) else {}
+        own = str(ve.get("edit_shall") or "").strip()
+        shall_t = own if own and not _SVC_NOTE_RX.search(own) else top
+        was_t = str(ve.get("edit_was") or "").strip() if own else was_top
+        try:
+            out[t] = one(shall_t, decode_garbled(was_t))
+        except Exception:  # noqa: BLE001
+            out[t] = shall_placeholders(shall_t)
+    return out
+
+
+def _wipes_not_filled(wipes: list[str], was: str, shall: str, filled) -> list[str]:
+    """v0.59b, Т14а, п.2 (6.1 №23): затирание ««28.02.2019» → «_____»» ложное, если это значение «было» ПРОГРАММА вернула
+    в «стало» вместо заглушки (filled_values), а оставшиеся заглушки «от _____ № _____» относятся к другому документу
+    (эвристика placeholder_wipes сопоставила их по словам «РФ от … №»).
+    Ревью v0.59b (F12, критично): раньше затирание гасилось, если значение просто ВСТРЕЧАЛОСЬ в «стало» где угодно —
+    дата/номер, повторённые в абзаце дважды и затёртые ИИ в одном месте, уходили ЗАМЕНОЙ с пустыми полями «от _____
+    № _____» в тело тома. Теперь ложным считается только затирание значения из filled_values (или составленного из них:
+    «28.02.2019 № 206» из «28.02.2019» и «206»), и лишь когда в «стало» это значение стоит не реже, чем в «было» — т. е.
+    ни одно его вхождение не затёрто. Остальное (в т. ч. «100 100» у 6.3 №61) — как до v0.59b: вручную."""
+    if not wipes:
+        return []
+
+    def nw(s: str) -> str:                   # как _norm, но слова через пробел — для поиска по границам слов
+        s = decode_garbled(s or "").lower().replace("ё", "е")
+        return re.sub(r"[^а-яa-z0-9]+", " ", s).strip()
+
+    def cnt(hay: str, needle: str) -> int:
+        return len(re.findall(r"(?<!\S)" + re.escape(needle) + r"(?!\S)", hay))
+    sn, wn = nw(shall), nw(was)
+    vals = {nw(str(f.get("value") or "")) for f in (filled or []) if isinstance(f, dict)}
+    vals.discard("")
+    val_words = {w for v in vals for w in v.split()}
+    out: list[str] = []
+    for w in wipes:
+        m = re.match(r"\s*«(.+?)»\s*→", str(w))
+        old = nw(m.group(1)) if m else ""
+        from_filled = bool(old) and (old in vals or (len(old.split()) > 1 and all(t in val_words for t in old.split())))
+        if from_filled and cnt(sn, old) >= max(1, cnt(wn, old)):
+            continue
+        out.append(w)
     return out
 
 
@@ -1536,7 +1664,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
              # Т8, Б-Т8-3: место принято экспертом («Принять место») — правка вносится, но без «✓»: проверить текст
              "place_accepted": bool(a.get("_place_accepted")),
              # Т8, Б-Т8-5: флаги ответа для пометок у значения в «_РУЧНЫЕ_ПРАВКИ», перечне и PDF
-             "mark_src": _mark_src(a, decode_garbled((a.get("edit_was") or "").strip())),
+             "mark_src": _mark_src(a, decode_garbled((a.get("edit_was") or "").strip()), vol_token),
              # v0.58, Т13в, п.1: том строки («Куда» — по этому тому) и тома одного верхнего «стало» (причина ручной
              # строки по любой первой причине)
              "vol": vol_token, "shared_top": [str(x) for x in (a.get("_shared_top") or [])],
@@ -1552,7 +1680,14 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         if not shall or a.get("no_change") or _same_text(was, shall):
             # нет текста правки / «стало» = «было»
             e["mode"] = "skip"
-            e["hint"] = "нет текста правки («стало»)" if not shall else "«стало» совпадает с «было» — менять нечего"
+            if shall and e["filled"]:
+                # v0.59b, Т14а, п.4 (6.1 №11, 6.2 №36): ИИ лишь заменил значения тома заглушками, программа вернула их —
+                # «стало» совпало с томом. Это не «менять нечего», а пустая правка ИИ: причина об этом в перечне,
+                # ТАБЛИЦЕ и выноске PDF («⚠ ПРАВКА НЕ СОСТАВЛЕНА»), не только в «Ответах»
+                e["filled_skip"] = True
+                e["hint"] = FILLED_SKIP_HINT
+            else:
+                e["hint"] = "нет текста правки («стало»)" if not shall else "«стало» совпадает с «было» — менять нечего"
             plan.append(e)
             continue
         # Т13, п.5: заглушка на месте значения из тома («РОСС RU.CG04.H00023» → «<номер сертификата>», «от 28.02.2019
@@ -1560,6 +1695,9 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         # Признак перепроверки ответов (shall_placeholder_wipes) — если он есть, тоже
         _ph = placeholder_wipes(was, shall) or [str(x) for x in (a.get("shall_placeholder_wipes") or [])
                                                 if isinstance(x, str) and x.strip()]
+        # v0.59b, Т14а, п.2 (6.1 №23): значение «было», которое программа вернула в «стало» (filled_values), затёртым
+        # не считается — оставшиеся заглушки относятся к другому месту текста
+        _ph = _wipes_not_filled(_ph, was, shall, e["filled"])
         if _ph:
             e["placeholder_wipes"] = _ph
             e["hint"] = ("заглушка вместо значения из тома: " + "; ".join(_ph[:4]) + " — заполнить значениями и внести "
@@ -2241,7 +2379,8 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
     def fail(kind: str, why: str) -> None:
         e["force_failed"] = True
         e["hint"] = f"отмечено «внести», но {kind}: {why}" + (f"; {hint0}" if hint0 else "")
-        if kind != "место в томе не найдено":
+        # кандидат места остаётся при «место не найдено» и при заглушках (v0.59b, п.1: причина не в месте, а в тексте)
+        if kind not in ("место в томе не найдено", "в «стало» остались заглушки"):
             e.pop("candidate", None)
             e["candidate_blocked"] = e["hint"]
 
@@ -2259,6 +2398,13 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
             e["instr_removed"] = instr
             e["instr_note"] = "из «стало» убрано указание исполнителю (выполнить вручную): «" + \
                 "; ".join(x[:80] for x in instr) + "»"
+    # v0.59b, Т14а, п.1: в «стало» (после подстановок программы) остались заглушки «<…>», «____», «[Название …]» — в том
+    # не вносится и по решению эксперта: отметка стояла, а значения не вписаны (6.2 №27 внесла в том «<5920 м>», №37 —
+    # «____ (уточнить)» сторожа новизны). Распознаватель — тот же, что у «ПРАВКА НЕ ЗАВЕРШЕНА» (shall_placeholders)
+    phs = shall_placeholders(shall)
+    if phs:
+        return fail("в «стало» остались заглушки", "«" + "», «".join(p[:60] for p in phs[:4]) + "»"
+                    + (f" и ещё {len(phs) - 4}" if len(phs) > 4 else "") + " — впишите значение и отметьте снова")
     # место, которое строка занимала до проверки противоречий, — снова её
     excl = set(used) - set(e.get("_own") or [])
     heads_all = [(h, ix.find_heading(h, kind), kind) for kind, h in _loc_hints(e.get("location") or "")]
@@ -2958,11 +3104,13 @@ def _candidate(text: str, score: float, e: dict, note: str = "") -> dict:
     return c
 
 
-def _mark_src(a: dict, was: str) -> dict:
+def _mark_src(a: dict, was: str, tok: str = "") -> dict:
     """Т8, Б-Т8-5: флаги ответа для пометок у значения (answers_table.mark_text): сущности без источника — из всех
     списков (ответ, «стало», правки по томам, «что приложить», реквизиты первичной проверки), неподтверждённые и
     расчётные числа. Статус «edited» — только пометка, без замены заглушкой: «____ (уточнить)» план ставит сам
-    (_defuse_requisites), а в ручном файле эксперт должен видеть, ЧТО предложил ИИ и что не подтверждено."""
+    (_defuse_requisites), а в ручном файле эксперт должен видеть, ЧТО предложил ИИ и что не подтверждено.
+    v0.59b, Т14а, п.2 (№12): и значения, подставленные программой (filled_values этого тома), — mark_text не ставит
+    «[⚠ число не подтверждено]» у числа, которое программа взяла из тома/источника со страницей."""
     ents: list[str] = []
     for k in ("unsupported_entities", "unsupported_entities_shall", "unsupported_entities_att"):
         for x in a.get(k) or []:
@@ -2973,7 +3121,8 @@ def _mark_src(a: dict, was: str) -> dict:
             "unsupported_requisites": [str(x) for x in (a.get("unsupported_requisites") or [])],
             "unsupported_numbers": [str(x) for x in (a.get("unsupported_numbers") or [])],
             "unsupported_numbers_side": dict(side) if isinstance(side, dict) else {},
-            "calc_numbers": [str(x) for x in (a.get("calc_numbers") or [])], "edit_was": was}
+            "calc_numbers": [str(x) for x in (a.get("calc_numbers") or [])], "edit_was": was,
+            "filled_values": filled_for(a, tok)}
 
 
 def _marked(text: str, e: dict, numbers: bool = True) -> str:
@@ -5264,6 +5413,9 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                      # v0.59, п.2/п.4: внесено по решению эксперта; отметка была, но внести не удалось; что подставлено
                      "forced": bool(e.get("forced")), "force_failed": bool(e.get("force_failed")),
                      "filled": list(e.get("filled") or []),
+                     # ревью v0.59b (F2): пропуск после подстановки (п.4) — отдельным признаком, чтобы ТАБЛИЦА
+                     # показывала причину только у него, а обычный пропуск — как раньше («в томе: пропуск»)
+                     "filled_skip": bool(e.get("filled_skip")),
                      "calc_task": _marked((e.get("calc_task") or "")[:900], e),
                      "sources": list(e.get("sources") or []),
                      "attachments": [_marked(_defuse_requisites(x, e.get("att_ents") or [])[0] if e.get("att_ents") else x,
@@ -5382,27 +5534,25 @@ def volume_statuses(project: str) -> dict[str, dict[str, dict]]:
     {номер замечания: {номер тома: {status, note, mode, found, section, where}}}. Перечень старше файла ответов (ответы
     менялись после корректировки) — {}: статусы устарели.
     v0.58, Т13в, п.2: и перечень относится к ТЕКУЩИМ ответам — совпадает отпечаток ответов (answers_key — те же поля,
-    что у кэша планов: текст правки, место, флаги, статус); у перечня прежних версий отпечатка нет — только по времени."""
-    p = project_paths(project)["out"] / f"{_REPORT_NAME}.json"
-    a = project_paths(project)["answers"]
-    try:
-        if not p.exists() or (a.exists() and p.stat().st_mtime < a.stat().st_mtime):
-            return {}
-    except OSError:
-        return {}
-    rep = last_report(project)
-    key = rep.get("answers_key")
-    if key:
-        try:
-            cur = [x for x in (_load_answers(project).get("answers") or []) if x.get("status") in ("accepted", "edited")]
-        except Exception:  # noqa: BLE001
-            return {}
-        if _answers_key(cur)[1] != key:
-            return {}
+    что у кэша планов: текст правки, место, флаги, статус); у перечня прежних версий отпечатка нет — только по времени.
+    v0.59b, Т14а, п.6: перечень СТАРШЕ ответов (ответы менялись после записи — хоть переключением галочки «Проверено —
+    внести») — статусы не прячутся ({} давало ТАБЛИЦУ без единого «в томе»), а идут с пометкой d["stale"] = «по записи
+    томов от ДД.ММ ЧЧ:ММ; ответ менялся позже — перезапишите тома»: у строк тех ответов, что менялись после записи (по
+    decisions.jsonl), а если это не определить — у всех строк (ТАБЛИЦА тогда ставит общее предупреждение).
+    «Ответы» (answers_table._corr_statuses) строки с пометкой не берут — как раньше при {}.
+    Ревью v0.59b (F21): какие ответы менялись — по отпечатку ответа в строке перечня (answer_key), а не только по
+    decisions.jsonl (перепроверка без ИИ в журнал не пишет)."""
+    meta = volume_statuses_meta(project)
+    rep = meta.get("report") or {}
+    stale_all = bool(meta.get("stale")) and not meta.get("changed") and not meta.get("known")
+    changed = set(meta.get("changed") or [])
+    note = str(meta.get("note") or "")
     out: dict[str, dict[str, dict]] = {}
     for v in rep.get("volumes") or []:
         tok = _src_volume_token(Path(str(v.get("volume") or "")))
         for r in v.get("rows") or []:
+            if not isinstance(r, dict):
+                continue
             d = {k: r.get(k) or "" for k in ("status", "note", "mode", "found", "section", "where", "was")}
             # v0.58, Т13в, п.1: «где» по этому тому — только из перечня новой версии (там есть location_answer)
             d["location"] = (r.get("location") or "") if "location_answer" in r else ""
@@ -5411,8 +5561,102 @@ def volume_statuses(project: str) -> dict[str, dict[str, dict]]:
             d["forced"] = bool(r.get("forced"))
             d["force_failed"] = bool(r.get("force_failed"))
             d["filled"] = [f for f in (r.get("filled") or []) if isinstance(f, dict)]
+            # ревью v0.59b (F2): пропуск после подстановки значений (п.4) — отдельный признак для ТАБЛИЦЫ
+            d["filled_skip"] = bool(r.get("filled_skip"))
+            if stale_all or str(r.get("number")) in changed:
+                d["stale"] = note
             out.setdefault(str(r.get("number")), {})[tok] = d
     return out
+
+
+def _changed_by_keys(rep: dict, cur_answers: list[dict]) -> tuple[list[str], bool]:
+    """Ревью v0.59b (F21, п.6): ответы, изменённые после записи томов, — по отпечатку ответа в строках перечня
+    (answer_key, пишется с v0.59b): отпечаток текущего ответа другой или ответа больше нет → менялся. → (номера, есть ли
+    отпечатки в перечне вообще: у перечня до v0.59b их нет — тогда решает decisions.jsonl или «у всех»)."""
+    cur = {str(a.get("number")): _answers_key([a])[1] for a in cur_answers if isinstance(a, dict)}
+    changed: list[str] = []
+    known = False
+    for v in rep.get("volumes") or []:
+        for r in v.get("rows") or []:
+            if not isinstance(r, dict) or not r.get("answer_key"):
+                continue
+            known = True
+            num = str(r.get("number") or "")
+            if cur.get(num) != r["answer_key"] and num not in changed:
+                changed.append(num)
+    return changed, known
+
+
+def volume_statuses_meta(project: str) -> dict:
+    """v0.59b, Т14а, п.6: перечень корректировки и его свежесть: {report, at, stale, changed, known, note}. stale —
+    перечень старше файла ответов или отпечаток ответов (answers_key) другой; changed — номера ответов, которые менялись
+    после записи томов; known — изменённые определены по отпечаткам ответов в строках перечня (answer_key, ревью v0.59b
+    F21: перепроверка без ИИ меняет answers.json без записей в decisions.jsonl, и по одному журналу изменённые
+    пропускались). Отпечатков нет (перечень до v0.59b) — по decisions.jsonl (строки с ts позже report.at), а если и
+    там пусто — changed = [] и known = False: пометка у всех строк. Перечень старше ответов по времени, но все
+    отпечатки совпали — статусы относятся к текущим ответам (stale = False). note — текст пометки.
+    Ревью v0.59b (F23): строка журнала не-словарь или битая не роняет разбор (раньше AttributeError → ТАБЛИЦА без
+    статусов и без предупреждения)."""
+    p = project_paths(project)["out"] / f"{_REPORT_NAME}.json"
+    a = project_paths(project)["answers"]
+    empty = {"report": {}, "at": "", "stale": False, "changed": [], "known": False, "note": ""}
+    try:
+        if not p.exists():
+            return empty
+        stale = bool(a.exists() and p.stat().st_mtime < a.stat().st_mtime)
+    except OSError:
+        return empty
+    rep = last_report(project)
+    if not rep:
+        return empty
+    cur_all: list[dict] | None = None
+    try:
+        cur_all = [x for x in (_load_answers(project).get("answers") or []) if isinstance(x, dict)]
+    except Exception:  # noqa: BLE001
+        cur_all = None
+    key = rep.get("answers_key")
+    if key and not stale:
+        if cur_all is None:
+            stale = True
+        else:
+            cur = [x for x in cur_all if x.get("status") in ("accepted", "edited")]
+            stale = _answers_key(cur)[1] != key
+    at = str(rep.get("at") or "")
+    if not stale:
+        return {"report": rep, "at": at, "stale": False, "changed": [], "known": False, "note": ""}
+    changed, known = _changed_by_keys(rep, cur_all) if cur_all is not None else ([], False)
+    if known and not changed:
+        # файл ответов моложе по времени (сохранён заново), но ни один ответ из перечня не менялся — статусы верны
+        return {"report": rep, "at": at, "stale": False, "changed": [], "known": True, "note": ""}
+    at_dt = None
+    try:
+        at_dt = datetime.fromisoformat(at) if at else None
+    except ValueError:
+        at_dt = None
+    when = at_dt.strftime("%d.%m %H:%M") if at_dt else (at[:16].replace("T", " ") if at else "")
+    if at_dt is not None:
+        try:
+            dec = project_paths(project)["decisions"]
+            if dec.exists():
+                for ln in dec.read_text(encoding="utf-8", errors="replace").splitlines():
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        x = json.loads(ln)
+                        if not isinstance(x, dict):
+                            continue
+                        ts = datetime.fromisoformat(str(x.get("ts") or ""))
+                        num = str(x.get("number") or "").strip()
+                    except Exception:  # noqa: BLE001 — битая строка журнала разбор не роняет
+                        continue
+                    if ts > at_dt and num and num not in changed:
+                        changed.append(num)
+        except OSError:
+            pass
+    note = (f"по записи томов от {when}; " if when else "по последней записи томов; ") + \
+        ("ответ менялся позже — перезапишите тома" if changed else "ответы менялись позже — перезапишите тома")
+    return {"report": rep, "at": at, "stale": True, "changed": changed, "known": known, "note": note}
 
 
 def corr_notes(st: dict | None) -> list[str]:
@@ -5628,6 +5872,9 @@ def _placed_text(e: dict) -> str:
     if e["mode"] == "insert":
         return f"ВСТАВКА после «{e['par_text'][:80]}»{via}"
     if e["mode"] == "skip":
+        if e.get("filled_skip"):
+            # v0.59b, Т14а, п.4: «стало» совпало с томом после подстановки значений программой
+            return "пропуск: после подстановки значений программой «стало» совпало с томом — правка ИИ пустая"
         return "пропуск: у ответа нет текста правки («стало»/«правка»)"
     return ("в конец тома, раздел «требуют ручного внесения»"
             + (f" (указано: {e['location'][:70]})" if e["location"] else ""))
@@ -5704,6 +5951,16 @@ def _pdf_items(plan: list[dict], ix: "_Index", warn_after: dict | None = None) -
     items = []
     for e in plan:
         if e["mode"] == "skip":
+            if e.get("filled_skip") and (e.get("shall") or "").strip():
+                # v0.59b, Т14а, п.4 (№11/№36): «стало» совпало с томом после подстановки — выноска «⚠ ПРАВКА НЕ
+                # СОСТАВЛЕНА» у места «было» (или строка сводки на стр. 1, если места нет), чтобы эксперт увидел это не
+                # только в «Ответах»
+                items.append({"number": e["number"], "edit_was": e.get("was", ""), "edit_shall": e["shall"],
+                              "edit_shall_marked": filled_mark(e["shall"], e.get("filled")),
+                              "filled_note": filled_note(e.get("filled")), "not_composed": True,
+                              "warn": e.get("hint") or FILLED_SKIP_HINT, "edit_location": where_for_volume(e),
+                              "remark": e.get("remark", ""), "location_mismatch": False, "place_unreliable": False,
+                              "forced": False})
             continue
         hint = e.get("hint") or ""
         if e["mode"] == "manual":
@@ -5871,6 +6128,13 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
         except Exception as e:  # noqa: BLE001
             rows = [{"number": "—", "mode": "", "status": "⚠ проверка не выполнена",
                      "note": str(e)[:160], "where": "", "attachments": []}]
+        # ревью v0.59b (F21, п.6): отпечаток ОТВЕТА у каждой строки перечня (те же поля, что у answers_key) — чтобы
+        # после любого изменения answers.json (правка, галочка, перепроверка без ИИ — она в decisions.jsonl не пишет)
+        # volume_statuses_meta видел, КАКИЕ ответы менялись, а не полагался на журнал решений
+        akeys = {str(a.get("number")): _answers_key([a])[1] for a in answers}
+        for r in rows:
+            if str(r.get("number")) in akeys:
+                r["answer_key"] = akeys[str(r["number"])]
         for r in rows:
             if r["status"].startswith("✗"):
                 report["stats"]["missing"] += 1

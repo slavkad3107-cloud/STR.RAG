@@ -341,8 +341,9 @@ def test_p2_changes_table_row_per_volume(tmp_path, monkeypatch):
 # ─────────────────────────── П1: интерфейс — правки по томам, подсказка, бейдж, PDF ───────────────────────────
 def _preview_js() -> str:
     return (_js_const("SEC_RU") + _js_const("SEC_LAT_RX")
-            + _js_functions("ruSec", "diffTokens", "joinWords", "diffWords", "diffHtml", "clipBox", "previewBlock",
-                            "blockedNotes"))
+            + _js_functions("ruSec", "diffTokens", "joinWords", "diffWords", "diffHtml", "clipBox",
+                            # v0.59b, Т14а, п.1: предпросмотр предупреждает о заглушках в «стало» у галочки
+                            "phRx", "shallPlaceholders", "placeholderWarn", "previewBlock", "blockedNotes"))
 
 
 def test_p1_preview_reason_once_and_sections_in_russian(tmp_path):
