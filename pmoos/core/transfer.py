@@ -40,7 +40,8 @@ from ..paths import data_root, qdrant_dir
 EXCLUDE_DIR_NAMES = ("venv", "pip-cache", "models")
 INFO_NAME = "_SYNC_INFO.txt"
 MANIFEST_NAME = "_SYNC_MANIFEST.json"
-META_FILES = (INFO_NAME, MANIFEST_NAME)
+LAST_NAME = "_SYNC_LAST.json"   # D-13: какой манифест этот компьютер последним выгрузил/забрал
+META_FILES = (INFO_NAME, MANIFEST_NAME, LAST_NAME)
 SUBDIR = "STR.RAG_BASE"
 BACKUP_SUFFIX = ".backup"
 
@@ -101,6 +102,14 @@ def _indexing_running() -> str | None:
             if answers_running(prj):
                 return (f"идёт поиск ответов по проекту «{prj}» — дождитесь "
                         f"окончания или нажмите «Стоп» в Модуле 4")
+        except Exception:  # noqa: BLE001
+            pass
+        # D-13: генерация раздела тоже пишет в проект (контекст, журнал, итоговый DOCX)
+        try:
+            from ..pipeline.section_gen import is_running as _gen_running
+            if _gen_running(prj):
+                return (f"идёт генерация раздела по проекту «{prj}» — дождитесь окончания "
+                        f"или нажмите «⏹ Остановить» во вкладке ВЫГРУЗКА")
         except Exception:  # noqa: BLE001
             pass
     return None
@@ -191,8 +200,10 @@ def _measure(root: Path) -> tuple[int, int]:
     return n_files, n_bytes
 
 
-def sync_out(dest: str) -> tuple[bool, str]:
-    """Выгрузить локальную базу в папку переноса. Возвращает (ok, сообщение)."""
+def sync_out(dest: str, force: bool = False) -> tuple[bool, str]:
+    """Выгрузить локальную базу в папку переноса. Возвращает (ok, сообщение).
+    D-13: более новая выгрузка другого компьютера (которую этот ещё не забирал) без force не
+    затирается — сообщение начинается с NEED_CONFIRM."""
     dpath, err = _normalize(dest)
     if dpath is None:
         return False, err
@@ -209,6 +220,10 @@ def sync_out(dest: str) -> tuple[bool, str]:
             return False, (f"Папка {dpath} не пустая и не похожа на папку переноса "
                            f"базы. Укажите пустую папку (например, добавьте к пути "
                            f"\\{SUBDIR}) — иначе её содержимое было бы удалено.")
+    if not force:
+        warn = sync_out_check(str(dpath))
+        if warn:
+            return False, NEED_CONFIRM + warn
     reason = _indexing_running()
     if reason:
         return False, f"Сейчас нельзя: {reason}."
@@ -217,18 +232,26 @@ def sync_out(dest: str) -> tuple[bool, str]:
         return False, f"Сейчас нельзя: {reason}."
     try:
         _checkpoint_sqlite()
+        # D-13: манифест — признак ЗАКОНЧЕННОЙ выгрузки: снимаем до копирования, пишем в конце.
+        # Оборванная выгрузка (смесь старого и нового) иначе принималась «Забрать» как целая.
+        try:
+            (dpath / MANIFEST_NAME).unlink(missing_ok=True)
+        except OSError as e:
+            return False, f"Не удалось подготовить папку переноса ({e}). Повторите."
         ok, err = _robocopy(src, dpath)
     finally:
         lock.close()
     if not ok:
-        return False, f"Копирование не удалось ({err}). Повторите."
+        return False, (f"Копирование не удалось ({err}). Выгрузка НЕ завершена — забирать её на "
+                       f"другом компьютере нельзя (программа откажется). Повторите выгрузку.")
     from .. import __version__
     n_files, n_bytes = _measure(dpath)
-    (dpath / MANIFEST_NAME).write_text(json.dumps(
-        {"files": n_files, "bytes": n_bytes, "version": __version__,
-         "host": os.environ.get("COMPUTERNAME", "?"),
-         "time": datetime.now().strftime("%d.%m.%Y %H:%M")},
-        ensure_ascii=False), encoding="utf-8")
+    import uuid
+    man = {"files": n_files, "bytes": n_bytes, "version": __version__,
+           "host": os.environ.get("COMPUTERNAME", "?"),
+           "time": datetime.now().strftime("%d.%m.%Y %H:%M"), "id": uuid.uuid4().hex}
+    (dpath / MANIFEST_NAME).write_text(json.dumps(man, ensure_ascii=False), encoding="utf-8")
+    _write_last(man)
     (dpath / INFO_NAME).write_text(
         f"Выгружено с компьютера {os.environ.get('COMPUTERNAME', '?')} — "
         f"{datetime.now().strftime('%d.%m.%Y %H:%M')} (v{__version__}, "
@@ -238,12 +261,21 @@ def sync_out(dest: str) -> tuple[bool, str]:
 
 
 def _backup_dir() -> Path:
+    """Последняя страховочная копия (D-13: копии — в папках с датой внутри <данные>.backups;
+    нет ни одной — прежняя единственная папка <данные>.backup)."""
     root = data_root()
-    return root.parent / (root.name + BACKUP_SUFFIX)
+    base = root.parent / (root.name + BACKUPS_SUFFIX)
+    try:
+        dated = sorted(d for d in base.iterdir() if d.is_dir())
+    except OSError:
+        dated = []
+    return dated[-1] if dated else root.parent / (root.name + BACKUP_SUFFIX)
 
 
-def sync_in(dest: str) -> tuple[bool, str]:
-    """Заменить локальную базу копией из папки переноса. Возвращает (ok, сообщение)."""
+def sync_in(dest: str, force: bool = False) -> tuple[bool, str]:
+    """Заменить локальную базу копией из папки переноса. Возвращает (ok, сообщение).
+    D-13: если пропадут объекты или локальные изменения после последнего переноса — без force
+    отказ (сообщение начинается с NEED_CONFIRM и перечисляет, что придёт и что пропадёт)."""
     dpath, err = _normalize(dest)
     if dpath is None:
         return False, err
@@ -266,13 +298,18 @@ def sync_in(dest: str) -> tuple[bool, str]:
     reason = _indexing_running()
     if reason:
         return False, f"Сейчас нельзя: {reason}."
+    if not force:
+        pv = sync_in_preview(str(dpath))
+        if pv.get("needs_confirm"):
+            return False, NEED_CONFIRM + pv["text"]
     lock, reason = _acquire_qdrant()  # только проба: держать нельзя — /MIR не сможет писать
     if lock is None:
         return False, f"Сейчас нельзя: {reason}."
     lock.close()
     _checkpoint_sqlite()
-    # СТРАХОВКА: свежее зеркало локальной базы рядом; при сбое — автоткат
-    bdir = _backup_dir()
+    # СТРАХОВКА: копия локальной базы в НОВУЮ папку с датой (D-13: раньше — одна папка, и повторное
+    # «Забрать» затирало страховку уже заменённой базой); при сбое — автооткат
+    bdir = _new_backup_dir()
     ok, err = _robocopy(data_root(), bdir)
     if not ok:
         return False, f"Не удалось сделать страховочную копию ({err}) — перенос отменён."
@@ -287,6 +324,8 @@ def sync_in(dest: str) -> tuple[bool, str]:
                        f"Страховочная копия лежит в {bdir} — не удаляйте её и "
                        f"напишите в поддержку/ассистенту.")
     extra = ""
+    _write_last(man)
+    _prune_backups()
     from .. import __version__
     if str(man.get("version", "")) not in ("", __version__):
         extra = (f" Внимание: база выгружена версией v{man.get('version')}, у вас "
@@ -295,3 +334,196 @@ def sync_in(dest: str) -> tuple[bool, str]:
     return True, (f"Локальная база заменена копией из {dpath} "
                   f"(выгружал {man.get('host', '?')} {man.get('time', '')}). "
                   f"Страховочная копия прежней базы: {bdir}.{extra}")
+
+
+# ───────────── D-13 (v0.62): не затирать более новое, показывать, что пропадёт ─────────────
+NEED_CONFIRM = "НУЖНО ПОДТВЕРЖДЕНИЕ: "
+BACKUPS_SUFFIX = ".backups"
+KEEP_BACKUPS = 3
+
+
+def _read_json(p: Path) -> dict | None:
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_last(man: dict) -> None:
+    try:
+        (data_root() / LAST_NAME).write_text(json.dumps(man, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _same_manifest(a: dict | None, b: dict | None) -> bool:
+    if not a or not b:
+        return False
+    if a.get("id") or b.get("id"):
+        return a.get("id") == b.get("id")
+    return all(str(a.get(k)) == str(b.get(k)) for k in ("host", "time", "files", "bytes"))
+
+
+def _man_time(man: dict) -> datetime | None:
+    try:
+        return datetime.strptime(str(man.get("time", "")), "%d.%m.%Y %H:%M")
+    except ValueError:
+        return None
+
+
+def sync_out_check(dest: str) -> str | None:
+    """Предупреждение перед «в облако», если в облаке выгрузка, которую этот компьютер не видел:
+    с ДРУГОГО компьютера (и не та, что он последним забрал/выгрузил) или со временем из будущего.
+    None — можно выгружать без вопроса."""
+    from datetime import timedelta
+    dpath, _err = _normalize(dest)
+    if dpath is None:
+        return None
+    man = _read_json(dpath / MANIFEST_NAME)
+    if not man:
+        return None
+    if _same_manifest(man, _read_json(data_root() / LAST_NAME)):
+        return None
+    me = os.environ.get("COMPUTERNAME", "?")
+    host = str(man.get("host", "") or "?")
+    tm = _man_time(man)
+    future = bool(tm and tm > datetime.now() + timedelta(minutes=5))
+    if host == me and not future:
+        return None
+    return (f"в папке переноса лежит выгрузка компьютера {host} от {man.get('time', '?')}"
+            + (" (время позже текущего)" if future else "")
+            + ", которую этот компьютер ещё не забирал. Если выгрузить сейчас, её данные пропадут. "
+              "Сначала заберите её («база из облака»), если на том компьютере была работа.")
+
+
+def _projects_of(root: Path) -> list[str]:
+    d = _read_json(root / "projects.json") or {}
+    return sorted(str(v) for v in d.values())
+
+
+def _local_changes(since: datetime | None, limit: int = 6) -> list[str]:
+    """Файлы проектов, изменённые на этом компьютере ПОСЛЕ последнего переноса (журналы не в счёт)."""
+    if since is None:
+        return []
+    root = data_root() / "projects"
+    out: list[tuple[float, str]] = []
+    ts = since.timestamp()
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d != "tmp_uploads"]
+        for f in files:
+            if f.endswith((".log", "_log.txt", ".lock", ".tmp")) or f in META_FILES:
+                continue
+            fp = Path(cur) / f
+            try:
+                m = fp.stat().st_mtime
+            except OSError:
+                continue
+            if m > ts + 60:
+                out.append((m, str(fp.relative_to(root))))
+    out.sort(reverse=True)
+    return [f"{rel} ({datetime.fromtimestamp(m):%d.%m %H:%M})" for m, rel in out[:limit]]
+
+
+def sync_in_preview(dest: str) -> dict:
+    """Что придёт и что пропадёт при «Забрать» (D-13). {text, lost, new, changes, needs_confirm}."""
+    dpath, err = _normalize(dest)
+    if dpath is None:
+        return {"text": err, "needs_confirm": False, "lost": [], "new": [], "changes": []}
+    man = _read_json(dpath / MANIFEST_NAME) or {}
+    cloud, local = _projects_of(dpath), _projects_of(data_root())
+    lost = [p for p in local if p not in cloud]
+    new = [p for p in cloud if p not in local]
+    last = _read_json(data_root() / LAST_NAME)
+    since = None
+    if last:
+        since = _man_time(last)
+    changes = _local_changes(since)
+    lines = [f"Придёт: выгрузка компьютера {man.get('host', '?')} от {man.get('time', '?')} "
+             f"(v{man.get('version', '?')}, файлов {man.get('files', '?')}); объекты: "
+             + (", ".join(cloud) or "—") + "."]
+    if new:
+        lines.append("Новые объекты: " + ", ".join(new) + ".")
+    if lost:
+        lines.append("ПРОПАДУТ объекты, которых нет в облаке: " + ", ".join(lost) + ".")
+    if changes:
+        lines.append("ПРОПАДУТ изменения на этом компьютере после последнего переноса: "
+                     + "; ".join(changes) + ".")
+    if lost or changes:
+        lines.append("Прежняя база сохранится в страховочной копии (папка с датой рядом с каталогом данных).")
+    return {"text": "\n".join(lines), "lost": lost, "new": new, "changes": changes,
+            "needs_confirm": bool(lost or changes)}
+
+
+def _new_backup_dir() -> Path:
+    root = data_root()
+    base = root.parent / (root.name + BACKUPS_SUFFIX)
+    d = base / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    n = 1
+    while d.exists():
+        n += 1
+        d = base / (datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + f"_{n}")
+    return d
+
+
+def _prune_backups(keep: int = KEEP_BACKUPS) -> None:
+    """Хранить последние keep страховочных копий (место на диске)."""
+    import shutil
+    root = data_root()
+    base = root.parent / (root.name + BACKUPS_SUFFIX)
+    try:
+        dated = sorted(d for d in base.iterdir() if d.is_dir())
+    except OSError:
+        return
+    for d in dated[:-keep] if keep > 0 else []:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _ask(prompt: str) -> bool:
+    try:
+        ans = input(prompt + " [Y/N]: ")
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return ans.strip().lower() in ("y", "yes", "д", "да")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Для база_в_облако.bat / база_из_облака.bat: решение пользователя — вводом Y/N.
+    Код: 0 — сделано, 1 — отказ/ошибка, 2 — пользователь отменил."""
+    import sys
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] not in ("out", "in"):
+        print("использование: python -m pmoos.core.transfer out|in [папка]")
+        return 1
+    dest = args[1] if len(args) > 1 else default_dest()
+    if args[0] == "out":
+        warn = sync_out_check(dest)
+        force = False
+        if warn:
+            print("ВНИМАНИЕ: " + warn)
+            if not _ask("Перезаписать облачную копию данными этого компьютера?"):
+                print("Отменено — облачная копия не тронута.")
+                return 2
+            force = True
+        ok, msg = sync_out(dest, force=force)
+    else:
+        dpath, err = _normalize(dest)
+        if dpath is None:
+            print(err)
+            return 1
+        if not (dpath / MANIFEST_NAME).exists():
+            ok, msg = sync_in(dest)        # понятный отказ «нет манифеста»
+            print(msg)
+            return 0 if ok else 1
+        pv = sync_in_preview(dest)
+        print(pv["text"])
+        if not _ask("Заменить локальную базу облачной копией?"):
+            print("Отменено — локальная база не тронута.")
+            return 2
+        ok, msg = sync_in(dest, force=True)
+    print(msg)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
