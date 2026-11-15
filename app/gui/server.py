@@ -92,8 +92,13 @@ def api_project_new(q, body):
     name = str(body.get("name", "")).strip()
     if not name:
         raise ValueError("пустое имя проекта")
+    # v0.62, D-14: новый объект с именем удалённого — его оставшиеся данные поиска удалить (или предупредить)
+    from pmoos.projects import _dir_nocreate, _read, drop_leftover_collection
+    from pmoos.paths import slugify
+    is_new = not _dir_nocreate(name).exists() and slugify(name) not in _read()
     register_project(name)
-    return {"ok": True, "project": name}
+    warn = drop_leftover_collection(name) if is_new else ""
+    return {"ok": True, "project": name} | ({"warning": warn} if warn else {})
 
 
 def api_info(q, body):

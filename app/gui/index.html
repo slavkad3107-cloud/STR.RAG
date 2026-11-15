@@ -174,12 +174,13 @@ async function newProject() {
   const name = prompt("Название объекта/проекта:");
   if (!name) return;
   try {
-    await api("project_new", {name});
+    const pr = await api("project_new", {name});
     META = await api("meta");
     $("prj").innerHTML = META.projects.map(p => `<option>${esc(p)}</option>`).join("");
     $("prj").value = name.trim(); P = name.trim();
     localStorage.setItem("strrag_prj", P);
     await refreshHeader(); showTab(0);
+    if (pr && pr.warning) toast("⚠ " + pr.warning, true);          // v0.62, D-14
   } catch (e) { err(e); }
 }
 async function setTarget() {
@@ -217,7 +218,7 @@ async function delProject() {
   P = ""; localStorage.removeItem("strrag_prj");
   try {
     const r = await api("project_delete", {name: victim, confirm: victim});
-    toast("Объект удалён" + (r.trashed ? " (копия в _trash)" : ""));
+    toast("Объект удалён" + (r.trashed ? " (копия в _trash)" : "") + (r.warning ? ". ⚠ " + r.warning : ""), !!r.warning);   // v0.62, D-14
   } catch (e) { err(e); }
   await reloadProjects("");
 }
