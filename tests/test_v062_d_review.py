@@ -55,8 +55,7 @@ def _plan(pp, project, names):
 
 
 # ─────────────────────────── R-D-01: лишнее число в имени файла ───────────────────────────
-@pytest.mark.parametrize("name", ["ООС_корр_от_15.11.2026.docx", "ООС (ред. 2.1).docx", "717-23-ООС1.1.docx",
-                                  "Том 6.1.1 ООС.docx"])
+@pytest.mark.parametrize("name", ["ООС_корр_от_15.11.2026.docx", "ООС (ред. 2.1).docx", "717-23-ООС1.1.docx"])
 def test_rd01_single_file_odd_number_not_worse_than_main(name):
     pp = _project("РД01", [_ans(1, ["6.1"]), _ans(2, ["6.2"]), _ans(3, ["6.3"])])
     got, pv = _plan(pp, "РД01", [name])
@@ -194,3 +193,59 @@ def test_rd06_place_warn_reset_on_project_switch_and_volume_change():
     for fn in ("switchProject", "reloadProjects", "corrUpload"):
         assert 'window._placeWarn = ""' in body(fn), fn
     assert 'api("corr_delete", {project: P, name: b.dataset.cdel}); window._placeWarn = ""' in js
+
+
+# ─────────────────────────── повторная проверка R_D: R-D-07, R-D-08 ───────────────────────────
+def test_rd07_explicit_tom_counts_without_base():
+    """Явный «том N.N» в имени — всегда, без сверки с базой: базы нет, принятые ответы только к 6.2 — в том 6.1 ни одной
+    чужой правки, «✗ том 6.2 не загружен» (после первой доработки — «номер не определён» и 24 чужие правки)."""
+    pp = _project("РД07", [_ans(3, ["6.2"]), _ans(27, ["6.2"])], base=())
+    got, pv = _plan(pp, "РД07", ["Раздел ПД №6_ООС_том 6.1.docx"])
+    assert got["Раздел ПД №6_ООС_том 6.1.docx"] == []
+    assert len(pv["warnings"]) == 1 and pv["warnings"][0].startswith("✗ том 6.2 не загружен — правки №3, 27 не внесены")
+
+
+def test_rd07_explicit_tom_taken_as_given():
+    """«Том 6.1.1 ООС» — явный номер 6.1.1 (может быть книга тома): правки томов 6.1–6.3 не вносятся в него молча,
+    а сообщение говорит, как назвать файл."""
+    pp = _project("РД07б", [_ans(1, ["6.1"])])
+    got, pv = _plan(pp, "РД07б", ["Том 6.1.1 ООС.docx"])
+    assert got["Том 6.1.1 ООС.docx"] == []
+    assert pv["warnings"] == ["✗ том 6.1 не загружен — правка №1 не внесена, загрузите том; если том загружен под "
+                              "другим именем — переименуйте файл, чтобы в имени было «том 6.1»"]
+
+
+def test_rd07_target_section_from_settings_iei():
+    """Объект ИЭИ: тома целевого раздела в базе — раздел из настроек (target_section), а не «OOS»."""
+    from pmoos.config import load_config
+    cfg = load_config()
+    cfg.set("target_section", "IEI")
+    cfg.save()
+    from pmoos.paths import project_paths
+    pp = project_paths("РД07в")
+    pp["answers"].write_text(json.dumps({"answers": [_ans(5, ["3.2"])]}, ensure_ascii=False), encoding="utf-8")
+    (pp["root"] / "index_state.json").write_text(json.dumps({"status": "done", "files": {
+        f"Раздел ПД №3_ИЭИ_том {t}.pdf": {"section": "IEI", "status": "done", "chunks": 1} for t in ("3.1", "3.2")}},
+        ensure_ascii=False), encoding="utf-8")
+    got, pv = _plan(pp, "РД07в", ["Том 3.1 ИЭИ.docx"])
+    assert got["Том 3.1 ИЭИ.docx"] == []                        # правка тома 3.2 в том 3.1 не идёт
+    assert pv["warnings"][0].startswith("✗ том 3.2 не загружен — правка №5 не внесена")
+    # номер без слова «том»: опознаётся по томам ЦЕЛЕВОГО раздела в базе (IEI: 3.1, 3.2), а не по «OOS» (там пусто —
+    # раньше «номер не определён», и правка тома 3.2 шла в файл тома 3.1)
+    got2, pv2 = _plan(pp, "РД07в", ["ИЭИ-3.1.docx"])
+    assert got2 == {"ИЭИ-3.1.docx": []} and pv2["warnings"][0].startswith("✗ том 3.2 не загружен")
+
+
+def test_rd07_known_from_all_answers_not_only_accepted():
+    """Номер без слова «том» опознаётся и по томам-адресатам НЕпринятых ответов (база ещё не собрана)."""
+    pp = _project("РД07г", [_ans(1, ["6.1"]), _ans(2, ["6.2"], status="proposed")], base=())
+    got, pv = _plan(pp, "РД07г", ["ООС_6.1.docx", "ООС_6.2.docx"])
+    assert got == {"ООС_6.1.docx": ["1"], "ООС_6.2.docx": []} and pv["warnings"] == []
+
+
+def test_rd08_number_with_unit_compared_with_unit():
+    from pmoos.pipeline.block1_answers import _novol_in_old, _novol_norm
+    old = _novol_norm("Том 6.1, п. 2.1.4; ширина 20 м; объём 27 м3 (стр. 2)")
+    assert not _novol_in_old("2 м", old) and not _novol_in_old("2 га", old)     # «2» в старом тексте — не «2 м»
+    assert _novol_in_old("27 м3", old) and _novol_in_old("20 м", old)
+    assert _novol_in_old("2", old)                                                # число без единицы — как раньше

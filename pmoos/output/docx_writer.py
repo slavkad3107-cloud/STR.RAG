@@ -6120,6 +6120,7 @@ def preview_corrections(project: str, sources: list) -> dict:
     data = _load_answers(project)
     answers = [a for a in data.get("answers", [])
                if a.get("status") in ("accepted", "edited")]
+    _PLAN_PROJECT["all_tv"] = (project, _all_target_tokens(data))   # R-D-07: тома-адресаты всех ответов
     srcs = [Path(s) for s in sources if s]
     result = {"volumes": [], "total": 0, "accepted": len(answers),
               "stats": {"replace": 0, "insert": 0, "manual": 0, "skip": 0}}
@@ -6285,6 +6286,7 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
     data = _load_answers(project)
     answers = [a for a in data.get("answers", [])
                if a.get("status") in ("accepted", "edited")]
+    _PLAN_PROJECT["all_tv"] = (project, _all_target_tokens(data))   # R-D-07: тома-адресаты всех ответов
     srcs = [Path(s) for s in sources if s]
     out_dir = project_paths(project)["out"]
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -6464,23 +6466,41 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
 
 # ───────────── v0.62, D-01: тома-адресаты ответов, которых нет среди загруженных ─────────────
 def _known_volume_tokens(answers: list[dict]) -> set[str]:
-    """Номера томов объекта: тома целевого раздела в базе (volumes.oos_volumes) и тома-адресаты ответов."""
+    """Номера томов объекта: тома ЦЕЛЕВОГО раздела в базе (раздел — из настроек, как у ответов: target_section) и
+    тома-адресаты ВСЕХ ответов объекта (не только принятых; повторная проверка R_D, R-D-07)."""
     toks: set[str] = set()
     proj = str(_PLAN_PROJECT.get("name") or "")
     if proj:
         try:
+            from ..config import load_config
             from ..pipeline.volumes import oos_volumes
-            toks |= {str(t) for t in oos_volumes(proj)}
+            target = str(load_config().get("target_section", "OOS") or "OOS")
+            toks |= {str(t) for t in oos_volumes(proj, target)}
         except Exception:  # noqa: BLE001 — без базы — только тома-адресаты ответов
             pass
+        _all = _PLAN_PROJECT.get("all_tv")
+        if isinstance(_all, tuple) and len(_all) == 2 and _all[0] == proj:
+            toks |= set(_all[1])
     for a in answers or []:
         toks |= {str(t).strip() for t in (a.get("target_volumes") or []) if str(t).strip()}
     return toks
 
 
+def _all_target_tokens(data: dict) -> set[str]:
+    """Тома-адресаты всех ответов объекта (принятых, предложенных, отклонённых)."""
+    return {str(t).strip() for a in (data or {}).get("answers") or [] if isinstance(a, dict)
+            for t in (a.get("target_volumes") or []) if str(t).strip()}
+
+
+_EXPLICIT_VOL_RX = re.compile(r"том[аеу]?\s*№?\s*(\d+(?:\.\d+)+)")
+
+
 def _file_volume_token(src, known: set) -> str:
-    """Номер тома файла — только если он есть среди номеров томов объекта (иначе «» — номер не опознан: «ООС (ред.
-    2.1)», «…_от_15.11.2026», «Том 6.1.1 ООС» при томах 6.1–6.3)."""
+    """Номер тома файла. Явный «том N.N» в имени засчитывается всегда (повторная проверка R_D, R-D-07); номер без
+    слова «том» — только если он есть среди номеров томов объекта (иначе «»: «ООС (ред. 2.1)», «…_от_15.11.2026»)."""
+    m = _EXPLICIT_VOL_RX.search(Path(src).stem.lower())
+    if m:
+        return m.group(1)
     t = _src_volume_token(Path(src))
     return t if t and t in known else ""
 
