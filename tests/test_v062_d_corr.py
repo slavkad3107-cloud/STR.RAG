@@ -43,7 +43,13 @@ def _ans(num, tv, **kw):
     return a
 
 
-def _vols(pp, toks):
+def _vols(pp, toks, base=("6.1", "6.2", "6.3")):
+    """Исходные тома во ВЫГРУЗКЕ + тома объекта в базе (index_state, как после индексации)."""
+    st = pp["root"] / "index_state.json"
+    if base and not st.exists():
+        st.write_text(json.dumps({"status": "done", "files": {
+            f"Раздел ООС_том {t}.pdf": {"section": "OOS", "status": "done", "chunks": 1} for t in base}},
+            ensure_ascii=False), encoding="utf-8")
     cdir = pp["root"] / "corr_sources"
     return [_volume(cdir / f"Раздел ООС_том {t}.docx") for t in toks]
 
@@ -57,9 +63,11 @@ def test_d01_unloaded_volume_not_written_into_other_volume():
     nums = {v["volume"]: [str(c["number"]) for c in v["changes"]] for v in pv["volumes"]}
     assert "900" not in nums["Раздел ООС_том 6.1.docx"]       # раньше: ЗАМЕНА в том 6.1
     assert nums["Раздел ООС_том 6.1.docx"] == ["1"]
-    assert pv["warnings"] == ["✗ том 6.3 не загружен — правка №900 не внесена, загрузите том"]
+    MISS = ("✗ том 6.3 не загружен — правка №900 не внесена, загрузите том; если том загружен под другим именем — "
+            "переименуйте файл, чтобы в имени было «том 6.3»")
+    assert pv["warnings"] == [MISS]
     outs, failed = DW.write_corrected_volumes("Д01", [str(s) for s in srcs])
-    assert "✗ том 6.3 не загружен — правка №900 не внесена, загрузите том" in failed
+    assert MISS in failed
     from docx import Document
     txt = "\n".join(p.text for p in Document(str(outs[0])).paragraphs)
     assert "с учётом требований законодательства" in txt and txt.count("с учётом требований") == 1   # только №1
@@ -79,13 +87,13 @@ def test_d01_single_volume_and_no_target_as_before():
     nums = [str(c["number"]) for c in pv["volumes"][0]["changes"]]
     assert nums == ["2"]                                         # без тома-адресата — как раньше; №900 — нет
     assert pv["missing_volumes"][0]["numbers"] == ["900"]
-    # файл тома без номера в имени — правило не применяется (нельзя сказать, какого тома нет)
+    # файл тома без номера в имени — все ответы в него (как раньше) и одна строка «номер тома не определён»
     from docx import Document
     d = Document(); d.add_paragraph(LONG); d.add_paragraph(WAS)
     plain = pp["root"] / "corr_sources2" / "ООС.docx"; plain.parent.mkdir(); d.save(str(plain))
     pv2 = DW.preview_corrections("Д01б", [str(plain)])
     assert sorted(str(c["number"]) for c in pv2["volumes"][0]["changes"]) == ["2", "900"]
-    assert pv2["warnings"] == []
+    assert len(pv2["warnings"]) == 1 and "номер тома по имени файла «ООС.docx» не определён" in pv2["warnings"][0]
 
 
 def test_d01_nums_short():

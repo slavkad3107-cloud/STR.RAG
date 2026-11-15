@@ -3067,8 +3067,14 @@ def _edit_answer(project: str, number: str, fields: dict) -> dict:
                 # «пометки не перепроверены» до полной перепроверки по томам
                 a["flags_stale"] = True
                 warnings.append(STALE_NO_VOLUMES)
+                # проверка R_D, R-D-04: без томов — только ДОБАВЛЕННОЕ экспертом (прежний текст и пометки, зависящие от
+                # тома, не пересчитываются: иначе ложные «[⚠ нет в источниках]» и снятое «уже есть в томе»)
+                _old_text = "\n".join(
+                    [str(v) for v in _before.values() if v] + [str(v) for v in (_ve_changed or {}).values() if v]
+                    + [str((e or {}).get("edit_shall") or "") for t, e in (a.get("volume_edits") or {}).items()
+                       if isinstance(e, dict) and t not in (_ve_changed or {})])
                 try:
-                    _reflag(project, [a], {})
+                    _novol_added_flags(project, a, _old_text)
                 except Exception as _ex:  # noqa: BLE001
                     print(f"[m4] сверка правки №{number} с источниками не выполнена: {_ex}", flush=True)
         except Exception as ex:  # noqa: BLE001 — перепроверка вторична, правка сохраняется
@@ -3478,13 +3484,21 @@ class AnswersFileBroken(ValueError):
 def _backup_answers(p: Path) -> None:
     """Перед заменой answers.json — копия прежнего в answers.json.bak, только если прежний читается (битый файл
     резервную копию не затирает). Сбой копирования запись ответов не роняет."""
+    import os
     import shutil
+    tmp = p.with_name(p.name + f".bak.{os.getpid()}.tmp")
     try:
         if p.exists():
             json.loads(p.read_text(encoding="utf-8"))
-            shutil.copy2(p, p.with_name(p.name + ".bak"))
+            shutil.copy2(p, tmp)                # проверка R_D, R-D-05: через временный файл — прежняя копия цела
+            os.replace(tmp, p.with_name(p.name + ".bak"))
     except Exception as e:  # noqa: BLE001
         print(f"[block1] резервная копия answers.json не сделана: {e}", flush=True)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _broken_answers_text(p: Path, e: Exception) -> str:
@@ -3500,6 +3514,58 @@ def _broken_answers_text(p: Path, e: Exception) -> str:
         return (f"файл ответов answers.json повреждён ({why}), резервной копии нет. Восстановите answers.json из "
                 f"экспорта объекта или удалите его (в папке {p.parent}) и сформируйте ответы заново «① Найти ответы» — "
                 f"решения эксперта при этом пропадут")
+
+
+# ─────────── v0.62 (проверка R_D, R-D-04): правка без томов — пометки только у добавленного экспертом ───────────
+_NOVOL_LISTS = ("unsupported_numbers", "unsupported_entities", "unsupported_entities_shall", "unsupported_entities_att",
+                "unsupported_requisites")
+_CALC_LABEL = " (расчётное значение без расчёта)"
+
+
+def _novol_norm(s: str) -> str:
+    s = str(s or "").lower().replace("ё", "е").replace("\u00a0", " ").replace("\u202f", " ")
+    for ch in "«»\"“”„":
+        s = s.replace(ch, "")
+    return " ".join(s.split())
+
+
+def _novol_in_old(label, old_norm: str) -> bool:
+    """Пометка относится к тексту, который был и до правки (тогда её не ставим): сущность — по тексту; число — по
+    самому числу (с запятой или точкой), как отдельное число."""
+    s = str(label)
+    if s.endswith(_CALC_LABEL):
+        s = s[: -len(_CALC_LABEL)]
+    core = _novol_norm(s)
+    if core and core in old_norm:
+        return True
+    m = re.match(r"\s*(\d+(?:[.,]\d+)?)", s)
+    if not m:
+        return False
+    num = m.group(1)
+    for v in {num, num.replace(",", "."), num.replace(".", ",")}:
+        if re.search(r"(?<![\d.,])" + re.escape(v) + r"(?![\d])", old_norm):
+            return True
+    return False
+
+
+def _novol_added_flags(project: str, a: dict, old_text: str) -> None:
+    """Сверка правки без загруженных томов: пометки считаются на копии ответа (без текстов томов) и к ответу
+    добавляются только те, что относятся к новому тексту эксперта; прежние пометки (в т. ч. «уже есть в томе») не
+    трогаются — их пересчитает полная перепроверка по томам («Проверить размещение»)."""
+    import copy
+    from .volumes import _reflag
+    tmp = copy.deepcopy(a)
+    _reflag(project, [tmp], {})
+    old_norm = _novol_norm(old_text)
+    added_nums = False
+    for k in _NOVOL_LISTS:
+        cur = list(a.get(k) or [])
+        new = [x for x in (tmp.get(k) or []) if x not in cur and not _novol_in_old(x, old_norm)]
+        if new:
+            a[k] = cur + new
+            added_nums = added_nums or k == "unsupported_numbers"
+    if added_nums and tmp.get("shall_unverified"):
+        a["shall_unverified"] = True
 
 
 # ─────────── v0.62, D-02: пометки ответов, правленых без перепроверки (flags_stale) ───────────
