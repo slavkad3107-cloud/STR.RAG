@@ -1558,6 +1558,26 @@ def shall_placeholders(shall: str) -> list[str]:
 _SVC_NOTE_RX = re.compile(r"см\.\s*поле|edit_shall|edit_was|^\s*attachments\s*$", re.I | re.M)
 
 
+_SWAP_NEW_RX = re.compile(r"→\s*от\s+(\d{1,2}\.\d{1,2}\.\d{4})\s*№\s*(\S+?)\s*$")
+
+
+def swap_requisites(a: dict, shall: str) -> list[str]:
+    """Аудит v0.62 (B, П4): новые реквизиты подмен (requisite_swaps: «от Д1 № N1 → от Д2 № N2») так, как они записаны
+    в этом «стало» («от Д2 № N2» или «№ N2 от Д2») — их программа уже признала неподтверждёнными (volumes.
+    requisite_swaps), но до сторожа плана и «Проверено — внести» они не доходили."""
+    out: list[str] = []
+    for sw in (a.get("requisite_swaps") or []) if isinstance(a, dict) else []:
+        m = _SWAP_NEW_RX.search(str(sw))
+        if not m:
+            continue
+        d, n = re.escape(m.group(1)), re.escape(m.group(2))
+        rx = re.compile(rf"от\s+{d}\s*(?:г\.?\s*|года\s*)?(?:№|N)\s*{n}(?![\w])|(?:№|N)\s*{n}\s*,?\s*от\s+{d}", re.I)
+        for mm in rx.finditer(shall or ""):
+            if mm.group(0) not in out:
+                out.append(mm.group(0))
+    return out
+
+
 def prepare_force_shall(shall: str, was: str, novel: list, requisites: list) -> dict:
     """v0.59c, Т14в, п.1–2: ОДИН путь подготовки «стало» к записи по решению эксперта («Проверено — внести») — им
     пользуются и карточка (force_shall_placeholders → предупреждение у галочки), и запись (_force_one), поэтому они видят
@@ -1667,7 +1687,8 @@ def force_shall_placeholders(a: dict, texts: "dict[str, str] | None" = None, pro
                 vt = next(iter(texts.values()))
             ents = _novel_index(_clean_shall(decode_garbled((shall_raw or "").strip())), was, basis, None,
                                 project=project or "", volume_text=vt)
-        prep = prepare_force_shall(shall_raw, was, ents, a.get("unsupported_requisites") or [])
+        prep = prepare_force_shall(shall_raw, was, ents, list(a.get("unsupported_requisites") or [])
+                                   + swap_requisites(a, decode_garbled(shall_raw or "")))
         if prep["svc"]:
             return []                        # служебная пометка вместо текста — отказ по другой причине
         return prep["placeholders"]
@@ -1805,7 +1826,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
              # None — ответ не перепроверялся, сущности ищет сам план (_novel_index), как в обычном пути
              "_ents": ([str(x) for x in (a.get("unsupported_entities_shall") or [])]
                        if "unsupported_entities_shall" in a else None),
-             "_reqs": [str(x) for x in (a.get("unsupported_requisites") or [])]}
+             "_reqs": [str(x) for x in (a.get("unsupported_requisites") or [])] + swap_requisites(a, shall)}
         # Т13, п.3: место правки в ответе не совпадает с адресом замечания — правка в том не вносится (место, принятое
         # экспертом кнопкой «Принять место», — его решение); причина нужна и ручной строке по другой причине
         e["loc_why"] = "" if (e["place_accepted"] or str(a.get("_insert_after") or "").strip()) else _loc_reason(a, loc)
@@ -1958,11 +1979,13 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
                         "; ".join(str(x) for x in a["foreign_pk_values"][:3])
             plan.append(e)
             continue
-        if a.get("unsupported_requisites"):
+        _reqs_all = [str(x) for x in (a.get("unsupported_requisites") or [])] + swap_requisites(a, shall)
+        if _reqs_all:
+            e["suspect"] = True
             # реквизиты (№ … от …, организации), которых нет в источниках: обезвреживаем заглушкой
             # (узел 3); что обезвредить нельзя — вручную
             # то, что уже заменено заглушкой сторожем новизны, в текущем «стало» отсутствует
-            _left = [str(x) for x in a["unsupported_requisites"] if str(x).strip() in shall]
+            _left = [str(x) for x in _reqs_all if str(x).strip() in shall]
             shall3, defused3, remaining3 = _defuse_requisites(shall, _left)
             if defused3:
                 shall = shall3
@@ -3323,6 +3346,10 @@ def _mark_src(a: dict, was: str, tok: str = "") -> dict:
             "unsupported_numbers": [str(x) for x in (a.get("unsupported_numbers") or [])],
             "unsupported_numbers_side": dict(side) if isinstance(side, dict) else {},
             "calc_numbers": [str(x) for x in (a.get("calc_numbers") or [])], "edit_was": was,
+            # аудит v0.62 (B, П3): пометки «[⚠ реквизит тома заменён — нет в источниках]» и значения ИЗА — и в ручном
+            # файле, PDF и перечне (answers_table._mark_t13 читает эти поля; раньше сюда они не передавались)
+            "requisite_swaps": [str(x) for x in (a.get("requisite_swaps") or [])],
+            "iza_param_conflicts": [str(x) for x in (a.get("iza_param_conflicts") or [])],
             "filled_values": filled_for(a, tok)}
 
 
@@ -4323,8 +4350,12 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
         if bad:
             _add(out, m.group(0).strip())
     if known_volumes:
+        # аудит v0.62 (B, П2): том, который называет само замечание, «было» или источник ответа (basis), — не выдумка
+        # ИИ, даже если в базу он не загружен (Опочка №15/37/60: «заменить актуальными данными из Раздела 1,
+        # Том 1.2 (ИРД)» — «том 1.2» в ответе стирался заглушкой и блокировал «Проверено — внести»)
+        named = {mm.group(1) for mm in _VOLREF_RX.finditer(basis or "")}
         for m in _VOLREF_RX.finditer(s):
-            if not _volume_known(m.group(1), known_volumes):
+            if not _volume_known(m.group(1), known_volumes) and not (named and _volume_known(m.group(1), named)):
                 out.append(m.group(0).strip())             # «Том 8» — в проекте такого нет
     return list(dict.fromkeys(out))
 
