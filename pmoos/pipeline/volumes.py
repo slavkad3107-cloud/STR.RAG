@@ -30,17 +30,17 @@ _ROMAN = {"I": "1", "II": "2", "III": "3", "IV": "4", "V": "5"}
 
 def volume_token(name: str) -> str:
     """«Раздел ПД №6_ООС_том 6.1.pdf» → '6.1'; «Том 5.1.1.1_717-…-ПОС1.pdf» → '5.1.1.1'."""
-    stem = Path(str(name)).stem
-    m = VOL_RX.search(stem)
-    if m:
-        return m.group(1)
-    m = re.search(r"(?<![\d.])(\d{1,2}\.\d+(?:\.\d+)*)(?![\d.])", stem)
-    return m.group(1) if m else ""
+    # v0.62 (A-10): общий разборщик (volnum) — и том без точки («…_том 8.pdf» → «8»)
+    from .volnum import file_volume_token
+    return file_volume_token(str(name))
 
 
 def pk_of(token: str) -> str | None:
     """Индекс пускового комплекса — последняя компонента номера тома
-    (только для многокомпонентных номеров; '10.1' → '1', '6' → None)."""
+    (только для многокомпонентных номеров; '10.1' → '1', '6' → None).
+    v0.62 (A-10): у объекта без признака пусковых комплексов (схема «none», см. pk_scheme) — None всегда."""
+    if getattr(_PK_TL, "mode", None) == "none":
+        return None
     if not token or "." not in token:
         return None
     return token.split(".")[-1]
@@ -92,7 +92,8 @@ def target_volumes(remark_text: str, oos_map: dict[str, str]) -> list[str]:
     if not oos_map:
         return []
     text = remark_text or ""
-    found = [t for t in re.findall(r"том[аеу]?\s*№?\s*(\d+(?:\.\d+)+)", text, re.I) if t in oos_map]
+    from .volnum import volume_numbers            # v0.62 (A-10): перечни, диапазоны, том без точки
+    found = [t for t in volume_numbers(text) if t in oos_map]
     # «I пусковой комплекс» → том с ПК 1
     for rom, num in _ROMAN.items():
         if re.search(rf"\b{rom}\s+пусков", text):
@@ -106,7 +107,8 @@ def target_volumes(remark_text: str, oos_map: dict[str, str]) -> list[str]:
 
 def ref_volumes(remark_text: str, oos_map: dict[str, str]) -> list[str]:
     """Смежные тома, названные в замечании/основании (не тома ООС)."""
-    toks = re.findall(r"том[аеу]?\s*№?\s*(\d+(?:\.\d+)+)", remark_text or "", re.I)
+    from .volnum import volume_numbers            # v0.62 (A-10): общий разборщик номера тома
+    toks = volume_numbers(remark_text or "")
     return list(dict.fromkeys(t for t in toks if t not in oos_map))
 
 
@@ -240,6 +242,7 @@ def reverify_answers(project: str, answers: list[dict] | None = None) -> dict:
     становятся подтверждёнными (с дословной подстановкой). Возвращает сводку;
     при answers=None читает и сохраняет answers.json."""
     from .block1_answers import load_answers, _save
+    use_project(project)                              # v0.62 (A-10): схема пусковых комплексов объекта
     own = answers is None
     data = load_answers(project) if own else {"answers": answers}
     texts = volume_texts(project)
@@ -295,6 +298,7 @@ def reverify_answers(project: str, answers: list[dict] | None = None) -> dict:
                     if not a["edit_was_src"]:
                         a["edit_was_src"] = {"file": texts and f"том {r['volume']}", "loc": "",
                                              "snippet": (r["quote"] or "")[:600], "score": r["score"]}
+                        _was_src_normalize(project, a)    # v0.62 (A-13): имя файла тома и страница, как у ответа ИИ
                     verified += 1
                 else:
                     a["edit_was_candidates"] = _candidates(was, toks)
@@ -1082,7 +1086,7 @@ def _wipes_at_place(project: str | None, a: dict, tok: str, ed: dict | None, was
         return labels
     vols = [tok] if tok else [str(t) for t in (a.get("target_volumes") or [])]
     files = [oos[v] for v in vols if v in oos]
-    place = _fill_place(a, ed if tok else None, files)
+    place = _fill_place(a, ed if tok else None, files, project)
     if not place or not place[2]:
         return labels
     pages = (_project_corpus(project).get("pages") or {})
@@ -1638,7 +1642,120 @@ def _seq_find(keys: list[str], seq: list[str]) -> list[int]:
     return [i for i in range(len(keys) - n + 1) if keys[i] == first and keys[i: i + n] == seq]
 
 
-def _fill_place(a: dict, ed: dict | None, files: list[str]) -> tuple[str, int, bool] | None:
+def _was_start_pages(project: str | None, was: str, file: str) -> list[int] | None:
+    """v0.62 (A-01): страницы файла, на которых стоит НАЧАЛО цитаты «было» (первые 8 слов подряд, без переносов) — по
+    кэшу страниц проекта. None — сверить нечем (нет проекта / кэша / страниц файла, цитата короче 4 слов)."""
+    if not project or not file:
+        return None
+    keys = [k for k, _a, _b in _wtoks(_dehyphen(was or ""))][:8]
+    if len(keys) < 4:
+        return None
+    rec = _project_corpus(project)
+    pages = rec.get("pages") or {}
+    if not pages:
+        return None
+    cache = rec.setdefault("_page_word_keys", {})
+    needle = " " + " ".join(keys) + " "
+    out: list[int] = []
+    seen = False
+    for (f, pg), chunks in pages.items():
+        if f != file:
+            continue
+        seen = True
+        ck = (f, pg)
+        if ck not in cache:
+            cache[ck] = " " + " ".join(k for k, _a, _b in _wtoks(_dehyphen("\n".join(chunks)))) + " "
+        if needle in cache[ck]:
+            out.append(pg)
+    return sorted(out) if seen else None
+
+
+def _fix_was_src_page(project: str | None, a: dict) -> bool:
+    """v0.62 (A-01): страница «было» сохранённого ответа взята со страницы найденного чанка, а цитата лежит в приклеенном
+    соседе (№50 на Опочке: «стр. 94» при цитате на стр. 95; №64: «стр. 78» при стр. 77). Если по кэшу страниц начало
+    цитаты стоит ровно на одной странице того же файла, и она СОСЕДНЯЯ (признак склейки; дальняя страница — другой
+    случай: абзац повторяется в томе, №11, это решает подстановка), — страница в edit_was_src и тот же номер в скобках
+    «где править» исправляются (прежнее место — в edit_was_src.page_fixed_from). Поле «где править», которое правил
+    эксперт, не трогается. → изменено ли."""
+    src = a.get("edit_was_src")
+    was = (a.get("edit_was") or "").strip()
+    if not isinstance(src, dict) or not was or src.get("page_ok"):
+        return False
+    loc = str(src.get("loc") or "").strip()
+    m = re.fullmatch(r"стр\. (\d+)", loc)
+    if not m:
+        return False
+    sp = _was_start_pages(project, was, str(src.get("file") or ""))
+    if not sp or len(sp) != 1 or abs(sp[0] - int(m.group(1))) != 1:
+        return False
+    new = f"стр. {sp[0]}"
+    src["page_fixed_from"] = loc
+    src["loc"] = new
+    src["page_ok"] = True
+    el = str(a.get("edit_location") or "")
+    if not _expert_field(a, "edit_location"):
+        m2 = re.search(r"\((?:«было»:\s*(?:том\s+[\d.]+,\s*)?)?" + re.escape(loc) + r"\)", el)
+        if m2:
+            a["edit_location"] = el[:m2.start()] + m2.group(0).replace(loc, new) + el[m2.end():]
+    return True
+
+
+def _was_src_normalize(project: str | None, a: dict) -> bool:
+    """v0.62 (A-13): edit_was_src, записанный перепроверкой в прежнем виде {"file": "том 6.1", "loc": ""} (№5, 18, 23, 62
+    на Опочке), — в виде ответа ИИ: имя файла тома и страница, где стоит начало цитаты (если она одна по кэшу страниц).
+    Нет проекта / тома / кэша — как было. → изменено ли."""
+    src = a.get("edit_was_src")
+    if not isinstance(src, dict) or not project:
+        return False
+    m = re.fullmatch(r"том (\d+(?:\.\d+)*)", str(src.get("file") or "").strip())
+    if not m or str(src.get("loc") or "").strip():
+        return False
+    try:
+        fname = oos_volumes(project, "OOS").get(m.group(1)) or ""
+    except Exception:  # noqa: BLE001
+        fname = ""
+    if not fname:
+        return False
+    src["file"] = fname
+    sp = _was_start_pages(project, a.get("edit_was") or "", fname)
+    if sp and len(sp) == 1:
+        src["loc"] = f"стр. {sp[0]}"
+        src["page_ok"] = True
+    return True
+
+
+def was_note(loc: str, src: dict) -> str:
+    """v0.62 (A-04/A-05): скобка страницы цитаты «было» для «где править»: «(«было»: стр. 29)»; адрес называет
+    несколько томов — «(«было»: том 6.1, стр. 70)» (том — файла, где найдена цитата)."""
+    page = str((src or {}).get("loc") or "")
+    vt = volume_token(str((src or {}).get("file") or ""))
+    if vt and len(_vol_tokens_of(loc or "")) > 1:
+        return f"(«было»: том {vt}, {page})"
+    return f"(«было»: {page})"
+
+
+def _was_note_volume(a: dict) -> bool:
+    """v0.62 (A-05): сохранённый ответ, адрес на несколько томов со скобкой прежнего вида «(стр. 70)» (страница одного
+    тома, приписанная ко всем — №73 на Опочке: «Том 6.1, 6.2, 6.3, п. 4.4 (стр. 70)», стр. 70 — только у тома 6.1) →
+    «(«было»: том 6.1, стр. 70)». Только скобка, которую дописала программа (= странице edit_was_src), и не адрес
+    эксперта. → изменено ли."""
+    src = a.get("edit_was_src")
+    el = str(a.get("edit_location") or "")
+    if not isinstance(src, dict) or not el or _expert_field(a, "edit_location"):
+        return False
+    page = str(src.get("loc") or "").strip()
+    old = f"({page})"
+    if not page.startswith("стр.") or not el.rstrip().endswith(old) or len(_vol_tokens_of(el)) < 2:
+        return False
+    new = was_note(el, src)
+    if new == f"(«было»: {page})":
+        return False                                  # том файла не определился — не трогаем
+    a["edit_location"] = el.rstrip()[: -len(old)] + new
+    return True
+
+
+def _fill_place(a: dict, ed: dict | None, files: list[str],
+                project: str | None = None) -> tuple[str, int, bool] | None:
     """(файл, страница, надёжно) места правки: надёжно — страница из edit_was_src (программа сама нашла «было» в томе):
     у правки по тому — её edit_was_src, а без своего «было» (пустое или то же, что верхнее — fill берёт верхнее «было»)
     — верхний edit_was_src; ненадёжно — «(стр. N)» из «где править» (текст ИИ; у правки по тому без своего «было» —
@@ -1657,6 +1774,14 @@ def _fill_place(a: dict, ed: dict | None, files: list[str]) -> tuple[str, int, b
         pm = _FILL_PAGE_RX.search(str(src.get("loc") or ""))
         f = str(src.get("file") or "")
         if pm and f in files:
+            # v0.62 (A-01): страница edit_was_src бралась у найденного чанка, а цитата могла лежать в приклеенном соседе с
+            # соседней страницы: начало «было» стоит не на ней, а ровно на одной СОСЕДНЕЙ странице — место там. Дальняя
+            # страница (абзац повторяется в томе, №11) — прежнее правило конфликта; сверить нечем — как раньше
+            if project and not src.get("page_ok"):
+                _own = (ed.get("edit_was") or "").strip() if isinstance(ed, dict) else ""
+                sp = _was_start_pages(project, _own or (a.get("edit_was") or ""), f)
+                if sp and len(sp) == 1 and abs(sp[0] - int(pm.group(1))) == 1:
+                    return f, sp[0], True
             return f, int(pm.group(1)), True
     pm = _FILL_PAGE_RX.search(loc)
     if pm and len(files) == 1:
@@ -2251,7 +2376,7 @@ def fill_placeholders(project: str | None, a: dict, texts: dict[str, str]) -> tu
             was = str(ed["edit_was"])
         vols = [tok] if tok else [str(t) for t in (a.get("target_volumes") or [])]
         files = [oos[v] for v in vols if v in oos]
-        place = _fill_place(a, ed if tok else None, files)       # v0.59b, Т14а: страница места правки (+ надёжна ли)
+        place = _fill_place(a, ed if tok else None, files, project)   # v0.59b, Т14а: страница места правки (+ надёжна ли)
         new, recs = _fill_from_was(a, tok, shall, was, project=project, calc=calc, files=files, place=place)
         new, recs2 = _fill_from_sources(a, tok, new, project=project, pool=pool, was_all=was_all, confirm=confirm,
                                         calc=calc, files=files, place=place[:2] if place else None)
@@ -2663,6 +2788,8 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         pp_all = None
     vol_tok_cache: dict[str, str] = {}
     app_ranges: dict | None = None
+    sheet_offs: dict = {}
+    oos_toks: set | None = None                       # v0.62 (A-03): тома ООС проекта — для ссылок на другой том
     changed = cleared = added = nochange = 0
     for a in answers:
         # Т9: категория и шаблонное «Задание расчётчику» — по текущему классификатору (без ИИ), иначе исправленный
@@ -2930,13 +3057,24 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         if (a.get("unsupported_numbers") or a.get("no_change")) and a.get("confidence") == "high":
             a["confidence"] = "medium" if not a.get("no_change") else "low"
             changed += 1
+        # v0.62 (A-01): страница «было» сохранённого ответа — у той страницы, где цитата стоит (не у соседнего чанка)
+        try:
+            if _fix_was_src_page(project, a):
+                changed += 1
+            if _was_note_volume(a):                   # v0.62 (A-05): страница одного тома в адресе на несколько
+                changed += 1
+            if _was_src_normalize(project, a):        # v0.62 (A-13): «том 6.1» без страницы → файл тома и страница
+                changed += 1
+        except Exception:  # noqa: BLE001 — проверка вторична
+            pass
         # МЕСТО ПРАВКИ ПРОТИВ АДРЕСА ЗАМЕЧАНИЯ (v0.58) — заново на каждой перепроверке: чужой том (location_mismatch) и
         # пункт/таблица/приложение/страница вне адреса замечания (location_item_mismatch) с причиной; эксперт поправил
         # «где править» — флаг и причина уходят
         try:
             if app_ranges is None:
                 app_ranges = volume_appendix_ranges(project)
-            why = location_check(a, app_ranges)
+                sheet_offs = volume_sheet_offsets(project)        # v0.62 (A-06): «лист N» → страница PDF
+            why = location_check(a, app_ranges, sheet_offs)
             _tvl = {str(t) for t in (a.get("target_volumes") or [])}
             _lvl = _vol_tokens_of(a.get("edit_location") or "")
             vol_mm = bool(_lvl and _tvl and not (_lvl & _tvl))
@@ -2949,6 +3087,40 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                 a["location_mismatch_reason"] = reason
                 changed += 1
             if (vol_mm or why) and a.get("confidence") == "high":
+                a["confidence"] = "medium"
+                changed += 1
+        except Exception:  # noqa: BLE001 — проверка вторична
+            pass
+        # v0.62 (A-04): «где править» против САМОГО ТОМА (пункта/таблицы нет, таблица вне пункта, «было» вне пункта) —
+        # заново на каждой перепроверке; эксперт поправил адрес — причина уходит
+        try:
+            st = location_struct_check(project, a)
+            if st != (a.get("location_struct") or {}):
+                if st:
+                    a["location_struct"] = st
+                else:
+                    a.pop("location_struct", None)
+                changed += 1
+            if st and a.get("confidence") == "high":
+                a["confidence"] = "medium"
+                changed += 1
+        except Exception:  # noqa: BLE001 — проверка вторична
+            pass
+        # v0.62 (A-03): ссылка на ДРУГОЙ том ООС в текстах ответа (не том-адресат и не том из замечания)
+        try:
+            if oos_toks is None:
+                try:
+                    oos_toks = set(texts) | set(oos_volumes(project, "OOS"))
+                except Exception:  # noqa: BLE001
+                    oos_toks = set(texts)
+            fv = foreign_volume_refs(a, oos_toks)
+            if fv != (a.get("foreign_volume_refs") or []):
+                if fv:
+                    a["foreign_volume_refs"] = fv
+                else:
+                    a.pop("foreign_volume_refs", None)
+                changed += 1
+            if fv and a.get("confidence") == "high":
                 a["confidence"] = "medium"
                 changed += 1
         except Exception:  # noqa: BLE001 — проверка вторична
@@ -3441,10 +3613,12 @@ def location_from_remark(remark: str) -> str:
     parts = []
     for m in re.finditer(r"(?:п\.|пункт[аеу]?)\s*([\d.]+\d)", t, re.I):
         parts.append(f"п. {m.group(1)}")
-    for m in re.finditer(r"(?:табл\.|таблиц[аеы])\s*([\d.]+\d)", t, re.I):
+    for m in re.finditer(r"(?:табл\.|таблиц[аеы])\s*([\d.]+\d(?:[а-яё](?![а-яё]))?)", t, re.I):   # v0.62: «3.8а»
         parts.append(f"табл. {m.group(1)}")
     for m in re.finditer(r"приложени[еяи]\s*([\d.]+\d)", t, re.I):
         parts.append(f"приложение {m.group(1)}")
+    for x in _app_letters(t):                         # v0.62 (A-11): «Приложение А», «прил. Б.1»
+        parts.append(f"приложение {x}")
     return "; ".join(dict.fromkeys(parts))[:160]
 
 
@@ -3461,14 +3635,44 @@ _ADDR_STOP_RX = re.compile(
 _ITEM_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:пп?\.|пункт\w*|подраздел\w*)\s*№?\s*(\d+(?:\.\d+)*)|"
                       r"(?<![А-Яа-яЁёA-Za-z])раздел\w*\s*(\d+\.\d+(?:\.\d+)*)", re.I)
 _NUM_LIST = r"((?:\s*(?:,|и|[-‑–—])\s*\d+(?:\.\d+)*(?![\d.]*\s*(?:г\b|км|м\b)))*)"
-_TABLE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:табл\.?|таблиц\w*)\s*№?\s*(\d+(?:\.\d+)*)" + _NUM_LIST, re.I)
+_TABLE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:табл\.?|таблиц\w*)\s*№?\s*(\d+(?:\.\d+)*(?:[а-яё](?![а-яё]))?)"
+                       + _NUM_LIST, re.I)
 _APP_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:прил\.?|приложени\w*)\s*№?\s*(\d+(?:\.\d+)*)" + _NUM_LIST, re.I)
-_PAGE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])стр\.?\s*(\d+)(?:\s*[-‑–—]\s*(\d+))?", re.I)
+_PAGE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:стр\.?|с\.|страниц[а-яё]{0,3})\s*(\d+)(?:\s*[-‑–—]\s*(\d+))?", re.I)
+# v0.62 (A-11): «п. 5.7, 5.8», «пп. 3.1 и 3.2», «подпункт 3.3.1» — пункты перечнем (в перечне — только номера с точками)
+_ITEM_TAIL_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:пп?\.|пункт[а-яё]{0,3}|подпункт[а-яё]{0,3})[ \t]*№?[ \t]*"
+                           r"\d+(?:\.\d+)*((?:[ \t]*(?:,|и)[ \t]*\d+(?:\.\d+)+)+)", re.I)
+_SUBITEM_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])подпункт[а-яё]{0,3}[ \t]*№?[ \t]*(\d+(?:\.\d+)*)", re.I)
+# «Приложение А», «прил. Б.1» (буквы ГОСТ Р 2.105); «В соответствии…» после «Приложения» — не номер
+_APP_LET_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:[Пп]рил\.?|[Пп]риложени[а-яё]{0,3}|ПРИЛОЖЕНИ[А-ЯЁ]{0,3})[ \t]*№?[ \t]*"
+                         r"([АБВГДЕЖИКЛМНПРСТУФХЦШЩЭЮЯ](?:\.\d+)*)(?![А-Яа-яЁёA-Za-z0-9])")
+# «лист 63», «л. 63» — номер листа в штампе (в страницу PDF переводит location_check, если сдвиг тома надёжен)
+_SHEET_NUM_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:лист[а-яё]{0,2}|л\.)[ \t]*(\d{1,4})(?![\d]|[.,]\d)", re.I)
+
+
+def _app_letters(t: str) -> list[str]:
+    """Буквенные номера приложений в тексте («Приложение А», «прил. Б.1»), без предлогов («Приложения В соответствии»)."""
+    out: list[str] = []
+    for m in _APP_LET_RX.finditer(t or ""):
+        if m.group(1) in ("В", "С", "К", "У") and re.match(r"[ \t]+[а-яё]", t[m.end():m.end() + 3]):
+            continue
+        if m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+_WAS_PAGE_OPEN_RX = re.compile(r"\(«было»:\s*(?:том\s+\d+(?:\.\d+)*,\s*)?")
+
+
+def loc_plain(loc: str) -> str:
+    """v0.62 (A-04): «где править» для разбора адреса: скобка «(«было»: стр. N)» / «(«было»: том 6.1, стр. N)» — в
+    прежнем виде «(стр. N)» / «(том 6.1, стр. N)» (кавычка «было» не должна обрывать адрес и считаться названием)."""
+    return _WAS_PAGE_OPEN_RX.sub("(", loc or "")
 
 
 def volume_segments(text: str) -> list[tuple[str, str]]:
     """[(номер тома, текст после «Том N» до следующего тома/основания)] — адрес по томам."""
-    t = text or ""
+    t = loc_plain(text)
     ms = list(_TOM_TOK_RX.finditer(t))
     out: list[tuple[str, str]] = []
     for i, m in enumerate(ms):
@@ -3500,12 +3704,21 @@ def address_refs(text: str) -> dict[str, set]:
     items = {m.group(1) or m.group(2) for m in _ITEM_RX.finditer(t)}
     tables = {x for m in _TABLE_RX.finditer(t) for x in _num_list(m.group(1), m.group(2))}
     apps = {x for m in _APP_RX.finditer(t) for x in _num_list(m.group(1), m.group(2))}
+    # v0.62 (A-11): пункты перечнем, подпункт, буквенные приложения
+    for m in _ITEM_TAIL_RX.finditer(t):
+        items.update(re.findall(r"\d+(?:\.\d+)+", m.group(1)))
+    items.update(m.group(1) for m in _SUBITEM_RX.finditer(t))
+    apps.update(_app_letters(t))
     pages: set[int] = set()
     for m in _PAGE_RX.finditer(t):
         a = int(m.group(1))
         b = int(m.group(2)) if m.group(2) else a
         pages.update(range(a, min(b, a + 30) + 1) if b >= a else {a})
-    return {"items": items, "tables": tables, "apps": apps, "pages": pages}
+    out = {"items": items, "tables": tables, "apps": apps, "pages": pages}
+    sheets = {int(m.group(1)) for m in _SHEET_NUM_RX.finditer(t)}
+    if sheets:
+        out["sheets"] = sheets                    # v0.62 (A-06): номер листа в штампе — не страница PDF
+    return out
 
 
 def remark_address(remark: str) -> dict[str, dict[str, set]]:
@@ -3515,6 +3728,7 @@ def remark_address(remark: str) -> dict[str, dict[str, set]]:
         r = address_refs(seg)
         cur = out.setdefault(tok, {"items": set(), "tables": set(), "apps": set(), "pages": set()})
         for k, v in r.items():
+            cur.setdefault(k, set())
             cur[k] |= v
     return out
 
@@ -3544,12 +3758,28 @@ def _fmt_refs(r: dict) -> str:
     return "; ".join(parts[:8])
 
 
-def _loc_vs_address(tok: str, seg: str, addr: dict[str, dict[str, set]], ranges: dict) -> str:
-    """Место правки (часть «где править» для тома tok) против адреса замечания; причина или «»."""
+def _loc_vs_address(tok: str, seg: str, addr: dict[str, dict[str, set]], ranges: dict, off: int | None = None) -> str:
+    """Место правки (часть «где править» для тома tok) против адреса замечания; причина или «».
+    v0.62 (A-06): off — сдвиг «страница PDF − лист» тома (sheet_offset): «лист N» переводится в страницу PDF; без
+    сдвига номер листа не сверяется."""
     L = address_refs(seg)
+    sh = L.pop("sheets", set())
+    if sh and off is not None:
+        L["pages"] |= {s + off for s in sh}
     if not any(L.values()):
         return ""                                 # «Таблица параметров источников выбросов» — сверить нечем
-    R = addr.get(tok) or {}
+    R = dict(addr.get(tok) or {})
+    rsh = R.pop("sheets", set())
+    if rsh and off is not None:
+        R["pages"] = set(R.get("pages") or set()) | {s + off for s in rsh}
+    if not any((R.get(k) for k in ("items", "tables", "apps"))) and R.get("pages") and L["pages"] \
+            and not (L["items"] or L["tables"] or L["apps"]):
+        # v0.62 (A-06): замечание называет только страницу/лист, «где править» — только страницу: сверить номера (±1)
+        if not any(abs(p - q) <= 1 for p in L["pages"] for q in R["pages"]):
+            rs = sorted(R["pages"])
+            src = f"лист {sorted(rsh)[0]} = стр. {sorted(rsh)[0] + off}" if rsh and off is not None else f"стр. {rs[0]}"
+            return f"место правки ({_fmt_refs(L)}) — не та страница, что в замечании ({src}), том {tok}"
+        return ""
     if not any((R.get(k) for k in ("items", "tables", "apps"))):
         # адреса в этом томе замечание не даёт — но пункт мог прийти из адреса ДРУГОГО тома замечания (Т8, №4:
         # «Том 6.3, п. 24» из «Раздел 5, Том 5.1.3, п.24»)
@@ -3583,7 +3813,7 @@ def _loc_vs_address(tok: str, seg: str, addr: dict[str, dict[str, set]], ranges:
     return f"место правки ({_fmt_refs(L)}) не совпадает с адресом замечания ({_fmt_refs(R)}) в томе {tok}"
 
 
-def location_check(a: dict, ranges: dict[str, dict] | None = None) -> str:
+def location_check(a: dict, ranges: dict[str, dict] | None = None, sheet_offsets: dict | None = None) -> str:
     """Сверка «где править» (общего и по томам) с адресом замечания (v0.58): причина или «». ranges — диапазоны
     страниц приложений томов ({том: {«4.2»: (195, 246)}}, appendix_ranges): без них страницы не сверяются."""
     tv = [str(t) for t in (a.get("target_volumes") or [])]
@@ -3597,17 +3827,30 @@ def location_check(a: dict, ranges: dict[str, dict] | None = None) -> str:
         if segs:
             pairs += [(t, s) for t, s in segs if t in tv]
         elif len(tv) == 1:
-            pairs.append((tv[0], loc))            # «где править» без тома — единственный том-адресат
+            pairs.append((tv[0], loc_plain(loc)))  # «где править» без тома — единственный том-адресат
     for t, ed in (a.get("volume_edits") or {}).items():
         vl = str(ed.get("edit_location") or "") if isinstance(ed, dict) else ""
         if vl.strip() and str(t) in tv:
             segs = [(x, s) for x, s in volume_segments(vl) if x == str(t)]
-            pairs += segs or ([] if volume_segments(vl) else [(str(t), vl)])
+            pairs += segs or ([] if volume_segments(vl) else [(str(t), loc_plain(vl))])
     for t, seg in pairs:
-        why = _loc_vs_address(t, seg, addr, (ranges or {}).get(t) or {})
+        why = _loc_vs_address(t, seg, addr, (ranges or {}).get(t) or {}, (sheet_offsets or {}).get(t))
         if why:
             return why
     return ""
+
+
+def volume_sheet_offsets(project: str | None) -> dict[str, int]:
+    """v0.62 (A-06): {том ООС: сдвиг «страница PDF − лист»} — только тома с надёжным сдвигом (sheet_offset)."""
+    out: dict[str, int] = {}
+    try:
+        for tok, f in (oos_volumes(project, "OOS").items() if project else ()):
+            off = sheet_offset(project, f)
+            if off is not None:
+                out[tok] = off
+    except Exception:  # noqa: BLE001
+        return {}
+    return out
 
 
 # ───────────── приложения тома и листы смежных томов (v0.58) ─────────────
@@ -3615,11 +3858,14 @@ def location_check(a: dict, ranges: dict[str, dict] | None = None) -> str:
 # номером страницы); приложение длится до заголовка следующего приложения, не вложенного в него (3 → до 4; 3.1 → до 3.2)
 _APP_HEAD_RX = re.compile(r"(?m)^[ \t]*(?:ПРИЛОЖЕНИЕ|Приложение)[ \t]+№?[ \t]*(\d+(?:\.\d+)*)\.?(?:[ \t]+\S[^\n]*)?$")
 _TOC_RX = re.compile(r"(?:\.{6,}|…{3,})\s*\d+\s*$", re.M)
+_APP_HEAD_LET_RX = re.compile(r"(?m)^[ \t]*(?:ПРИЛОЖЕНИЕ|Приложение)[ \t]+([АБВГДЕЖИКЛМНПРСТУФХЦШЩЭЮЯ](?:\.\d+)*)\.?"
+                              r"(?![А-Яа-яЁёA-Za-z0-9])(?:[ \t]+\S[^\n]*)?$")
 
 
 def appendix_ranges(chunks: list[dict]) -> dict[str, tuple[int, int]]:
     """{«3.1»: (стр. начала, стр. конца)} по чанкам одного тома ([{page, text}] в порядке следования)."""
     heads: list[tuple[int, str]] = []
+    let_heads: list[tuple[int, str]] = []
     last_page = 0
     for c in chunks:
         p = c.get("page")
@@ -3631,7 +3877,12 @@ def appendix_ranges(chunks: list[dict]) -> dict[str, tuple[int, int]]:
             continue
         for m in _APP_HEAD_RX.finditer(txt):
             heads.append((p, m.group(1)))
-    heads.sort(key=lambda x: x[0])
+        for m in _APP_HEAD_LET_RX.finditer(txt):     # v0.62 (A-11): «Приложение А» (ГОСТ Р 2.105)
+            if not (m.group(1) in ("В", "С", "К", "У") and re.match(r"[ \t]+[а-яё]", txt[m.end(1):m.end(1) + 3])):
+                let_heads.append((p, m.group(1)))
+    if not heads:
+        heads = let_heads                         # буквенная нумерация — только у тома без цифровой (иначе это вложенные
+    heads.sort(key=lambda x: x[0])                # документы приложений: «Приложение А к протоколу»)
     out: dict[str, tuple[int, int]] = {}
     for i, (p, num) in enumerate(heads):
         if num in out:
@@ -4031,3 +4282,510 @@ def passport_text(project: str, oos_map: dict[str, str] | None = None, *, for_an
             parts.append(s)
         lines.append(f"- {head}: " + "; ".join(parts))
     return "\n".join(lines)
+
+
+# ───────────── v0.62 (A-04): указатель адресов тома и сверка «где править» с САМИМ томом ─────────────
+# Раньше «где править» сверялось только с адресом замечания (location_check). Адрес, которого в томе нет, проходил
+# молча: №71 на Опочке — «Том 6.1, Том 6.2, Том 6.3, п. 2.1.4, Таблица 2.3» (дословно пример из подсказки ИИ; таблицы
+# 2.3 нет ни в одном томе), №70 — п. 6.5.1 и таблица 4.2, №6 — п. 4.1.1; «п. 3.3.1, Таблица 3.8 (стр. 29)» — таблица 3.8
+# стоит на стр. 35 в п. 3.3.2; «Том 6.2, Раздел 5, п. 5.4 (стр. 79)» — п. 5.4 начинается на стр. 86.
+# Указатель строится по кэшу страниц проекта (bm25_corpus.pkl, база не открывается): пункты — по оглавлению тома и
+# заголовкам в теле, таблицы — по подписям, приложения — по appendix_ranges. Сверка осторожная: «нет в томе» говорится,
+# только когда номера нет ни в оглавлении, ни среди заголовков (у таблицы и приложения — нет ни подписи, ни упоминания);
+# том без распознанной структуры (меньше 5 пунктов) не сверяется вовсе.
+_ADDR_HEAD_RX = re.compile(r"^[ \t]*(\d{1,2}(?:\.\d{1,2}){0,3})\.?[ \t]+([А-ЯЁA-Z][^\n|]{2,})$", re.M)
+_ADDR_TOC_NUM_RX = re.compile(r"^[ \t]*(\d{1,2}(?:\.\d{1,2}){0,3})\.?(?:[ \t]+(\S[^\n]*))?$", re.M)
+_ADDR_LINE_NUM_RX = re.compile(r"^[ 	]*(\d{1,2}(?:\.\d{1,2}){1,3})\.?(?=[ 	]|$)", re.M)
+_ADDR_TAB_CAP_RX = re.compile(r"^[ \t]*Таблиц[а-яё]{1,2}[ \t]*№?[ \t]*(\d+(?:\.\d+)*(?:[а-яё](?![а-яё]))?)(?![\d])",
+                              re.M | re.I)
+_ADDR_TAB_ANY_RX = re.compile(r"(?<![А-Яа-яЁё])табл(?:\.|иц[а-яё]{1,3})[ \t]*№?[ \t]*(\d+(?:\.\d+)*(?:[а-яё](?![а-яё]))?)",
+                              re.I)
+_ADDR_APP_ANY_RX = re.compile(r"(?<![А-Яа-яЁё])приложени[а-яё]{1,3}[ \t]*№?[ \t]*(\d+(?:\.\d+)*)", re.I)
+# пример адреса из подсказки ИИ прежних версий (block1_answers.ANSWER_PROMPT до v0.62) — ИИ переписывал его как адрес
+_ADDR_OLD_EXAMPLE = ({"2.1.4"}, {"2.3"})
+LOC_EXAMPLE_NOTE = "адрес совпадает с примером из подсказки ИИ — место правки ИИ не назвал"
+
+
+def _addr_key(num: str) -> tuple:
+    return tuple(int(x) for x in str(num).split(".") if x.isdigit())
+
+
+def _first_word(title: str) -> str:
+    m = re.search(r"[А-Яа-яЁёA-Za-z]{2,}", title or "")
+    return m.group(0).lower().replace("ё", "е") if m else ""
+
+
+def address_index(page_texts: dict[int, str], app_ranges: dict | None = None) -> dict:
+    """Указатель адресов одного тома по тексту его страниц ({страница: текст}):
+    items {номер: (стр. начала, стр. конца)}, item_nums — все номера пунктов (оглавление + заголовки тела),
+    tables {номер: [страницы подписей]}, table_nums / app_nums — номера с подписью или упоминанием, apps — диапазоны
+    приложений, ok — структура распознана (от 5 пунктов)."""
+    app_ranges = dict(app_ranges or {})
+    pgs = sorted(page_texts)
+    toc_pages = {pg for pg in pgs if len(_TOC_RX.findall(page_texts[pg] or "")) >= 4}
+    toc_first: dict[str, str] = {}
+    for pg in sorted(toc_pages):
+        for m in _ADDR_TOC_NUM_RX.finditer(page_texts[pg] or ""):
+            fw = _first_word(m.group(2) or "")
+            if m.group(1) not in toc_first or (fw and not toc_first[m.group(1)]):
+                toc_first[m.group(1)] = fw
+    first_app = min((r[0] for r in app_ranges.values() if r), default=None)
+    body = [pg for pg in pgs if pg not in toc_pages and (first_app is None or pg < first_app)]
+    heads: dict[str, int] = {}
+    for pg in body:
+        for m in _ADDR_HEAD_RX.finditer(page_texts[pg] or ""):
+            num, title = m.group(1), m.group(2).strip()
+            if num in heads or _TOC_RX.search(m.group(0)):
+                continue
+            if toc_first:
+                if num not in toc_first:
+                    continue
+                if toc_first[num] and _first_word(title) != toc_first[num]:
+                    continue                              # строка перечня «2. Работы…» при главе «2. ОХРАНА…»
+                if not toc_first[num] and "." not in num and not title.isupper():
+                    continue
+            elif "." not in num and not title.isupper():
+                continue                                  # без оглавления одноуровневый заголовок — только ЗАГЛАВНЫМИ
+            heads[num] = pg
+    order = sorted(heads.items(), key=lambda kv: (kv[1], _addr_key(kv[0])))
+    last_body = body[-1] if body else (pgs[-1] if pgs else 0)
+    items: dict[str, tuple[int, int]] = {}
+    for i, (num, pg) in enumerate(order):
+        end = last_body
+        lvl = len(_addr_key(num))
+        for n2, p2 in order[i + 1:]:
+            if len(_addr_key(n2)) <= lvl:
+                end = p2
+                break
+        items[num] = (pg, max(pg, end))
+    tables: dict[str, list[int]] = {}
+    table_nums: set[str] = set()
+    app_nums: set[str] = set(app_ranges)
+    for pg in pgs:
+        if pg in toc_pages:
+            continue
+        t = page_texts[pg] or ""
+        for m in _ADDR_TAB_CAP_RX.finditer(t):
+            if pg not in tables.setdefault(m.group(1), []):
+                tables[m.group(1)].append(pg)
+        table_nums.update(_ADDR_TAB_ANY_RX.findall(t))
+        app_nums.update(_ADDR_APP_ANY_RX.findall(t))
+        app_nums.update(_app_letters(t))            # v0.62 (A-11): «Приложение А»
+    # номер в начале строки тела — возможный заголовок, не попавший ни в оглавление, ни в распознанные (в сомнении
+    # пункт считается существующим: лучше промолчать, чем ложно сказать «нет в томе»)
+    loose: set[str] = set()
+    for pg in body:
+        loose.update(_ADDR_LINE_NUM_RX.findall(page_texts[pg] or ""))
+    item_nums = set(toc_first) | set(heads) | loose
+    return {"items": items, "item_nums": item_nums, "tables": tables, "table_nums": table_nums | set(tables),
+            "apps": app_ranges, "app_nums": app_nums,
+            "ok": sum(1 for x in (set(toc_first) | set(heads)) if "." in x) >= 5}
+
+
+def volume_address_index(project: str | None) -> dict[str, dict]:
+    """{том ООС: address_index} по кэшу страниц проекта; кэш на процесс (пока не изменился bm25_corpus.pkl).
+    Нет проекта / кэша / страниц тома — {} (сверять нечем)."""
+    if not project:
+        return {}
+    rec = _project_corpus(project)
+    pages = rec.get("pages") or {}
+    if not pages:
+        return {}
+    hit = rec.get("_addr_index")
+    if isinstance(hit, dict):
+        return hit
+    out: dict[str, dict] = {}
+    try:
+        try:
+            apps_all = volume_appendix_ranges(project)
+        except Exception:  # noqa: BLE001
+            apps_all = {}
+        by_file: dict[str, dict[int, str]] = {}
+        oos = oos_volumes(project, "OOS")
+        names = set(oos.values())
+        for (f, pg), chunks in pages.items():
+            if f in names:
+                by_file.setdefault(f, {})[pg] = "\n".join(chunks)
+        for tok, fname in oos.items():
+            if by_file.get(fname):
+                out[tok] = address_index(by_file[fname], apps_all.get(tok) or {})
+    except Exception:  # noqa: BLE001 — указатель вторичен: без него адрес просто не сверяется
+        out = {}
+    rec["_addr_index"] = out
+    return out
+
+
+def _struct_pairs(a: dict, tv: list[str]) -> list[tuple[str, str, str]]:
+    """[(том, часть «где править» про этот том, «было» этой части)] — верхнее «где» по томам (перечень «Том 6.1, 6.2,
+    6.3, п. 4.4» — одна часть на каждый названный том) и правки по томам."""
+    out: list[tuple[str, str, str]] = []
+    loc = str(a.get("edit_location") or "")
+    top_was = str(a.get("edit_was") or "")
+    ve = a.get("volume_edits") if isinstance(a.get("volume_edits"), dict) else {}
+    if loc.strip():
+        segs = volume_segments(loc)
+        if segs:
+            for t, s in segs:
+                cm = re.match(r"(?:\s*(?:,|;|и|[-‑–—])\s*\d+(?:\.\d+)+)+", s)
+                toks = [t]
+                if cm:
+                    toks = sorted(_vol_tokens_of("том " + t + cm.group(0)) | {t}, key=_addr_key)
+                    s = s[cm.end():]
+                out += [(x, s, top_was) for x in toks if x in tv and not isinstance(ve.get(x), dict)]
+        elif len(tv) == 1 and not isinstance(ve.get(tv[0]), dict):
+            out.append((tv[0], loc_plain(loc), top_was))
+    for t, ed in ve.items():
+        vl = str(ed.get("edit_location") or "") if isinstance(ed, dict) else ""
+        if vl.strip() and str(t) in tv:
+            segs = [(x, s) for x, s in volume_segments(vl) if x == str(t)]
+            was = str(ed.get("edit_was") or "") or top_was
+            out += [(x, s, was) for x, s in segs] or ([] if volume_segments(vl) else [(str(t), loc_plain(vl), was)])
+    return out
+
+
+def _fmt_pages(pgs) -> str:
+    pgs = sorted(set(pgs))
+    return "стр. " + (f"{pgs[0]}–{pgs[-1]}" if len(pgs) > 1 and pgs[-1] - pgs[0] == len(pgs) - 1 and len(pgs) > 2
+                      else ", ".join(str(p) for p in pgs))
+
+
+def location_struct_check(project: str | None, a: dict, index: dict | None = None) -> dict[str, str]:
+    """Сверка «где править» с самим томом (v0.62, A-04): {том: причина} — только тома с расхождением.
+    а) пункта / таблицы / приложения с таким номером в томе нет;
+    б) таблица стоит вне названных пунктов (пара «пункт + таблица», взятая из адреса замечания, не оспаривается);
+    в) цитата «было» стоит на странице вне названных пунктов.
+    Адрес, который правил эксперт (expert_fields), не сверяется — это его решение."""
+    idx_all = index if index is not None else volume_address_index(project)
+    tv = [str(t) for t in (a.get("target_volumes") or [])]
+    if not idx_all or not tv:
+        return {}
+    try:
+        oos = oos_volumes(project, "OOS") if project else {}
+    except Exception:  # noqa: BLE001
+        oos = {}
+    addr = remark_address(a.get("remark") or "")
+    src = a.get("edit_was_src") if isinstance(a.get("edit_was_src"), dict) else {}
+    out: dict[str, list[str]] = {}
+    for tok, seg, was in _struct_pairs(a, tv):
+        idx = idx_all.get(tok)
+        if not idx or not idx.get("ok"):
+            continue
+        field = f"volume_edits.{tok}.edit_location" if isinstance((a.get("volume_edits") or {}).get(tok), dict) \
+            else "edit_location"
+        if _expert_field(a, field):
+            continue
+        L = address_refs(seg)
+        R = addr.get(tok) or {}
+        why: list[str] = []
+        # а) нет в томе
+        miss_i = sorted((x for x in L["items"] if "." in x and x not in idx["item_nums"]), key=_addr_key)
+        miss_t = sorted((x for x in L["tables"] if x not in idx["table_nums"]), key=_addr_key)
+        miss_a = sorted((x for x in L["apps"] if x not in idx["app_nums"]
+                         and not any(_app_compat(x, y) for y in idx["app_nums"])), key=_addr_key)
+        for x in miss_i:
+            par = x.rsplit(".", 1)[0]
+            note = " (так в замечании)" if x in (R.get("items") or ()) else \
+                (f" (есть п. {par})" if "." in par and par in idx["item_nums"] else "")
+            why.append(f"в томе {tok} нет п. {x}{note}")
+        for x in miss_t:
+            why.append(f"в томе {tok} нет таблицы {x}" + (" (так в замечании)" if x in (R.get("tables") or ()) else ""))
+        for x in miss_a:
+            why.append(f"в томе {tok} нет приложения {x}" + (" (так в замечании)" if x in (R.get("apps") or ()) else ""))
+        if miss_t and (L["items"], L["tables"]) == _ADDR_OLD_EXAMPLE:
+            why.append(LOC_EXAMPLE_NOTE)
+        rng = {x: idx["items"][x] for x in L["items"] if x in idx["items"]}
+        # б) таблица вне названных пунктов
+        if rng:
+            from_remark = bool(R.get("items")) and bool(R.get("tables"))
+            for x in sorted(L["tables"], key=_addr_key):
+                pg = idx["tables"].get(x) or []
+                if not pg or (from_remark and x in R["tables"] and (L["items"] & R["items"])):
+                    continue
+                if not any(r[0] <= p <= r[1] for p in pg for r in rng.values()):
+                    why.append(f"таблица {x} в томе {tok} стоит на {_fmt_pages(pg)} — это не " + ", ".join(
+                        f"п. {i} (стр. {r[0]}–{r[1]})" for i, r in sorted(rng.items(), key=lambda kv: _addr_key(kv[0]))))
+        # в) цитата «было» вне названных пунктов
+        if rng and was.strip() and not miss_i:
+            fname = oos.get(tok) or ""
+            sp = _was_start_pages(project, was, fname) if fname else None
+            if not sp and src and str(src.get("file") or "") == fname:
+                pm = _FILL_PAGE_RX.search(str(src.get("loc") or ""))
+                sp = [int(pm.group(1))] if pm else None
+            if sp and not any(r[0] <= p <= r[1] for p in sp for r in rng.values()):
+                why.append(f"цитата «было» в томе {tok} стоит на {_fmt_pages(sp)} — это не " + ", ".join(
+                    f"п. {i} (стр. {r[0]}–{r[1]})" for i, r in sorted(rng.items(), key=lambda kv: _addr_key(kv[0]))))
+        if why:
+            cur = out.setdefault(tok, [])
+            cur += [w for w in why if w not in cur]
+    return {tok: "адрес правки не сходится с томом: " + "; ".join(v) for tok, v in out.items()}
+
+
+def location_struct_text(a: dict, tok: str = "") -> str:
+    """Причина «адрес не сходится с томом» ответа: для тома tok — его причина; без тома — все (по томам через «; »).
+    Поля нет (ответ прежней версии, не перепроверялся) — «»."""
+    st = a.get("location_struct")
+    if not isinstance(st, dict) or not st:
+        return ""
+    if tok:
+        return str(st.get(str(tok)) or "")
+    vals = list(dict.fromkeys(str(v) for _k, v in sorted(st.items()) if v))
+    if len(vals) <= 1:
+        return vals[0] if vals else ""
+    pref = "адрес правки не сходится с томом: "
+    return pref + "; ".join(v[len(pref):] if v.startswith(pref) else v for v in vals)
+
+
+# ───────────── v0.62 (A-03): ссылка на ДРУГОЙ том ООС в тексте ответа, «стало», задании расчётчику ─────────────
+# Том правки сверялся только в поле «где править» (location_mismatch). В текстах ответов к томам 6.1 / 6.2 / 6.3 Опочки
+# стояло «(НИИ Атмосфера, 2012 г., Том 6.2, приложение 4.2)», «Том 6.1, Приложение 4.3» — том другого пускового
+# комплекса (№11, 36, 56; у №56 — внутри «стало» для тома 6.3), без пометки. Теперь: тома ООС проекта, названные в
+# текстах ответа, которых нет ни среди томов-адресатов, ни в самом замечании, → foreign_volume_refs (пометка у ссылки,
+# причина в статусе); в «стало» — правка в обычном пути только вручную (отметка «Проверено — внести» — решение эксперта).
+# Поля, которые написал эксперт, не проверяются.
+FVOL_FIELDS = ("answer", "correction", "edit_shall", "calc_task", "missing_data")
+
+
+def _fvol_texts(a: dict) -> list[tuple[str, str]]:
+    """[(поле, текст)] ответа, где ищется ссылка на другой том; ответ — без приставки программы."""
+    try:
+        from .block1_answers import _draft_answer
+    except Exception:  # noqa: BLE001
+        _draft_answer = (lambda s: s)
+    out: list[tuple[str, str]] = []
+    for f in FVOL_FIELDS:
+        t = str(a.get(f) or "")
+        if f == "answer":
+            t = _draft_answer(t)
+        if t.strip():
+            out.append((f, t))
+    for tok, ed in (a.get("volume_edits") or {}).items():
+        if isinstance(ed, dict) and str(ed.get("edit_shall") or "").strip():
+            out.append((f"volume_edits.{tok}.edit_shall", str(ed["edit_shall"])))
+    return out
+
+
+def foreign_volume_refs(a: dict, oos_toks) -> list[str]:
+    """Тома ООС проекта (oos_toks), названные в текстах ответа, — не тома-адресаты и не тома из замечания; по порядку
+    номеров. Нет томов-адресатов или томов ООС — []."""
+    oos = {str(t) for t in (oos_toks or ())}
+    tv = {str(t) for t in (a.get("target_volumes") or [])}
+    if not oos or not tv:
+        return []
+    allowed = tv | _vol_tokens_of(a.get("remark") or "")
+    found: set[str] = set()
+    for f, t in _fvol_texts(a):
+        if _expert_field(a, f):
+            continue
+        found |= (_vol_tokens_of(t) & oos) - allowed
+    return sorted(found, key=lambda x: tuple(int(p) for p in x.split(".") if p.isdigit()))
+
+
+def foreign_volume_in_shall(a: dict, shall: str, tok: str = "") -> list[str]:
+    """Тома из foreign_volume_refs ответа, названные в этом «стало» (правка в том tok)."""
+    refs = [str(x) for x in (a.get("foreign_volume_refs") or [])]
+    if not refs or not (shall or "").strip():
+        return []
+    named = _vol_tokens_of(shall)
+    return [x for x in refs if x in named and x != str(tok)]
+
+
+def foreign_volume_reason(a: dict, vols: list[str], tok: str = "") -> str:
+    """Причина ручного внесения: в «стало» ссылка на другой том ООС."""
+    tv = [str(t) for t in (a.get("target_volumes") or [])]
+    to = f"том {tok}" if tok else ("том " + ", ".join(tv) if tv else "этот том")
+    return (f"в «стало» ссылка на другой том ООС ({', '.join('том ' + v for v in vols)}), а правка — в {to}: проверьте "
+            f"ссылку и внесите вручную")
+
+
+# ───────────── v0.62 (A-10): пусковые комплексы — по признаку объекта, а не по последней цифре номера тома ─────────────
+# Раньше ПК тома = последняя цифра его номера (pk_of): у Опочки это так (тома ООС 6.1/6.2/6.3 — I/II/III пусковой
+# комплекс), но у объекта с книгами одного тома (8.1 — текст, 8.2 — приложения) книги стали бы «разными ПК»: поиск
+# выбрасывал бы фрагменты второй книги, а проверки «показатель другого ПК» срабатывали бы ложно. Теперь признак ПК
+# берётся из титулов томов (первые страницы: «Часть 2. II пусковой комплекс», «2-й пусковой комплекс», «пусковой
+# комплекс № 2») и хранится в проекте (pk_scheme.json):
+#   · титулы называют ПК, и он совпадает с последней цифрой номера тома → «by_number» (как раньше);
+#   · титулы ПК не называют или номер ПК в титуле другой → «none»: pk_of → None, фильтры и проверки чужого ПК не
+#     применяются (безопасно: ничего не выбрасывается, ничего ложно не помечается);
+#   · кэша страниц нет (сверить нечем) → как раньше («by_number»), в файл не пишется.
+# Эксперт может задать вручную: в pk_scheme.json поле "mode": "by_number" или "none" ("auto" — определять по титулам).
+# Схема действует в потоке, где её включили (use_project: ответы, перепроверка, корректировка, генерация); без этого
+# (вызов функций напрямую) — прежнее правило.
+import threading as _pk_threading
+
+PK_SCHEME_FILE = "pk_scheme.json"
+_PK_TL = _pk_threading.local()
+_PK_CACHE: dict[str, tuple] = {}
+_PK_ROMAN = {"I": "1", "II": "2", "III": "3", "IV": "4", "V": "5", "VI": "6", "VII": "7", "VIII": "8", "IX": "9", "X": "10"}
+_PK_TITLE_RX = re.compile(
+    r"(?<![А-Яа-яЁёA-Za-z0-9])(?:(X|IX|VIII|VII|VI|V|IV|III|II|I)|(\d{1,2})(?:[ \t]*-?[ \t]*(?:ый|ой|ий|й|го|ого))?)"
+    r"[ \t ]+[Пп]усков[а-яё]{0,4}[ \t ]+комплекс")
+_PK_TITLE_NO_RX = re.compile(r"[Пп]усков[а-яё]{0,4}[ \t ]+комплекс[а-яё]{0,3}[ \t ]*№[ \t ]*(\d{1,2})(?!\d)")
+
+
+def _pk_by_number(token: str) -> str | None:
+    """Прежнее правило: ПК — последняя компонента составного номера тома."""
+    if not token or "." not in token:
+        return None
+    return token.split(".")[-1]
+
+
+def title_pks(text: str) -> set[str]:
+    """Номера пусковых комплексов, названные в тексте страницы («I пусковой комплекс», «2-й пусковой комплекс»,
+    «пусковой комплекс № 2»)."""
+    out: set[str] = set()
+    for m in _PK_TITLE_RX.finditer(text or ""):
+        out.add(_PK_ROMAN[m.group(1)] if m.group(1) else str(int(m.group(2))))
+    for m in _PK_TITLE_NO_RX.finditer(text or ""):
+        out.add(str(int(m.group(1))))
+    return out
+
+
+def detect_pk_scheme(project: str) -> dict:
+    """Схема ПК объекта по титулам томов (см. выше): {"mode", "why", "volumes": {том: ПК по титулу}, "checked"}.
+    Тома — тома ООС проекта; их нет (генерация раздела с нуля) — все тома с составным номером."""
+    try:
+        pages = (_project_corpus(project).get("pages") or {}) if project else {}
+    except Exception:  # noqa: BLE001
+        pages = {}
+    if not pages:
+        return {"mode": "by_number", "checked": False, "volumes": {},
+                "why": "кэша страниц нет — сверить нечем, ПК по номеру тома (как раньше)"}
+    by_file: dict[str, list[int]] = {}
+    for (f, pg) in pages:
+        if isinstance(pg, int):
+            by_file.setdefault(f, []).append(pg)
+    try:
+        vols = {t: f for t, f in oos_volumes(project, "OOS").items() if f in by_file}
+    except Exception:  # noqa: BLE001
+        vols = {}
+    if not vols:
+        vols = {t: f for f in by_file for t in [volume_token(f)] if "." in t}
+    found: dict[str, str] = {}
+    looked = 0
+    for tok, f in sorted(vols.items()):
+        title = sorted(p for p in (by_file.get(f) or []) if p <= 3)     # титульные страницы (1–3) тома
+        looked += bool(title)
+        for pg in title:
+            pks = title_pks("\n".join(pages.get((f, pg)) or []))
+            if len(pks) == 1:                           # титул; страница с несколькими ПК — перечень состава, не титул
+                found[tok] = next(iter(pks))
+                break
+    if not looked:
+        return {"mode": "by_number", "checked": False, "volumes": {},
+                "why": "титульных страниц томов в кэше нет — сверить нечем, ПК по номеру тома (как раньше)"}
+    if not found:
+        return {"mode": "none", "checked": True, "volumes": {},
+                "why": "в титулах томов пусковой комплекс не назван — проверки по пусковым комплексам не применяются"}
+    bad = sorted(t for t, pk in found.items() if _pk_by_number(t) != pk)
+    if bad:
+        return {"mode": "none", "checked": True, "volumes": found,
+                "why": "номер пускового комплекса в титуле не совпадает с номером тома (" + ", ".join(
+                    f"том {t} — ПК {found[t]}" for t in bad) + ") — проверки по пусковым комплексам не применяются; "
+                    "при необходимости задайте схему вручную"}
+    return {"mode": "by_number", "checked": True, "volumes": found,
+            "why": "в титулах томов назван пусковой комплекс, он совпадает с последней цифрой номера тома"}
+
+
+def pk_scheme(project: str) -> dict:
+    """Схема ПК проекта: ручная (pk_scheme.json, "mode": "by_number" / "none") или определённая по титулам (итог
+    записывается в pk_scheme.json). Кэш на процесс — пока не изменились кэш страниц и файл схемы."""
+    if not project:
+        return {"mode": "by_number", "checked": False, "volumes": {}, "why": "проект не указан"}
+    from ..paths import project_paths
+    root = project_paths(project)["root"]
+    fp, cp = root / PK_SCHEME_FILE, root / "bm25_corpus.pkl"
+
+    def _mt(p) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+    key = (_mt(cp), _mt(fp))
+    hit = _PK_CACHE.get(project)
+    if hit and hit[0] == key:
+        return hit[1]
+    saved: dict = {}
+    try:
+        saved = json.loads(fp.read_text(encoding="utf-8")) if fp.exists() else {}
+    except Exception:  # noqa: BLE001
+        saved = {}
+    user = str(saved.get("mode") or "auto")
+    if user in ("by_number", "none"):
+        sc = {"mode": user, "checked": True, "volumes": saved.get("volumes") or {}, "why": "задано вручную", "user": True}
+    else:
+        sc = detect_pk_scheme(project)
+        if sc.get("checked") and (saved.get("detected") or {}).get("mode") != sc["mode"]:
+            try:
+                fp.write_text(json.dumps({"mode": "auto", "detected": sc}, ensure_ascii=False, indent=1), encoding="utf-8")
+            except OSError:
+                pass
+    _PK_CACHE[project] = ((_mt(cp), _mt(fp)), sc)
+    return sc
+
+
+def use_project(project: str | None) -> dict:
+    """Включить схему ПК проекта в этом потоке (ответы, перепроверка, корректировка, генерация); None — снять."""
+    if not project:
+        _PK_TL.mode = None
+        _PK_TL.oos = set()
+        return {}
+    sc = pk_scheme(project)
+    _PK_TL.mode = sc.get("mode")
+    try:
+        _PK_TL.oos = set(oos_volumes(project, "OOS"))
+    except Exception:  # noqa: BLE001
+        _PK_TL.oos = set()
+    return sc
+
+
+def active_pk_mode() -> str | None:
+    """Схема ПК, включённая в этом потоке: «by_number», «none» или None (не включалась — прежнее правило)."""
+    return getattr(_PK_TL, "mode", None)
+
+
+def active_oos_tokens() -> set[str]:
+    return set(getattr(_PK_TL, "oos", None) or ())
+
+
+# ───────────── v0.62 (A-06): страница PDF и номер листа в штампе ─────────────
+# Везде в документах «стр. N» — порядковая страница PDF-файла тома, а в штампе листа стоит свой номер (на Опочке лист =
+# стр. − 1; эксперт пишет листами: «лист 63» — это стр. 64). Сдвиг определяется по штампам страниц тома, только если он
+# надёжен: не меньше 10 страниц со штампом и у 95 % из них разница «страница − лист» одна и та же; иначе — нет (номер
+# листа не показывается и не пересчитывается).
+PAGE_NOTE = "«стр. N» — номер страницы PDF-файла по порядку, а не номер листа в штампе (они могут отличаться)"
+_STAMP_SHEET_RX = re.compile(r"Лист[ \t]*\n(?:[ \t]*\n){0,12}[ \t]*(\d{1,4})[ \t]*\n[ \t]*Изм")
+
+
+def sheet_offset(project: str | None, file: str) -> int | None:
+    """Сдвиг «страница PDF − номер листа в штампе» тома file (по кэшу страниц проекта), если он надёжен; иначе None."""
+    if not project or not file:
+        return None
+    rec = _project_corpus(project)
+    pages = rec.get("pages") or {}
+    cache = rec.setdefault("_sheet_offset", {})
+    if file in cache:
+        return cache[file]
+    from collections import Counter
+    offs: Counter = Counter()
+    for (f, pg), chunks in pages.items():
+        if f != file or not isinstance(pg, int):
+            continue
+        m = _STAMP_SHEET_RX.search("\n".join(chunks)[:1500])
+        if m:
+            offs[pg - int(m.group(1))] += 1
+    tot = sum(offs.values())
+    best = offs.most_common(1)[0] if offs else None
+    res = best[0] if best and tot >= 10 and best[1] >= 0.95 * tot else None
+    cache[file] = res
+    return res
+
+
+def sheet_note(project: str | None, file: str, page) -> str:
+    """«(лист 18)» к странице PDF 19 тома file — если сдвиг надёжен и номер листа другой; иначе «»."""
+    try:
+        off = sheet_offset(project, file)
+        if off is None or not str(page).isdigit() or off == 0 or int(page) - off < 1:
+            return ""
+        return f" (лист {int(page) - off})"
+    except Exception:  # noqa: BLE001
+        return ""

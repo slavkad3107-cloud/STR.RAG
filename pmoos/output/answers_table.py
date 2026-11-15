@@ -591,7 +591,32 @@ def mark_text(text: str, a: dict, *, numbers: bool = True) -> str:
     «№» — не номер документа (fkko_not_number). v0.58b (Т13): реквизит тома, заменённый неподтверждённым, и значение
     параметра ИЗА, которого нет в строке ИЗА тома, — своими пометками (_mark_t13)."""
     t = _mark_filled(_mark_t13(_mark_unconfirmed(fkko_not_number(text), a), a), a)
+    t = _mark_fvol(t, a)                         # v0.62 (A-03): ссылка на другой том ООС
     return _mark_numbers(t, a) if numbers else t
+
+
+MARK_FVOL = "[⚠ другой том ООС]"
+_FVOL_NUM = r"\d+(?:\.\d+)+"
+_FVOL_CHAIN_RX = re.compile(r"(?<![А-Яа-яЁё])[Тт]ом(?:ах|ами|ам|ов|[аеу])?\s*№?\s*(" + _FVOL_NUM +
+                            r"(?:\s*(?:,|;|и|[-–—])\s*" + _FVOL_NUM + r")*)")
+
+
+def _mark_fvol(t: str, a: dict) -> str:
+    """v0.62 (A-03): «Том 6.2 [⚠ другой том ООС], приложение 4.2» — после номера тома ООС из foreign_volume_refs
+    ответа (не том-адресат и не том замечания). Поля нет (ответ прежней версии) — текст как есть."""
+    refs = {str(x) for x in (a.get("foreign_volume_refs") or [])}
+    if not t or not refs:
+        return t
+    ins: list[int] = []
+    for m in _FVOL_CHAIN_RX.finditer(t):
+        base = m.start(1)
+        for nm in re.finditer(r"(?<![\d.])" + _FVOL_NUM + r"(?![\d])", m.group(1)):
+            if nm.group(0) in refs:
+                ins.append(base + nm.end())
+    for pos in sorted(set(ins), reverse=True):
+        if not t[pos:].startswith(" " + MARK_FVOL):
+            t = t[:pos] + " " + MARK_FVOL + t[pos:]
+    return t
 
 
 # ─────────────── v0.59 (fill): значение, подставленное программой вместо заглушки ИИ ───────────────
@@ -1105,6 +1130,13 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
         out.append("место правки не в томе-адресате")
     elif a.get("location_item_mismatch"):
         out.append("место правки не совпадает с адресом замечания")   # v0.58: пункт/таблица вне адреса
+    if isinstance(a.get("location_struct"), dict) and a["location_struct"]:
+        out.append("адрес правки не сходится с томом")   # v0.62 (A-04): пункта/таблицы нет, таблица/«было» вне пункта
+    if a.get("foreign_volume_refs"):
+        out.append("ссылка на другой том ООС: " + ", ".join(f"том {x}" for x in a["foreign_volume_refs"]))   # A-03
+    miss = missing_volumes(a)
+    if miss:                                     # v0.62 (A-07): «где править» называет не все тома замечания
+        out.append("в «где править» нет " + ("тома " if len(miss) == 1 else "томов ") + ", ".join(miss))
     texts = _answer_texts(a)
     if _occurrences(texts, _entities(a)):
         out.append("ссылки/реквизиты без источника")
@@ -1196,12 +1228,14 @@ def _edit_block(a: dict) -> str:
                              else "ПРАВКА (общая):")
             if p["location"]:
                 parts.append(f"ГДЕ ПРАВИТЬ: {_mark_unconfirmed(ru_sections(p['location']), a)}")
+                parts += _struct_lines(a, [p["volume"]] if p["volume"] else list(vols))
             if p["was"]:
                 parts.append(f"БЫЛО: «{p['was']}»")
             parts.append(f"СТАЛО: «{mark_text(plain_md(p['shall']), a)}»")
     else:
         if a.get("edit_location"):
             parts.append(f"ГДЕ ПРАВИТЬ: {_mark_unconfirmed(ru_sections(a['edit_location']), a)}")
+            parts += _struct_lines(a, [])
         if a.get("edit_was"):
             parts.append(f"БЫЛО: «{a['edit_was']}»")
         if a.get("edit_shall"):
@@ -1219,6 +1253,47 @@ def _edit_block(a: dict) -> str:
         parts.append("⚠ КОРРЕКТИРОВКА ТОМОВ: " + "; ".join(cn) + " — согласуйте формулировки этих правок перед "
                      "внесением в том")
     return ("\n\n" + "\n".join(parts)) if parts else ""
+
+
+def oos_volume_label(a: dict) -> str:
+    """v0.62 (A-07): столбец «Том ООС»: у замечания к нескольким томам — все тома («тома 6.1, 6.2, 6.3»); раньше — файл
+    первой находки поиска (у №70 «Раздел 6, Том 6.1, Том 6.2, Том 6.3» стоял «…том 6.3.pdf»)."""
+    tv = [str(t) for t in (a.get("target_volumes") or [])]
+    if len(tv) > 1:
+        return "тома " + ", ".join(tv)
+    return str(a.get("oos_volume") or "")
+
+
+def missing_volumes(a: dict) -> list[str]:
+    """v0.62 (A-07): тома-адресаты, которых нет в «где править» (ответ назвал часть томов, своих правок по ним нет) —
+    №5 на Опочке: «Том 6.1, п. 6.6, п. 6.7» при замечании ко всем трём томам. «Где править» без томов — общий адрес."""
+    tv = [str(t) for t in (a.get("target_volumes") or [])]
+    if len(tv) < 2:
+        return []
+    try:
+        from ..pipeline.volnum import volume_numbers
+        named = set(volume_numbers(str(a.get("edit_location") or "")))
+    except Exception:  # noqa: BLE001
+        return []
+    if not named & set(tv):
+        return []
+    ve = a.get("volume_edits") if isinstance(a.get("volume_edits"), dict) else {}
+    return [t for t in tv if t not in named and not isinstance(ve.get(t), dict)]
+
+
+def _struct_lines(a: dict, vols: list) -> list[str]:
+    """v0.62 (A-04): строка «⚠ АДРЕС: …» под «ГДЕ ПРАВИТЬ» — адрес правки не сходится с томом (по томам vols; пусто —
+    все тома ответа). Причины одинаковые для нескольких томов — один раз."""
+    st = a.get("location_struct")
+    if not isinstance(st, dict) or not st:
+        return []
+    keys = [str(v) for v in vols if str(v) in st] if vols else sorted(st)
+    out: list[str] = []
+    for k in keys:
+        line = f"⚠ АДРЕС: {st[k]}"
+        if line not in out:
+            out.append(line)
+    return out
 
 
 def _short(s: str, n: int = 220) -> str:
@@ -1301,6 +1376,8 @@ LEGEND = ("Пометки: «⚠НЕ ПРОВЕРЕН» — ответ не пр
           f"«{MARK_ENT}» — норматив/ссылка без источника; «{MARK_NUM}» — числа нет в источниках; "
           f"«{MARK_CALC}» — значение до выполнения расчёта; «{MARK_SWAP}» — реквизит тома заменён другим, "
           f"которого нет в источниках; «{MARK_IZA}» — значение параметра источника выбросов расходится с томом; "
+          f"«{MARK_FVOL}» — ссылка на том ООС, к которому замечание не относится (проверить); "
+          "«стр. N» — номер страницы PDF-файла по порядку, а не номер листа в штампе (они могут отличаться); "
           "«⚠ ЗАГЛУШКА ВМЕСТО ЗНАЧЕНИЯ ИЗ ТОМА» / «⚠ ДАННЫЕ ЕСТЬ В ИСТОЧНИКАХ ОТВЕТА» — «стало» затирает значение тома / "
           "значение для заглушки найдено; «[◈ подставлено из … — проверить]» / «◈ ПОДСТАВЛЕНО ПРОГРАММОЙ» — значение "
           "вместо заглушки ИИ подставила программа (из «было» тома или страницы-источника) — сверить; "
@@ -1477,7 +1554,7 @@ def build_answers_table_docx(project: str, *, out_path: str | Path | None = None
         # слабой опорой на источники должны быть видны в самом документе; Т8 — и принятые с пометками проверки
         cell_text(cells[0], str(a.get("number", "")) + _number_mark(a), size=10)
         cell_text(cells[1], a.get("category", "") or "—", size=8)
-        cell_text(cells[2], a.get("oos_volume", "") or "—", size=8)
+        cell_text(cells[2], oos_volume_label(a) or "—", size=8)          # v0.62 (A-07)
         cell_text(cells[3], a.get("remark", "") or "—", size=9)
         cell_text(cells[4], _answer_body(a), size=9)   # ответ / правка / ГДЕ / БЫЛО / СТАЛО / ПРИЛОЖИТЬ
         cell_text(cells[5], _sources_ru(a), size=8, color=(0x44, 0x44, 0x44))
@@ -1528,7 +1605,7 @@ def build_answers_table_xlsx(project: str, *, out_path: str | Path | None = None
             # пометка у номера — как в docx (Т9-А: лист «Пометки» описывал «⚠ПРОВЕРИТЬ», а в строках его не было)
             str(a.get("number", "")) + _number_mark(a),
             a.get("category", "") or "",
-            a.get("oos_volume", "") or "",
+            oos_volume_label(a),             # v0.62 (A-07): замечание к нескольким томам — все тома
             a.get("remark", "") or "",
             _answer_body(a),                 # ответ / правка / ГДЕ / БЫЛО / СТАЛО / ПРИЛОЖИТЬ — с пометками (Т8)
             _sources_ru(a),

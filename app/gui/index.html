@@ -732,6 +732,17 @@ function forcePlaceholders(a, tok) {
   if (fp && typeof fp === "object" && Array.isArray(fp[String(tok)])) return fp[String(tok)];
   return shallPlaceholders(tok === "*" ? a.edit_shall : forceShall(a, tok));
 }
+/* v0.62 (A-03): «стало» тома tok ссылается на другой том ООС (foreign_volume_refs) — отдельное подтверждение отметки
+   «Проверено — внести»: программа такую правку сама не вносит, но ссылка бывает законной — решение эксперта */
+function fvolConfirm(a, tok, where) {
+  const shall = tok === "*" ? String(a.edit_shall || "") : forceShall(a, tok);
+  const vols = (a.foreign_volume_refs || []).filter(v => v !== tok &&
+    new RegExp("(?<![\\d.])" + String(v).replace(/\./g, "\\.") + "(?![\\d])").test(shall));
+  if (!vols.length) return true;
+  return confirm(`Ответ №${a.number} — в «стало» ссылка на другой том ООС: ${vols.map(v => "том " + v).join(", ")} ` +
+    `(правка — в ${where}).\n\nПрограмма такую правку сама не вносит. Если ссылка верная — поставьте отметку; если нет — ` +
+    "исправьте «стало». Поставить отметку?");
+}
 function forceBox(a) {
   if (a.status === "rejected") return "";
   if (!String(a.edit_shall || "").trim() && !Object.values(a.volume_edits || {}).some(e => e && String(e.edit_shall || "").trim())) return "";
@@ -878,7 +889,7 @@ function showAns(i) {
   const ws = a.edit_was_src || {};
   const ta = (id, v, rows) => `<textarea id="${id}" rows="${rows}" style="width:100%">${esc(v||"")}</textarea>`;
   $("ansDetail").innerHTML = `
-    <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${a.oos_volume ? ` <span class="mut">· том: ${esc(a.oos_volume)}</span>` : ""}
+    <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${(a.target_volumes||[]).length > 1 ? ` <span class="mut">· тома: ${esc(a.target_volumes.join(", "))}</span>` : (a.oos_volume ? ` <span class="mut">· том: ${esc(a.oos_volume)}</span>` : "")}
       <span class="badge ${flagCls(a)}">${esc(({proposed:"новый", accepted:"принят", edited:"правка", rejected:"отклонён"})[a.status] || a.status)}${flagged(a) ? " · ⚠ " + esc(a.review_flags.join(" · ")) : ""}</span></h3>
     ${flagged(a) ? `<div class="warn">⚠ Пометки проверки (так же помечено в сдаточных документах; «Принять все» такой ответ не принимает): ${esc(a.review_flags.join("; "))}.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>
@@ -904,6 +915,8 @@ function showAns(i) {
     ${a.was_kept_from_previous ? `<div class="msg">«Было» сохранено из прошлого прогона (тогда цитата была подтверждена по тому).</div>` : ""}
     ${a.location_mismatch ? `<div class="warn">⚠ «Где править» указывает на чужой том (не том-адресат) — уточните адрес правки в томе ООС.</div>` : ""}
     ${(a.location_item_mismatch && !a.location_mismatch) ? `<div class="warn">⚠ «Где править» не совпадает с адресом замечания${a.location_mismatch_reason ? ": " + esc(a.location_mismatch_reason) : ""} — сверьте пункт, таблицу или приложение.</div>` : ""}
+    ${Object.keys(a.location_struct||{}).length ? `<div class="warn">⚠ ${esc([...new Set(Object.values(a.location_struct))].join("; "))} — сверьте адрес правки по тому.</div>` : ""}
+    ${(a.foreign_volume_refs||[]).length ? `<div class="warn">⚠ Ответ ссылается на другой том ООС (${esc(a.foreign_volume_refs.map(t => "том " + t).join(", "))}), а замечание — к ${esc((a.target_volumes||[]).length > 1 ? "томам " : "тому ")}${esc((a.target_volumes||[]).join(", "))}. Если ссылка в «стало», правка в том автоматически не вносится; ссылка бывает законной — решение за вами («Проверено — внести»).</div>` : ""}
     <h3>КАК БЫЛО ${a.was_verified ? '<span class="badge g">цитата подтверждена в томе</span>' : (a.edit_was ? '<span class="badge w">не проверено</span>' : "")}</h3>${ta("edWas", a.edit_was, 3)}
     ${a.edit_was_unverified ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${esc(a.edit_was_unverified.slice(0,300))}» — впишите дословную цитату из тома или оставьте пустым.</div>` : ""}
     ${((window._placeCands||{})[String(a.number)]||[]).length ? `<div class="warn">Программа предлагает место для этой правки — проверьте и подтвердите кнопкой. «Принять место»: найденный абзац тома станет «было» и при записи заменится текстом правки. «Вставить после заголовка»: текст правки встанет сразу после заголовка пункта, прежний текст пункта останется — проверьте, нет ли противоречия.</div>` +
@@ -971,6 +984,7 @@ function showAns(i) {
     if (on && phs.length && !confirm(`Ответ №${a.number} — в «стало» остались заглушки: «${phs.slice(0, 4).join("», «")}».\n\n` +
         "С заглушками правка при записи в том НЕ внесётся и по вашей отметке (вручную с причиной «отмечено «внести», но в «стало» " +
         "остались заглушки»). Впишите значения в «стало» и отметьте снова. Всё равно поставить отметку?")) { cb.checked = false; return; }
+    if (on && !fvolConfirm(a, tok, where)) { cb.checked = false; return; }      // v0.62 (A-03)
     if (on && flagged(a) && !confirm(`Ответ №${a.number} — пометки проверки: ${a.review_flags.join("; ")}.\n\n` +
         `Внести правку в ${where} по вашему решению? Программа сама её не внесла бы; в документах статус будет ` +
         "«⚠ внесено по решению эксперта», защиты структуры тома (таблица, список, граница пункта) остаются.")) { cb.checked = false; return; }

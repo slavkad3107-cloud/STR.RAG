@@ -1225,7 +1225,7 @@ _USER_TMPL = (
     '  "answer": "текст ответа эксперту (что сделано/уточнено в ПМООС)",\n'
     '  "correction": "краткая суть правки одной фразой",\n'
     '  "edit_location": "ТОЧНЫЙ адрес правки: том, раздел, пункт, таблица/рисунок '
-    '(например: Том 6.1, п. 2.1.4, Таблица 2.3). Если адрес не следует из '
+    '(вид записи: Том <номер>, п. <номер>, Таблица <номер> — номера только из фрагментов). Если адрес не следует из '
     'источников — пустая строка",\n'
     '  "edit_was": "как написано СЕЙЧАС — дословная цитата или близкий пересказ '
     'фрагмента, который надо заменить (пусто, если текста ещё нет и его надо '
@@ -1286,10 +1286,27 @@ def _format_context(hits: list[dict], limit: int = 8,
                                   (pl.get("match") or ""), pos=h.get("hit_offset"))
         tag = pl.get("_tag") or ""
         lines.append(f"[{i}] {('{' + tag + '} ') if tag else ''}(раздел: {sec}; файл: {file}; место: {loc})\n{snippet}")
+        # v0.62 (A-01): выдержка для карточки — из того чанка, чья страница подписана (loc), а не начало склейки
+        # (обычно это предыдущий чанк с предыдущей страницы); текст фрагмента для ИИ (snippet выше) не меняется
+        _own = _own_part_text(h)
         srcs.append({"n": i, "file": file, "loc": loc, "section": sec, "tag": tag,
                      "score": round(float(h.get("rerank_score", h.get("rrf_score", h.get("score", 0.0)))), 4),
-                     "snippet": snippet[:300]})
+                     "snippet": (_center_snippet(_own, 300, (pl.get("match") or "")) if _own else snippet)[:300]})
     return "\n\n".join(lines), srcs
+
+
+def _own_part_text(h: dict) -> str:
+    """v0.62 (A-01): текст самого найденного чанка внутри склейки (часть с id находки) — его страница и стоит в подписи
+    источника. Не склейка / нет частей — «» (выдержка как раньше)."""
+    parts = h.get("parts")
+    if not isinstance(parts, list) or len(parts) < 2:
+        return ""
+    hid = str(h.get("id"))
+    text = h.get("text") or ""
+    for p in parts:
+        if str(p.get("id")) == hid:
+            return text[int(p.get("start") or 0): int(p.get("end") or 0)].strip()
+    return ""
 
 
 def _process(raw: str) -> dict:
@@ -1523,6 +1540,11 @@ def run_block1(project: str, cfg: Config | None = None, *,
     cfg = cfg or load_config()
     object_type = object_type or cfg.get("object_type", "площадной")
     paths = project_paths(project)
+    try:
+        from .volumes import use_project as _use_project
+        _use_project(project)                         # v0.62 (A-10): схема пусковых комплексов объекта
+    except Exception as e:  # noqa: BLE001
+        print(f"[block1] схема пусковых комплексов: {e}", flush=True)
 
     # 1) замечания
     if remarks_path is None:
@@ -1776,7 +1798,7 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
         per_file: dict[tuple[str, int], list[int]] = {}
         for _k, tv in tv_by_idx.items():
             _top = 3 if len(tv) == 1 else max(1, int(cfg.get("answers.volume_frags_multi", 3)))
-            for tok in tv[:3]:
+            for tok in tv:                          # v0.62 (A-10): все тома-адресаты (было — не больше трёх)
                 per_file.setdefault((oos_map[tok], _top), []).append(_k)
         retr2 = HybridRetriever(cfg, embedder=getattr(retr, 'embedder', None), reranker=getattr(retr, 'reranker', None))
         try:
@@ -1999,12 +2021,12 @@ def _location_item_reason(project: str, a: dict) -> str:
     """Причина несовпадения «где править» с адресом замечания внутри тома (volumes.location_check) или «»;
     диапазоны страниц приложений — из кэша поиска проекта (нет кэша — страницы не сверяются)."""
     try:
-        from .volumes import location_check, volume_appendix_ranges
+        from .volumes import location_check, volume_appendix_ranges, volume_sheet_offsets
         try:
             ranges = volume_appendix_ranges(project)
         except Exception:  # noqa: BLE001
             ranges = {}
-        return location_check(a, ranges)
+        return location_check(a, ranges, volume_sheet_offsets(project))     # v0.62 (A-06): «лист N» → страница PDF
     except Exception as e:  # noqa: BLE001 — проверка вторична
         print(f"[block1] сверка места правки: {e}", flush=True)
         return ""
@@ -2068,15 +2090,19 @@ def _regroup_pages(h: dict, chunks: list[dict], pages: set) -> dict:
         return h
     parts: list[str] = []
     off = hit_off = 0
+    meta: list[dict] = []                    # v0.62 (A-01): части склейки со своими страницами (метаданные)
     for c in sel:
         if parts:
             off += len("\n…\n")
         if c["chunk_index"] == ci0:
             hit_off = off
         parts.append(c.get("text") or "")
+        _pg = c.get("page") if isinstance(c.get("page"), int) else None
+        meta.append({"id": c["id"], "page": _pg, "start": off, "end": off + len(parts[-1]),
+                     "loc": (f"стр. {_pg}" + (" (таблица)" if c.get("is_table") else "")) if _pg is not None else ""})
         off += len(parts[-1])
     return dict(h, text="\n…\n".join(parts), expanded_from=[c["id"] for c in sel], hit_offset=hit_off, wide=True,
-                table_chunks=len(sel) if is_tab else 0)
+                table_chunks=len(sel) if is_tab else 0, parts=meta)
 
 
 def _hit_page(h: dict) -> int | None:
@@ -2432,6 +2458,9 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         answer_overclaims = bool(overclaim_why)
         if answer_overclaims:
             answer_text = overclaim_text(_oc, overclaim_why)
+        # v0.62 (A-04): ИИ переписал образец вида адреса из подсказки («Том <номер>, п. <номер>…») — адреса нет
+        if _LOC_TEMPLATE_RX.search(data.get("edit_location") or ""):
+            data["edit_location"] = ""
         # адрес правки: из подтверждённого «было» (лист) или из текста замечания
         if _shall and not (data.get("edit_location") or "").strip():
             _from_remark = location_from_remark(r.text)
@@ -2440,7 +2469,9 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         if was_verified:
             _src = _locate_in_hits(data.get("edit_was", ""), _pool) or {}     # v0.62, D-16: страница — из тома
             if _src.get("loc") and _src["loc"] not in (data.get("edit_location") or ""):
-                data["edit_location"] = (data.get("edit_location") or "").rstrip(" ;") + f" ({_src['loc']})"
+                # v0.62 (A-04): страница — именно цитаты «было», а не таблицы/пункта, названных перед ней
+                data["edit_location"] = (data.get("edit_location") or "").rstrip(" ;") + " " + was_page_note(
+                    data.get("edit_location") or "", _src)
         # МЕСТО ПРАВКИ ПРОТИВ АДРЕСА ЗАМЕЧАНИЯ (v0.58; Т9/Т11: сверялся только номер тома) — пункт/таблица/приложение/
         # страница «где править» против адреса замечания; причина — в location_mismatch_reason
         location_item_why = _location_item_reason(project, {
@@ -2811,9 +2842,66 @@ def _locate_in_hits(text: str, hits: list[dict], limit: int = 8) -> dict | None:
     pl = best.get("payload") or {}
     ht = _re.sub(r"\s+", " ", (best.get("text") or ""))
     lo = max(0, best_pos - 160)
-    return {"file": pl.get("file", ""), "loc": pl.get("loc", ""),
-            "section": pl.get("section", ""), "score": round(best_score, 2),
-            "snippet": ht[lo:lo + 600]}
+    out = {"file": pl.get("file", ""), "loc": pl.get("loc", ""),
+           "section": pl.get("section", ""), "score": round(best_score, 2),
+           "snippet": ht[lo:lo + 600]}
+    # v0.62 (A-01): находка — склейка соседних чанков (часто с соседних страниц), а подписана страницей найденного
+    # чанка: место цитаты — у той части склейки, где стоит её начало (№50: «стр. 94» при цитате на стр. 95)
+    if best_score >= 1.0:
+        loc, ok = _part_loc(best, ht, best_pos, t)
+        if loc:
+            out["loc"] = loc
+        if ok:
+            out["page_ok"] = True
+    return out
+
+
+# v0.62 (A-04): образец вида адреса в подсказке ИИ — не адрес; ИИ, переписавший его, адреса не назвал
+_LOC_TEMPLATE_RX = re.compile(r"<\s*номер\s*>", re.I)
+
+
+def was_page_note(loc: str, src: dict) -> str:
+    """v0.62 (A-04): скобка со страницей цитаты «было» для «где править»: «(«было»: стр. 29)» — раньше «(стр. 29)»
+    после «Таблица 3.8» читалось как страница таблицы. A-05: адрес называет несколько томов — с номером тома, где
+    цитата найдена: «(«было»: том 6.1, стр. 70)» (страница одного тома не выдаётся за страницу всех)."""
+    from .volumes import was_note
+    return was_note(loc, src)
+
+
+def _part_loc(h: dict, ht: str, pos: int, t: str) -> tuple[str, bool]:
+    """v0.62 (A-01): (место цитаты, проверено ли) для точного вхождения цитаты t в находку h: ht — текст находки с
+    одиночными пробелами, pos — начало цитаты в нём. Находка без склейки — её собственное место (проверено). Склейка с
+    частями (hybrid.expand_hits / _regroup_pages → parts) — место той части, где стоит начало цитаты; цитата переходит в
+    следующую часть с другой страницей — «стр. 94–95». Склейка без частей (старые данные) — («», False): как раньше."""
+    pl = h.get("payload") or {}
+    parts = h.get("parts")
+    if not isinstance(parts, list) or not parts:
+        return ("", False) if h.get("expanded_from") else (str(pl.get("loc") or ""), True)
+    text = h.get("text") or ""
+    # границы частей в тексте с одиночными пробелами: длины частей (без крайних пробелов) + разделитель « … »
+    bounds: list[int] = []
+    acc = 0
+    for k, p in enumerate(parts):
+        bounds.append(acc)
+        seg = re.sub(r"\s+", " ", text[int(p.get("start") or 0): int(p.get("end") or 0)]).strip()
+        acc += len(seg) + len(" … ")
+
+    def _at(x: int) -> dict:
+        k = 0
+        for i, b in enumerate(bounds):
+            if x >= b:
+                k = i
+        return parts[k]
+    a = _at(pos)
+    loc = str(a.get("loc") or pl.get("loc") or "")
+    tail = t[-60:]
+    e = ht.lower().find(tail, pos) if len(t) > 80 else pos
+    if e >= 0 and abs((e + len(tail)) - (pos + len(t))) <= max(20, len(t) // 10):
+        b = _at(e + len(tail) - 1)
+        pa, pb = a.get("page"), b.get("page")
+        if isinstance(pa, int) and isinstance(pb, int) and pb > pa:
+            loc = f"стр. {pa}–{pb}"
+    return loc, True
 
 
 _EDIT_FIELDS = ("answer", "correction", "edit_location", "edit_was", "edit_shall",

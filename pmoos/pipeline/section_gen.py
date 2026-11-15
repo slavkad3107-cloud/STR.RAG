@@ -670,6 +670,19 @@ def _pk_from_token(tok: str, valid: set[str] | None = None) -> str | None:
     у «Раздел 10, том 10.2» вторая цифра — не пусковой комплекс, а у трёхкомпонентных томов раздела 10 (ИПИ 10.3.N,
     ОРС 10.4.N, ИЗУ 10.5.N) третья — пусковой комплекс (Т8, Н16: участок № 64 «837 м²» из ИПИ 10.3.3 — это ПК 3,
     а подавался как отвод ПК 1)."""
+    # v0.62 (A-10): схема пусковых комплексов объекта (volumes.use_project): «none» — ПК нет; том ООС объекта — ПК по
+    # последней цифре его номера при любом номере раздела (тома ООС 5.1/5.2, 8.1/8.2 — не только 6.x)
+    try:
+        from .volumes import active_pk_mode, active_oos_tokens
+        _mode = active_pk_mode()
+    except Exception:  # noqa: BLE001
+        _mode = None
+    if _mode == "none":
+        return None
+    if _mode == "by_number" and str(tok or "") in active_oos_tokens() and "." in str(tok):
+        _last = str(tok).split(".")[-1]
+        if _last.isdigit():
+            return (_last if _last in valid else None) if valid else (_last if 1 <= int(_last) <= 9 else None)
     comps = [c for c in str(tok or "").split(".") if c]
     if len(comps) >= 3 and comps[0] == "10":
         comps = ["5"] + comps[1:]               # «10.3.3» → ПК — третья цифра, как у «5.1.3»
@@ -7989,6 +8002,11 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
     from ..config import load_config
     from ..ingest.sections import target_name
     cfg = cfg or load_config()
+    try:
+        from .volumes import use_project as _use_project
+        _use_project(project)                         # v0.62 (A-10): схема пусковых комплексов объекта
+    except Exception as e:  # noqa: BLE001
+        print(f"[gen] схема пусковых комплексов: {e}", flush=True)
     if object_type is None:
         try:
             from ..index.indexer import read_state as _rs
@@ -8419,6 +8437,12 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                   + f"); {time.time() - t_v:.1f} с", flush=True)
         except Exception as e:  # noqa: BLE001 — поиск вторичен: пометки остаются как есть
             print(f"[gen] поиск перед «◈ ВНЕСТИ» не выполнен ({str(e)[:160]})", flush=True)
+    try:                                      # v0.62 (A-12): ссылки на таблицы/приложения источника — с пометкой
+        _n_src = mark_source_refs(results, target)
+        if _n_src:
+            print(f"[gen] ссылок на таблицы/приложения источника помечено: {_n_src}", flush=True)
+    except Exception as e:  # noqa: BLE001 — пометка вторична
+        print(f"[gen] ссылки на таблицы источника не проверены ({str(e)[:160]})", flush=True)
     out = _write_docx(project, target, tname, results, indicators, appendix=appendix, lit_hint=lit_hint)
     _save_context(project, results, indicators, indicators_t)
     done_all = len(results) == total
@@ -8770,7 +8794,9 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
         "документации и показателям из базы проекта. Каждое утверждение снабжено "
         "ссылкой на источник; места, где данных нет, помечены «◈ ВНЕСТИ», места, требующие сверки "
         "(число не найдено в источниках, показатель одного пускового комплекса, подраздел по существующему "
-        "тому), — «◈ ПРОВЕРИТЬ». Документ требует проверки инженером и нормоконтроля.")
+        "тому), — «◈ ПРОВЕРИТЬ». Документ требует проверки инженером и нормоконтроля. "
+        # v0.62 (A-06): страница в ссылке — страница PDF-файла, а не номер листа в штампе
+        "В ссылках «стр. N» — номер страницы PDF-файла по порядку, а не номер листа в штампе (они могут отличаться).")
     p.runs[0].font.size = Pt(9)
     p.runs[0].font.color.rgb = RGBColor(0x66, 0x66, 0x66)
     _add_toc(doc)
@@ -8988,3 +9014,93 @@ def _md_subheader(row: list[str], h_n: int, ncols: int) -> bool:
 
 if __name__ == "__main__":
     _main()
+
+
+# ───────────── v0.62 (A-12): ссылки на таблицы / приложения / рисунки ИСТОЧНИКА в тексте раздела ─────────────
+# ИИ переносит из источника «приведены в таблицах 7.3.4.7-7.3.4.10», «представлены в Приложении Г», «(Приложение 4.1)»
+# — в сгенерированном разделе таких таблиц и приложений нет (его приложения — 1…13), читатель ищет их здесь. Текст не
+# переписывается: у строки — пометка «◈ ПРОВЕРИТЬ: ссылка на таблицу/приложение источника …». Не помечаются: номера,
+# которые в разделе есть (подразделы, подписи таблиц «Таблица N —», зарезервированные приложения), ссылки с документом
+# рядом («табл. 5.16 тома», «том 6.1, табл. 5.16», «Приложение №1 к дополнительному соглашению»), строки таблиц, строки
+# «◈ …» и «Источники: …».
+_SRCREF_TAB_RX = re.compile(r"(?<![А-Яа-яЁё])(?:[Тт]абл(?:\.|иц[а-яё]{0,3}))[ \t]*№?[ \t]*(\d+(?:\.\d+)+)"
+                            r"((?:[ \t]*(?:,|и|[-–—])[ \t]*\d+(?:\.\d+)+)*)")
+_SRCREF_APP_RX = re.compile(r"(?<![А-Яа-яЁё])(?:[Пп]риложени[а-яё]{0,3}|ПРИЛОЖЕНИ[А-ЯЁ]{0,3})[ \t]*(?:№[ \t]*)?"
+                            r"(\d+(?:\.\d+)*|[АБВГДЕЖИКЛМНПРСТУФХЦШЩЭЮЯ](?![А-Яа-яЁёA-Za-z0-9]))")
+_SRCREF_FIG_RX = re.compile(r"(?<![А-Яа-яЁё])(?:[Рр]ис(?:\.|ун[а-яё]{0,3}))[ \t]*№?[ \t]*(\d+(?:\.\d+)*)")
+# документ рядом со ссылкой: после номера («тома», «к соглашению», «отчёта ИЭИ») или перед словом («том 6.1, табл.»)
+_SRCREF_AFTER_RX = re.compile(r"[ \t]{0,3}(?:тома|томов|томе|том\s|к[ \t]|отч[её]т|ИЭИ|ИГМИ|ИГИ|ИГДИ|ПОС|ТКР|ППО|"
+                              r"из[ \t]{1,3}том)", re.I)          # без неограниченного повтора в начале: линейно
+_SRCREF_BEFORE_RX = re.compile(r"(?:том|тома)[ \t]{0,3}\d+(?:\.\d+)*[ \t]{0,3},[ \t]{0,3}$", re.I)
+_SRCREF_CAP_RX = re.compile(r"^\s*Таблица\s+(\d+(?:\.\d+)*)\s*[—–-]")
+_SRCREF_HEAD_RX = re.compile(r"^\s*#*\s*(\d+(?:\.\d+)+)\.?\s+[А-ЯЁA-Z]")
+
+
+def _srcref_internal(results: list[dict], target: str = "OOS") -> tuple[set[str], set[str], set[str]]:
+    """Номера, которые в самом разделе есть: (подразделы и пункты, таблицы, приложения)."""
+    heads: set[str] = set()
+    tabs: set[str] = set()
+    for r in results or []:
+        heads.add(str(r.get("n") or ""))
+        for line in (r.get("text") or "").splitlines():
+            m = _SRCREF_CAP_RX.match(line)
+            if m:
+                tabs.add(m.group(1))
+            m = _SRCREF_HEAD_RX.match(line)
+            if m:
+                heads.add(m.group(1))
+    for u in (form_units(target) if target else []):
+        heads.add(str(u.get("n") or ""))
+    apps = {str(i) for i in range(1, max(len(OOS_APPENDICES_TEXT), len(OOS_APPENDICES_GRAPHIC)) + 1)} \
+        if target == "OOS" else set()
+    return heads, tabs, apps
+
+
+def _srcref_qualified(line: str, s: int, e: int) -> bool:
+    return bool(_SRCREF_AFTER_RX.match(line, e) or _SRCREF_BEFORE_RX.search(line[max(0, s - 20):s]))
+
+
+def source_refs_in_line(line: str, heads: set, tabs: set, apps: set) -> list[str]:
+    """Ссылки строки на таблицы/приложения/рисунки, которых в разделе нет и при которых не назван документ."""
+    st = (line or "").strip()
+    if not st or line.count("|") >= 2 or st.startswith(("◈", "Источники:")) or _SRCREF_CAP_RX.match(line):
+        return []
+    out: list[str] = []
+    for m in _SRCREF_TAB_RX.finditer(line):
+        nums = [m.group(1)] + re.findall(r"\d+(?:\.\d+)+", m.group(2) or "")
+        if any(x not in tabs for x in nums) and not _srcref_qualified(line, m.start(), m.end()):
+            out.append(m.group(0).strip())
+    for m in _SRCREF_APP_RX.finditer(line):
+        if m.group(1) in ("В", "С", "К", "У") and re.match(r"[ \t]+[а-яё]", line[m.end():m.end() + 3]):
+            continue                                      # «Приложения В соответствии…» — предлог, не номер
+        if m.group(1) not in apps and not _srcref_qualified(line, m.start(), m.end()):
+            out.append(m.group(0).strip())
+    for m in _SRCREF_FIG_RX.finditer(line):
+        if not _srcref_qualified(line, m.start(), m.end()):
+            out.append(m.group(0).strip())
+    return list(dict.fromkeys(out))
+
+
+SRCREF_MARK = "◈ ПРОВЕРИТЬ: ссылка на таблицу/приложение источника"
+
+
+def mark_source_refs(results: list[dict], target: str = "OOS") -> int:
+    """Пометить в тексте раздела ссылки на таблицы/приложения/рисунки источника (см. выше); → сколько строк помечено.
+    Текст ссылки не меняется — пометка дописывается в конец строки; повторно не ставится."""
+    heads, tabs, apps = _srcref_internal(results, target)
+    n = 0
+    for r in results or []:
+        lines = (r.get("text") or "").split("\n")
+        changed = False
+        for i, line in enumerate(lines):
+            if SRCREF_MARK in line:
+                continue
+            refs = source_refs_in_line(line, heads, tabs, apps)
+            if refs:
+                lines[i] = line.rstrip() + f" {SRCREF_MARK} ({'; '.join(refs[:4])}) — в этом разделе такого номера нет, " \
+                                           f"это номер в документе-источнике."
+                changed = True
+                n += 1
+        if changed:
+            r["text"] = "\n".join(lines)
+    return n

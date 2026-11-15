@@ -257,14 +257,21 @@ def _sub_bounded(needle: str, hay: str) -> bool:
 
 def _volume_tokens(text: str) -> set[str]:
     """Номера томов, названные в тексте: «Том 6.1», «том 6.2,», «тома 6.1–6.3»
-    → {'6.1','6.2'}. Диапазон «6.1–6.3» раскрывается по последней цифре."""
+    → {'6.1','6.2'}. Диапазон «6.1–6.3» раскрывается по последней цифре.
+    v0.62 (A-10): общий разборщик (pipeline.volnum) — и «том 8» без точки, «томом 3.1.2»; прежний разбор ниже — запас."""
+    try:
+        from ..pipeline.volnum import volume_numbers
+        return set(volume_numbers(text))
+    except Exception:  # noqa: BLE001
+        pass
     import re as _re
     out: set[str] = set()
     low = (text or "").lower().replace("ё", "е")
     num = r"\d+(?:\.\d+)+"
     # после слова «том/тома» — ЦЕПОЧКА номеров: «6.1, 6.2 и 6.3», «6.1–6.3»
     # (ревью: «тома 6.1 и 6.2» давало только 6.1)
-    for m in _re.finditer(r"том[аеу]?\s*№?\s*(" + num + r"(?:\s*(?:,|;|и|[-–—])\s*" + num + r")*)", low):
+    # v0.62 (A-02): «в томах 6.1, 6.2», «томов 6.1 и 6.3», «томам 6.1–6.3» — те же перечни томов
+    for m in _re.finditer(r"том(?:ах|ами|ам|ов|[аеу])?\s*№?\s*(" + num + r"(?:\s*(?:,|;|и|[-–—])\s*" + num + r")*)", low):
         chain = m.group(1)
         parts = _re.split(r"\s*(?:,|;|и)\s*", chain)
         for part in parts:
@@ -284,6 +291,11 @@ def _volume_tokens(text: str) -> set[str]:
 def _src_volume_token(src: Path) -> str:
     """Номер тома из имени файла: «Раздел ПД №6_ООС_том 6.1.docx» → '6.1'."""
     import re as _re
+    try:
+        from ..pipeline.volnum import file_volume_token     # v0.62 (A-10): общий разборщик, и «том 8» без точки
+        return file_volume_token(str(src))
+    except Exception:  # noqa: BLE001
+        pass
     m = _re.search(r"том[аеу]?\s*№?\s*(\d+(?:\.\d+)+)", src.stem.lower())
     if m:
         return m.group(1)
@@ -918,7 +930,14 @@ def pk_ranges(ix: "_Index") -> dict[str, tuple[float, float]]:
 
 
 def _own_pk(vol_token: str) -> str:
-    """Номер ПК тома по номеру тома (6.2 → «2»); без составного номера — «»."""
+    """Номер ПК тома по номеру тома (6.2 → «2»); без составного номера — «».
+    v0.62 (A-10): у объекта без признака пусковых комплексов (схема «none») — «»: проверки чужого ПК не применяются."""
+    try:
+        from ..pipeline.volumes import active_pk_mode
+        if active_pk_mode() == "none":
+            return ""
+    except Exception:  # noqa: BLE001
+        pass
     tok = (vol_token or "").strip()
     return tok.split(".")[-1] if "." in tok and tok.split(".")[-1].isdigit() else ""
 
@@ -1418,6 +1437,47 @@ def _loc_reason(a: dict, loc: str) -> str:
     return f"{why} — в том автоматически не вносится: проверьте место по замечанию и внесите вручную"
 
 
+def _struct_reason(a: dict, tok: str) -> str:
+    """v0.62 (A-04): причина «адрес правки не сходится с томом» для тома tok (перепроверка: volumes.location_struct_check
+    → поле ответа location_struct); поля нет — «»."""
+    try:
+        from ..pipeline.volumes import location_struct_text
+        return location_struct_text(a, tok)
+    except Exception:  # noqa: BLE001 — причина вторична
+        return ""
+
+
+def _fvol_reason(a: dict, shall: str, tok: str) -> str:
+    """v0.62 (A-03): причина «в «стало» ссылка на другой том ООС» для правки в том tok (volumes.foreign_volume_in_shall
+    по полю ответа foreign_volume_refs); поля нет или ссылки в «стало» нет — «»."""
+    try:
+        from ..pipeline.volumes import foreign_volume_in_shall, foreign_volume_reason
+        vols = foreign_volume_in_shall(a, shall, tok)
+        return foreign_volume_reason(a, vols, tok) if vols else ""
+    except Exception:  # noqa: BLE001 — причина вторична
+        return ""
+
+
+def _struct_to_hint(e: dict, demote: bool = False) -> None:
+    """v0.62: дополнительные причины строки — A-04 «адрес правки не сходится с томом» (struct_why) и A-03 «в «стало»
+    ссылка на другой том ООС» (fvol_why). demote=True (до отметок эксперта): замена/вставка с такой причиной не вносится
+    сама — строка уходит вручную с этой причиной (по отметке «Проверено — внести» _force_rows вернёт её, причина — в
+    предупреждении). demote=False (конец плана): у ручной строки причина дописывается — во всех документах."""
+    for key, tail in (("struct_why", "проверьте адрес по тому и внесите вручную"), ("fvol_why", "")):
+        sw = e.get(key) or ""
+        if not sw:
+            continue
+        h0 = e.get("hint") or ""
+        if e["mode"] == "manual":
+            if not demote and sw not in h0:
+                e["hint"] = (h0.rstrip("; ") + "; " if h0 else "") + sw
+        elif demote and e["mode"] in ("replace", "insert") and not e.get("forced") and not e.get("place_accepted"):
+            e["vol_section"] = e.get("vol_section") or e.get("section") or ""
+            e["vol_place"] = e.get("vol_place") or (e.get("par_text") or "")[:100]
+            e.update(mode="manual", idx=-1, k=0, hint=sw + (f" — в том автоматически не вносится: {tail}" if tail else ""))
+            e.pop("extra", None)
+
+
 # v0.59, п.1–3: «ПРОВЕРЕНО — ВНЕСТИ» (решение эксперта, поле ответа force_apply) и значения, которые программа подставила
 # вместо заглушек ИИ (filled_values / filled_values_volume: [{placeholder, value, source, page, how}])
 FILLED_REASON = "значения подставлены программой"
@@ -1830,6 +1890,11 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         # Т13, п.3: место правки в ответе не совпадает с адресом замечания — правка в том не вносится (место, принятое
         # экспертом кнопкой «Принять место», — его решение); причина нужна и ручной строке по другой причине
         e["loc_why"] = "" if (e["place_accepted"] or str(a.get("_insert_after") or "").strip()) else _loc_reason(a, loc)
+        # v0.62 (A-04): «где править» не сходится с самим томом (пункта/таблицы нет, таблица или «было» вне пункта) —
+        # отдельной причиной: первая причина строки не меняется, автозамена с такой причиной не идёт (см. конец плана)
+        e["struct_why"] = "" if e["place_accepted"] else _struct_reason(a, vol_token)
+        # v0.62 (A-03): в «стало» ссылка на другой том ООС — в обычном пути только вручную (отметка эксперта — его решение)
+        e["fvol_why"] = _fvol_reason(a, shall, vol_token)
         # признак выдумки — сразу, до ранних выходов: от него зависит резерв приложений (Т8: ранний выход по
         # «заявлению о сделанном» снимал признак, и в «_РУЧНЫЕ_ПРАВКИ» появлялись заготовки приложений №15/№37)
         e["suspect"] = bool(a.get("unsupported_requisites")) or any(
@@ -2402,6 +2467,8 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             for i_, k_ in _plan_windows(e):
                 own.update(range(i_, i_ + k_))
             e["_own"] = sorted(own)
+    for e in plan:
+        _struct_to_hint(e, demote=True)       # v0.62 (A-03/A-04): до отметок эксперта — по ним строка может встать
     _more_reasons(plan, ix, own_pk, used)
     _mark_related(plan, ix)
     _force_rows(plan, ix, own_pk, used)
@@ -2412,6 +2479,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             # Т13, п.7: «место правки не совпадает с адресом замечания» — во всех документах (было только в Ответах и
             # ТАБЛИЦЕ: у ручных по другой причине в перечне, PDF и «_РУЧНЫХ_ПРАВКАХ» его не было)
             e["hint"] = (h0.rstrip("; ") + "; " if h0 else "") + lw
+        _struct_to_hint(e)
         if e["mode"] == "manual" and e.get("filled") and not e.get("filled_reviewed") \
                 and not _has_reason(e.get("hint") or "", FILLED_REASON):
             # v0.59, п.3: подставленные значения — причина и у строки, ушедшей вручную по другой причине
@@ -2577,8 +2645,11 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
     """Одна ручная строка с отметкой «Проверено — внести» (см. _force_rows)."""
     hint0 = (e.get("hint") or "").rstrip("; ")
     lw = (e.get("loc_why") or "").split(" — в том автоматически")[0]
+    sw = e.get("struct_why") or ""                    # v0.62 (A-04): адрес не сходится с томом — в предупреждение
+    fw = e.get("fvol_why") or ""                      # v0.62 (A-03): ссылка на другой том ООС в «стало» — тоже
     warn = _forced_warn_text("; ".join(x for x in (
-        hint0, lw if lw and lw not in hint0 else "",
+        hint0, lw if lw and lw not in hint0 else "", sw if sw and sw not in hint0 else "",
+        fw if fw and fw not in hint0 else "",
         _filled_hint(e["filled"], forced=True) if e.get("filled") and not e.get("filled_reviewed")
         and not _has_reason(hint0, FILLED_REASON) else "")
         if x))
@@ -2751,13 +2822,36 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
 _VOL_IN_LOC_RX = re.compile(r"(?i)том\w*\s*№?\s*(\d+(?:\.\d+)+)")
 
 
+# v0.62 (A-13): пустой адрес правки — одними словами во всех документах (было: «место в замечании не указано» в ручном
+# файле, имя файла тома в ТАБЛИЦЕ изменений, «ГДЕ: —» в PDF)
+NO_PLACE_TEXT = "место правки не указано"
+
+# v0.62 (A-05): страница цитаты «было» в адресе на несколько томов — с номером своего тома
+_WAS_VOL_NOTE_RX = re.compile(r"\s*\(«было»:\s*том\s+(\d+(?:\.\d+)*),\s*стр\.[^()]{0,30}\)")
+
+
+def _loc_volumes(loc: str) -> set[str]:
+    """v0.62 (A-02): тома, названные в «где править», — С ПЕРЕЧНЯМИ («Том 6.1, 6.2, 6.3, п. 4.4», «Тома 6.1–6.3»,
+    «в томах 6.1 и 6.2»): раньше бралось только первое число после слова «Том», и строка тома 6.2 сообщала «в ответе
+    указан том 6.1», хотя ответ называл все три тома (№73 на Опочке)."""
+    return _volume_tokens(loc) | set(_VOL_IN_LOC_RX.findall(loc or ""))
+
+
 def loc_for_volume(loc: str, tok: str) -> str:
     """Т13, п.7: «где» верхней правки, адресованной нескольким томам («Том 6.1, п. 2.1.4; Том 6.2, п. 2.1.4; …»), —
     только часть про этот том; если ответ называет другие тома, а этот нет — «Том 6.2 (в ответе: Том 6.1, п. 6.6)»."""
     loc = (loc or "").strip()
     if not loc or not tok:
         return loc
-    named = set(_VOL_IN_LOC_RX.findall(loc))
+    # v0.62 (A-05): скобка «(«было»: том 6.1, стр. 70)» адреса на несколько томов — страница ОДНОГО тома: у строки своего
+    # тома она остаётся, у других не показывается (раньше «(стр. 70)» тома 6.1 стояла и в строках томов 6.2 и 6.3)
+    wm = _WAS_VOL_NOTE_RX.search(loc)
+    if wm:
+        core = (loc[:wm.start()] + loc[wm.end():]).strip()
+        part = loc_for_volume(core, tok)
+        return f"{part} {wm.group(0).strip()}" if wm.group(1) == str(tok) and \
+            not part.startswith(f"Том {tok} (в ответе:") else part
+    named = _loc_volumes(loc)
     if not named:
         return loc
     if tok not in named:
@@ -2765,7 +2859,7 @@ def loc_for_volume(loc: str, tok: str) -> str:
     if len(named) == 1:
         return loc
     parts = [p.strip() for p in re.split(r";\s*(?=(?i:том))", loc) if p.strip()]
-    mine = [p for p in parts if tok in _VOL_IN_LOC_RX.findall(p)]
+    mine = [p for p in parts if tok in _loc_volumes(p)]
     return "; ".join(mine) or loc
 
 
@@ -2776,7 +2870,7 @@ def where_for_volume(e: dict) -> str:
     определить вручную». Без тома строки — «где» ответа как есть."""
     loc = (e.get("location") or "").strip()
     tok = str(e.get("vol") or "")
-    named = set(_VOL_IN_LOC_RX.findall(loc))
+    named = _loc_volumes(loc)
     if not tok or not named or tok in named:
         return loc_for_volume(loc, tok) if tok else loc
     other = ", ".join(sorted(named))
@@ -3283,8 +3377,36 @@ def _section_of(ix: "_Index", i: int) -> str:
             continue
         if sum(1 for q in range(j + 1, min(n, j + 7)) if len(ix.text[q]) > 60) < 2:
             continue                       # строка таблицы/перечня «1 Земли…», а не заголовок пункта
+        if m and not caps and not t.isupper() and _list_item_line(ix, j, m.group(1)):
+            continue                       # v0.62 (A-02): «2. Работы должны выполняться…» — пункт перечня, не раздел
         return f"п. {m.group(1)}" if m else f"раздел «{t[:50]}»"
     return ""
+
+
+_LIST_ITEM_SPAN = 15
+
+
+def _list_item_line(ix: "_Index", j: int, num: str) -> bool:
+    """v0.62 (A-02): строка j с одноуровневым номером «N.» — пункт нумерованного перечня, а не заголовок раздела: рядом
+    (до 15 строк) стоит соседний пункт того же перечня — «N−1.» выше или «N+1.» ниже. №73 на Опочке: «было» начиналось
+    с «2. Работы должны выполняться в строгом соответствии с Проектом…» (перечень мероприятий в п. 4.4), и строка тома
+    получала адрес «Том 6.2, п. 2». Составные номера («4.4», «2.1.4») и заголовки ЗАГЛАВНЫМИ не трогаются."""
+    if "." in num or not num.isdigit():
+        return False
+    k = int(num)
+    n = len(ix.text)
+
+    def _has(v: int, lines) -> bool:
+        pref = f"{v}."
+        pref2 = f"{v})"
+        for q in lines:
+            if q < 0 or q >= n or q in ix.toc:
+                continue
+            t = decode_garbled(ix.text[q]).lstrip()
+            if (t.startswith(pref) or t.startswith(pref2)) and len(t) > len(pref) and t[len(pref)] in " \t ":
+                return True
+        return False
+    return (k > 1 and _has(k - 1, range(j - _LIST_ITEM_SPAN, j))) or _has(k + 1, range(j + 1, j + 1 + _LIST_ITEM_SPAN))
 
 
 def _keep_lines(ix: "_Index", i: int, k: int) -> list[int]:
@@ -3367,7 +3489,9 @@ def _mark_src(a: dict, was: str, tok: str = "") -> dict:
             "unsupported_numbers": [str(x) for x in (a.get("unsupported_numbers") or [])],
             "unsupported_numbers_side": dict(side) if isinstance(side, dict) else {},
             "calc_numbers": [str(x) for x in (a.get("calc_numbers") or [])], "edit_was": was,
-            "filled_values": filled_for(a, tok)}
+            "filled_values": filled_for(a, tok),
+            # v0.62 (A-03): ссылка на другой том ООС — пометка у неё в ручном файле, перечне и PDF
+            "foreign_volume_refs": [str(x) for x in (a.get("foreign_volume_refs") or []) if str(x) != str(tok)]}
 
 
 def _marked(text: str, e: dict, numbers: bool = True) -> str:
@@ -5222,9 +5346,9 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
             _std_run(r1)
             r1.bold = True
             # v0.58, Т13в, п.1: «Куда» — по ЭТОМУ тому (в 6.2/6.3 у №5 стоял «Том 6.1, п. 6.6, п. 6.7» из ответа)
-            where = where_for_volume(e) or "место в замечании не указано"
+            where = where_for_volume(e) or NO_PLACE_TEXT                 # v0.62 (A-13): одни слова везде
             if e.get("pdf_page"):
-                where += f"; в PDF тома — стр. {e['pdf_page']}" + (f" ({e['pdf_note']})" if e.get("pdf_note") else "")
+                where += f"; в PDF тома — стр. {e['pdf_page']}{e.get('pdf_sheet') or ''}" +                     (f" ({e['pdf_note']})" if e.get("pdf_note") else "")
             elif e.get("pdf_note"):
                 where += f"; {e['pdf_note']}"
             if e.get("hint"):
@@ -5734,7 +5858,7 @@ def _write_report(project: str, report: dict) -> Path:
                               f"по месту {pdf.get('placed', 0)} (подсветка «было» + выноска со «стало», "
                               f"закладки «★ ПРАВКА №…»), у заголовка пункта или похожего текста {pdf.get('at_heading', 0)} "
                               f"(закладки «☆»), в сводке на первой странице {pdf.get('loose', 0)} — "
-                              f"всего {pdf.get('total', 0)} правок.")
+                              f"всего {pdf.get('total', 0)} правок. {_page_note()}.")
         if not rows:
             doc.add_paragraph("Правок для этого тома нет.")
             continue
@@ -5758,7 +5882,7 @@ def _write_report(project: str, report: dict) -> Path:
                 return t if len(t) <= n else t[:n].rstrip() + " … [обрезано, полностью — в ответе]"
             c[0].text = r["number"]
             c[1].text = _cut(r.get("remark") or "—", 500)
-            c[2].text = (r.get("location") or r.get("where") or "")
+            c[2].text = (r.get("location") or r.get("where") or NO_PLACE_TEXT)   # v0.62 (A-13)
             if len(r.get("places") or []) > 1:
                 # Т9: у правки в нескольких местах — каждое место со своим пунктом и страницей PDF (6.1 №7: п. 1 —
                 # стр. 16, п. 2.1.4 — стр. 19; раньше одно «п. 1, п. 2.1.4 (стр. 16)» из ответа)
@@ -6028,7 +6152,8 @@ def _answers_key(answers: list[dict]) -> tuple:
             h.update(b"\x1f")
         # v0.59: решение эксперта «Проверено — внести» и значения, подставленные программой, — только если они есть
         # (отпечаток ответов без них прежний: перечень прошлой версии не считается устаревшим)
-        for f in ("force_apply", "filled_values", "filled_values_volume", "_filled"):
+        for f in ("force_apply", "filled_values", "filled_values_volume", "_filled", "location_struct",
+                  "foreign_volume_refs"):
             if a.get(f):
                 h.update(f"{f}=".encode() + json.dumps(a.get(f), ensure_ascii=False, sort_keys=True,
                                                        default=str).encode("utf-8", "replace"))
@@ -6037,11 +6162,64 @@ def _answers_key(answers: list[dict]) -> tuple:
     return (len(answers), h.hexdigest())
 
 
+def _use_pk_scheme(project: str) -> None:
+    """v0.62 (A-10): включить схему пусковых комплексов проекта (volumes.use_project) — сбой не роняет корректировку."""
+    try:
+        from ..pipeline.volumes import use_project
+        use_project(project)
+    except Exception as e:  # noqa: BLE001
+        print(f"[m5] схема пусковых комплексов: {e}", flush=True)
+
+
+def _pk_mode_key() -> str:
+    try:
+        from ..pipeline.volumes import active_pk_mode
+        return str(active_pk_mode() or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _pdf_label_note(label) -> str:
+    """v0.62 (A-08): «выноска у таблицы 5.11» / «у п. 4.3» / «у приложения 4.2» — у чего именно стоит выноска PDF (раньше
+    всегда «выноска у пункта», хотя 8 из 25 таких выносок на Опочке стояли у таблиц); метки нет — как раньше."""
+    lab = str(label or "").strip()
+    if lab.startswith("таблица "):
+        return "выноска у таблицы " + lab[len("таблица "):]
+    if lab.startswith("приложение "):
+        return "выноска у приложения " + lab[len("приложение "):]
+    if lab.startswith("п. "):
+        return "выноска у " + lab
+    if lab.startswith("«"):
+        return f"выноска у заголовка {lab}"
+    if lab.startswith("стр. "):
+        return "выноска в начале страницы"
+    return "выноска у пункта"
+
+
+def _page_note() -> str:
+    """v0.62 (A-06): пояснение в шапке документа: «стр. N» — страница PDF-файла, а не номер листа в штампе."""
+    try:
+        from ..pipeline.volumes import PAGE_NOTE
+        return PAGE_NOTE[:1].upper() + PAGE_NOTE[1:]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _sheet_note(project: str, src, page) -> str:
+    """v0.62 (A-06): «(лист 18)» к странице PDF тома src — если сдвиг «страница − лист» по штампам тома надёжен."""
+    try:
+        from ..pipeline.volumes import oos_volumes, sheet_note
+        f = oos_volumes(project, "OOS").get(_src_volume_token(Path(src))) or ""
+        return sheet_note(project, f, page) if f else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _plan_for(src, mine: list[dict]):
     """(doc, plan, ix) для тома — из кэша, если том и ответы не менялись."""
     import time as _t
     from docx import Document
-    key = (str(src), src.stat().st_mtime, _answers_key(mine))
+    key = (str(src), src.stat().st_mtime, _answers_key(mine), _pk_mode_key())   # v0.62 (A-10): и схема ПК
     hit = _PLAN_CACHE.get(key)
     if hit and _t.time() - hit[3] < _PLAN_TTL:
         return hit[0], hit[1], hit[2]
@@ -6172,6 +6350,7 @@ def _placed_text(e: dict) -> str:
 
 def preview_corrections(project: str, sources: list) -> dict:
     _PLAN_PROJECT["name"] = project
+    _use_pk_scheme(project)                       # v0.62 (A-10): схема пусковых комплексов объекта
     """DRY-RUN: тот же план, что и при записи — что и КУДА встанет, с цитатой
     заменяемого фрагмента (декодированной) и оценкой сходства."""
     from docx import Document
@@ -6339,6 +6518,7 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
     """Откорректированные тома: план → применение → *_КОРР.docx."""
     from docx import Document
     _PLAN_PROJECT["name"] = project
+    _use_pk_scheme(project)                       # v0.62 (A-10): схема пусковых комплексов объекта
     data = _load_answers(project)
     answers = [a for a in data.get("answers", [])
                if a.get("status") in ("accepted", "edited")]
@@ -6394,9 +6574,10 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
                     r = by_num.get(str(e["number"]))
                     if r and r.get("page") and r.get("status") != "сводка на стр. 1":
                         e["pdf_page"] = r["page"]
+                        e["pdf_sheet"] = _sheet_note(project, src, r["page"])      # v0.62 (A-06): и лист в штампе
                         e["pdf_note"] = ("цитата «было» подсвечена" if r.get("status") == "аннотация" else
                                          "выноска у похожего текста тома" if r.get("status") == "выноска у похожего текста"
-                                         else "выноска у пункта")
+                                         else _pdf_label_note(r.get("label")))
                     elif r and r.get("status") == "сводка на стр. 1":
                         # строка без страницы (приёмка Т7: 4 такие строки) — где её искать в PDF
                         e["pdf_note"] = "в PDF тома — в сводке правок без места на стр. 1"
@@ -6408,7 +6589,7 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
         _a4_like_volume(aux, doc)
         _h = aux.add_paragraph()
         _hr = _h.add_run(f"СЛУЖЕБНЫЙ ДОКУМЕНТ К ТОМУ «{src.stem}»: правки для ручного размещения и место под "
-                         f"приложения. В сам том не входит — после внесения правок удалить.")
+                         f"приложения. В сам том не входит — после внесения правок удалить. {_page_note()}.")
         _std_run(_hr)
         _hr.bold = True
         stats = _apply_plan(doc, plan, ix, aux_doc=aux)

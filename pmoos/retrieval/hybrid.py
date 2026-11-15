@@ -100,6 +100,9 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
         # ответа строится вокруг находки, а таблица показывается до конца (block1._format_context; Т11 №62:
         # «Итого стволов: 106» стояло в третьем чанке склеенной ведомости и в окно 3000 знаков от начала не входило)
         hit_off, off, n_tab = -1, 0, 0
+        # v0.62 (A-01): части склейки со своими страницами — метаданные (сам текст и подпись находки не меняются):
+        # по ним страница цитаты «было» берётся у той части, где цитата стоит, а не у найденного чанка
+        meta: list[dict] = []
         for i in sorted(want):
             cell = index.get((f, i))
             if not cell or cell["id"] in used:
@@ -111,6 +114,9 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
                     hit_off = off
                 parts.append(cell["text"])
                 merged.append(cell["id"])
+                _cpl = cell.get("payload") if isinstance(cell.get("payload"), dict) else (pl if i == idx else {})
+                meta.append({"id": cell["id"], "loc": str((_cpl or {}).get("loc") or ""), "page": _page_of(_cpl or {}),
+                             "start": off, "end": off + len(cell["text"])})
                 off += len(cell["text"])
                 n_tab += 1 if cell.get("is_table") else 0
         if not parts:
@@ -122,6 +128,9 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
         lead = len(joined) - len(joined.lstrip())
         new["text"] = joined.strip()
         new["expanded_from"] = merged
+        _n = len(new["text"])
+        new["parts"] = [dict(p, start=min(_n, max(0, p["start"] - lead)), end=min(_n, max(0, p["end"] - lead)))
+                        for p in meta]
         new["hit_offset"] = max(0, hit_off - lead) if hit_off >= 0 else 0
         new["table_chunks"] = n_tab
         new["hit_text"] = h.get("text") or ""       # сам найденный чанк (проверки «это содержание?» — по нему)
