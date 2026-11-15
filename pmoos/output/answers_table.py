@@ -175,6 +175,8 @@ def _variants(e: str) -> list[str]:
     """Сущность и её короткие формы: «№ … от …» → «№ …» (от 3 цифр), «Протокол № 12 от …» → «№ 12 от …» и
     «Протокол № 12», «Протокол № 0456/23-01» → «№ 0456/23-01», «ООО «ЭкоТех»» → «ЭкоТех»»."""
     out = [e]
+    if _b_label(e):
+        return out                              # v0.62, аудит B: метка «<запись> (дата не подтверждена)» — без коротких форм
     m = _REQ_DATE_RX.match(e)
     if m:
         if m.group(1):
@@ -199,6 +201,12 @@ def _ent_spans(t: str, e: str) -> list[tuple[int, int, int, str]]:
     → [(начало, конец, место пометки, вид)]; вид: «plain» — обычное, «compound» — составное обозначение
     («ФЗ № 7-ФЗ»: пометка после хвоста), «label» — служебная метка детектора: «название документа «…»» ищется
     по названию (пометка после закрывающей кавычки), «дата закона ДД.ММ.ГГГГ» — по дате (пометка после неё)."""
+    bl = _b_label(e)
+    if bl:
+        # v0.62, аудит B: «№ 7794 от 04.12.2025 (дата не подтверждена)» — ищется сама запись, пометка — после неё
+        rec = re.escape(bl[0])
+        rx = re.compile((rf"(?<![{_W}])" if bl[0][:1].isalnum() else "") + rec + (rf"(?![{_W}])" if bl[0][-1:].isalnum() else ""))
+        return [(mm.start(), mm.end(), mm.end(), "b:" + bl[1]) for mm in rx.finditer(t)]
     m = re.match(r"название документа «(.+?)»?$", e)
     if m:
         out = []
@@ -283,8 +291,31 @@ def _mark_unconfirmed(body: str, a: dict) -> str:
         t = _defuse(t, occ)
         occ = _occurrences(t, ents)             # что осталось после замены: нормативы, составные, метки
     for _s, _e, p, _k in sorted(occ, key=lambda o: o[2], reverse=True):
+        if _k.startswith("b:"):
+            # v0.62, аудит B: дата документа/акта не подтверждена — заглушка только на дате (не в тексте эксперта) и пометка
+            # «[⚠ дата не подтверждена]»; шифр документа — пометка с обоими шифрами, запись остаётся
+            note = _k[2:]
+            if a.get("status") != "edited" and note.startswith("дата") and t[p:p + 3] != " [⚠":
+                try:
+                    from .docx_writer import b_defuse_record
+                    new = b_defuse_record(t[_s:_e], note)
+                    t = t[:_s] + new + t[_e:]
+                    p = _s + len(new)
+                except Exception:  # noqa: BLE001 — без заглушки: только пометка
+                    pass
+            t = _put_mark(t, p, f"[⚠ {note}]")
+            continue
         t = _put_mark(t, p, MARK_ENT)           # с конца: места пометок впереди не сдвигаются
     return t
+
+
+def _b_label(e: str):
+    """Метка аудита B (docx_writer.b_label_split) → (запись, пометка) или None."""
+    try:
+        from .docx_writer import b_label_split
+        return b_label_split(e)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _canon_num(raw: str) -> str:
@@ -592,6 +623,7 @@ def mark_text(text: str, a: dict, *, numbers: bool = True) -> str:
     параметра ИЗА, которого нет в строке ИЗА тома, — своими пометками (_mark_t13)."""
     t = _mark_filled(_mark_t13(_mark_unconfirmed(fkko_not_number(text), a), a), a)
     t = _mark_fvol(t, a)                         # v0.62 (A-03): ссылка на другой том ООС
+    t = _mark_foreign(t)                        # v0.62, аудит B-12: посторонние письменности в тексте ИИ
     return _mark_numbers(t, a) if numbers else t
 
 
@@ -1247,6 +1279,8 @@ def _edit_block(a: dict) -> str:
         contra = " [⚠ противоречит источникам ответа — см. ниже]" if a.get("missing_data_contradicts") else ""
         parts.append(f"НЕ ХВАТАЕТ ДАННЫХ: {mark_text(str(a['missing_data']), a)}{contra}")
     parts += t13_notes(a)
+    parts += stale_notes(a)                     # v0.62, аудит B-09: норматив по справочнику программы заменён/отменён
+    parts += foreign_notes(a)                   # v0.62, аудит B-12: посторонние символы в любом поле ответа
     cn = [str(x) for x in (a.get("_corr_notes") or [])]
     if cn and a.get("status") != "rejected":
         # v0.58, Т13в, п.2: то же, что в перечне корректировки и ТАБЛИЦЕ изменений
@@ -1732,6 +1766,56 @@ def xl_strings_not_formulas(wb) -> int:
                 cell.quotePrefix = True
                 n += 1
     return n
+
+
+
+def stale_notes(a: dict) -> list[str]:
+    """v0.62, аудит B-09: нормативы ответа (ответ, описание правки, «стало», правки по томам, задание расчётчику), которые
+    справочник программы числит заменёнными или утратившими силу, — мягкая пометка «проверить» (правку не блокирует, в том
+    не пишется)."""
+    try:
+        from .docx_writer import stale_normatives
+    except Exception:  # noqa: BLE001
+        return []
+    texts = [str(a.get(k) or "") for k in ("answer", "correction", "edit_shall", "calc_task")]
+    texts += [str((ed or {}).get("edit_shall") or "") for ed in (a.get("volume_edits") or {}).values() if isinstance(ed, dict)]
+    seen: list[str] = []
+    for t in texts:
+        for _ref, note in stale_normatives(t):
+            if note not in seen:
+                seen.append(note)
+    return [f"⚠ ПО СПРАВОЧНИКУ ПРОГРАММЫ: {n}" for n in seen[:4]]
+
+
+MARK_FOREIGN = "[⚠ посторонние символы — проверить]"
+
+
+def _mark_foreign(t: str) -> str:
+    """v0.62, аудит B-12: после каждого куска посторонней письменности — пометка (повторно не ставится)."""
+    try:
+        from .docx_writer import B_FOREIGN_RX
+    except Exception:  # noqa: BLE001
+        return t
+    for m in reversed(list(B_FOREIGN_RX.finditer(t or ""))):
+        t = _put_mark(t, m.end(), MARK_FOREIGN)
+    return t
+
+
+def foreign_notes(a: dict) -> list[str]:
+    """v0.62, аудит B-12: посторонние символы в любом поле ответа (и в «Задании расчётчику», которого в таблице нет)."""
+    try:
+        from .docx_writer import foreign_script
+    except Exception:  # noqa: BLE001
+        return []
+    texts = [str(a.get(k) or "") for k in ("answer", "correction", "edit_shall", "calc_task", "missing_data")]
+    texts += [str(x) for x in (a.get("attachments") or [])]
+    texts += [str((ed or {}).get("edit_shall") or "") for ed in (a.get("volume_edits") or {}).values() if isinstance(ed, dict)]
+    found: list[str] = []
+    for t in texts:
+        for x in foreign_script(t):
+            if x not in found:
+                found.append(x)
+    return [f"⚠ В ТЕКСТЕ ПОСТОРОННИЕ СИМВОЛЫ ({'; '.join(found[:3])}) — проверить"] if found else []
 
 
 if __name__ == "__main__":

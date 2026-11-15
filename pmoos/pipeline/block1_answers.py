@@ -799,6 +799,13 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
                 "обосновать, что она не требуется)") + (f"; {fn}" if fn else "")
     if not shall:
         return "составить текст правки — «стало» пустое"
+    try:                                   # v0.62, аудит B-12: посторонние письменности в «стало»
+        from ..output.docx_writer import foreign_script
+        _fs = foreign_script(shall)
+    except Exception:  # noqa: BLE001
+        _fs = []
+    if _fs:
+        return "убрать из «стало» посторонние символы (" + "; ".join(_fs[:2]) + ") — проверить текст"
     ph = _PLACEHOLDER_RX.search(shall)
     if ph:
         # v0.58b (Т13, п. 2–3): заглушка на месте значения тома и данные для неё в источниках — в самой причине

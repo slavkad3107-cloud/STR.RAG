@@ -1632,6 +1632,26 @@ def shall_placeholders(shall: str) -> list[str]:
 _SVC_NOTE_RX = re.compile(r"см\.\s*поле|edit_shall|edit_was|^\s*attachments\s*$", re.I | re.M)
 
 
+_SWAP_NEW_RX = re.compile(r"→\s*от\s+(\d{1,2}\.\d{1,2}\.\d{4})\s*№\s*(\S+?)\s*$")
+
+
+def swap_requisites(a: dict, shall: str) -> list[str]:
+    """Аудит v0.62 (B, П4): новые реквизиты подмен (requisite_swaps: «от Д1 № N1 → от Д2 № N2») так, как они записаны
+    в этом «стало» («от Д2 № N2» или «№ N2 от Д2») — их программа уже признала неподтверждёнными (volumes.
+    requisite_swaps), но до сторожа плана и «Проверено — внести» они не доходили."""
+    out: list[str] = []
+    for sw in (a.get("requisite_swaps") or []) if isinstance(a, dict) else []:
+        m = _SWAP_NEW_RX.search(str(sw))
+        if not m:
+            continue
+        d, n = re.escape(m.group(1)), re.escape(m.group(2))
+        rx = re.compile(rf"от\s+{d}\s*(?:г\.?\s*|года\s*)?(?:№|N)\s*{n}(?![\w])|(?:№|N)\s*{n}\s*,?\s*от\s+{d}", re.I)
+        for mm in rx.finditer(shall or ""):
+            if mm.group(0) not in out:
+                out.append(mm.group(0))
+    return out
+
+
 def prepare_force_shall(shall: str, was: str, novel: list, requisites: list) -> dict:
     """v0.59c, Т14в, п.1–2: ОДИН путь подготовки «стало» к записи по решению эксперта («Проверено — внести») — им
     пользуются и карточка (force_shall_placeholders → предупреждение у галочки), и запись (_force_one), поэтому они видят
@@ -1741,7 +1761,8 @@ def force_shall_placeholders(a: dict, texts: "dict[str, str] | None" = None, pro
                 vt = next(iter(texts.values()))
             ents = _novel_index(_clean_shall(decode_garbled((shall_raw or "").strip())), was, basis, None,
                                 project=project or "", volume_text=vt)
-        prep = prepare_force_shall(shall_raw, was, ents, a.get("unsupported_requisites") or [])
+        prep = prepare_force_shall(shall_raw, was, ents, list(a.get("unsupported_requisites") or [])
+                                   + swap_requisites(a, decode_garbled(shall_raw or "")))
         if prep["svc"]:
             return []                        # служебная пометка вместо текста — отказ по другой причине
         return prep["placeholders"]
@@ -1882,7 +1903,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
              # None — ответ не перепроверялся, сущности ищет сам план (_novel_index), как в обычном пути
              "_ents": ([str(x) for x in (a.get("unsupported_entities_shall") or [])]
                        if "unsupported_entities_shall" in a else None),
-             "_reqs": [str(x) for x in (a.get("unsupported_requisites") or [])]}
+             "_reqs": [str(x) for x in (a.get("unsupported_requisites") or [])] + swap_requisites(a, shall)}
         # v0.62 (аудит, C-07): и в остальных полях, которые попадают в документы
         e["calc_task"] = clean_ctrl(e["calc_task"])
         e["sources"] = [clean_ctrl(x) for x in e["sources"]]
@@ -1910,6 +1931,12 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
                 e["hint"] = FILLED_SKIP_HINT
             else:
                 e["hint"] = "нет текста правки («стало»)" if not shall else "«стало» совпадает с «было» — менять нечего"
+            plan.append(e)
+            continue
+        _fs = foreign_script(shall)
+        if _fs:
+            # v0.62, аудит B-12: посторонние письменности в тексте ИИ (арабское слово в №63 Опочки) — не в том
+            e["hint"] = "в «стало» посторонние символы (" + "; ".join(_fs[:2]) + ") — проверить текст и внести вручную"
             plan.append(e)
             continue
         # Т13, п.5: заглушка на месте значения из тома («РОСС RU.CG04.H00023» → «<номер сертификата>», «от 28.02.2019
@@ -2044,11 +2071,13 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
                         "; ".join(str(x) for x in a["foreign_pk_values"][:3])
             plan.append(e)
             continue
-        if a.get("unsupported_requisites"):
+        _reqs_all = [str(x) for x in (a.get("unsupported_requisites") or [])] + swap_requisites(a, shall)
+        if _reqs_all:
+            e["suspect"] = True
             # реквизиты (№ … от …, организации), которых нет в источниках: обезвреживаем заглушкой
             # (узел 3); что обезвредить нельзя — вручную
             # то, что уже заменено заглушкой сторожем новизны, в текущем «стало» отсутствует
-            _left = [str(x) for x in a["unsupported_requisites"] if str(x).strip() in shall]
+            _left = [str(x) for x in _reqs_all if str(x).strip() in shall]
             shall3, defused3, remaining3 = _defuse_requisites(shall, _left)
             if defused3:
                 shall = shall3
@@ -2665,6 +2694,9 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
 
     if e.get("stamp"):
         return fail("замена небезопасна", f"в «стало» штамп/колонтитул листа («{e['stamp'][:50]}») — это не текст тома")
+    _fs = foreign_script(shall)
+    if _fs:                                # v0.62, аудит B-12: и по отметке посторонние символы в том не идут
+        return fail("замена небезопасна", "в «стало» посторонние символы (" + "; ".join(_fs[:2]) + ") — проверить текст")
     # v0.59c, Т14в, п.1: «стало» к записи готовит ОДИН путь — prepare_force_shall, тот же, что у карточки
     # (force_shall_placeholders): сторож новизны (неподтверждённые реквизиты → «____ (уточнить)») повторяется здесь,
     # потому что строки раннего выхода плана (заявление о сделанном, утверждение о документах, служебный текст) до него
@@ -3489,6 +3521,10 @@ def _mark_src(a: dict, was: str, tok: str = "") -> dict:
             "unsupported_numbers": [str(x) for x in (a.get("unsupported_numbers") or [])],
             "unsupported_numbers_side": dict(side) if isinstance(side, dict) else {},
             "calc_numbers": [str(x) for x in (a.get("calc_numbers") or [])], "edit_was": was,
+            # аудит v0.62 (B, П3): пометки «[⚠ реквизит тома заменён — нет в источниках]» и значения ИЗА — и в ручном
+            # файле, PDF и перечне (answers_table._mark_t13 читает эти поля; раньше сюда они не передавались)
+            "requisite_swaps": [str(x) for x in (a.get("requisite_swaps") or [])],
+            "iza_param_conflicts": [str(x) for x in (a.get("iza_param_conflicts") or [])],
             "filled_values": filled_for(a, tok),
             # v0.62 (A-03): ссылка на другой том ООС — пометка у неё в ручном файле, перечне и PDF
             "foreign_volume_refs": [str(x) for x in (a.get("foreign_volume_refs") or []) if str(x) != str(tok)]}
@@ -3629,7 +3665,7 @@ _ORG_RX = re.compile(
     r"сери[ийя]|свит|горизонт|эратем|эонотем)\w*)\s+[а-яё][а-яё\-]{3,}(?:\s+[а-яё][а-яё\-]{3,}){0,3}|"
     r"\b[А-ЯЁ][а-яё]*надзор[а-яё]*", re.U)
 _TITLE_AFTER_REF_RX = re.compile(
-    r"(?:№\s*[\w/\-–‑]*\d[\w/\-–‑]*|\d+-ФЗ)(?:\s*от\s*[\d.]+(?:\s*г\.?)?)?\s*[«\"]([^»\"\n]{12,160})[»\"]")
+    r"(?:№\s*[\w/\-–‑]*\d[\w/\-–‑]*|(?<!\d)\d+-ФЗ)(?:\s*от\s*[\d.]+(?:\s*г\.?)?)?\s*[«\"]([^»\"\n]{12,160})[»\"]")
 _DATE_LAW_RX = re.compile(r"(?:кодекс\w*|закон\w*|ФЗ)[^.;\n]{0,40}?\bот\s+(\d{1,2}\.\d{1,2}\.\d{4})", re.I)
 
 
@@ -4322,6 +4358,9 @@ def _entity_in(label: str, shall: str) -> bool:
     def _w(t: str) -> str:
         return re.sub(r"\s+", " ", _cmp_chars(t))
     label, shall = _w(label), _w(shall)
+    bl = b_label_split(label)          # v0.62, B-03: «№ 7794 от 04.12.2025 (дата не подтверждена)» — по самой записи
+    if bl:
+        return bl[0] in shall
     m = re.match(r"название документа «(.+?)»?$", label)
     if m:
         return m.group(1)[:40] in shall
@@ -4491,9 +4530,14 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
         if bad:
             _add(out, m.group(0).strip())
     if known_volumes:
+        # аудит v0.62 (B, П2): том, который называет само замечание, «было» или источник ответа (basis), — не выдумка
+        # ИИ, даже если в базу он не загружен (Опочка №15/37/60: «заменить актуальными данными из Раздела 1,
+        # Том 1.2 (ИРД)» — «том 1.2» в ответе стирался заглушкой и блокировал «Проверено — внести»)
+        named = {mm.group(1) for mm in _VOLREF_RX.finditer(basis or "")}
         for m in _VOLREF_RX.finditer(s):
-            if not _volume_known(m.group(1), known_volumes):
+            if not _volume_known(m.group(1), known_volumes) and not (named and _volume_known(m.group(1), named)):
                 out.append(m.group(0).strip())             # «Том 8» — в проекте такого нет
+    out = _b_more(s, pools, pools_req, out, raws_req)       # v0.62, аудит B: номер и дата одной записью, даты актов
     return list(dict.fromkeys(out))
 
 
@@ -4575,7 +4619,8 @@ def _registry_conflict(shall: str, start: int, end: int, head: str) -> "tuple[st
     if organ.startswith("минист"):
         organ = ""                     # «Министерство природных ресурсов…» — полное имя, со справочником не сверить
     dates = [d for d in (_date_norm(x) for x in _DATE_ANY_RX.finditer(clause)) if d]
-    if not (organ or dates):
+    okey = _b_organ_key(clause)            # v0.62, B-08: орган и полным именем
+    if not (organ or okey or dates):
         # перед номером нет ни органа, ни даты: тип акта и дату ПОСЛЕ номера («ПП РФ № 881 от 29.05.2024») уже
         # сверяет _known_actual — сущность остаётся прежней («№ 881 от 29.05.2024»)
         return None
@@ -4595,7 +4640,7 @@ def _registry_conflict(shall: str, start: int, end: int, head: str) -> "tuple[st
         if organ.startswith(("мпр", "минпри")):
             return "минпри" in idt or "мпр " in idt          # МПР России — прежнее имя Минприроды (6.x №26)
         return organ.replace("ё", "е") in idt
-    if date and any(str(it.get("date") or "") == date for it in same):
+    if date and any(str(it.get("date") or "") == date and _b_organ_ok(okey, it) for it in same):
         # номер и дата совпали со справочником — акт тот же, расходится лишь имя органа (вышестоящее министерство,
         # прежнее название: «Приказом Минсельхоза РФ от 06.05.2020 № 238» — в справочнике приказ Росрыболовства от
         # той же даты; так пишет и сам том 6.2 №46) — не выдумка
@@ -4606,6 +4651,8 @@ def _registry_conflict(shall: str, start: int, end: int, head: str) -> "tuple[st
                 or _doc_type_of(str(it.get("id") or "") + " " + str(it.get("title") or "")[:40]) == dtype]
     if organ:
         cand = [it for it in cand if _organ_ok(it)]
+    if okey:
+        cand = [it for it in cand if _b_organ_ok(okey, it)]
     if date:
         cand = [it for it in cand if not str(it.get("date") or "") or str(it.get("date")) == date]
     if cand:
@@ -4640,6 +4687,9 @@ def _label_confirmed(ref: str, pools: tuple) -> bool:
     d = _date_norm(md[-1]) if md else ""
     if d:
         d_rx = re.compile(" " + re.escape(_tok_norm(d).strip()) + " ")
+        okey = _b_organ_key(ref)
+        if okey:                           # v0.62, B-08: «приказом Минсельхоза … № 109» ≠ «приказ Минприроды … № 109»
+            return any(_b_num_date_organ(p, num, d_rx, okey) for p in pools)
         return any(_tok_near(p, num, before=d_rx, win_b=150) or _tok_near(p, num, after=d_rx, win_a=150) for p in pools)
     mo = list(_ORGAN_RX.finditer(ref)) or list(_NORM_STEM_RX.finditer(ref))
     if not mo:
@@ -4726,6 +4776,16 @@ def _defuse_requisites(shall: str, novel: list[str]) -> tuple[str, list[str], li
     t = shall or ""
     for ent in novel:
         e = ent.strip()
+        bl = b_label_split(e)
+        if bl:
+            # v0.62, B-02/B-03: дата документа/акта не подтверждена — заглушка только на дате («№ 7794 от ____ (уточнить)»)
+            t2 = b_defuse_label(t, bl)
+            if t2 is not None:
+                t = t2
+                defused.append(e)
+            elif b_defuse_label(shall or "", bl) is None:
+                remaining.append(e)
+            continue
         is_norm = bool(re.match(r"(?:ГОСТ|СП\b|СНиП|СанПиН|РД\b|ОДМ|ВСН|МУ\b|ГН\b|ISO|ИСО|ст\.|стать|название документа|дата закона|\d+-ФЗ)", e, re.I))
         # Т8, Б-Т8-5: код методики («МРОПР-2006»), норматив с реквизитами не из справочника («Минприроды России
         # 17.08.2003 № 87», «приказом … № 87») и километраж («км 35+200») заглушкой не заменяются — остаются причиной
@@ -5479,7 +5539,7 @@ _REF_RX = re.compile(
     r"(?<![А-Яа-яЁёA-Za-z])(?:ISO|ИСО)(?:\s*/\s*(?:IEC|МЭК))?\s*\d{3,5}(?:[-:–]\d{2,4})*|"
     r"(?:ст\.|стать[яеию])\s*\d+(?:\.\d+)?|"
     r"№\s*[\w/\-–‑]*\d[\w/\-–‑]*(?:\s*от\s*\d{1,2}[.\s][\w.]+\s*\d{2,4})?|"
-    r"\d+-ФЗ", re.I)
+    r"(?<!\d)\d+-ФЗ", re.I)               # v0.62, B-10: с начала ряда цифр — на «1» × 30000 без квадратичного перебора
 
 
 def _new_refs_pos(shall: str, basis: str) -> list[tuple[str, int]]:
@@ -5503,7 +5563,10 @@ def _new_refs_pos(shall: str, basis: str) -> list[tuple[str, int]]:
                 seen.add(conf[0])
                 out.append(conf)
             continue
-        if _known_actual(head, ref, doc_type=_doc_type_of((shall or "")[max(0, m.start() - 90): m.start()] + " " + head)):
+        _tm = list(_DOC_TYPE_RX.finditer((shall or "")[max(0, m.start() - 90): m.start()]))
+        _req_doc = bool(_tm) and _tm[-1].group(1).lower() in _DOC_REQ_TYPES     # v0.62, B-08: «письмо № 273», «справка № 87»
+        if not _req_doc and \
+                _known_actual(head, ref, doc_type=_doc_type_of((shall or "")[max(0, m.start() - 90): m.start()] + " " + head)):
             continue                                        # действующий норматив из справочника (номер + дата) программы
         if _ref_confirmed(ref, shall or "", m.start(), pools, raws=(basis or "",)):
             continue
@@ -5545,6 +5608,9 @@ def _known_actual(ref: str, full: str = "", doc_type: str = "") -> bool:
         m_date = re.search(r"от\s*(\d{1,2})\.(\d{1,2})\.(\d{2,4})", full or ref)
         items = list(_registry().values())
         same_num = [it for it in items if _norm_key(str(it.get("id") or "")) == k]
+        fam = _b_family(ref)                   # v0.62, B-08: «ГОСТ Р 17.4.3.02-85» — не «ГОСТ 17.4.3.02-85»
+        if fam:
+            same_num = [it for it in same_num if _b_family(str(it.get("id") or "")) in ("", fam)]
         for it in same_num:
             if str(it.get("status") or "") != "actual":
                 continue
@@ -5564,7 +5630,9 @@ def _known_actual(ref: str, full: str = "", doc_type: str = "") -> bool:
             return False                       # номер в справочнике есть, но тип/дата/статус не те
         # документ-замена, названный в справочнике («№ 2409-р» в replaced_by у ПП-913) и своей записи не имеющий
         for it in items:
-            if re.search(r"№\s*" + re.escape(k) + r"(?![\d])", str(it.get("replaced_by") or "")):
+            mrb = re.search(r"№\s*" + re.escape(k) + r"(?![\d])", str(it.get("replaced_by") or ""))
+            # v0.62, B-08: только тот же вид акта («договор № 470/пр», «письмо № 182» — не приказ из «чем заменён»)
+            if mrb and doc_type and _doc_type_of(str(it.get("replaced_by") or "")[:mrb.start()]) == doc_type:
                 return True
         return False
     except Exception:  # noqa: BLE001
@@ -6920,3 +6988,563 @@ def _whole_was_reason(ix: "_Index", was: str, long_only: bool = False) -> str:
         return ("«было» есть в томе дословно, но часть его строк повторяется в томе пять и более раз (повторяющиеся "
                 "заголовки и строки) — по таким строкам программа место не определяет: внести вручную")
     return ""
+
+
+# ═══════════ v0.62, аудит B (выдуманные реквизиты): номер и дата документа — одной записью; дата акта ═══════════
+# B-03: «справка № 7794 от 04.12.2025» подтверждалась номером («№ 7794» есть в ИЭИ) и датой порознь — 04.12.2025 там дата
+# ЗАПРОСА № АК-40/12-25 из соседней графы. Теперь номер и дата должны стоять в источнике ОДНОЙ записью («№ N от Д»,
+# «от Д № N», между ними — только «от», «г.», «года», «исх.»); иначе сущность «<запись> (дата не подтверждена)»: заглушка
+# только на дате, номер остаётся. B-02: у акта (приказ, постановление…) дата — из справочника; если в справочнике у записи
+# этого номера даты нет (или она другая), а пары «номер + дата» нет и в источниках — «(дата акта не подтверждена)».
+_B_LABEL_RX = re.compile(r"^(.*\S) \((дата не подтверждена|дата акта не подтверждена|шифр документа не подтверждён[^()]*)\)$",
+                         re.S)
+_B_WS = r"[ \t  \n]*"
+_B_DATE = (r"(?:\d{1,2}" + _B_WS + r"\." + _B_WS + r"\d{1,2}" + _B_WS + r"\." + _B_WS + r"(?:19|20)?\d{2}(?!\d)(?![.,]\d)|"
+           r"\d{1,2}[ \t  \n]+(?:январ|феврал|март|апрел|ма[яй]|июн|июл|август|сентябр|октябр|ноябр|декабр)[а-яё]*"
+           r"[ \t  \n]+(?:19|20)\d{2}(?!\d))")
+_B_DATE_RX = re.compile(_B_DATE, re.I)
+_B_N = r"(?:№|(?<![A-Za-zА-Яа-яЁё])N(?=[ \t  ]*\d))"
+_B_NUM = r"[0-9A-Za-zА-Яа-яЁё][0-9A-Za-zА-Яа-яЁё/.\-‐‑–]*"
+_B_REC_RX = re.compile(
+    _B_N + _B_WS + r"(?P<n1>" + _B_NUM + r")" + _B_WS + r"(?:," + _B_WS + r")?от" + _B_WS + r"(?P<d1>" + _B_DATE + r")|"
+    r"(?<![А-Яа-яЁёA-Za-z])от" + _B_WS + r"(?P<d2>" + _B_DATE + r")" + _B_WS + r"(?:(?:г\.?|года)" + _B_WS + r")?(?:,"
+    + _B_WS + r")?" + _B_N + _B_WS + r"(?P<n2>" + _B_NUM + r")", re.I)
+_B_HYPH_RX = re.compile(r"(?<=[0-9A-Za-zА-Яа-яЁё])[-‐‑–][ \t]*\n[ \t]*(?=[0-9A-Za-zА-Яа-яЁё])")
+_B_MON_GEN = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября",
+              "декабря")
+
+
+def b_label_split(label: str) -> "tuple[str, str] | None":
+    """Метка аудита B «<запись> (<что не подтверждено>)» → (запись, пометка) или None (обычная сущность)."""
+    m = _B_LABEL_RX.match(label or "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+def b_defuse_record(rec: str, note: str) -> str:
+    """Запись с неподтверждённой датой → та же запись с «____ (уточнить)» вместо даты; шифр — целиком заглушкой."""
+    if note.startswith("дата"):
+        m = _B_DATE_RX.search(rec)
+        if m:
+            return rec[:m.start()] + "____ (уточнить)" + rec[m.end():]
+    return "____ (уточнить)"
+
+
+def b_defuse_label(t: str, bl: "tuple[str, str]") -> "str | None":
+    """Все вхождения записи метки в тексте t (по границам) → с заглушкой (b_defuse_record); None — записи в тексте нет."""
+    rec, note = bl
+    rx = _bounded_rx(rec)
+    if not rx.search(t or ""):
+        return None
+    return rx.sub(lambda m: b_defuse_record(m.group(0), note), t)
+
+
+def _b_dehyph(s: str) -> "tuple[str, list[int]]":
+    """Перенос строки после дефиса внутри записи («№ 12-\n34/5-р») снят + карта позиций нового текста в исходный."""
+    parts: list[str] = []
+    pos: list[int] = []
+    i = 0
+    for m in _B_HYPH_RX.finditer(s):
+        parts.append(s[i:m.start() + 1])
+        pos.extend(range(i, m.start() + 1))
+        i = m.end()
+    parts.append(s[i:])
+    pos.extend(range(i, len(s)))
+    return "".join(parts), pos
+
+
+def _b_date_parts(d: str) -> "tuple[int, int, int] | None":
+    t = re.sub(r"\s+", " ", (d or "").strip().lower())
+    m = re.match(r"(\d{1,2}) ?\. ?(\d{1,2}) ?\. ?(\d{2,4})$", t)
+    if m:
+        dd, mm, yy = int(m.group(1)), int(m.group(2)), m.group(3)
+    else:
+        m = re.match(r"(\d{1,2}) ([а-яё]+) (\d{4})$", t)
+        if not m:
+            return None
+        w = m.group(2)
+        mm = next((i + 1 for i, st in enumerate(_MONTHS) if w.startswith(st) and (st != "ма" or w in ("мая", "май"))), 0)
+        dd, yy = int(m.group(1)), m.group(3)
+    if len(yy) == 3:
+        return None
+    y = int(yy) if len(yy) == 4 else (2000 + int(yy) if int(yy) < 50 else 1900 + int(yy))
+    if not (1 <= dd <= 31 and 1 <= mm <= 12):
+        return None
+    return dd, mm, y
+
+
+def _b_date_forms(p: "tuple[int, int, int]") -> list[str]:
+    """Дата словами пула (_tok_norm): «04 12 2025», «4 12 2025», «4 декабря 2025», «04 12 25»…"""
+    dd, mm, y = p
+    g = _B_MON_GEN[mm - 1]
+    out = {f"{dd:02d} {mm:02d} {y}", f"{dd} {mm:02d} {y}", f"{dd:02d} {mm} {y}", f"{dd} {mm} {y}", f"{dd} {g} {y}",
+           f"{dd:02d} {g} {y}", f"{dd:02d} {mm:02d} {y % 100:02d}", f"{dd} {mm:02d} {y % 100:02d}"}
+    return sorted(out, key=len, reverse=True)
+
+
+def _b_pair_in(num_t: str, forms: list[str], pool: str, limit: int = 3000) -> bool:
+    """В пуле слов (_tok_norm) номер и дата — одной записью: «N от Д», «от Д [г.|года] N» — со словом «от» (номер,
+    за которым просто стоит дата, — это соседние графы таблицы-скана: в ИЭИ Опочки «№ 7795⏎04.12.2025»). Окна у
+    каждого вхождения номера — линейно по длине пула."""
+    if not pool or not num_t:
+        return False
+    alt = "|".join(re.escape(f) for f in forms)
+    rx_after = re.compile(r"(?:(?:исх|вх) )?от (?:" + alt + r")(?:г|года)?(?= |$)")
+    rx_before = re.compile(r"(?:^| )от (?:" + alt + r")(?:г|года)? (?:(?:г|года|n) ){0,2}$")
+    pat = " " + num_t + " "
+    i = pool.find(pat)
+    n = 0
+    while i >= 0 and n < limit:
+        if rx_after.match(pool, i + len(pat)) or rx_before.search(pool[max(0, i - 60): i + 1]):
+            return True
+        i = pool.find(pat, i + 1)
+        n += 1
+    return False
+
+
+def _b_reg_items(num: str, dtype: str) -> list:
+    """Записи справочника нормативов с тем же номером и тем же видом акта (вид не назван — любые)."""
+    try:
+        from ..normatives.engine import _registry
+        k = _norm_key_cmp(num)
+        if not k:
+            return []
+        out = []
+        for it in _registry().values():
+            if _norm_key_cmp(str(it.get("id") or "")) != k:
+                continue
+            have = _doc_type_of(str(it.get("id") or "") + " " + str(it.get("title") or "")[:40])
+            if dtype and have and have != dtype:
+                continue
+            out.append(it)
+        return out
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple = ()) -> list:
+    """Дополнительные сущности аудита B к списку сторожа новизны (_novel_entities): записи «номер + дата» (B-02, B-03),
+    затем реквизиты, которых прежние правила не видели (B-01, _b_tokens)."""
+    if not s:
+        return out
+    s2, pos = _b_dehyph(s)
+    # небольшой исходный текст источников (замечание, переданный текст базы) — тоже словами: пул и текст бывают разные
+    _raw_t = tuple(_tok_norm(r) for r in (raws_req or ()) if r and len(r) < 200000)
+    pools_a = pools + _raw_t[:2]
+    pools_d = pools_req + _raw_t
+    out = _b_tokens(s, s2, pos, pools, pools_req, out)
+    out = _b_famtitles(s, pools_req, out)                  # B-08: «СП 51.13330.2011 «Строительная климатология»»
+    out = _b_shifr(s, pools, pools_req, out)               # B-07: шифр документа = имя файла базы, а в документе другой
+    if not re.search(r"от", s, re.I):
+        return out
+    covered = " " + " ".join(_tok_norm(x).strip() for x in out) + " "
+    res = list(out)
+    for m in _B_REC_RX.finditer(s2):
+        num = (m.group("n1") or m.group("n2") or "").rstrip(".-‐‑–/")
+        dt = m.group("d1") or m.group("d2") or ""
+        if not num or not re.search(r"\d", num) or re.fullmatch(r"\d{1,3}[-‐‑–]ФЗ", num, re.I):
+            continue                         # закон — своя проверка («дата закона …», _DATE_LAW_RX)
+        p = _b_date_parts(dt)
+        if not p:
+            continue
+        num_t = _tok_norm(num).strip()
+        forms = _b_date_forms(p)
+        if " " + num_t + " " in covered:
+            continue                         # номер записи уже назван сторожем
+        date_cov = any(" " + f + " " in covered for f in forms)
+        end = m.start("n2") + len(num) if m.group("n2") else m.end()     # без точки конца фразы после номера
+        rec = s[pos[m.start()]: pos[end - 1] + 1].strip()
+        before = s2[max(0, m.start() - 90): m.start()]
+        if _norm_type_before(before):
+            # АКТ: пара «номер + дата» в замечании/источниках/базе проекта (том — не свидетель) или дата из справочника
+            if any(_b_pair_in(num_t, forms, pl) for pl in pools_a):
+                continue
+            items = _b_reg_items(num, _doc_type_of(before + " № " + num))
+            dn = f"{p[0]:02d}.{p[1]:02d}.{p[2]}"
+            if any(str(it.get("date") or "") == dn for it in items):
+                continue
+            lab = f"{rec} (дата акта не подтверждена)"
+        else:
+            # ДОКУМЕНТ ПРОЕКТА (письмо, справка, ответ…): пара — в источниках, базе проекта или томе
+            if any(_b_pair_in(num_t, forms, pl) for pl in pools_d):
+                continue
+            if not _ref_confirmed("№ " + num, s2, m.start(), pools_req, requisite=True, raws=raws_req):
+                lab = rec                     # и номера нигде нет — выдуман весь реквизит
+            else:
+                lab = f"{rec} (дата не подтверждена)"
+        if lab != rec and date_cov:
+            continue                         # дата уже названа сторожем — заглушка на ней и так
+        if lab == rec:
+            res = [x for x in res if x not in rec]     # дата/часть записи — внутри целой записи
+        if lab not in res:
+            res.append(lab)
+            covered += num_t + " "
+    return res
+
+
+# B-01: реквизиты, которых прежние правила не видели — общий подход вместо перечня форматов: похожий на реквизит токен
+# должен ДОСЛОВНО (по словам, _tok_norm) найтись в замечании/источниках ответа, базе проекта, томе или справочнике.
+# Виды: код «буквы + номер с разделителями» (МУК 4.3.2194-07, СТО …, ТУ …, ПНД Ф …, МРР-3.2.04.02-00, Л020-00113-60/…);
+# дата документа «от …» без номера (в том числе словами, с годом из двух цифр, с переносом строки); кадастровый номер;
+# код ФККО; код вещества; организация без кавычек («АО Экопромсервис», «ИП Кузнецов А.В.»); закон «5-ФЗ»; номер после
+# «сертификат/лицензия/свидетельство/паспорт/реестр». Обычные обозначения нормативов (ГОСТ, СП, СНиП, СанПиН, РД…) —
+# прежние правила (_REF_RX и справочник).
+_B_CODE_RX = re.compile(
+    r"(?<![0-9A-Za-zА-Яа-яЁё./\-‐‑–])(?P<fam>[А-ЯЁA-Z]{1,6}(?:[ \t][А-ЯЁA-Z]{1,2}(?![0-9A-Za-zА-Яа-яЁё]))?)(?:[-‐‑–]|[ \t])?"
+    r"(?P<num>\d[0-9A-Za-zА-Яа-яЁё]*(?:[./:\-‐‑–][0-9A-Za-zА-Яа-яЁё]+)+)(?![0-9A-Za-zА-Яа-яЁё]|[./:\-‐‑–][0-9A-Za-zА-Яа-яЁё])")
+_B_CODE_SKIP = {"ГОСТ", "ГОСТ Р", "СП", "СНИП", "РД", "ОДМ", "ВСН", "МУ", "ГН", "ISO", "ИСО", "IEC", "МЭК", "РФ", "N"}
+_B_KAD_RX = re.compile(r"(?<![\d:])\d{2}:\d{2}:\d{6,7}:\d{1,7}(?![\d:])")
+_B_FKKO_RX = re.compile(r"(?i:фкко|(?<![а-яё])код\w*)[^\d\n]{0,25}?(?P<c>\d[  ]?\d{2}[  ]?\d{3}[  ]?\d{2}[  ]?\d{2}"
+                        r"[  ]?\d)(?![\d.,])")
+_B_SUBST_RX = re.compile(r"(?<![А-Яа-яЁё])(?i:код\w*)[ \t]+(?:(?i:вещества|зв)[ \t]+)?(?P<c>\d{4})(?![\d.,/\-])")
+_B_ORG_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:ООО|ОАО|ЗАО|ПАО|АО|ИП|ФГБУ|ФГУП|ГУП|МУП|ГБУ|ГКУ|ФБУ)[ \t]+"
+                       r"(?P<name>[А-ЯЁ][а-яё]{2,}(?:-[А-ЯЁа-яё][а-яё]+)?(?:[ \t]+[А-ЯЁ]\.[ \t]?[А-ЯЁ]\.)?)")
+_B_LAW1_RX = re.compile(r"(?<![\d\-‐‑–./])(?P<n>\d)[ \t]*[-‐‑–][ \t]*ФЗ(?![А-Яа-яЁё])")
+_B_IDW_RX = re.compile(r"(?<![а-яё])(?:сертификат|лицензи|свидетельств|паспорт|аттестат|реестр|регистрационн)[а-яё]*", re.I)
+_B_IDTOK_RX = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё])(?=[0-9A-Za-zА-Яа-яЁё]*\d)[0-9A-Za-zА-Яа-яЁё]{2,}(?:[./:\-‐‑–][0-9A-Za-zА-Яа-яЁё]+)+")
+_B_DOCW_RX = re.compile(r"(?<![а-яё])(?:письм|справк|ответ|заключени|договор|лиценз|сертификат|протокол|разрешени|выписк|"
+                        r"свидетельств|аттестат|уведомлени|запрос|соглашени|(?<![а-яё])акт(?:а|у|ом|ы|ов|е)?(?![а-яё]))", re.I)
+_B_LONE_DATE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])от" + _B_WS + r"(?P<d>" + _B_DATE + r")", re.I)
+
+
+def _b_in_pools(tok: str, pools: tuple) -> bool:
+    """Слова tok (_tok_norm без краёв) — по границам слов в одном из пулов; к последнему слову может быть приклеено «г»
+    («2025г» в тексте скана)."""
+    if not tok:
+        return True
+    for pl in pools:
+        if not pl:
+            continue
+        if _tok_near(pl, tok):
+            return True
+        i = pl.find(" " + tok)
+        n = 0
+        while i >= 0 and n < 200:
+            j = i + 1 + len(tok)
+            if pl[j:j + 2] == "г " or pl[j:j + 5] == "года ":
+                return True
+            i = pl.find(" " + tok, i + 1)
+            n += 1
+    return False
+
+
+def _b_reg_pool() -> str:
+    """Справочник нормативов словами (_tok_norm) — тот же кэш, что у _code_in_registry."""
+    _code_in_registry("")
+    return _REG_TOKENS.get("t") or ""
+
+
+def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: list) -> list:
+    """B-01: токены-реквизиты, которые не нашлись дословно ни в источниках, ни в базе, ни в томе, ни в справочнике."""
+    res = list(out)
+    covered = " " + " ".join(_tok_norm(x).strip() for x in res) + " "
+    every = pools_req + (_b_reg_pool(),)
+
+    def span(a: int, b: int) -> str:
+        return s[pos[a]: pos[b - 1] + 1].strip()
+
+    def add(lab: str, tok: str) -> None:
+        nonlocal covered
+        if not lab or " " + tok + " " in covered or lab in res:
+            return
+        res.append(lab)
+        covered += tok + " "
+    for m in _B_CODE_RX.finditer(s2):
+        fam = re.sub(r"\s+", " ", m.group("fam")).upper()
+        if fam in _B_CODE_SKIP or (fam.split(" ")[0] in _CODE_NOT_DOC and fam != "СН") \
+                or len(re.sub(r"\D", "", m.group("num"))) < 3 \
+                or re.fullmatch(r"\d+[.,]\d+", m.group("num")):
+            continue                          # «ПОС 3.397 км» — значение, а не код документа
+        lab = span(m.start(), m.end())
+        if _METH_CODE_RX.fullmatch(lab):
+            continue                          # «МРР-2017» — прежняя проверка кода методики
+        tok = _tok_norm(lab).strip()
+        if not _b_in_pools(tok, every):
+            add(lab, tok)
+    for rx, grp in ((_B_KAD_RX, 0), (_B_FKKO_RX, "c"), (_B_SUBST_RX, "c")):
+        for m in rx.finditer(s2):
+            a, b = m.span(grp)
+            lab = span(a, b)
+            tok = _tok_norm(lab).strip()
+            if not (_b_in_pools(tok, pools_req) or _b_in_pools(tok.replace(" ", ""), pools_req)):
+                add(lab, tok)
+    for m in _B_ORG_RX.finditer(s2):
+        tok = _tok_norm(m.group("name")).strip()
+        if not _b_in_pools(tok, pools_req):
+            add(span(m.start(), m.end()), tok)
+    for m in _B_LAW1_RX.finditer(s2):
+        tok = m.group("n") + " фз"
+        if not _b_in_pools(tok, pools + (_b_reg_pool(),)):
+            add(span(m.start(), m.end()), tok)
+    for w in _B_IDW_RX.finditer(s2):
+        for m in _B_IDTOK_RX.finditer(s2, w.end(), min(len(s2), w.end() + 60)):
+            tok = _tok_norm(m.group(0)).strip()
+            if len(re.sub(r"[^0-9a-zа-я]", "", tok)) >= 5 and not _b_in_pools(tok, every):
+                add(span(m.start(), m.end()), tok)
+    rec_spans = [m.span() for m in _B_REC_RX.finditer(s2)]
+    for m in _B_LONE_DATE_RX.finditer(s2):
+        if any(a <= m.start() < b for a, b in rec_spans):
+            continue                          # дата записи «№ … от …» — проверка записи (_b_more)
+        win = s2[max(0, m.start() - 80): m.start()]
+        dws = list(_B_DOCW_RX.finditer(win))
+        if not dws or "№" in win[dws[-1].end():] or _norm_type_before(win):
+            continue                          # дата не документа проекта (у актов — дата акта, у записи — запись)
+        p = _b_date_parts(m.group("d"))
+        if not p:
+            continue
+        forms = _b_date_forms(p)
+        if any(" " + f + " " in covered for f in forms):
+            continue
+        if not any(_b_in_pools(f, pools_req) for f in forms):
+            add(span(m.start("d"), m.end("d")), forms[0])
+    return res
+
+
+# B-08: справочник нормативов подтверждает акт только своего вида, органа и обозначения. Орган — по ключу и из краткого
+# («Минсельхоз»), и из полного имени («Министерства сельского хозяйства»); вышестоящее министерство совместимо только со
+# своим ведомством (том 6.2 Опочки: «Приказом Минсельхоза РФ от 06.05.2020 № 238» — в справочнике приказ Росрыболовства).
+_B_ORGANS = (
+    ("минсельхоз", r"минсельхоз|министерств\w*\s+сельского\s+хозяйства"),
+    ("минприроды", r"минприроды|(?<![а-яё])мпр(?![а-яё])|министерств\w*\s+природных\s+ресурсов"),
+    ("росрыболовство", r"росрыболовств|федеральн\w+\s+агентств\w+\s+по\s+рыболовству"),
+    ("росприроднадзор", r"росприроднадзор|федеральн\w+\s+служб\w+\s+по\s+надзору\s+в\s+сфере\s+природопользования"),
+    ("росгидромет", r"росгидромет"),
+    ("минстрой", r"минстро|министерств\w*\s+строительства"),
+    ("минздрав", r"минздрав|министерств\w*\s+здравоохранения"),
+    ("минтранс", r"минтранс|министерств\w*\s+транспорта"),
+    ("правительство", r"правительств"),
+    ("госкомэкологии", r"госкомэколог"),
+    ("главсанврач", r"главн\w+\s+государственн\w+\s+санитарн\w+\s+врач|роспотребнадзор"),
+)
+_B_ORGAN_RXS = [(k, re.compile(r"(?<![а-яё])(?:" + rx + r")", re.I)) for k, rx in _B_ORGANS]
+_B_PARENT = {"росрыболовство": "минсельхоз", "росприроднадзор": "минприроды", "росгидромет": "минприроды"}
+
+
+def _b_organ_key(text: str) -> str:
+    """Орган, названный в тексте ПОСЛЕДНИМ (ближе к номеру): ключ из _B_ORGANS или «»."""
+    best, pos = "", -1
+    for k, rx in _B_ORGAN_RXS:
+        for m in rx.finditer(text or ""):
+            if m.start() > pos:
+                best, pos = k, m.start()
+    return best
+
+
+def _b_item_organ(it) -> str:
+    idt = str(it.get("id") or "") + " " + str(it.get("title") or "")[:60]
+    k = _b_organ_key(str(it.get("id") or "")) or _b_organ_key(idt)
+    if not k and _doc_type_of(idt) in ("пп", "распоряжение"):
+        k = "правительство"
+    return k
+
+
+def _b_organ_ok(okey: str, it) -> bool:
+    """Орган текста совместим с органом записи справочника: тот же, не назван, или вышестоящее министерство ведомства."""
+    ik = _b_item_organ(it)
+    return not okey or not ik or okey == ik or _B_PARENT.get(ik) == okey or _B_PARENT.get(okey) == ik
+
+
+def _b_num_date_organ(pool: str, num: str, d_rx: "re.Pattern", okey: str, limit: int = 3000) -> bool:
+    """Номер с той же датой рядом (±150 знаков) в пуле — и орган перед ним (≤ 200 знаков) совместим с okey или не назван."""
+    pat = " " + num + " "
+    i = pool.find(pat) if pool else -1
+    n = 0
+    while i >= 0 and n < limit:
+        if d_rx.search(pool[max(0, i - 150): i + 1]) or d_rx.search(pool[i + len(pat) - 1: i + len(pat) + 150]):
+            k = _b_organ_key(pool[max(0, i - 200): i])
+            if not k or k == okey or _B_PARENT.get(k) == okey or _B_PARENT.get(okey) == k:
+                return True
+        i = pool.find(pat, i + 1)
+        n += 1
+    return False
+
+
+def _b_family(ref: str) -> str:
+    """Обозначение стандарта/свода правил в ссылке («гостр», «гост», «сп», «снип», «санпин»…) или «» (акт по номеру)."""
+    try:
+        from ..normatives.engine import _canon, _EDITION_DOCS
+        doc = _canon(ref)[0]
+        return doc if doc in _EDITION_DOCS else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+# название в кавычках после обозначения стандарта/свода правил («СП 51.13330.2011 «Строительная климатология»»): номер
+# есть в справочнике — название должно совпасть с названием его записи; нет — название должно найтись в источниках
+_B_FAMTITLE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?P<ref>(?:ГОСТ(?:[ \t]?Р)?|СП|СНиП|СанПиН|РД|ГН|ОДМ|ВСН|МУ)[ \t]*"
+                            r"\d[\d./\-–‑]*\d)\*?[ \t]*[«\"](?P<t>[^»\"\n]{8,160})[»\"]")
+
+
+def _b_famtitles(s: str, pools_req: tuple, out: list) -> list:
+    try:
+        from ..normatives.engine import _registry, _canon
+        reg = list(_registry().values())
+    except Exception:  # noqa: BLE001
+        return out
+    res = list(out)
+    for m in _B_FAMTITLE_RX.finditer(s or ""):
+        title = m.group("t").strip()
+        key = _alnum_key(title)[:30]
+        c = _canon(_cmp_chars(m.group("ref")))
+        same = [it for it in reg if _canon(_cmp_chars(str(it.get("id") or ""))) == c]
+        if same:
+            ok = any(key and (key in _alnum_key(str(it.get("title") or ""))
+                              or _alnum_key(str(it.get("title") or ""))[:30] in _alnum_key(title)) for it in same)
+        else:
+            ok = _b_in_pools(_tok_norm(title).strip(), pools_req)
+        lab = f"название документа «{title[:70]}»"
+        if not ok and lab not in res:
+            res.append(lab)
+    return res
+
+
+# B-07: шифр документа из имени файла базы. ИИ видит источники под именами файлов и пишет имя файла как шифр («технический
+# отчёт 116-25С-ИЭИ» — так назван файл, а в штампах самого отчёта Опочки «117-24/С-ИЭИ»; «116-25С» в тексте базы нет).
+# Шифр, совпавший только с именем файла (в тексте базы и тома его нет), — «<шифр> (шифр документа не подтверждён;
+# в самом документе — <шифр со штампа/титула>)». Ссылка на файл с расширением («116-25С-ИЭИ.pdf, стр. 38») — не шифр.
+_B_SHIFR_CACHE: dict = {}
+
+
+def _b_project_rec(tokens: str):
+    """Кэш базы проекта (volumes._project_corpus) по её пулу слов — как _raw_of_tokens."""
+    if not tokens:
+        return None
+    try:
+        from ..pipeline import volumes as _V
+        for _mt, rec in list(_V._PROJECT_KEYS.values()):
+            if rec.get("tokens") is tokens:
+                return rec
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _b_stamp_code(rec: dict, fname: str, suffix: str) -> str:
+    """Самый частый шифр «<цифры…>-<suffix>» на первых 5 страницах файла (штамп, титул): «117-24/С -ИЭИ.ТЧ» → «117-24/С-ИЭИ»."""
+    key = (id(rec), fname, suffix)
+    if key in _B_SHIFR_CACHE:
+        return _B_SHIFR_CACHE[key]
+    from collections import Counter
+    rx = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё])(\d[0-9A-Za-zА-Яа-яЁё/\-‐‑–]{2,20}?)[ 	]*[-‐‑–][ 	]*" + re.escape(suffix)
+                    + r"(?![А-Яа-яЁёA-Za-z])")
+    cnt: Counter = Counter()
+    pages = rec.get("pages") or {}
+    for (f, pg), parts in pages.items():
+        if f == fname and isinstance(pg, int) and pg <= 5:
+            for m in rx.finditer(decode_garbled(" ".join(parts) if isinstance(parts, list) else str(parts))):
+                cnt[re.sub(r"\s+", "", m.group(1)) + "-" + suffix] += 1
+    code = cnt.most_common(1)[0][0] if cnt else ""
+    if len(_B_SHIFR_CACHE) > 200:
+        _B_SHIFR_CACHE.clear()
+    _B_SHIFR_CACHE[key] = code
+    return code
+
+
+def _b_shifr(s: str, pools: tuple, pools_req: tuple, out: list) -> list:
+    rec = _b_project_rec(pools[1] if len(pools) > 1 else "")
+    if not rec or not s:
+        return out
+    files = {f for f, _p in (rec.get("pages") or {})}
+    res = list(out)
+    for f in sorted(files):
+        stem = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", f)
+        if (" " in stem or "_" in stem or len(stem) < 6 or not re.search(r"\d", stem)
+                or not re.search(r"[А-Яа-яЁёA-Za-z]", stem) or stem not in s):
+            continue
+        rx = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё\-/])" + re.escape(stem) + r"(?![0-9A-Za-zА-Яа-яЁё]|\.[A-Za-z]{2,4}\b)")
+        if not rx.search(s):
+            continue
+        tok = _tok_norm(stem).strip()
+        if any(_tok_near(pl, tok) for pl in pools_req):
+            continue                          # шифр есть в тексте базы/тома — настоящий
+        suf = re.split(r"[-‐‑–]", stem)[-1]
+        code = _b_stamp_code(rec, f, suf) if re.fullmatch(r"[А-ЯЁA-Z]{2,6}", suf) else ""
+        if _tok_norm(code).strip() == tok:
+            continue
+        lab = f"{stem} (шифр документа не подтверждён" + (f"; в самом документе — {code})" if code else ")")
+        if lab not in res:
+            res.append(lab)
+    return res
+
+
+# B-09: норматив, который справочник программы числит заменённым или утратившим силу, — мягкая пометка «по справочнику
+# программы … заменён на … — проверить» (в ответах и в сгенерированном разделе; правку не блокирует, в том не пишется).
+# Обозначения стандартов и сводов правил — движок справочника (normatives.engine.check_text); акты по номеру («постановлением
+# Правительства РФ от 13 сентября 2016 г. № 913», «ПП РФ № 274») — тот же вид акта, номер и дата (если названа).
+_B_ACTNUM_RX = re.compile(r"(?:№|(?<![A-Za-zА-Яа-яЁё])N(?=[ \t]*\d))[ \t]*(\d[0-9A-Za-zА-Яа-яЁё/\-‐‑–]*)")
+
+
+def _b_stale_note(it) -> str:
+    rb = re.sub(r"\s+", " ", str(it.get("replaced_by") or "")).strip()
+    rb = rb if len(rb) <= 140 else rb[:140].rsplit(" ", 1)[0] + " …"
+    name = str(it.get("id") or "")
+    if str(it.get("status")) == "replaced":
+        return f"{name} заменён" + (f" на {rb}" if rb else "") + " — проверить"
+    return f"{name} утратил силу" + (f" (замена: {rb})" if rb else "") + " — проверить"
+
+
+def stale_normatives(text: str) -> list[tuple[str, str]]:
+    """[(ссылка, как в тексте; «<запись справочника> заменён на … — проверить»)] — без повторов, в порядке текста."""
+    if not text:
+        return []
+    out: list[tuple[str, str]] = []
+    try:
+        from ..normatives.engine import check_text, _registry, _canon, _key, _canon_index
+        if not re.search(r"\d", text):
+            return out                         # без цифр ни обозначения, ни номера акта нет
+        reg = _registry()
+        idx = _canon_index()
+        for p in check_text(text).get("problems") or []:
+            if p.get("status") not in ("replaced", "cancelled"):
+                continue
+            it = reg.get(_key(p["ref"])) or idx.get(_canon(p["ref"]))
+            if it is not None:
+                out.append((p["ref"], _b_stale_note(it)))
+    except Exception:  # noqa: BLE001 — справочник недоступен: без пометок
+        return out
+    s = _cmp_chars(text)
+    for m in _B_ACTNUM_RX.finditer(s):
+        num = m.group(1).rstrip(".-‐‑–/")
+        before = s[max(0, m.start() - 150): m.start()]
+        if not _norm_type_before(before):
+            continue
+        items = [it for it in _b_reg_items(num, _doc_type_of(before + " № " + num))
+                 if str(it.get("status")) in ("replaced", "cancelled")]
+        if not items:
+            continue
+        # дата этого акта: «от Д [г.] № N» вплотную перед номером, иначе «№ N от Д» сразу после (в перечне «№ 913, от 29 июня
+        # 2018 г. № 758» дата после запятой — уже следующего акта)
+        mb = re.search(r"от\s*(\d{1,2}\.\d{1,2}\.(?:19|20)\d{2}|\d{1,2}\s+[а-яё]+\s+(?:19|20)\d{2})\s*(?:г\.?|года)?\s*$",
+                       before[-60:], re.I)
+        ma = re.match(r"\s*от\s*(\d{1,2}\.\d{1,2}\.(?:19|20)\d{2}|\d{1,2}\s+[а-яё]+\s+(?:19|20)\d{2})", s[m.end(): m.end() + 40],
+                      re.I)
+        mm_ = mb or ma
+        date = _date_norm(_DATE_ANY_RX.match(mm_.group(1))) if mm_ else ""
+        items = [it for it in items if not date or not str(it.get("date") or "") or str(it.get("date")) == date]
+        for it in items[:1]:
+            note = _b_stale_note(it)
+            if all(n != note for _r, n in out):
+                out.append((m.group(0), note))
+    return out
+
+
+# B-12: посторонние письменности в тексте ИИ (Опочка №63: «СНиП 2.04.01-85* «بناء и реконструкция автомобильных дорог»»).
+# В генерации их вычищает section_gen._strip_foreign; в ответах — нет. Теперь: пометка у такого текста во всех сдаточных
+# (answers_table.mark_text), причина «правка не завершена», если они в «стало», и в том — ни обычным путём, ни по отметке.
+_B_FOREIGN = (("؀-ۿݐ-ݿﭐ-﷿ﹰ-﻿", "арабское письмо"), ("֐-׿", "иврит"),
+              ("㐀-䶿一-鿿", "китайские иероглифы"), ("぀-ヿ", "японское письмо"),
+              ("ᄀ-ᇿ가-힯", "корейское письмо"), ("ऀ-ॿ", "деванагари"),
+              ("฀-๿", "тайское письмо"), ("Ⴀ-ჿ", "грузинское письмо"), ("԰-֏", "армянское письмо"))
+_B_FOREIGN_CLS = "[" + "".join(r for r, _n in _B_FOREIGN) + "]"
+B_FOREIGN_RX = re.compile(_B_FOREIGN_CLS + "+(?:[ \t]+" + _B_FOREIGN_CLS + "+)*")
+
+
+def foreign_script(text: str) -> list[str]:
+    """Посторонние письменности в тексте: [«арабское письмо: «بناء»», …] — без повторов; нет — []."""
+    out: list[str] = []
+    for m in B_FOREIGN_RX.finditer(text or ""):
+        ch = m.group(0)[0]
+        name = next((n for r, n in _B_FOREIGN if re.match("[" + r + "]", ch)), "посторонние символы")
+        lab = f"{name}: «{m.group(0)[:30]}»"
+        if lab not in out:
+            out.append(lab)
+    return out

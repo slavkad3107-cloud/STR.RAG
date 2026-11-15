@@ -3015,7 +3015,10 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             ents_att: list[str] = []
             for att in a.get("attachments") or []:
                 ents_att += [x for x in _ne(str(att)) if x not in ents_att]
+            # аудит v0.62 (B, П1): и когда изменился только список «стало» (сущность перенесли из ответа в «стало»
+            # или убрали из «стало», а общий набор тот же) — иначе план и «Проверено — внести» берут старый список
             if ents != list(a.get("unsupported_entities") or []) or "unsupported_entities_shall" not in a \
+                    or ents_shall != list(a.get("unsupported_entities_shall") or []) \
                     or ents_att != list(a.get("unsupported_entities_att") or []):
                 a["unsupported_entities"] = ents
                 a["unsupported_entities_shall"] = ents_shall

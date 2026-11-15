@@ -7724,8 +7724,10 @@ def finalize_unit_text(text: str, n: str, chapter: str, *, context: str = "",
             print(f"[gen] ссылки на оглавление: {type(e).__name__}: {e}", flush=True)
         t = mark_value_sources(t, context, pages=pages, valid_pks=valid_pks, src=src, chapter=chapter)
         t = mark_unsupported_numbers(t, context, src=src)
+        t = mark_unsupported_requisites(t, context, pages=pages)   # v0.62, аудит B-10: реквизиты — как в ответах
     t = mark_pk_only_values(t, pk_vals or [])
     t = mark_period_mismatch(t, meanings, chapter)
+    t = mark_stale_normatives(t)               # v0.62, аудит B-09: по справочнику программы норматив заменён/отменён
     if vtables is not None:                   # v0.58 (Т12, п. 6): «объём отходов ПК» = строка одного вида отхода
         try:
             t = mark_waste_row_values(t, vtables, valid_pks)
@@ -9275,6 +9277,94 @@ def mark_source_refs(results: list[dict], target: str = "OOS") -> int:
         if changed:
             r["text"] = "\n".join(lines)
     return n
+
+
+# ───────────── v0.62, аудит B-10: реквизиты в тексте ИИ ─────────────
+# Сторож чисел реквизитов не проверял (_gmask прячет «№ …», даты, обозначения нормативов): «справка № 4521 от 01.02.2023»,
+# «ООО «ЭкоТехСервис»», «СП 131.13330.2031», «приказ … от 01.01.2019 № 273» проходили в раздел без «◈». Теперь каждая строка
+# (и строка таблицы) проверяется тем же сторожем новизны, что «стало» ответов (docx_writer._novel_entities): основа —
+# фрагменты подраздела (context) и все страницы базы (pages: тома ООС тоже — подраздел пишется и по существующему тому).
+# Ссылки ИИ на страницы «[файл, стр. N]» и уже стоящие пометки «◈ …» в проверку не идут.
+_B10_POOL: dict = {}
+_B10_MASK_RX = re.compile(r"\[[^\[\]\n]{0,400}\]")
+_B10_HINT_RX = re.compile(r"\d|[«\"]|(?<![А-Яа-яЁё])(?:ООО|ОАО|ЗАО|ПАО|АО|ИП|ФГБУ|ФГУП|ГУП|МУП|ГБУ|Департамент|Управлени|Комитет|"
+                          r"Министерств|Служб|Инспекци|[Оо]тдел|[А-ЯЁ][а-яё]*надзор|предприяти|лаборатори|завод|полигон)")
+
+
+def _b10_pool(pages: "dict | None") -> tuple[str, str]:
+    """(слова базы _tok_norm, ключ без пробелов _alnum_key) по всем страницам корпуса; кэш по объекту pages."""
+    if not pages:
+        return "", ""
+    hit = _B10_POOL.get("p")
+    if hit and hit[0] is pages:
+        return hit[1], hit[2]
+    from ..output.docx_writer import _alnum_key, _tok_norm, decode_garbled
+    raw = decode_garbled(" ".join(" ".join(v) if isinstance(v, list) else str(v) for v in pages.values()))
+    tok, key = _tok_norm(raw), _alnum_key(raw)
+    _B10_POOL.clear()
+    _B10_POOL["p"] = (pages, tok, key)
+    return tok, key
+
+
+def mark_unsupported_requisites(text: str, context: str, *, pages: "dict | None" = None) -> str:
+    """Строки текста подраздела с реквизитом, которого нет ни во фрагментах подраздела, ни в базе, — «◈ ПРОВЕРИТЬ: реквизит
+    «…» не найден в исходных данных» (у записи с неподтверждённой датой/шифром — что именно не подтверждено)."""
+    if not text or not (context or "").strip():
+        return text
+    try:
+        from ..output.docx_writer import _novel_entities, b_label_split
+    except Exception:  # noqa: BLE001 — без сторожа: как раньше
+        return text
+    tok, key = _b10_pool(pages)
+    out: list[str] = []
+    for line in text.split("\n"):
+        core = line.split("◈")[0]
+        if not core.strip() or "◈ ПРОВЕРИТЬ: реквизит" in line or core.lstrip().startswith(("Подраздел ", "#")):
+            out.append(line)
+            continue
+        core = _B10_MASK_RX.sub(lambda m: " " * len(m.group(0)), core)
+        if not _B10_HINT_RX.search(core):
+            out.append(line)                  # ни цифр, ни кавычек, ни имени организации — реквизита нет (быстро)
+            continue
+        try:
+            ents = _novel_entities(core, context, extra_key=key, extra_tokens=tok)
+        except Exception:  # noqa: BLE001 — сбой проверки строки не роняет подраздел
+            ents = []
+        if ents:
+            parts = []
+            for e in ents[:3]:
+                bl = b_label_split(e)
+                parts.append(f"«{bl[0]}» — {bl[1]}" if bl else f"реквизит «{e}» не найден в исходных данных")
+            line = line.rstrip() + " ◈ ПРОВЕРИТЬ: " + "; ".join(parts) + "."
+        out.append(line)
+    return "\n".join(out)
+
+
+# ───────────── v0.62, аудит B-09: норматив по справочнику программы заменён или утратил силу ─────────────
+# Подраздел 10.2 Опочки: «…постановлениями Правительства РФ от 13 сентября 2016 г. № 913 … от 01 марта 2022 г. № 274» — по
+# справочнику программы № 913 заменён, № 274 утратил силу; пометки не было. Теперь у строки — «◈ ПРОВЕРИТЬ: по справочнику
+# программы … — проверить» (мягко: текст не меняется; таблицы программы не трогаются).
+def mark_stale_normatives(text: str) -> str:
+    if not text:
+        return text
+    try:
+        from ..output.docx_writer import stale_normatives
+    except Exception:  # noqa: BLE001
+        return text
+    out: list[str] = []
+    for line in text.split("\n"):
+        core = line.split("◈")[0]
+        if not core.strip() or "по справочнику программы" in line:
+            out.append(line)
+            continue
+        notes: list[str] = []
+        for _ref, note in stale_normatives(_B10_MASK_RX.sub(lambda m: " " * len(m.group(0)), core)):
+            if note not in notes:
+                notes.append(note)
+        if notes:
+            line = line.rstrip() + " ◈ ПРОВЕРИТЬ: по справочнику программы " + "; ".join(notes[:3]) + "."
+        out.append(line)
+    return "\n".join(out)
 
 
 if __name__ == "__main__":
