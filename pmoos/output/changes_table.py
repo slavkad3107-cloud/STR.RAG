@@ -76,6 +76,11 @@ def changes_rows(project: str) -> list[dict]:
         vst = volume_statuses(project)          # Т13, п.7: статус строки перечня — один источник истины
     except Exception:  # noqa: BLE001 — без перечня таблица строится по ответам, как раньше
         vst = {}
+    try:                                       # v0.62 (проверка R_D, R-D-03): тома, не записанные / не загруженные
+        from .docx_writer import unwritten_volumes
+        unwr = unwritten_volumes(project)
+    except Exception:  # noqa: BLE001
+        unwr = {}
     rows: list[dict] = []
     for a in (load_answers(project) or {}).get("answers", []):
         if a.get("status") == "rejected":
@@ -96,6 +101,10 @@ def changes_rows(project: str) -> list[dict]:
             # верхняя правка на несколько томов — по строке на том, если перечень (свежий) знает её в этих томах
             vols_ = [str(t) for t in (p.get("volumes") or [])]
             got = [t for t in vols_ if t in in_rep]
+            if not p["volume"] and len(vols_) >= 2 and any(t in unwr for t in vols_):
+                # v0.62 (проверка R_D, R-D-03): часть томов не записана / не загружена — строка на каждый том (общая
+                # строка «Том 6.1, 6.2, 6.3» не получает статус одного записанного тома; строки остальных не пропадают)
+                return [t for t in vols_ if t in in_rep or t in unwr]
             return got if not p["volume"] and len(got) >= 2 else []
         if any(p["volume"] for p in vp) or any(_split(p) for p in vp):
             for p in vp:
@@ -141,7 +150,8 @@ def changes_rows(project: str) -> list[dict]:
             rows.append({
                 "number": num,
                 "volume": vol_tok,
-                "vol_status": _vol_status(st_v),
+                # v0.62 (проверка R_D, R-D-03): том не записан / не загружен — так и написано
+                "vol_status": _vol_status(st_v) if (st_v or vol_tok not in unwr) else unwr[vol_tok],
                 "location": _mark_unconfirmed(loc, a) if loc else (vol_lab or (a.get("oos_volume") or "").strip()
                                                                    or "—"),
                 "was": was_i or "—",              # цитата тома — дословно
@@ -174,7 +184,8 @@ def statuses_warning(project: str) -> str:
     # v0.62, D-01/D-04: незагруженный том и том, не записанный при последней корректировке (файл был открыт), — статусов
     # «в томе» у их правок нет; сказать почему
     rep_ = meta.get("report") or {}
-    extra = [str(m.get("text")) for m in rep_.get("missing_volumes") or [] if isinstance(m, dict) and m.get("text")]
+    extra = [str(m.get("text")) for m in (rep_.get("missing_volumes") or []) + (rep_.get("unrecognized_files") or [])
+             if isinstance(m, dict) and m.get("text")]
     extra += [f"⚠ {v.get('volume')} не записан при последней корректировке: {v.get('error')}"
               for v in rep_.get("volumes") or [] if isinstance(v, dict) and v.get("busy")]
     if not meta.get("stale") or meta.get("changed"):

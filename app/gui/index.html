@@ -167,6 +167,7 @@ async function switchProject() {
   }
   P = next; localStorage.setItem("strrag_prj", P);
   remarksPath = "";
+  window._placeWarn = "";                    // проверка R_D, R-D-06: предупреждения размещения — от прежнего объекта
   await refreshHeader();
   showTab(0);
 }
@@ -207,6 +208,7 @@ async function reloadProjects(selectName) {
   P = META.projects.includes(selectName) ? selectName : (META.projects[0] || "");
   $("prj").value = P; localStorage.setItem("strrag_prj", P);
   remarksPath = "";
+  window._placeWarn = "";                    // проверка R_D, R-D-06
   await refreshHeader(); showTab(0);
 }
 async function delProject() {
@@ -1240,7 +1242,7 @@ async function renderExport() {
   </div>`;
   document.querySelectorAll("[data-cdel]").forEach(b =>
     b.onclick = async () => {
-      try { await api("corr_delete", {project: P, name: b.dataset.cdel}); renderExport(); }
+      try { await api("corr_delete", {project: P, name: b.dataset.cdel}); window._placeWarn = ""; renderExport(); }
       catch (e) { err(e); }
     });
 }
@@ -1255,6 +1257,7 @@ async function corrUpload(files) {
       if (r.note) notes.push(`${r.saved}: ${r.note}`);
     } catch (e) { err(e); }
   }
+  window._placeWarn = "";                    // проверка R_D, R-D-06: тома сменились — прежнее размещение устарело
   toast(`Загружено томов: ${n}`); await renderExport();
   if ($("corrBox")) $("corrBox").textContent = notes.join("\n");
 }
@@ -1283,14 +1286,14 @@ function renderCorrReport(rep) {
     <div class="msg">заменено ${st.replace||0} · вставлено под заголовок ${st.insert||0} · вручную ${st.manual||0} · пропущено ${st.skip||0} · не внесено ${st.missing||0} ·
       приложений зарезервировано ${st.reserved||0} ${rep.report_docx ? `<button class="sec" onclick="openPath(${JSON.stringify(rep.report_docx)})">Открыть отчёт</button>` : ""}</div>
     ${rep.report_error ? `<div class="warn">⚠ Перечень изменений не записан: ${esc(rep.report_error)}</div>` : ""}
-    ${(rep.missing_volumes || []).map(m => `<div class="warn">${esc(m.text)}</div>`).join("")}
+    ${(rep.missing_volumes || []).concat(rep.unrecognized_files || []).map(m => `<div class="warn">${esc(m.text)}</div>`).join("")}
     ${rep.volumes.map(v => `${corrVolTitle(v)}${v.error ? ` <span class="warn">⚠ ${esc(v.error)}</span>` : ""}
       ${corrPdfShown(v) ? ` <span class="msg">· PDF поверх оригинала: по месту ${v.pdf.placed}, у пункта ${v.pdf.at_heading||0}, в сводке на стр. 1 — ${v.pdf.loose||0} (всего ${v.pdf.total})
         <button class="sec" onclick="openPath(${JSON.stringify(v.pdf.output)})">Открыть PDF</button></span>` : (v.pdf && v.pdf.error ? ` <span class="warn">PDF: ${esc(v.pdf.error)}</span>` : "")}
-      <table><thead><tr><th>№</th><th>Статус</th><th>Куда / способ</th><th>Приложения</th></tr></thead>
+      ${v.error && !(v.rows || []).length ? "" : `<table><thead><tr><th>№</th><th>Статус</th><th>Куда / способ</th><th>Приложения</th></tr></thead>
       <tbody>${(v.rows||[]).map(r => `<tr><td>${esc(r.number)}</td><td>${esc(r.status)}</td>
         <td class="msg">${esc(r.note)}${r.where ? "<br>" + esc(r.where) : ""}</td><td class="msg">${esc((r.attachments||[]).join("; "))}</td></tr>`).join("") ||
-        "<tr><td colspan=4 class='msg'>правок нет</td></tr>"}</tbody></table>`).join("")}`;
+        "<tr><td colspan=4 class='msg'>правок нет</td></tr>"}</tbody></table>`}`).join("")}`;
 }
 async function corrWrite() {
   $("corrBox").textContent = "Внесение правок в тома…";
@@ -1302,6 +1305,7 @@ async function corrWrite() {
     let t = (bad.length || r.reverify_error ? (r.names.length ? "⚠ Готово частично: " : "⚠ Тома не записаны") : "✅ Готово: ")
       + r.names.join(", ");
     for (const f of bad) t += "\n" + (/^[⚠✗]/.test(f) ? f : "⚠ " + f);
+    for (const w of ((r.report || {}).warnings || [])) t += "\n" + w;     // проверка R_D: номер тома по имени не опознан
     if (r.reverify_error) t += "\n⚠ перепроверка «было» и пометок перед записью не выполнена (" + r.reverify_error +
       ") — пометки могут быть устаревшими";
     $("corrBox").textContent = t;

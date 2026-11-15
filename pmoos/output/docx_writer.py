@@ -5646,7 +5646,7 @@ def _write_report(project: str, report: dict) -> Path:
                       f"не внесено {report['stats'].get('missing', 0)}, "
                       f"приложений зарезервировано {report['stats'].get('reserved', 0)}.")
     # v0.62, D-01/D-04: незагруженные тома и тома, не записанные из-за открытого файла, — в начале перечня
-    for _m in report.get("missing_volumes") or []:
+    for _m in (report.get("missing_volumes") or []) + (report.get("unrecognized_files") or []):
         doc.add_paragraph(str(_m.get("text") or ""))
     for _v in report.get("volumes", []):
         if _v.get("busy"):
@@ -5665,7 +5665,8 @@ def _write_report(project: str, report: dict) -> Path:
                               f"(закладки «☆»), в сводке на первой странице {pdf.get('loose', 0)} — "
                               f"всего {pdf.get('total', 0)} правок.")
         if not rows:
-            doc.add_paragraph("Правок для этого тома нет.")
+            # проверка R_D, R-D-03: том не записан (файл открыт, том не читается) — не «правок нет»
+            doc.add_paragraph(f"⚠ Том не записан: {vol['error']}" if vol.get("error") else "Правок для этого тома нет.")
             continue
         pdf_rows = {str(r.get("number")): r for r in (pdf.get("rows") or [])}
         tbl = doc.add_table(rows=1, cols=8)
@@ -5987,18 +5988,30 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
     """Ответы данного тома: по полю «Том ООС» и по «Том X.Y» в тексте ответа.
     Ответ, называющий несколько томов («Том 6.1, Том 6.2, Том 6.3»), идёт в
     КАЖДЫЙ из них; не отнесённые ни к одному тому — в первый."""
-    # v0.62, D-01: ответ, адресованный только незагруженным томам (target_volumes), в чужой том не идёт —
-    # ни при одном, ни при нескольких томах (раньше: один том брал все ответы, несовпавшие — в первый том)
-    _loaded = _loaded_volume_tokens(srcs)
-    if _loaded is not None:
-        answers = [a for a in answers if not _addressed_unloaded(a, _loaded)]
+    # v0.62, D-01: ответ, адресованный только незагруженным томам, в чужой том не идёт — ни при одном, ни при
+    # нескольких томах (раньше: один том брал все ответы, несовпавшие — в первый том). Номер тома файла засчитывается,
+    # только если он есть среди номеров томов объекта (проверка R_D: «ООС (ред. 2.1)», «…_от_15.11.2026»)
+    _known = _known_volume_tokens(answers)
+    _ftok = [_file_volume_token(s2, _known) for s2 in srcs]
+    _loaded = {t for t in _ftok if t}
+    _unrec = [i for i, t in enumerate(_ftok) if not t]
+    if _loaded and not _unrec:
+        answers = [a for a in answers if not _addressed_unloaded(a, _loaded, _known)]
     if len(srcs) <= 1:
         mine = list(answers)
     else:
         matched_ids = {id(a) for s2 in srcs for a in answers if _match_volume(a, s2)}
         mine = [a for a in answers if _match_volume(a, src)]
-        if si == 0:
-            mine += [a for a in answers if id(a) not in matched_ids]
+        _unm = [a for a in answers if id(a) not in matched_ids]
+        if _loaded and _unrec:
+            # часть файлов не опознана: ответ с адресом, которого нет среди опознанных файлов, — в неопознанный файл
+            # (может быть тем томом), а не в чужой опознанный; ответ без адреса — в первый файл, как раньше
+            if si == _unrec[0]:
+                mine += [a for a in _unm if _addressed_tokens(a, _known)]
+            if si == 0:
+                mine += [a for a in _unm if not _addressed_tokens(a, _known)]
+        elif si == 0:
+            mine += _unm
     # ПРАВКА ПО ТОМУ (v0.55): если ИИ дал volume_edits для этого тома (свои
     # числа по пусковому комплексу) — подставляем их вместо общих полей
     tok = _src_volume_token(src)
@@ -6147,7 +6160,8 @@ def preview_corrections(project: str, sources: list) -> dict:
         result["total"] += len(plan)
     # v0.62, D-01: тома-адресаты, которых нет среди загруженных, — их правки никуда не идут, сказать об этом
     result["missing_volumes"] = unloaded_volumes(answers, srcs)
-    result["warnings"] = [m["text"] for m in result["missing_volumes"]]
+    result["unrecognized_files"] = unrecognized_volume_files(answers, srcs)     # проверка R_D, R-D-01/02
+    result["warnings"] = [m["text"] for m in result["missing_volumes"] + result["unrecognized_files"]]
     return result
 
 
@@ -6439,6 +6453,8 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
     # v0.62, D-01: тома-адресаты, которых нет среди загруженных, — строкой в ответе записи и в перечне
     report["missing_volumes"] = unloaded_volumes(answers, srcs)
     failed.extend(m["text"] for m in report["missing_volumes"])
+    report["unrecognized_files"] = unrecognized_volume_files(answers, srcs)     # проверка R_D, R-D-01/02
+    report["warnings"] = [m["text"] for m in report["unrecognized_files"]]
     # v0.62, D-03: перечень пишется через временный файл; сбой записи — в ответ (failed) и в report_error, а не только
     # в консоль (раньше: «✅ Готово», пустая панель и сдаточные без статусов «в томе»)
     _write_report_safe(project, report, failed)
@@ -6447,22 +6463,40 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
 
 
 # ───────────── v0.62, D-01: тома-адресаты ответов, которых нет среди загруженных ─────────────
-def _loaded_volume_tokens(srcs) -> "set[str] | None":
-    """Номера загруженных томов; None — если у какого-то файла номер тома по имени не определяется (тогда нельзя
-    сказать, какого тома нет, — правило «не класть правку в чужой том» не применяется, всё как раньше)."""
+def _known_volume_tokens(answers: list[dict]) -> set[str]:
+    """Номера томов объекта: тома целевого раздела в базе (volumes.oos_volumes) и тома-адресаты ответов."""
     toks: set[str] = set()
-    for s in srcs or []:
-        t = _src_volume_token(Path(s))
-        if not t:
-            return None
-        toks.add(t)
-    return toks or None
+    proj = str(_PLAN_PROJECT.get("name") or "")
+    if proj:
+        try:
+            from ..pipeline.volumes import oos_volumes
+            toks |= {str(t) for t in oos_volumes(proj)}
+        except Exception:  # noqa: BLE001 — без базы — только тома-адресаты ответов
+            pass
+    for a in answers or []:
+        toks |= {str(t).strip() for t in (a.get("target_volumes") or []) if str(t).strip()}
+    return toks
 
 
-def _addressed_tokens(a: dict) -> list[str]:
-    """Тома-адресаты ответа: target_volumes (определены по замечанию) + тома, где эксперт принял место или отметил
-    «Проверено — внести» (его решение по тому — тоже адрес)."""
+def _file_volume_token(src, known: set) -> str:
+    """Номер тома файла — только если он есть среди номеров томов объекта (иначе «» — номер не опознан: «ООС (ред.
+    2.1)», «…_от_15.11.2026», «Том 6.1.1 ООС» при томах 6.1–6.3)."""
+    t = _src_volume_token(Path(src))
+    return t if t and t in known else ""
+
+
+def _addr_core(a: dict, known: set) -> list[str]:
+    """Тома-адресаты по замечанию: target_volumes; их нет — тома из «где править», если это тома объекта."""
     toks = [str(t).strip() for t in (a.get("target_volumes") or []) if str(t).strip()]
+    if not toks:
+        toks = sorted(t for t in _volume_tokens(a.get("edit_location") or "") if t in known)
+    return toks
+
+
+def _addressed_tokens(a: dict, known: set = frozenset()) -> list[str]:
+    """Тома-адресаты ответа (_addr_core) + тома, где эксперт принял место или отметил «Проверено — внести» (его
+    решение по тому — тоже адрес)."""
+    toks = _addr_core(a, known)
     for k in list((a.get("placements") or {}).keys()) + list((a.get("force_apply") or {}).keys()
                                                              if isinstance(a.get("force_apply"), dict) else []):
         k = str(k).strip()
@@ -6471,10 +6505,33 @@ def _addressed_tokens(a: dict) -> list[str]:
     return toks
 
 
-def _addressed_unloaded(a: dict, loaded: set) -> bool:
+def _addressed_unloaded(a: dict, loaded: set, known: set = frozenset()) -> bool:
     """Ответ адресован томам, ни один из которых не загружен (без тома-адресата — False: как раньше)."""
-    toks = [str(t).strip() for t in (a.get("target_volumes") or []) if str(t).strip()]
-    return bool(toks) and not any(t in loaded for t in _addressed_tokens(a))
+    return bool(_addr_core(a, known)) and not any(t in loaded for t in _addressed_tokens(a, known))
+
+
+def unrecognized_volume_files(answers: list[dict], sources: list) -> list[dict]:
+    """v0.62 (проверка R_D, R-D-01/02): файлы томов, номер которых по имени не опознан (нет среди томов объекта), →
+    [{"file", "text"}]. Один такой файл — все правки идут в него (как раньше); несколько файлов — правки распределены
+    не по томам. Номеров томов объекта нет совсем — [] (сверять не с чем, как раньше)."""
+    known = _known_volume_tokens(answers)
+    srcs = [Path(s) for s in sources if s]
+    if not known or not srcs:
+        return []
+    ftok = [_file_volume_token(s, known) for s in srcs]
+    free = sorted(known - {t for t in ftok if t})
+    out = []
+    for s, t in zip(srcs, ftok):
+        if t:
+            continue
+        if len(srcs) == 1:
+            text = (f"⚠ номер тома по имени файла «{s.name}» не определён — проверьте, что загружен нужный том "
+                    f"(все правки идут в этот файл)")
+        else:
+            text = (f"⚠ номер тома не определён по имени файла «{s.name}» — правки распределены не по томам; "
+                    f"переименуйте файл, чтобы в имени был номер тома (например, «том {free[0] if free else '…'}»)")
+        out.append({"file": s.name, "text": text})
+    return out
 
 
 def _nums_short(nums: list[str]) -> str:
@@ -6503,15 +6560,17 @@ def _nums_short(nums: list[str]) -> str:
 def unloaded_volumes(answers: list[dict], sources: list) -> list[dict]:
     """v0.62, D-01: тома, которым адресованы принятые ответы, но которых нет среди загруженных исходных томов →
     [{"volume": "6.3", "numbers": [...], "text": "✗ том 6.3 не загружен — правки №… не внесены, загрузите том"}].
-    Номер тома у какого-то файла не определяется — [] (как раньше)."""
-    loaded = _loaded_volume_tokens([s for s in sources if s])
-    if loaded is None:
+    Номер тома у какого-то файла не опознан — [] (какого тома нет, сказать нельзя; см. unrecognized_volume_files)."""
+    known = _known_volume_tokens(answers)
+    ftok = [_file_volume_token(s, known) for s in sources if s]
+    if not ftok or not all(ftok):
         return []
+    loaded = set(ftok)
     miss: dict[str, list[str]] = {}
     for a in answers:
         if a.get("status") not in ("accepted", "edited"):
             continue
-        toks = [str(t).strip() for t in (a.get("target_volumes") or []) if str(t).strip()]
+        toks = _addr_core(a, known)
         for t in toks:
             if t not in loaded and str(a.get("number")) not in miss.setdefault(t, []):
                 miss[t].append(str(a.get("number")))
@@ -6523,7 +6582,8 @@ def unloaded_volumes(answers: list[dict], sources: list) -> list[dict]:
         nums = miss[t]
         out.append({"volume": t, "numbers": nums,
                     "text": f"✗ том {t} не загружен — правк{'а' if len(nums) == 1 else 'и'} №{_nums_short(nums)} "
-                            f"не внесен{'а' if len(nums) == 1 else 'ы'}, загрузите том"})
+                            f"не внесен{'а' if len(nums) == 1 else 'ы'}, загрузите том; если том загружен под другим "
+                            f"именем — переименуйте файл, чтобы в имени было «том {t}»"})
     return out
 
 
@@ -6609,3 +6669,23 @@ def _write_report_safe(project: str, report: dict, failed: list) -> None:
 def last_written_report(project: str) -> dict:
     """Перечень последней записи томов в этом процессе (с report_error, если файл не записался), иначе — с диска."""
     return _LAST_WRITTEN.get(project) or last_report(project)
+
+
+# ───────────── v0.62 (проверка R_D, R-D-03): тома, не записанные при последней корректировке ─────────────
+def unwritten_volumes(project: str) -> dict[str, str]:
+    """{номер тома: статус для ТАБЛИЦЫ изменений} — тома последней записи, которые не записаны (файл был открыт в
+    другой программе, том не читается) или не загружены (missing_volumes): у их правок нет статуса из перечня, и
+    строка не должна ни пропадать, ни получать статус другого тома."""
+    meta = volume_statuses_meta(project)
+    rep = meta.get("report") or {}
+    out: dict[str, str] = {}
+    for v in rep.get("volumes") or []:
+        if isinstance(v, dict) and v.get("error") and not v.get("rows"):
+            t = _src_volume_token(Path(str(v.get("volume") or "")))
+            if t:
+                out[t] = f"в томе: ✗ том не записан — {v['error']}"
+    for m in rep.get("missing_volumes") or []:
+        t = str((m or {}).get("volume") or "") if isinstance(m, dict) else ""
+        if t:
+            out.setdefault(t, f"в томе: ✗ том {t} не загружен — правка не внесена")
+    return out
