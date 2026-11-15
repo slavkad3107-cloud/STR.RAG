@@ -200,3 +200,35 @@ def test_r07_limits_not_silent():
     assert out.endswith(G._B10_PARTIAL) and "«реквизиты в части текста" not in out, out
     few = "Учтены: " + ", ".join(f"СП {100 + i}.13330.20{10 + i}" for i in range(3)) + "."
     assert DW.B_LONG_LABEL not in DW._novel_entities(few, "замечание")
+
+
+# ───────────── R-04 ─────────────
+def test_r04_card_soft_line(tmp_path):
+    """Карточка: «дата/шифр не подтверждены» — своя строка, не под «возможна выдумка ИИ» (функции index.html — в node)."""
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node не установлен — проверка интерфейса на JS пропущена")
+    html = (Path(__file__).resolve().parent.parent / "app" / "gui" / "index.html").read_text(encoding="utf-8")
+    code = "".join(re.search(r"^" + re.escape(h) + r".*\n", html, re.M).group(0)
+                   for h in ("const B_SOFT_RX = ", "function bHard(", "function bSoft("))
+    code += """
+const a = {unsupported_entities: ["№ 7794 от 04.12.2025 (дата не подтверждена)", "ООО «Х»",
+  "116-25С-ИЭИ (шифр документа не подтверждён; в самом документе — 117-24/С-ИЭИ)"],
+  unsupported_entities_att: ["№ 273 от 20.06.2017 (дата акта не подтверждена)", "№ 7794 от 04.12.2025 (дата не подтверждена)"]};
+console.log(JSON.stringify({hard: bHard(a.unsupported_entities), soft: bSoft(a), att: bHard(a.unsupported_entities_att)}));
+"""
+    f = tmp_path / "t.js"
+    f.write_text(code, encoding="utf-8")
+    r = subprocess.run([node, str(f)], capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0, r.stderr[:600]
+    o = json.loads(r.stdout)
+    assert o["hard"] == ["ООО «Х»"] and o["att"] == []
+    assert o["soft"] == ["№ 7794 от 04.12.2025 (дата не подтверждена)",
+                         "116-25С-ИЭИ (шифр документа не подтверждён; в самом документе — 117-24/С-ИЭИ)",
+                         "№ 273 от 20.06.2017 (дата акта не подтверждена)"]
+    assert "Номер есть в источниках, но не подтверждена дата (или шифр) документа" in html
+    assert "${bHard(a.unsupported_entities).length ?" in html and "(a.stale_notes||[]).length" in html
