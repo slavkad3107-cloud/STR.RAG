@@ -74,7 +74,8 @@ def collect_gaps(project: str) -> dict[str, Any]:
                 "need": item,
                 "volume": a.get("oos_volume", "") or "",
                 # «раздел OOS» → «раздел ООС» (Т8, приёмка)
-                "location": mark_text(ru_sections(a.get("edit_location", "") or ""), a, numbers=False),
+                "location": mark_text(ru_sections(a.get("edit_location", "") or ""), a, numbers=False)
+                + (" [⚠ адрес правки не сходится с томом]" if a.get("location_struct") else ""),   # v0.62 (A-04)
                 "category": a.get("category", "") or "",
                 "remark": (a.get("remark") or "")[:400],
                 "status": a.get("status", "proposed"),

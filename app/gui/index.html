@@ -899,6 +899,7 @@ function showAns(i) {
     ${a.was_kept_from_previous ? `<div class="msg">«Было» сохранено из прошлого прогона (тогда цитата была подтверждена по тому).</div>` : ""}
     ${a.location_mismatch ? `<div class="warn">⚠ «Где править» указывает на чужой том (не том-адресат) — уточните адрес правки в томе ООС.</div>` : ""}
     ${(a.location_item_mismatch && !a.location_mismatch) ? `<div class="warn">⚠ «Где править» не совпадает с адресом замечания${a.location_mismatch_reason ? ": " + esc(a.location_mismatch_reason) : ""} — сверьте пункт, таблицу или приложение.</div>` : ""}
+    ${Object.keys(a.location_struct||{}).length ? `<div class="warn">⚠ ${esc([...new Set(Object.values(a.location_struct))].join("; "))} — сверьте адрес правки по тому.</div>` : ""}
     <h3>КАК БЫЛО ${a.was_verified ? '<span class="badge g">цитата подтверждена в томе</span>' : (a.edit_was ? '<span class="badge w">не проверено</span>' : "")}</h3>${ta("edWas", a.edit_was, 3)}
     ${a.edit_was_unverified ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${esc(a.edit_was_unverified.slice(0,300))}» — впишите дословную цитату из тома или оставьте пустым.</div>` : ""}
     ${((window._placeCands||{})[String(a.number)]||[]).length ? `<div class="warn">Программа предлагает место для этой правки — проверьте и подтвердите кнопкой. «Принять место»: найденный абзац тома станет «было» и при записи заменится текстом правки. «Вставить после заголовка»: текст правки встанет сразу после заголовка пункта, прежний текст пункта останется — проверьте, нет ли противоречия.</div>` +

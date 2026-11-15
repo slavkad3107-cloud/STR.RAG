@@ -1405,6 +1405,35 @@ def _loc_reason(a: dict, loc: str) -> str:
     return f"{why} — в том автоматически не вносится: проверьте место по замечанию и внесите вручную"
 
 
+def _struct_reason(a: dict, tok: str) -> str:
+    """v0.62 (A-04): причина «адрес правки не сходится с томом» для тома tok (перепроверка: volumes.location_struct_check
+    → поле ответа location_struct); поля нет — «»."""
+    try:
+        from ..pipeline.volumes import location_struct_text
+        return location_struct_text(a, tok)
+    except Exception:  # noqa: BLE001 — причина вторична
+        return ""
+
+
+def _struct_to_hint(e: dict) -> None:
+    """v0.62 (A-04): ручная строка — причина «адрес правки не сходится с томом» дописывается (во всех документах, как
+    «место не совпадает с адресом замечания»); замена/вставка, внесённые без решения эксперта, — не вносятся: строка
+    уходит вручную с этой причиной."""
+    sw = e.get("struct_why") or ""
+    if not sw:
+        return
+    h0 = e.get("hint") or ""
+    if e["mode"] == "manual":
+        if sw not in h0:
+            e["hint"] = (h0.rstrip("; ") + "; " if h0 else "") + sw
+    elif e["mode"] in ("replace", "insert") and not e.get("forced") and not e.get("place_accepted"):
+        e["vol_section"] = e.get("vol_section") or e.get("section") or ""
+        e["vol_place"] = e.get("vol_place") or (e.get("par_text") or "")[:100]
+        e.update(mode="manual", idx=-1, k=0, hint=f"{sw} — в том автоматически не вносится: проверьте адрес по тому "
+                                                    f"и внесите вручную")
+        e.pop("extra", None)
+
+
 # v0.59, п.1–3: «ПРОВЕРЕНО — ВНЕСТИ» (решение эксперта, поле ответа force_apply) и значения, которые программа подставила
 # вместо заглушек ИИ (filled_values / filled_values_volume: [{placeholder, value, source, page, how}])
 FILLED_REASON = "значения подставлены программой"
@@ -1810,6 +1839,9 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         # Т13, п.3: место правки в ответе не совпадает с адресом замечания — правка в том не вносится (место, принятое
         # экспертом кнопкой «Принять место», — его решение); причина нужна и ручной строке по другой причине
         e["loc_why"] = "" if (e["place_accepted"] or str(a.get("_insert_after") or "").strip()) else _loc_reason(a, loc)
+        # v0.62 (A-04): «где править» не сходится с самим томом (пункта/таблицы нет, таблица или «было» вне пункта) —
+        # отдельной причиной: первая причина строки не меняется, автозамена с такой причиной не идёт (см. конец плана)
+        e["struct_why"] = "" if e["place_accepted"] else _struct_reason(a, vol_token)
         # признак выдумки — сразу, до ранних выходов: от него зависит резерв приложений (Т8: ранний выход по
         # «заявлению о сделанном» снимал признак, и в «_РУЧНЫЕ_ПРАВКИ» появлялись заготовки приложений №15/№37)
         e["suspect"] = bool(a.get("unsupported_requisites")) or any(
@@ -2387,6 +2419,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             # Т13, п.7: «место правки не совпадает с адресом замечания» — во всех документах (было только в Ответах и
             # ТАБЛИЦЕ: у ручных по другой причине в перечне, PDF и «_РУЧНЫХ_ПРАВКАХ» его не было)
             e["hint"] = (h0.rstrip("; ") + "; " if h0 else "") + lw
+        _struct_to_hint(e)
         if e["mode"] == "manual" and e.get("filled") and not e.get("filled_reviewed") \
                 and not _has_reason(e.get("hint") or "", FILLED_REASON):
             # v0.59, п.3: подставленные значения — причина и у строки, ушедшей вручную по другой причине
@@ -2548,8 +2581,9 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
     """Одна ручная строка с отметкой «Проверено — внести» (см. _force_rows)."""
     hint0 = (e.get("hint") or "").rstrip("; ")
     lw = (e.get("loc_why") or "").split(" — в том автоматически")[0]
+    sw = e.get("struct_why") or ""                    # v0.62 (A-04): адрес не сходится с томом — в предупреждение
     warn = _forced_warn_text("; ".join(x for x in (
-        hint0, lw if lw and lw not in hint0 else "",
+        hint0, lw if lw and lw not in hint0 else "", sw if sw and sw not in hint0 else "",
         _filled_hint(e["filled"], forced=True) if e.get("filled") and not e.get("filled_reviewed")
         and not _has_reason(hint0, FILLED_REASON) else "")
         if x))
@@ -5984,7 +6018,7 @@ def _answers_key(answers: list[dict]) -> tuple:
             h.update(b"\x1f")
         # v0.59: решение эксперта «Проверено — внести» и значения, подставленные программой, — только если они есть
         # (отпечаток ответов без них прежний: перечень прошлой версии не считается устаревшим)
-        for f in ("force_apply", "filled_values", "filled_values_volume", "_filled"):
+        for f in ("force_apply", "filled_values", "filled_values_volume", "_filled", "location_struct"):
             if a.get(f):
                 h.update(f"{f}=".encode() + json.dumps(a.get(f), ensure_ascii=False, sort_keys=True,
                                                        default=str).encode("utf-8", "replace"))

@@ -1105,6 +1105,8 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
         out.append("место правки не в томе-адресате")
     elif a.get("location_item_mismatch"):
         out.append("место правки не совпадает с адресом замечания")   # v0.58: пункт/таблица вне адреса
+    if isinstance(a.get("location_struct"), dict) and a["location_struct"]:
+        out.append("адрес правки не сходится с томом")   # v0.62 (A-04): пункта/таблицы нет, таблица/«было» вне пункта
     texts = _answer_texts(a)
     if _occurrences(texts, _entities(a)):
         out.append("ссылки/реквизиты без источника")
@@ -1190,12 +1192,14 @@ def _edit_block(a: dict) -> str:
                              else "ПРАВКА (общая):")
             if p["location"]:
                 parts.append(f"ГДЕ ПРАВИТЬ: {_mark_unconfirmed(ru_sections(p['location']), a)}")
+                parts += _struct_lines(a, [p["volume"]] if p["volume"] else list(vols))
             if p["was"]:
                 parts.append(f"БЫЛО: «{p['was']}»")
             parts.append(f"СТАЛО: «{mark_text(plain_md(p['shall']), a)}»")
     else:
         if a.get("edit_location"):
             parts.append(f"ГДЕ ПРАВИТЬ: {_mark_unconfirmed(ru_sections(a['edit_location']), a)}")
+            parts += _struct_lines(a, [])
         if a.get("edit_was"):
             parts.append(f"БЫЛО: «{a['edit_was']}»")
         if a.get("edit_shall"):
@@ -1213,6 +1217,21 @@ def _edit_block(a: dict) -> str:
         parts.append("⚠ КОРРЕКТИРОВКА ТОМОВ: " + "; ".join(cn) + " — согласуйте формулировки этих правок перед "
                      "внесением в том")
     return ("\n\n" + "\n".join(parts)) if parts else ""
+
+
+def _struct_lines(a: dict, vols: list) -> list[str]:
+    """v0.62 (A-04): строка «⚠ АДРЕС: …» под «ГДЕ ПРАВИТЬ» — адрес правки не сходится с томом (по томам vols; пусто —
+    все тома ответа). Причины одинаковые для нескольких томов — один раз."""
+    st = a.get("location_struct")
+    if not isinstance(st, dict) or not st:
+        return []
+    keys = [str(v) for v in vols if str(v) in st] if vols else sorted(st)
+    out: list[str] = []
+    for k in keys:
+        line = f"⚠ АДРЕС: {st[k]}"
+        if line not in out:
+            out.append(line)
+    return out
 
 
 def _short(s: str, n: int = 220) -> str:

@@ -470,6 +470,8 @@ def api_answers(q, body):
                # v0.58: пункт/таблица/приложение «где править» вне адреса замечания — с причиной
                "location_item_mismatch": bool(a.get("location_item_mismatch")),
                "location_mismatch_reason": a.get("location_mismatch_reason") or "",
+               # v0.62 (A-04): «где править» не сходится с самим томом — {том: причина}
+               "location_struct": a.get("location_struct") or {},
                "unsupported_numbers": a.get("unsupported_numbers") or [],
                "shall_unverified": bool(a.get("shall_unverified")),
                "no_change": bool(a.get("no_change")),

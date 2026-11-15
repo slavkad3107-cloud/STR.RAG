@@ -1225,7 +1225,7 @@ _USER_TMPL = (
     '  "answer": "текст ответа эксперту (что сделано/уточнено в ПМООС)",\n'
     '  "correction": "краткая суть правки одной фразой",\n'
     '  "edit_location": "ТОЧНЫЙ адрес правки: том, раздел, пункт, таблица/рисунок '
-    '(например: Том 6.1, п. 2.1.4, Таблица 2.3). Если адрес не следует из '
+    '(вид записи: Том <номер>, п. <номер>, Таблица <номер> — номера только из фрагментов). Если адрес не следует из '
     'источников — пустая строка",\n'
     '  "edit_was": "как написано СЕЙЧАС — дословная цитата или близкий пересказ '
     'фрагмента, который надо заменить (пусто, если текста ещё нет и его надо '
@@ -2431,6 +2431,9 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         answer_overclaims = bool(overclaim_why)
         if answer_overclaims:
             answer_text = overclaim_text(_oc, overclaim_why)
+        # v0.62 (A-04): ИИ переписал образец вида адреса из подсказки («Том <номер>, п. <номер>…») — адреса нет
+        if _LOC_TEMPLATE_RX.search(data.get("edit_location") or ""):
+            data["edit_location"] = ""
         # адрес правки: из подтверждённого «было» (лист) или из текста замечания
         if _shall and not (data.get("edit_location") or "").strip():
             _from_remark = location_from_remark(r.text)
@@ -2439,7 +2442,9 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         if was_verified:
             _src = _locate_in_hits(data.get("edit_was", ""), hits) or {}
             if _src.get("loc") and _src["loc"] not in (data.get("edit_location") or ""):
-                data["edit_location"] = (data.get("edit_location") or "").rstrip(" ;") + f" ({_src['loc']})"
+                # v0.62 (A-04): страница — именно цитаты «было», а не таблицы/пункта, названных перед ней
+                data["edit_location"] = (data.get("edit_location") or "").rstrip(" ;") + " " + was_page_note(
+                    data.get("edit_location") or "", _src)
         # МЕСТО ПРАВКИ ПРОТИВ АДРЕСА ЗАМЕЧАНИЯ (v0.58; Т9/Т11: сверялся только номер тома) — пункт/таблица/приложение/
         # страница «где править» против адреса замечания; причина — в location_mismatch_reason
         location_item_why = _location_item_reason(project, {
@@ -2803,6 +2808,16 @@ def _locate_in_hits(text: str, hits: list[dict], limit: int = 8) -> dict | None:
         if ok:
             out["page_ok"] = True
     return out
+
+
+# v0.62 (A-04): образец вида адреса в подсказке ИИ — не адрес; ИИ, переписавший его, адреса не назвал
+_LOC_TEMPLATE_RX = re.compile(r"<\s*номер\s*>", re.I)
+
+
+def was_page_note(loc: str, src: dict) -> str:
+    """v0.62 (A-04): скобка со страницей цитаты «было» для «где править»: «(«было»: стр. 29)» — раньше «(стр. 29)»
+    после «Таблица 3.8» читалось как страница таблицы."""
+    return f"(«было»: {src.get('loc') or ''})"
 
 
 def _part_loc(h: dict, ht: str, pos: int, t: str) -> tuple[str, bool]:
