@@ -59,7 +59,7 @@ def test_d06_zip_reports_skipped_and_converts(prj, fake_convert):
     data = _zip({"ИРД/справка_ЦГМС.pdf": b"%PDF-1.4 x", "ИРД/письмо.doc": b"DOC1", "ИРД/фон.doc": b"DOC2",
                  "ИРД/ведомость.xls": b"XLS", "ИРД/акт.rtf": b"{\\rtf1 x}", "ИРД/план.dwg": b"DWG"})
     r = save_bytes(prj, "ИРД_от_заказчика.zip", data)
-    assert sorted(r) == ["ИРД__письмо (из .doc).docx", "ИРД__справка_ЦГМС.pdf", "ИРД__фон (из .doc).docx"]
+    assert sorted(r) == ["ИРД__письмо (из doc).docx", "ИРД__справка_ЦГМС.pdf", "ИРД__фон (из doc).docx"]
     skipped = dict(r.skipped)
     assert set(skipped) == {"ИРД__ведомость.xls", "ИРД__акт.rtf", "ИРД__план.dwg"}
     assert ".xlsx" in skipped["ИРД__ведомость.xls"]
@@ -75,7 +75,7 @@ def test_d06_single_file_skipped_not_exception(prj, fake_convert):
     r = save_bytes(prj, "ведомость.xls", b"XLS")
     assert list(r) == [] and "сохраните файл как .xlsx" in r.skipped[0][1]
     r = save_bytes(prj, "справка.doc", b"DOC")
-    assert list(r) == ["справка (из .doc).docx"] and not r.skipped
+    assert list(r) == ["справка (из doc).docx"] and not r.skipped
 
 
 def test_d06_server_upload_returns_skipped(prj, fake_convert):
@@ -83,7 +83,7 @@ def test_d06_server_upload_returns_skipped(prj, fake_convert):
     out = S.api_upload({"project": prj, "name": "ведомость.xls"}, b"XLS")
     assert out["saved"] == [] and out["skipped"][0]["name"] == "ведомость.xls"
     out = S.api_upload({"project": prj, "name": "ЗАМ.zip"}, _zip({"а.pdf": b"%PDF", "б.doc": b"D"}))
-    assert sorted(out["saved"]) == ["а.pdf", "б (из .doc).docx"] and out["notes"]
+    assert sorted(out["saved"]) == ["а.pdf", "б (из doc).docx"] and out["notes"]
 
 
 @pytest.mark.skipif(not __import__("pmoos.ingest.convert", fromlist=["x"]).soffice_path(),
@@ -100,8 +100,8 @@ def test_d06_real_rtf_conversion_with_libreoffice(prj):
         if list(r):
             break
         time.sleep(3)
-    assert list(r) == ["spravka (из .rtf).docx"], r.skipped
-    d = Document(str(project_paths(prj)["uploads"] / "spravka (из .rtf).docx"))
+    assert list(r) == ["spravka (из rtf).docx"], r.skipped
+    d = Document(str(project_paths(prj)["uploads"] / "spravka (из rtf).docx"))
     assert "fonovye" in " ".join(p.text for p in d.paragraphs)
 
 
