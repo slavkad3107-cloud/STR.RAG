@@ -1238,6 +1238,7 @@ def _edit_block(a: dict) -> str:
         contra = " [⚠ противоречит источникам ответа — см. ниже]" if a.get("missing_data_contradicts") else ""
         parts.append(f"НЕ ХВАТАЕТ ДАННЫХ: {mark_text(str(a['missing_data']), a)}{contra}")
     parts += t13_notes(a)
+    parts += stale_notes(a)                     # v0.62, аудит B-09: норматив по справочнику программы заменён/отменён
     cn = [str(x) for x in (a.get("_corr_notes") or [])]
     if cn and a.get("status") != "rejected":
         # v0.58, Т13в, п.2: то же, что в перечне корректировки и ТАБЛИЦЕ изменений
@@ -1608,3 +1609,21 @@ if __name__ == "__main__":
         raise SystemExit(2)
     for _k, _v in build_deliverables(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None).items():
         print(f"{_k}: {_v}")
+
+
+def stale_notes(a: dict) -> list[str]:
+    """v0.62, аудит B-09: нормативы ответа (ответ, описание правки, «стало», правки по томам, задание расчётчику), которые
+    справочник программы числит заменёнными или утратившими силу, — мягкая пометка «проверить» (правку не блокирует, в том
+    не пишется)."""
+    try:
+        from .docx_writer import stale_normatives
+    except Exception:  # noqa: BLE001
+        return []
+    texts = [str(a.get(k) or "") for k in ("answer", "correction", "edit_shall", "calc_task")]
+    texts += [str((ed or {}).get("edit_shall") or "") for ed in (a.get("volume_edits") or {}).values() if isinstance(ed, dict)]
+    seen: list[str] = []
+    for t in texts:
+        for _ref, note in stale_normatives(t):
+            if note not in seen:
+                seen.append(note)
+    return [f"⚠ ПО СПРАВОЧНИКУ ПРОГРАММЫ: {n}" for n in seen[:4]]

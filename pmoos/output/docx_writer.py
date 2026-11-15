@@ -6937,3 +6937,62 @@ def _b_shifr(s: str, pools: tuple, pools_req: tuple, out: list) -> list:
         if lab not in res:
             res.append(lab)
     return res
+
+
+# B-09: норматив, который справочник программы числит заменённым или утратившим силу, — мягкая пометка «по справочнику
+# программы … заменён на … — проверить» (в ответах и в сгенерированном разделе; правку не блокирует, в том не пишется).
+# Обозначения стандартов и сводов правил — движок справочника (normatives.engine.check_text); акты по номеру («постановлением
+# Правительства РФ от 13 сентября 2016 г. № 913», «ПП РФ № 274») — тот же вид акта, номер и дата (если названа).
+_B_ACTNUM_RX = re.compile(r"(?:№|(?<![A-Za-zА-Яа-яЁё])N(?=[ \t]*\d))[ \t]*(\d[0-9A-Za-zА-Яа-яЁё/\-‐‑–]*)")
+
+
+def _b_stale_note(it) -> str:
+    rb = re.sub(r"\s+", " ", str(it.get("replaced_by") or "")).strip()
+    rb = rb if len(rb) <= 140 else rb[:140].rsplit(" ", 1)[0] + " …"
+    name = str(it.get("id") or "")
+    if str(it.get("status")) == "replaced":
+        return f"{name} заменён" + (f" на {rb}" if rb else "") + " — проверить"
+    return f"{name} утратил силу" + (f" (замена: {rb})" if rb else "") + " — проверить"
+
+
+def stale_normatives(text: str) -> list[tuple[str, str]]:
+    """[(ссылка, как в тексте; «<запись справочника> заменён на … — проверить»)] — без повторов, в порядке текста."""
+    if not text:
+        return []
+    out: list[tuple[str, str]] = []
+    try:
+        from ..normatives.engine import check_text, _registry, _canon, _key
+        reg = _registry()
+        idx = {_canon(str(it.get("id") or "")): it for it in reg.values()}
+        for p in check_text(text).get("problems") or []:
+            if p.get("status") not in ("replaced", "cancelled"):
+                continue
+            it = reg.get(_key(p["ref"])) or idx.get(_canon(p["ref"]))
+            if it is not None:
+                out.append((p["ref"], _b_stale_note(it)))
+    except Exception:  # noqa: BLE001 — справочник недоступен: без пометок
+        return out
+    s = _cmp_chars(text)
+    for m in _B_ACTNUM_RX.finditer(s):
+        num = m.group(1).rstrip(".-‐‑–/")
+        before = s[max(0, m.start() - 150): m.start()]
+        if not _norm_type_before(before):
+            continue
+        items = [it for it in _b_reg_items(num, _doc_type_of(before + " № " + num))
+                 if str(it.get("status")) in ("replaced", "cancelled")]
+        if not items:
+            continue
+        # дата этого акта: «от Д [г.] № N» вплотную перед номером, иначе «№ N от Д» сразу после (в перечне «№ 913, от 29 июня
+        # 2018 г. № 758» дата после запятой — уже следующего акта)
+        mb = re.search(r"от\s*(\d{1,2}\.\d{1,2}\.(?:19|20)\d{2}|\d{1,2}\s+[а-яё]+\s+(?:19|20)\d{2})\s*(?:г\.?|года)?\s*$",
+                       before[-60:], re.I)
+        ma = re.match(r"\s*от\s*(\d{1,2}\.\d{1,2}\.(?:19|20)\d{2}|\d{1,2}\s+[а-яё]+\s+(?:19|20)\d{2})", s[m.end(): m.end() + 40],
+                      re.I)
+        mm_ = mb or ma
+        date = _date_norm(_DATE_ANY_RX.match(mm_.group(1))) if mm_ else ""
+        items = [it for it in items if not date or not str(it.get("date") or "") or str(it.get("date")) == date]
+        for it in items[:1]:
+            note = _b_stale_note(it)
+            if all(n != note for _r, n in out):
+                out.append((m.group(0), note))
+    return out

@@ -7697,6 +7697,7 @@ def finalize_unit_text(text: str, n: str, chapter: str, *, context: str = "",
         t = mark_unsupported_requisites(t, context, pages=pages)   # v0.62, аудит B-10: реквизиты — как в ответах
     t = mark_pk_only_values(t, pk_vals or [])
     t = mark_period_mismatch(t, meanings, chapter)
+    t = mark_stale_normatives(t)               # v0.62, аудит B-09: по справочнику программы норматив заменён/отменён
     if vtables is not None:                   # v0.58 (Т12, п. 6): «объём отходов ПК» = строка одного вида отхода
         try:
             t = mark_waste_row_values(t, vtables, valid_pks)
@@ -8971,5 +8972,32 @@ def mark_unsupported_requisites(text: str, context: str, *, pages: "dict | None"
                 bl = b_label_split(e)
                 parts.append(f"«{bl[0]}» — {bl[1]}" if bl else f"реквизит «{e}» не найден в исходных данных")
             line = line.rstrip() + " ◈ ПРОВЕРИТЬ: " + "; ".join(parts) + "."
+        out.append(line)
+    return "\n".join(out)
+
+
+# ───────────── v0.62, аудит B-09: норматив по справочнику программы заменён или утратил силу ─────────────
+# Подраздел 10.2 Опочки: «…постановлениями Правительства РФ от 13 сентября 2016 г. № 913 … от 01 марта 2022 г. № 274» — по
+# справочнику программы № 913 заменён, № 274 утратил силу; пометки не было. Теперь у строки — «◈ ПРОВЕРИТЬ: по справочнику
+# программы … — проверить» (мягко: текст не меняется; таблицы программы не трогаются).
+def mark_stale_normatives(text: str) -> str:
+    if not text:
+        return text
+    try:
+        from ..output.docx_writer import stale_normatives
+    except Exception:  # noqa: BLE001
+        return text
+    out: list[str] = []
+    for line in text.split("\n"):
+        core = line.split("◈")[0]
+        if not core.strip() or "по справочнику программы" in line:
+            out.append(line)
+            continue
+        notes: list[str] = []
+        for _ref, note in stale_normatives(_B10_MASK_RX.sub(lambda m: " " * len(m.group(0)), core)):
+            if note not in notes:
+                notes.append(note)
+        if notes:
+            line = line.rstrip() + " ◈ ПРОВЕРИТЬ: по справочнику программы " + "; ".join(notes[:3]) + "."
         out.append(line)
     return "\n".join(out)
