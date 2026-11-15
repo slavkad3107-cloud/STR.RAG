@@ -665,44 +665,26 @@ def _clip(s: str, n: int) -> str:
 
 
 def _pk_from_token(tok: str, valid: set[str] | None = None) -> str | None:
-    """Пусковой комплекс по номеру тома ППО/ТКР/ПОС/ООС: «2.3», «6.3» → 3; «3.1.3», «5.1.2» → 3 / 2;
-    у 4-компонентных номеров ПК — третья цифра («5.1.1.2» — СВСУ ПК 1, а не ПК 2); «3.9» (ЖД) — без ПК;
-    у «Раздел 10, том 10.2» вторая цифра — не пусковой комплекс, а у трёхкомпонентных томов раздела 10 (ИПИ 10.3.N,
-    ОРС 10.4.N, ИЗУ 10.5.N) третья — пусковой комплекс (Т8, Н16: участок № 64 «837 м²» из ИПИ 10.3.3 — это ПК 3,
-    а подавался как отвод ПК 1)."""
-    # v0.62 (A-10): схема пусковых комплексов объекта (volumes.use_project): «none» — ПК нет; том ООС объекта — ПК по
-    # последней цифре его номера при любом номере раздела (тома ООС 5.1/5.2, 8.1/8.2 — не только 6.x)
+    """Пусковой комплекс тома — по его ТИТУЛУ: одно правило с ответами, перепроверкой и корректировкой (volumes.pk_of,
+    схема пусковых комплексов проекта; v0.62, A-10, доработка по проверке R_A). Раньше здесь было своё правило по
+    номеру тома («5.1.1.2» → ПК 1, «3.9» и тома 7.x → без ПК, «10.3.3» → ПК 3), а ответы брали последнюю цифру номера —
+    на Опочке ЖД «том 3.9» (по титулу III ПК) и ПБ 7.1–7.3 (I–III ПК) оставались без ПК, ТСОДД 3.8.2 (I ПК) считался
+    ПК 2. valid — ПК томов самого раздела: ПК вне их — None; ПК в титуле не назван — None."""
     try:
-        from .volumes import active_pk_mode, active_oos_tokens
-        _mode = active_pk_mode()
-    except Exception:  # noqa: BLE001
-        _mode = None
-    if _mode == "none":
+        from .volumes import pk_of
+        pk = pk_of(str(tok or ""))
+    except Exception as e:  # noqa: BLE001
+        print(f"[gen] ПК тома {tok}: {e}", flush=True)
+        pk = None
+    if not pk:
         return None
-    if _mode == "by_number" and str(tok or "") in active_oos_tokens() and "." in str(tok):
-        _last = str(tok).split(".")[-1]
-        if _last.isdigit():
-            return (_last if _last in valid else None) if valid else (_last if 1 <= int(_last) <= 9 else None)
-    comps = [c for c in str(tok or "").split(".") if c]
-    if len(comps) >= 3 and comps[0] == "10":
-        comps = ["5"] + comps[1:]               # «10.3.3» → ПК — третья цифра, как у «5.1.3»
-    if len(comps) < 2 or comps[0] not in ("2", "3", "5", "6"):
-        return None
-    if len(comps) == 2:
-        pk = comps[1] if comps[0] in ("2", "6") else None
-    else:
-        pk = comps[2]
-    if not pk or not pk.isdigit():
-        return None
-    if valid:
-        return pk if pk in valid else None
-    return pk if 1 <= int(pk) <= 9 else None
+    return (pk if pk in valid else None) if valid else pk
 
 
 def _valid_pks(project: str, target: str = "OOS") -> set[str]:
     try:
-        from .volumes import oos_volumes
-        return {t.split(".")[-1] for t in oos_volumes(project, target) if "." in t}
+        from .volumes import oos_volumes, pk_of        # v0.62 (A-10): ПК томов раздела — по их титулам
+        return {p for p in (pk_of(t, project) for t in oos_volumes(project, target)) if p}
     except Exception:  # noqa: BLE001
         return set()
 
@@ -791,7 +773,7 @@ def _passport_lines(project: str, *, target: str = "OOS", for_target: bool = Fal
         return []
     lines = []
     for pk, vals in pp.items():
-        vol = next((t for t in omap if pk_of(t) == pk), "")
+        vol = next((t for t in omap if pk_of(t, project) == pk), "")
         head = (f"Пусковой комплекс {pk}" if human else f"ПК {pk}") + (f" (том {vol})" if vol else "")
         parts = []
         for k, d in vals.items():

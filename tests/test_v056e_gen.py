@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 
 import pytest
+pytestmark = pytest.mark.usefixtures("opochka_title_pks")   # v0.62 (A-10): ПК томов — по титулам Опочки
 
 
 @pytest.fixture()

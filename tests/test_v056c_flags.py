@@ -5,6 +5,7 @@
 import json
 
 import pytest
+pytestmark = pytest.mark.usefixtures("opochka_title_pks")   # v0.62 (A-10): ПК томов — по титулам Опочки
 
 
 # ─────────────── B1: флаги не только ставятся, но и снимаются ───────────────

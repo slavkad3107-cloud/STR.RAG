@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import pytest
+pytestmark = pytest.mark.usefixtures("opochka_title_pks")   # v0.62 (A-10): ПК томов — по титулам Опочки
 
 
 @pytest.fixture()
@@ -143,7 +144,8 @@ def test_g2_marks_dont_hide_other_numbers(G):
 
 def test_pk_token_section_10_and_mentions(G):
     assert G._pk_from_token("10.3.3") == "3" and G._pk_from_token("10.4.1") == "1"
-    assert G._pk_from_token("10.2") is None and G._pk_from_token("3.9") is None
+    # v0.62 (A-10): ПК — по титулу тома: ЖД «том 3.9» — III пусковой комплекс (раньше по номеру — «без ПК»)
+    assert G._pk_from_token("10.2") is None and G._pk_from_token("3.9") == "3"
     assert G._pk_from_token("10.3.3", {"1", "2"}) is None
     # «ПК 1 – 7,3 км» — ПК 1 и его значение; «ПК 1‑3» — диапазон; «ПК 2.00+39.60» — пикет
     assert G._pk_mentions("ПК 1 – 7,3 км; ПК 2 – 5,92 км", None) == [(0, "1"), (15, "2")]

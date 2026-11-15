@@ -55,7 +55,7 @@ def _doc_pk(rec):
                  LONG, rec, LONG, LONG, LONG])
 
 
-def test_p1_pk_labels_pickets_and_ranges():
+def test_p1_pk_labels_pickets_and_ranges(opochka_title_pks):
     from pmoos.output import docx_writer as DW
     lab = DW._pk_labels("II пусковой комплекс - ПК73+00 – ПК 136+50; второго пускового комплекса; "
                         "пусковой комплекс № 3; ПК 1")
@@ -67,7 +67,7 @@ def test_p1_pk_labels_pickets_and_ranges():
     assert DW._own_pk("6.2") == "2" and DW._own_pk("6") == ""
 
 
-def test_p1_foreign_pk_in_shall_is_not_replaced(monkeypatch):
+def test_p1_foreign_pk_in_shall_is_not_replaced(monkeypatch, opochka_title_pks):
     DW = _no_project(monkeypatch)
     shall = REC1.replace("нарушенных земель.", "нарушенных земель и биологическую рекультивацию откосов.")
     # том ПК 2: «было» ответа — текст тома 6.1 (найден со сходством ≥ 0,8), «стало» — с I ПК
@@ -85,7 +85,7 @@ def test_p1_foreign_pk_in_shall_is_not_replaced(monkeypatch):
     assert plan[0]["mode"] == "replace", plan[0].get("hint")
 
 
-def test_p1_one_top_shall_for_volumes_of_different_pk(tmp_path, monkeypatch):
+def test_p1_one_top_shall_for_volumes_of_different_pk(tmp_path, monkeypatch, opochka_title_pks):
     from pmoos.output import docx_writer as DW
     s1, s2 = tmp_path / "Том 6.1.docx", tmp_path / "Том 6.2.docx"
     _doc_pk(REC1).save(str(s1))

@@ -1131,7 +1131,7 @@ async function checkPlacement() {
     }
     window._placement = map; window._placeCands = cands; window._previewCh = chs;
     (window._ans||[]).forEach((a, i) => { const el = $("ansPl"+i); if (el && map[String(a.number)]) el.textContent = map[String(a.number)].slice(0, 60); });
-    toast(`Размещение: по месту ${(r.stats.replace||0)+(r.stats.insert||0)}, вручную ${r.stats.manual||0}. Только ПРИНЯТЫЕ ответы.`);
+    toast(`Размещение: по месту ${(r.stats.replace||0)+(r.stats.insert||0)}, вручную ${r.stats.manual||0}. Только ПРИНЯТЫЕ ответы.` + (r.pk_note ? ` Внимание: ${r.pk_note}.` : ""));
     if (window._ansSel >= 0) showAns(window._ansSel);
   } catch (e) { err(e); }
 }

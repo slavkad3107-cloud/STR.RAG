@@ -916,16 +916,14 @@ def pk_ranges(ix: "_Index") -> dict[str, tuple[float, float]]:
 
 
 def _own_pk(vol_token: str) -> str:
-    """Номер ПК тома по номеру тома (6.2 → «2»); без составного номера — «».
-    v0.62 (A-10): у объекта без признака пусковых комплексов (схема «none») — «»: проверки чужого ПК не применяются."""
+    """Номер ПК тома — по его ТИТУЛУ (v0.62, A-10: volumes.pk_of, схема пусковых комплексов проекта корректировки;
+    последняя цифра номера тома ПК не считается); ПК в титуле не назван — «»: проверки чужого ПК не применяются."""
     try:
-        from ..pipeline.volumes import active_pk_mode
-        if active_pk_mode() == "none":
-            return ""
-    except Exception:  # noqa: BLE001
-        pass
-    tok = (vol_token or "").strip()
-    return tok.split(".")[-1] if "." in tok and tok.split(".")[-1].isdigit() else ""
+        from ..pipeline.volumes import pk_of, current_project
+        return pk_of((vol_token or "").strip(), current_project() or _PLAN_PROJECT.get("name") or None) or ""
+    except Exception as e:  # noqa: BLE001
+        print(f"[m5] ПК тома {vol_token}: {e}", flush=True)
+        return ""
 
 
 def _foreign_pk_reason(ix: "_Index | None", found: str, shall: str, own: str) -> str:
@@ -6092,9 +6090,10 @@ def _use_pk_scheme(project: str) -> None:
 
 
 def _pk_mode_key() -> str:
+    """v0.62 (A-10): ПК томов проекта по титулам — в ключе кэша плана (изменилась схема — план заново)."""
     try:
-        from ..pipeline.volumes import active_pk_mode
-        return str(active_pk_mode() or "")
+        from ..pipeline.volumes import volume_pk_map, current_project
+        return repr(sorted(volume_pk_map(current_project() or _PLAN_PROJECT.get("name") or None).items()))
     except Exception:  # noqa: BLE001
         return ""
 
@@ -6275,6 +6274,11 @@ def preview_corrections(project: str, sources: list) -> dict:
     srcs = [Path(s) for s in sources if s]
     result = {"volumes": [], "total": 0, "accepted": len(answers),
               "stats": {"replace": 0, "insert": 0, "manual": 0, "skip": 0}}
+    try:                                          # v0.62 (A-10): ПК по титулам не найдены — строка в предпросмотре
+        from ..pipeline.volumes import pk_note
+        result["pk_note"] = pk_note(project)
+    except Exception:  # noqa: BLE001
+        result["pk_note"] = ""
     for si, src in enumerate(srcs):
         mine = _volume_answers(answers, srcs, si, src)
         vol = {"volume": src.name, "changes": [], "answers": len(mine)}

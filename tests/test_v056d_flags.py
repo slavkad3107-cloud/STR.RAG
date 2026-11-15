@@ -6,6 +6,7 @@ import copy
 import json
 
 import pytest
+pytestmark = pytest.mark.usefixtures("opochka_title_pks")   # v0.62 (A-10): ПК томов — по титулам Опочки
 
 
 # ─────────────── 1. один детектор заявлений (block1 = docx_writer.claim_in_text) ───────────────
