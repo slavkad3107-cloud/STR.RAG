@@ -119,6 +119,16 @@ function toast(t, isErr) {
   el._t = setTimeout(() => el.style.opacity = 0, isErr ? 7000 : 3500);
 }
 const err = e => toast("Ошибка: " + e.message, true);
+/* D-17: кнопка долгого действия выключена на время запроса и включается в finally (двойное
+   «Сформировать» запускало два параллельных прохода по 174 с). Кнопки находим по onclick — разметка та же. */
+const _busy = {};
+function busyStart(key, onclickPrefix) {
+  if (_busy[key]) { toast("Уже выполняется — дождитесь окончания."); return null; }
+  _busy[key] = true;
+  const bs = [...document.querySelectorAll(`button[onclick^="${onclickPrefix}"]`)].filter(b => !b.disabled);
+  bs.forEach(b => b.disabled = true);
+  return () => { _busy[key] = false; bs.forEach(b => b.disabled = false); };
+}
 
 const TABS = ["ЗАГРУЗКА","БАЗА","ДАННЫЕ","ОТВЕТЫ","ВЫГРУЗКА","УПРЗА","СЕРВИС"];
 function buildTabs() {
@@ -136,7 +146,13 @@ function showTab(i) {
 
 /* ── шапка ── */
 async function boot() {
-  META = await api("meta");
+  try { META = await api("meta"); }
+  catch (e) {   // D-17: раньше — пустая страница без единого слова (ошибка только в консоли браузера)
+    $("main").innerHTML = `<div class="card"><div class="warn">Сервер ответил ошибкой: ${esc(e.message)} — ` +
+      `перезапустите СТРОЙРАГ.bat. Если повторяется — пришлите текст ошибки и файл gui_server.log из папки данных.</div></div>`;
+    toast("Сервер ответил ошибкой: " + e.message, true);
+    return;
+  }
   $("prj").innerHTML = META.projects.map(p => `<option>${esc(p)}</option>`).join("");
   P = localStorage.getItem("strrag_prj") || META.projects[0] || "";
   if (META.projects.includes(P)) $("prj").value = P; else P = META.projects[0] || "";
@@ -248,6 +264,7 @@ function renderUpload() {
   const i = window._info || {uploads: [], remarks: []};
   $("tab0").innerHTML = `
   <div class="card"><h3>Файлы проектной документации</h3>
+    ${window._upReport || '<div id="upReport"></div>'}
     <div class="drop" id="drop">Перетащите файлы сюда (pdf / docx / xlsx / jpg / png /
       tif / xml / zip — папку можно архивом) или
       <button class="sec" onclick="$('fileInp').click()">выбрать…</button>
@@ -311,13 +328,28 @@ async function loadMissingDocs() {
       <button class="act" onclick="reaskLoaded()">🔁 Переспросить замечания с догруженными документами</button>
     </div>`;
 }
+/* D-06: загрузка копит итоги и показывает сводку В КОНЦЕ — сообщение об успехе не затирает ошибку,
+   пропущенные файлы (формат, размер) перечислены с причиной; сводка держится до следующей загрузки */
+function upCollect(acc, r) {
+  acc.n += (r.saved || []).length;
+  (r.skipped || []).forEach(s => acc.bad.push(`${s.name} — ${s.reason}`));
+  acc.conv += (r.notes || []).length;
+}
+function upSummary(acc, okText) {
+  const conv = acc.conv ? ` (переведено в .docx: ${acc.conv})` : "";
+  if (!acc.bad.length) { window._upReport = ""; if ($("upReport")) $("upReport").innerHTML = ""; toast(okText + conv); return; }
+  window._upReport = `<div class="warn" id="upReport">Добавлено файлов: ${acc.n}${esc(conv)}. НЕ добавлено: ${acc.bad.length} —<br>` +
+    acc.bad.map(b => "• " + esc(b)).join("<br>") + `</div>`;
+  if ($("upReport")) $("upReport").outerHTML = window._upReport;
+  toast(`Добавлено: ${acc.n}; НЕ добавлено: ${acc.bad.length} — список на вкладке ЗАГРУЗКА.`, true);
+}
 async function upMissing(inp) {
-  const n = inp.dataset.missn; let k = 0;
+  const n = inp.dataset.missn; const acc = {n: 0, bad: [], conv: 0};
   for (const f of inp.files) {
-    try { const r = await apiRaw("upload", {name: encodeURIComponent(f.name), remark: encodeURIComponent(n)}, f); k += r.saved.length; }
-    catch (e) { err(e); }
+    try { upCollect(acc, await apiRaw("upload", {name: encodeURIComponent(f.name), remark: encodeURIComponent(n)}, f)); }
+    catch (e) { acc.bad.push(`${f.name} — ${e.message}`); }
   }
-  toast(`К замечанию №${n} добавлено файлов: ${k}. Далее — «Индексировать добавленное».`);
+  upSummary(acc, `К замечанию №${n} добавлено файлов: ${acc.n}. Далее — «Индексировать добавленное».`);
   await refreshHeader(); loadMissingDocs();
 }
 async function reaskLoaded() {
@@ -367,20 +399,20 @@ async function loadVersions() {
   });
 }
 async function upFiles(files) {
-  let n = 0;
+  const acc = {n: 0, bad: [], conv: 0};
   for (const f of files) {
-    try {
-      const r = await apiRaw("upload", {name: encodeURIComponent(f.name)}, f);
-      n += r.saved.length;
-    } catch (e) { err(e); }
+    try { upCollect(acc, await apiRaw("upload", {name: encodeURIComponent(f.name)}, f)); }
+    catch (e) { acc.bad.push(`${f.name} — ${e.message}`); }
   }
-  toast(`Добавлено файлов: ${n}. Дальше — вкладка БАЗА.`);
+  upSummary(acc, `Добавлено файлов: ${acc.n}. Дальше — вкладка БАЗА.`);
   await refreshHeader(); renderUpload();
 }
 async function upUrl() {
   try {
     const r = await api("fetch_url", {project: P, url: $("urlInp").value});
-    toast("Скачано: " + r.saved.join(", "));
+    const acc = {n: 0, bad: [], conv: 0};
+    upCollect(acc, r);
+    upSummary(acc, "Скачано: " + (r.saved || []).join(", "));
     await refreshHeader(); renderUpload();
   } catch (e) { err(e); }
 }
@@ -452,6 +484,8 @@ function renderIndex() {
     <button class="sec" onclick="idx('stop')">⏹ Стоп</button>
     <div class="bar"><i id="idxBar"></i></div>
     <div class="msg" id="idxMsg">—</div>
+    <button class="sec" onclick="showLog('index', 'idxLog')" title="журнал индексации: ход и причина сбоя">📄 Журнал</button>
+    <div id="idxLog"></div>
   </div>
   <div class="card"><h3>Найденные данные (после индексации — подробно в ДАННЫХ)</h3>
     <div id="foundBox">—</div>
@@ -463,6 +497,18 @@ async function idx(action) {
   if ($("otSel") && (action === "start" || action === "reindex")) body.object_type = $("otSel").value;
   try { await api("index", body); toast("Команда отправлена."); }
   catch (e) { err(e); }
+}
+/* D-08: хвост журнала фонового процесса (причина сбоя раньше была только в файле) */
+async function showLog(kind, boxId) {
+  const box = $(boxId);
+  if (!box || !P) return;
+  if (box.dataset.open === "1") { box.dataset.open = ""; box.innerHTML = ""; return; }
+  try {
+    const r = await api("log_tail", undefined, {project: P, kind, n: 80});
+    box.dataset.open = "1";
+    box.innerHTML = `<div class="msg">Журнал: ${esc(r.path)}${r.exists ? " (последние строки; нажмите «Журнал» ещё раз — скрыть)" : " — файла пока нет"}</div>` +
+      (r.lines && r.lines.length ? `<pre style="max-height:40vh;overflow:auto;background:#f7f9fb;border:1px solid var(--line);border-radius:6px;padding:6px;font-size:12.5px;white-space:pre-wrap">${esc(r.lines.join("\n"))}</pre>` : "");
+  } catch (e) { err(e); }
 }
 function idxReindex() {
   if (confirm("Стереть базу проекта и переиндексировать заново?\n" +
@@ -566,6 +612,8 @@ async function renderAnswers() {
     <div class="bar"><i id="ansBar"></i></div>
     <div class="msg" id="ansMsg">—</div>
     <div id="placeWarn">${window._placeWarn || ""}</div>
+    <button class="sec" onclick="showLog('answers', 'ansLog')" title="журнал поиска ответов: ход и причина сбоя">📄 Журнал</button>
+    <div id="ansLog"></div>
     <details style="margin-top:6px"><summary>📝 Доп. задание ИИ (необязательно)</summary>
       <textarea id="aiTask" rows="2" placeholder="Например: «всегда указывай пункт норматива»">${esc(task.value)}</textarea>
       <button class="sec" onclick="saveTask()">Сохранить задание</button>
@@ -1123,6 +1171,9 @@ function blockedNotes(chs, cands) {
     .map(ch => `<div class="mut">Том ${esc(ch.volume)}: кнопка «Принять место» не предлагается — ${esc(ch.blocked || ch.hint)}.</div>`).join("");
 }
 async function checkPlacement() {
+  const unlock = busyStart("checkPlacement", "checkPlacement(");
+  if (!unlock) return;
+  try {
   toast("Анализ томов (десятки секунд)…");
   try {
     const r = await api("corr_preview", {project: P});
@@ -1151,6 +1202,7 @@ async function checkPlacement() {
           (pw.length ? ` ${pw[0]}${pw.length > 1 ? ` (+${pw.length - 1})` : ""}` : ""), pw.length > 0);
     if (window._ansSel >= 0) showAns(window._ansSel);
   } catch (e) { err(e); }
+  } finally { unlock(); }
 }
 async function upRemarks(f) {
   if (!f) return;
@@ -1242,6 +1294,8 @@ async function renderExport() {
     <button class="act" id="genStart" onclick="genStart()">🏗 Сформировать раздел ИИ</button>
     <button class="sec" id="genStop" onclick="genStop()" disabled>⏹ Остановить</button>
     <div class="msg" id="genBox"></div>
+    <button class="sec" onclick="showLog('gen', 'genLog')" title="журнал генерации: ход и причина сбоя">📄 Журнал</button>
+    <div id="genLog"></div>
   </div>
   <div class="card"><h3>Документы для экспертизы (папка out проекта)</h3>
     <button class="act" onclick="doExport('answers_docx')">📋 Таблица ответов (docx)</button>
@@ -1259,7 +1313,7 @@ async function renderExport() {
     });
 }
 async function corrUpload(files) {
-  let n = 0; const notes = [];
+  let n = 0; const notes = []; const bad = [];
   for (const f of files) {
     const conv = !/\.docx$/i.test(f.name);
     if (conv) $("corrBox").textContent = `Конвертирую ${f.name} в .docx (PDF/DOC → секунды; скан с OCR — минуты)…`;
@@ -1267,10 +1321,12 @@ async function corrUpload(files) {
       const r = await apiRaw("corr_upload", {name: encodeURIComponent(f.name)}, f);
       n++;
       if (r.note) notes.push(`${r.saved}: ${r.note}`);
-    } catch (e) { err(e); }
+    } catch (e) { bad.push(`⚠ НЕ загружен: ${f.name} — ${e.message}`); }   // D-06: копим, не затираем успехом
   }
-  toast(`Загружено томов: ${n}`); await renderExport();
-  if ($("corrBox")) $("corrBox").textContent = notes.join("\n");
+  if (bad.length) toast(`Загружено томов: ${n}; НЕ загружено: ${bad.length} — причины под кнопкой «Сформировать».`, true);
+  else toast(`Загружено томов: ${n}`);
+  await renderExport();
+  if ($("corrBox")) $("corrBox").textContent = [...bad, ...notes].join("\n");
 }
 /* исходник тома в списке загруженных томов (v0.58, приёмки Т9–Т11: «PDF поверх оригинала» у томов «.docx» — в
    списке и в финал-проверке том из PDF назывался своей Word-конверсией, и было не понять, что исходник — PDF) */
@@ -1307,6 +1363,9 @@ function renderCorrReport(rep) {
         "<tr><td colspan=4 class='msg'>правок нет</td></tr>"}</tbody></table>`).join("")}`;
 }
 async function corrWrite() {
+  const unlock = busyStart("corrWrite", "corrWrite(");
+  if (!unlock) return;
+  try {
   $("corrBox").textContent = "Внесение правок в тома…";
   try {
     const r = await api("corr_write", {project: P});
@@ -1328,8 +1387,12 @@ async function corrWrite() {
       $("corrBox").appendChild(b);
     }
   } catch (e) { $("corrBox").textContent = "⚠ Не выполнено: " + e.message; err(e); }   // v0.62, D-04: ошибка остаётся
+  } finally { unlock(); }
 }
 async function doExport(kind) {
+  const unlock = busyStart("doExport", "doExport(");   // все сдаточные пишутся в одну папку out
+  if (!unlock) return;
+  try {
   $("expMsg").textContent = "Формирование…";
   try {
     const r = await api("export", {project: P, kind});
@@ -1343,17 +1406,19 @@ async function doExport(kind) {
       ` <button class="sec" id="expOpen">Открыть</button>`;
     $("expOpen").onclick = () => openPath(p1);
   } catch (e) { $("expMsg").textContent = "⚠ Не выполнено: " + e.message; err(e); }
+  } finally { unlock(); }
 }
 async function openPath(p) {
   try { await api("open", {path: p}); } catch (e) { err(e); }
 }
 async function genStart() {
   if (!P) return toast("Объект не выбран.", true);
+  if ($("genStart")) $("genStart").disabled = true;   // D-17: до ответа сервера (дальше — по состоянию в pollGen)
   try {
     const r = await api("gen", {project: P, action: "start", target: $("tgt").value});
     toast(`Генерация раздела ${r.target} запущена (минуты — по главе за запрос к ИИ).`);
-    pollGen();
   } catch (e) { err(e); }
+  finally { pollGen(); }
 }
 async function genStop() {
   try { await api("gen", {project: P, action: "stop"}); toast("Остановка после текущей главы…"); }
@@ -1369,9 +1434,11 @@ async function pollGen() {
   if ($("genStop")) $("genStop").disabled = !running;
   if (!s.status || s.status === "idle") { box.textContent = ""; return; }
   const prog = s.total ? ` ${s.done || 0}/${s.total} глав` : "";
-  const ru = {running: "⏳ идёт", done: "✅ готово", stopped: "⏹ остановлено", error: "⚠ ошибка"}[s.status] || s.status;
+  // D-15: «partial» — часть подразделов не сформирована из-за сбоя ИИ/поиска; «paused» — остановлено «Стоп»
+  const ru = {running: "⏳ идёт", done: "✅ готово", stopped: "⏹ остановлено", error: "⚠ ошибка",
+              partial: "⚠ сформировано не полностью", paused: "⏹ остановлено"}[s.status] || s.status;
   box.innerHTML = `${ru}${prog}: ${esc(s.message || "")}` +
-    (s.output && s.status === "done"
+    (s.output && ["done", "partial", "paused"].includes(s.status)
       ? ` <button class="sec" id="genOpen">Открыть документ</button>` : "");
   if ($("genOpen")) $("genOpen").onclick = () => openPath(s.output);
 }

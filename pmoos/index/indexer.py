@@ -181,7 +181,7 @@ def stop_indexing(project: str) -> bool:
     st["pause_requested"] = True
     st["pid"] = 0
     st["current_file"] = ""
-    st["message"] = "⏹ Остановлено пользователем. «⏯ Продолжить» возобновит с места остановки."
+    st["message"] = "⏹ Остановлено пользователем. «▶ Индексировать» продолжит с места остановки."
     write_state(project, st)
     return killed
 
@@ -396,7 +396,7 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
                       "message": (f"ДИСК ПЕРЕПОЛНЕН: на диске с данными свободно "
                                   f"{_free_gb:.1f} ГБ. Освободите минимум 2-3 ГБ "
                                   f"(корзина, загрузки, временные файлы) и нажмите "
-                                  f"«⏯ Продолжить». Данные приложения: {_dr()}")})
+                                  f"«▶ Индексировать». Данные приложения: {_dr()}")})
         write_state(project, state)
         return state
     # ФИКСАЦИЯ ТИПА за проектом (первый запуск): только теперь, когда префлайт
@@ -432,7 +432,7 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
     for _m in (model_name, reranker_name):
         if _hf_model_cached(_m):
             continue
-        state["message"] = f"Скачивание модели {_m} (ход — в «Журнале индексации»)…"
+        state["message"] = f"Скачивание модели {_m} (ход — кнопка «Журнал» на вкладке БАЗА)…"
         write_state(project, state)
         print(f"[indexer] скачиваю модель: {_m}", flush=True)
         try:
@@ -447,7 +447,7 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
         state["message"] = f"Загрузка модели {model_name} с диска (кэш найден)…"
     else:
         state["message"] = (f"Скачивается модель {model_name} (~2.3 ГБ, только при первом "
-                            f"запуске). Ход загрузки виден в «Журнале индексации»; пока "
+                            f"запуске). Ход загрузки — кнопка «Журнал» на вкладке БАЗА; пока "
                             f"обновляется «пульс» — процесс жив.")
     write_state(project, state)
     print(f"[indexer] {state['message']}", flush=True)
@@ -489,7 +489,7 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
             f"Проверьте, что установлены зависимости (запустите install.bat ещё раз — "
             f"возможно, из-за обрыва сети не доустановились sentence-transformers/qdrant), "
             f"и есть интернет для первой загрузки модели bge-m3. "
-            f"Подробности — кнопка «Журнал индексации»."
+            f"Подробности — кнопка «Журнал» на вкладке БАЗА."
         )
         write_state(project, state)
         return state
@@ -684,7 +684,7 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
                 or getattr(e, "errno", None) == 28):
             state["message"] = ("ДИСК ПЕРЕПОЛНЕН — индексация остановлена. Освободите "
                                 "минимум 2-3 ГБ на диске с данными приложения и нажмите "
-                                "«⏯ Продолжить»: прогресс по готовым файлам сохранён, "
+                                "«▶ Индексировать»: прогресс по готовым файлам сохранён, "
                                 "прерванный файл будет переиндексирован целиком.")
         else:
             state["message"] = f"Критическая ошибка: {e}. Подробности — в журнале индексации."
@@ -775,6 +775,10 @@ def start_background(project: str, *, object_type: str | None = None,
     if st.get("status") != "running":
         st["status"] = "running"
     write_state(project, st)
+    # D-08: ребёнок умер сразу — ошибка с хвостом журнала
+    from ..core.bgcheck import watch_start
+    watch_start(proc, read_state=lambda: read_state(project), write_state=lambda s: write_state(project, s),
+                log_path=lp, label="Индексация")
     return proc.pid
 
 
@@ -851,6 +855,9 @@ def start_prefetch_background(project: str) -> int:
     if st.get("status") != "running":
         st["status"] = "running"
     write_state(project, st)
+    from ..core.bgcheck import watch_start   # D-08
+    watch_start(proc, read_state=lambda: read_state(project), write_state=lambda s: write_state(project, s),
+                log_path=lp, label="Скачивание моделей")
     return proc.pid
 
 
@@ -880,7 +887,7 @@ def progress_summary(project: str) -> dict:
         tail = log_tail(project, 12)
         message = ("Фоновый процесс индексации завершился аварийно. Частые причины: "
                    "ПЕРЕПОЛНЕН ДИСК (см. «disk is full»/«No space left» в журнале ниже — "
-                   "освободите 2-3 ГБ и жмите «⏯ Продолжить»), не доустановлены "
+                   "освободите 2-3 ГБ и нажмите «▶ Индексировать»), не доустановлены "
                    "зависимости (повторите install.bat) или прервалась загрузка модели "
                    "bge-m3. Конец журнала:\n\n" + (tail or "(журнал пуст)"))
     # 2) Процесс числится живым, но «пульс» не обновлялся > 2 минут → завис.

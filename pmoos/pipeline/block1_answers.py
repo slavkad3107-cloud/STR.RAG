@@ -1659,7 +1659,7 @@ def run_block1(project: str, cfg: Config | None = None, *,
             _save_merged(project, remarks, by_num, cfg, object_type, partial=True)
             _ans_progress(project, total, len(by_num),
                           f"⏹ Остановлено: готово {len(by_num)}/{total}. "
-                          f"«⏯ Продолжить» доделает остальные.", status="paused")
+                          f"«① Найти ответы» доделает остальные.", status="paused")
             return load_answers(project)
         pack = pending[p0:p0 + pack_size]
         _ans_progress(project, total, len(by_num),
@@ -3311,7 +3311,7 @@ def stop_answers(project: str, *, hard: bool = False) -> bool:
             write_answers_state(project, st)
         else:  # процесса нет — просто зафиксировать паузу
             st.update({"status": "paused", "pid": 0,
-                       "message": "⏹ Остановлено. «⏯ Продолжить» доделает."})
+                       "message": "⏹ Остановлено. «① Найти ответы» доделает остальные."})
             write_answers_state(project, st)
         return True
     pid = int(st.get("pid") or 0)
@@ -3325,7 +3325,7 @@ def stop_answers(project: str, *, hard: bool = False) -> bool:
     st = read_answers_state(project)
     st.update({"status": "paused", "pid": 0,
                "message": "✋ Прервано. Пакет в работе не сохранился; "
-                          "«⏯ Продолжить» доделает оставшиеся."})
+                          "«① Найти ответы» доделает оставшиеся."})
     write_answers_state(project, st)
     return True
 
@@ -3381,6 +3381,10 @@ def start_answers_background(project: str, *, object_type: str | None = None,
         write_answers_state(project, st)
         return 0
     logf.close()  # дескриптор унаследован дочерним процессом
+    # D-08: ребёнок умер сразу (ошибка импорта, битый venv, антивирус) — ошибка с хвостом журнала
+    from ..core.bgcheck import watch_start
+    watch_start(proc, read_state=lambda: read_answers_state(project),
+                write_state=lambda s: write_answers_state(project, s), log_path=lp, label="Поиск ответов")
     return proc.pid
 
 

@@ -161,7 +161,14 @@ def api_upload(q, body_bytes):
         # дозагрузка по замечанию: префикс «ЗАМ№N_» — видно, к чему документ
         name = f"ЗАМ№{re.sub(_BAD_RX, '_', remark)[:12]}_{Path(name).name}"
     saved = save_bytes(q["project"], name, body_bytes)
-    return {"saved": saved}
+    return _saved_out(saved)
+
+
+def _saved_out(saved) -> dict:
+    """D-06: сохранённые + НЕ добавленные с причиной (+ что переведено в .docx)."""
+    return {"saved": list(saved),
+            "skipped": [{"name": n, "reason": r} for n, r in getattr(saved, "skipped", [])],
+            "notes": list(getattr(saved, "notes", []))}
 
 
 def api_fetch_url(q, body):
@@ -172,8 +179,9 @@ def api_fetch_url(q, body):
         from pmoos.ingest.uploads import unpack_zip_path
         saved = unpack_zip_path(body["project"], p)  # с диска, без RAM×2 (ревью)
         p.unlink(missing_ok=True)
-        return {"saved": saved}
-    return {"saved": [p.name]}
+        return _saved_out(saved)
+    from pmoos.ingest.uploads import adopt_file     # D-06: .doc → .docx, неподдерживаемое — с причиной
+    return _saved_out(adopt_file(body["project"], p))
 
 
 def api_copy_folder(q, body):
@@ -210,7 +218,8 @@ def api_index(q, body):
 def api_index_state(q, body):
     from pmoos.index.indexer import read_state, write_state
     p = q["project"]
-    st = _stale_fix(read_state(p), lambda s: write_state(p, s), "Индексация")
+    from pmoos.index.indexer import log_path as _lp
+    st = _stale_fix(read_state(p), lambda s: write_state(p, s), "Индексация", log=_lp(p))
     out = {k: st.get(k) for k in ("status", "message", "total_files", "done_files",
                                   "total_chunks", "object_type", "current_file")}
     try:                                        # v0.62, D-07: файлы с ошибкой и без текста — на вкладку БАЗА
@@ -348,13 +357,17 @@ def api_answers_ctl(q, body):
             if cand:
                 rp = str(cand[0])
         pid = B.start_answers_background(p, object_type=_ot(p), remarks_path=rp)
+        if not pid:   # D-08: процесс не запустился — причина, а не «Уже идёт.»
+            st0 = B.read_answers_state(p)
+            if st0.get("status") == "error":
+                raise RuntimeError(str(st0.get("message") or "фоновый процесс не запустился"))
         return {"pid": pid, "remarks": Path(rp).name if rp else ""}
     if action == "stop":
         B.stop_answers(p, hard=bool(body.get("hard")))
     return {"ok": True}
 
 
-def _stale_fix(st: dict, write, label: str) -> dict:
+def _stale_fix(st: dict, write, label: str, log=None) -> dict:
     """ЗАВИСШИЙ СТАТУС (07.09.2026): фоновый процесс умер (перезапуск сервера,
     закрытое окно), а state остался «running» — интерфейс вечно показывал
     «останавливаюсь после пакета…». Признак смерти — pid процесса не жив
@@ -374,12 +387,25 @@ def _stale_fix(st: dict, write, label: str) -> dict:
             age = (datetime.now() - datetime.fromisoformat(hb)).total_seconds()
         except (ValueError, TypeError):
             age = 1e9
+        if st.get("status") == "starting":
+            # D-08: «starting» без pid — процесс так и не запустился (раньше 15 мин ожидания и
+            # «готовое сохранено, повторный запуск продолжит» без причины)
+            if age < 90:
+                return st
+            st.update({"status": "error", "pid": 0,
+                       "message": f"⚠ {label}: процесс не запустился — см. журнал "
+                                  f"{log or ''} (кнопка «Журнал»)." + _log_tail_note(log, 5)})
+            try:
+                write(st)
+            except Exception:  # noqa: BLE001
+                pass
+            return st
         if age < 900:
             return st
         why = f"нет пульса {int(age // 60)} мин"
     st.update({"status": "paused", "pid": 0,
                "message": f"⏹ {label} прервался ({why}) — готовое сохранено, "
-                          f"повторный запуск продолжит с места остановки."})
+                          f"повторный запуск продолжит с места остановки." + _log_tail_note(log, 2)})
     try:
         write(st)
     except Exception:  # noqa: BLE001
@@ -390,8 +416,9 @@ def _stale_fix(st: dict, write, label: str) -> dict:
 def api_answers_state(q, body):
     from pmoos.pipeline.block1_answers import read_answers_state, write_answers_state
     p = q["project"]
+    from pmoos.pipeline.block1_answers import answers_log_path
     st = _stale_fix(read_answers_state(p), lambda s: write_answers_state(p, s),
-                    "Поиск ответов")
+                    "Поиск ответов", log=answers_log_path(p))
     return {k: st.get(k) for k in ("status", "message", "total", "done")}
 
 
@@ -1352,7 +1379,8 @@ def api_gen(q, body):
 def api_gen_state(q, body):
     from pmoos.pipeline.section_gen import read_state, write_state
     p = q["project"]
-    st = _stale_fix(read_state(p), lambda s: write_state(p, s), "Генерация раздела")
+    from pmoos.pipeline.section_gen import log_path as _lp
+    st = _stale_fix(read_state(p), lambda s: write_state(p, s), "Генерация раздела", log=_lp(p))
     return {k: st.get(k) for k in ("status", "message", "total", "done", "target", "output")}
 
 
@@ -1551,15 +1579,124 @@ def api_ai_state(q, body):
 ROUTES_JSON["ai_state"] = api_ai_state
 
 
+def _log_tail_note(log, n: int) -> str:
+    """D-08: последние строки журнала для сообщения о прерванном/не запустившемся процессе."""
+    if not log:
+        return ""
+    try:
+        from pmoos.core.bgcheck import log_tail
+        tail = log_tail(log, n)
+    except Exception:  # noqa: BLE001
+        tail = []
+    return ("\nПоследние строки журнала:\n" + "\n".join(tail)) if tail else ""
+
+
+_LOG_KINDS = {"index": ("pmoos.index.indexer", "log_path"),
+              "answers": ("pmoos.pipeline.block1_answers", "answers_log_path"),
+              "gen": ("pmoos.pipeline.section_gen", "log_path")}
+
+
+def api_log_tail(q, body):
+    """D-08: хвост журнала фонового процесса — кнопка «Журнал» на вкладках БАЗА, ОТВЕТЫ, ВЫГРУЗКА
+    (раньше причина сбоя была только в файле, который интерфейс не показывал)."""
+    import importlib
+    from pmoos.core.bgcheck import log_tail
+    p = str(q.get("project") or "").strip()
+    if not p:
+        raise ValueError("объект не выбран")
+    kind = str(q.get("kind") or "")
+    if kind not in _LOG_KINDS:
+        raise ValueError(f"неизвестный журнал: {kind}")
+    mod, fn = _LOG_KINDS[kind]
+    path = Path(getattr(importlib.import_module(mod), fn)(p))
+    try:
+        n = min(max(int(q.get("n") or 80), 1), 400)
+    except ValueError:
+        n = 80
+    return {"path": str(path), "exists": path.exists(), "lines": log_tail(path, n)}
+
+
+ROUTES_JSON["log_tail"] = api_log_tail
+
+
+def _no_proxy_opener():
+    """D-10: запросы к СВОЕМУ 127.0.0.1 — мимо системного прокси. У пользователя включается
+    NekoBox (ProxyServer=127.0.0.1:12338): через него самопроверка «не отвечала» никогда,
+    и повторный запуск убивал живой сервер."""
+    import urllib.request
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _probe_port(port: int, attempts: int = 3, timeout: float = 5.0) -> str:
+    """D-10: кто на порту. 'ours' — ответил НАШ сервер (заголовок Server: STRRAG… у любого
+    ответа, в т. ч. ошибки; у старых версий — ещё и «STR.RAG» в version), 'foreign' — ответила
+    чужая программа, 'silent' — никто не ответил за attempts попыток по timeout с."""
+    import time
+    import urllib.error
+    op = _no_proxy_opener()
+    for i in range(attempts):
+        try:
+            with op.open(f"http://{HOST}:{port}/api/meta", timeout=timeout) as r:
+                if "STRRAG" in (r.headers.get("Server") or ""):
+                    return "ours"
+                try:
+                    ver = str(json.loads(r.read()).get("version", ""))
+                except Exception:  # noqa: BLE001
+                    ver = ""
+                return "ours" if "STR.RAG" in ver else "foreign"
+        except urllib.error.HTTPError as e:   # ответ с кодом ошибки — тоже ответ
+            return "ours" if "STRRAG" in (e.headers.get("Server") or "") else "foreign"
+        except Exception:  # noqa: BLE001 — нет ответа: занят, завис или ещё не слушает
+            if i + 1 < attempts:
+                time.sleep(0.5)
+    return "silent"
+
+
 def _ours_on(port: int) -> bool:
     """На порту действительно СТРОЙ.RAG? (ревью: чужой сервис на 8747 давал
     ложное «уже работает», и приложение молча не стартовало)."""
-    import urllib.request
+    return _probe_port(port) == "ours"
+
+
+def _owner_is_ours(pid: int) -> bool:
+    """D-10: владелец порта — НАШ сервер (по командной строке, а не по слову «python»)."""
     try:
-        with urllib.request.urlopen(f"http://{HOST}:{port}/api/meta", timeout=2) as r:
-            return "STR.RAG" in json.loads(r.read()).get("version", "")
+        from pmoos.core.session_guard import _cmdline, _looks_like_ours
+        return _looks_like_ours(_cmdline(pid))
     except Exception:  # noqa: BLE001
         return False
+
+
+def _prev_instance_port(me: int) -> int | None:
+    """D-10: прошлый экземпляр на ТОМ ЖЕ каталоге данных (session.pid) жив и слушает порт —
+    его порт. Второй сервер не нужен (встроенная база однопроцессная), а его
+    close_stale_sessions закрыл бы первый посреди работы."""
+    try:
+        from pmoos.core.session_guard import _listening_ports
+        from pmoos.paths import data_root
+        prev = int((data_root() / "session.pid").read_text(encoding="ascii").strip() or 0)
+    except Exception:  # noqa: BLE001
+        return None
+    if not prev or prev == me:
+        return None
+    ports = _listening_ports(prev)
+    return ports[0] if ports and _owner_is_ours(prev) else None
+
+
+def _open_url(url: str) -> None:
+    """Открыть страницу (как в _open_when_ready: os.startfile надёжнее webbrowser
+    под свёрнутым процессом)."""
+    import os
+    import webbrowser
+    try:
+        os.startfile(url)  # type: ignore[attr-defined]
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        webbrowser.open(url)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _pid_on_port(port: int) -> int | None:
@@ -1616,43 +1753,61 @@ def _parse_port(argv: list[str]) -> int | None:
     return None
 
 
+# D-11: сообщение пользователю, если main() вышел, не запустив сервер (текст, значок окна)
+_START_MSG: tuple[str, int] | None = None
+
+
 def main(open_browser: bool = True):
-    global PORT
+    global PORT, _START_MSG
     import os
     import socket
     import time
     import webbrowser
     me = os.getpid()
     PORT = _parse_port(sys.argv) or PORT
-    for port in range(PORT, PORT + 10):
+    # D-10: сперва порт прошлого экземпляра на том же каталоге данных (он мог занять не первый порт)
+    prev_port = _prev_instance_port(me)
+    order = ([prev_port] if prev_port else []) + [p for p in range(PORT, PORT + 10) if p != prev_port]
+    for port in order:
         probe = socket.socket()
         probe.settimeout(0.4)
         busy = probe.connect_ex((HOST, port)) == 0
         probe.close()
         if busy:
-            if _ours_on(port):
+            who = _probe_port(port)     # без прокси, 3 попытки по 5 с, по признаку STRRAG
+            if who == "ours":
                 # наш сервер уже РАБОТАЕТ и отвечает — второй не нужен
                 # (embedded-Qdrant однопроцессный), просто открываем браузер
                 if open_browser:
-                    webbrowser.open(f"http://{HOST}:{port}/")
+                    _open_url(f"http://{HOST}:{port}/")
                 _log(f"сервер уже работает: http://{HOST}:{port}/")
                 return
-            # порт занят, но /api/meta не ответил: либо наш ЗАЛИПШИЙ экземпляр
-            # (его добиваем — из-за него и был «зависший запуск»), либо чужой
-            # сервис (не трогаем — уходим на следующий порт). Принадлежность —
-            # по exe владельца порта (python), pid точный из netstat -ano.
-            owner = _pid_on_port(port)
-            if owner and owner != me and _is_python_pid(owner):
-                _log(f"добиваю залипший сервер (pid {owner}) на порту {port}")
-                _kill_pid(owner)
-                time.sleep(1.2)
-                PORT = port
-                break
+            if who == "silent":
+                # D-10: молчит 15 с. Если по командной строке это НАШ сервер — он занят долгой
+                # операцией (запись томов, сдаточные…) или завис; снаружи не различить, поэтому
+                # НИКОГДА не убиваем (раньше taskkill /F обрывал работу на полуслове):
+                # открываем браузер и выходим. Чужую программу тоже не трогаем.
+                owner = _pid_on_port(port)
+                if owner and owner != me and _owner_is_ours(owner):
+                    if open_browser:
+                        _open_url(f"http://{HOST}:{port}/")
+                    _log(f"сервер уже работает, но не ответил за 15 с (pid {owner}, порт {port}) — "
+                         "не трогаю" + (", открыт браузер" if open_browser else ""))
+                    _START_MSG = (
+                        "СТРОЙ.RAG уже запущен, но сейчас занят (не ответил за 15 секунд) — "
+                        "например, записывает тома или сдаточные файлы.\n\n"
+                        "Ничего не прервано. Страница в браузере откроется, когда он освободится.\n\n"
+                        "Если долго не отвечает — закройте свёрнутое окно «STROY.RAG» на панели "
+                        "задач и снова запустите СТРОЙРАГ.bat.", 0x40)
+                    return
             continue                       # чужой сервис — пробуем следующий порт
         PORT = port
         break
     else:
         _log("нет свободного порта 8747-8756")
+        _START_MSG = (f"СТРОЙ.RAG не запустился: порты {PORT}–{PORT + 9} заняты другими программами.\n\n"
+                      "Закройте лишние программы (или перезагрузите компьютер) и запустите "
+                      "СТРОЙРАГ.bat снова.", 0x10)
         return
     threading.Thread(target=startup_background, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
@@ -1663,8 +1818,8 @@ def main(open_browser: bool = True):
             import urllib.request
             for _ in range(40):
                 try:
-                    with urllib.request.urlopen(f"http://{HOST}:{PORT}/api/meta",
-                                                timeout=1):
+                    with _no_proxy_opener().open(f"http://{HOST}:{PORT}/api/meta",   # D-10
+                                                 timeout=1):
                         break
                 except Exception:  # noqa: BLE001
                     time.sleep(0.4)
@@ -1706,6 +1861,34 @@ def main(open_browser: bool = True):
         _log(f'СБОЙ serve_forever: {e!r}')
 
 
+def _start_box(text: str, icon: int = 0x10) -> None:
+    """D-11: сервер не поднялся (до открытия браузера) — окно с причиной. Окно сервера
+    свёрнуто и закрывается вместе с процессом, иначе пользователь не видит НИЧЕГО.
+    STRRAG_NO_MSGBOX=1 (проверки) — только журнал и stderr, без окна."""
+    import os
+    _log("ОКНО ПОЛЬЗОВАТЕЛЮ: " + text.replace("\n", " | "))
+    if os.environ.get("STRRAG_NO_MSGBOX"):
+        try:
+            print(text, file=sys.stderr, flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    try:
+        import ctypes
+        # MB_OK | значок | MB_SETFOREGROUND | MB_TOPMOST — поверх браузера и свёрнутых окон
+        ctypes.windll.user32.MessageBoxW(None, text, "СТРОЙ.RAG — запуск", icon | 0x10000 | 0x40000)
+    except Exception:  # noqa: BLE001 — не Windows / нет рабочего стола
+        pass
+
+
+def _log_file() -> str:
+    try:
+        from pmoos.paths import data_root
+        return str(data_root() / "gui_server.log")
+    except Exception:  # noqa: BLE001
+        return "gui_server.log"
+
+
 if __name__ == "__main__":
     _log(f"старт процесса pid={__import__('os').getpid()} argv={sys.argv}")
     try:
@@ -1713,4 +1896,9 @@ if __name__ == "__main__":
     except Exception as e:  # noqa: BLE001 — под pythonw иначе «тихо падает»
         import traceback
         _log("КРИТИЧЕСКИЙ СБОЙ ЗАПУСКА: " + traceback.format_exc())
+        _start_box(f"СТРОЙ.RAG не запустился.\n\nПричина: {type(e).__name__}: {str(e)[:300]}\n\n"
+                   f"Подробности — в журнале:\n{_log_file()}\n\n"
+                   "Если ошибка повторяется — запустите install.bat.")
         raise
+    if _START_MSG:
+        _start_box(*_START_MSG)

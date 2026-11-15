@@ -83,12 +83,13 @@ def close_stale_sessions() -> list[str]:
                         continue
                     if _age_sec(stt.get("heartbeat") or stt.get("updated_at") or "") <= 120:
                         continue  # живой процесс — не трогаем
+                    btn = "«▶ Индексировать»" if title == "индексация" else "«① Найти ответы»"  # D-08
                     stt.update({"status": "paused", "pid": 0, "pause_requested": False,
                                 "message": "Прошлый сеанс закрыт при старте приложения "
-                                           "(пульс пропал). «⏯ Продолжить» возобновит."})
+                                           f"(пульс пропал). {btn} продолжит."})
                     write_(prj, stt)
                     notes.append(f"«{prj}»: прерванный сеанс ({title}) закрыт — "
-                                 f"можно «⏯ Продолжить»")
+                                 f"можно продолжить: {btn}")
                 except Exception:  # noqa: BLE001
                     continue
     except Exception:  # noqa: BLE001
@@ -104,7 +105,11 @@ def close_stale_sessions() -> list[str]:
     cur = os.getpid()
     if prev and prev != cur:
         cmd = _cmdline(prev)
-        if cmd and _looks_like_ours(cmd):
+        if cmd and _looks_like_ours(cmd) and _listening_ports(prev):
+            # D-10: прошлый экземпляр ЖИВ и обслуживает страницу (слушает порт) — не убиваем:
+            # у него может идти запись томов/сдаточных. Его опознаёт main() и не стартует второй.
+            notes.append(f"Работает другой экземпляр приложения (pid {prev}) — не закрыт")
+        elif cmd and _looks_like_ours(cmd):
             try:
                 subprocess.run(["taskkill", "/PID", str(prev), "/F"],
                                capture_output=True, timeout=10, creationflags=_NOWIN)
@@ -117,3 +122,24 @@ def close_stale_sessions() -> list[str]:
     except OSError:
         pass
     return notes
+
+
+def _listening_ports(pid: int) -> list[int]:
+    """D-10: TCP-порты, которые слушает процесс pid (netstat -ano; [] если не слушает/не узнать)."""
+    if not pid:
+        return []
+    try:
+        r = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True, text=True,
+                           timeout=10, creationflags=_NOWIN)
+    except Exception:  # noqa: BLE001
+        return []
+    ports: list[int] = []
+    for line in (r.stdout or "").splitlines():
+        parts = line.split()
+        if (len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING"
+                and parts[4] == str(pid)):
+            try:
+                ports.append(int(parts[1].rsplit(":", 1)[1]))
+            except (IndexError, ValueError):
+                continue
+    return sorted(set(ports))

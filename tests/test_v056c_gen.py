@@ -353,7 +353,9 @@ def test_g5_maybe_cut_checked_by_one_retry_without_mark(G, tmp_path, monkeypatch
 
     # повтор заметно длиннее — первый ответ был оборван по длине: берётся повтор
     retrieve = _gen_env(tmp_path, monkeypatch, "Обрыв5")
-    longer = NODOT + " и ПК 2 — 1,2 т/год [ПЗ.docx, с. 3]." + "\nВыбросы в период эксплуатации не нормируются." * 20
+    # v0.62 (D-15): одна и та же фраза 20 раз — сбойный ответ «по кругу» (заглушка); длину добирают разные строки
+    longer = NODOT + " и ПК 2 — 1,2 т/год [ПЗ.docx, с. 3]." + "".join(
+        f"\nВыбросы в период эксплуатации не нормируются, пункт {i}." for i in range(20))
     tokens.clear()
 
     def chat2(cfg, msgs, **kw):

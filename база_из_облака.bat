@@ -14,9 +14,8 @@ if not exist "%PY%" set "PY=%USERPROFILE%\.pmoos-rag\venv\Scripts\python.exe"
 if not exist "%PY%" set "PY=python"
 echo VNIMANIE: lokalnaya baza budet ZAMENENA oblachnoy kopiey.
 echo Prilozhenie dolzhno byt ZAKRYTO.
-echo Nazhmite lyubuyu klavishu dlya prodolzheniya ili zakroyte okno...
-pause >nul
 echo.
-"%PY%" -c "import sys; from pmoos.core.transfer import sync_in, default_dest; ok,msg=sync_in(default_dest()); print(msg); sys.exit(0 if ok else 1)"
+REM D-13: the program shows what will come and which objects/changes will be lost, then asks Y/N
+"%PY%" -m pmoos.core.transfer in
 echo.
 pause

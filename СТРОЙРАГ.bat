@@ -9,9 +9,12 @@ if exist "%PYC%" goto RUN
 set "PYC=.venv\Scripts\python.exe"
 if exist "%PYC%" goto RUN
 echo [ERROR] Environment not found. Run install.bat first.
+:FAIL
 pause
 exit /b 1
 :RUN
+"%PYC%" -c "import sys" >nul
+if errorlevel 1 goto BROKEN
 rem -- napominanie pro install (BEZ pause: ne blokiruet zapusk) --
 set "REQHASH="
 for /f "skip=1 tokens=1" %%h in ('certutil -hashfile requirements.txt SHA256 2^>nul') do if not defined REQHASH set "REQHASH=%%h"
@@ -21,3 +24,11 @@ if not "%REQHASH%"=="%OLDHASH%" echo [i] Sostav zavisimostey mog izmenitsya - es
 rem -- server v OTDELNOM svyornutom okne; on SAM otkroet brauzer kogda
 rem -- budet gotov. Eto okno bat srazu zakryvaetsya.
 start "STROY.RAG" /min "%PYC%" app\gui\server.py
+exit /b 0
+:BROKEN
+echo.
+echo [ОШИБКА] Python окружения программы не запускается:
+echo     %PYC%
+echo Обычно так бывает после удаления или обновления Python.
+echo Удалите папку venv (она в пути выше) и запустите install.bat.
+goto FAIL

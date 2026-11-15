@@ -13,6 +13,7 @@ if not exist "%PY%" set "PY=%USERPROFILE%\.pmoos-rag\venv\Scripts\python.exe"
 if not exist "%PY%" set "PY=python"
 echo Prilozhenie luchshe zakryt (Ctrl+C v okne STROYRAG.bat).
 echo.
-"%PY%" -c "import sys; from pmoos.core.transfer import sync_out, default_dest; ok,msg=sync_out(default_dest()); print(msg); sys.exit(0 if ok else 1)"
+REM D-13: if the cloud holds a NEWER upload from another PC - the program asks Y/N before overwriting it
+"%PY%" -m pmoos.core.transfer out
 echo.
 pause

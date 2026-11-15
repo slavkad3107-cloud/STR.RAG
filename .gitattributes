@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# D-12: bat/cmd ВСЕГДА с CRLF при выгрузке (git checkout, zip GitHub = git archive):
+# с LF cmd.exe режет строки по границам блоков — install.bat из zip не работал вовсе
+*.bat text eol=crlf
+*.cmd text eol=crlf
