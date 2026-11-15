@@ -113,6 +113,12 @@ def build() -> Path:
             print("  не скопировались (заняты):", ", ".join(failed[:8]))
         print("  Закройте приложение/подождите синхронизации OneDrive и повторите.")
         raise SystemExit(2)
+    # 3а) D-12: bat/cmd — только CRLF (с LF cmd.exe режет строки: install.bat из архива не работал)
+    lf_bats = bat_lf_problems(folder)
+    if lf_bats:
+        print("ОШИБКА СБОРКИ: в bat-файлах переводы строк LF, нужен CRLF:", ", ".join(lf_bats))
+        print("  Пересохраните их с переводами строк Windows (CRLF) и соберите снова.")
+        raise SystemExit(2)
 
     # 3) zip рядом (та же структура, верхняя папка = имя версии)
     with zipfile.ZipFile(zip_out, "w", zipfile.ZIP_DEFLATED) as z:
@@ -124,6 +130,17 @@ def build() -> Path:
     print(f"  папка (запускать отсюда): {folder}\\СТРОЙРАГ.bat")
     print(f"  архив (перенос):          {zip_out.name}  ({size_mb:.1f} МБ)")
     return folder
+
+
+def bat_lf_problems(root: Path) -> list[str]:
+    """D-12: .bat/.cmd в папке выпуска, где не каждый перевод строки — CRLF."""
+    bad = []
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and p.suffix.lower() in (".bat", ".cmd"):
+            data = p.read_bytes()
+            if data.count(b"\n") != data.count(b"\r\n"):
+                bad.append(p.relative_to(root).as_posix())
+    return bad
 
 
 if __name__ == "__main__":
