@@ -6606,6 +6606,7 @@ def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple =
     pools_d = pools_req + _raw_t
     out = _b_tokens(s, s2, pos, pools, pools_req, out)
     out = _b_famtitles(s, pools_req, out)                  # B-08: «СП 51.13330.2011 «Строительная климатология»»
+    out = _b_shifr(s, pools, pools_req, out)               # B-07: шифр документа = имя файла базы, а в документе другой
     if not re.search(r"от", s, re.I):
         return out
     covered = " " + " ".join(_tok_norm(x).strip() for x in out) + " "
@@ -6865,5 +6866,74 @@ def _b_famtitles(s: str, pools_req: tuple, out: list) -> list:
             ok = _b_in_pools(_tok_norm(title).strip(), pools_req)
         lab = f"название документа «{title[:70]}»"
         if not ok and lab not in res:
+            res.append(lab)
+    return res
+
+
+# B-07: шифр документа из имени файла базы. ИИ видит источники под именами файлов и пишет имя файла как шифр («технический
+# отчёт 116-25С-ИЭИ» — так назван файл, а в штампах самого отчёта Опочки «117-24/С-ИЭИ»; «116-25С» в тексте базы нет).
+# Шифр, совпавший только с именем файла (в тексте базы и тома его нет), — «<шифр> (шифр документа не подтверждён;
+# в самом документе — <шифр со штампа/титула>)». Ссылка на файл с расширением («116-25С-ИЭИ.pdf, стр. 38») — не шифр.
+_B_SHIFR_CACHE: dict = {}
+
+
+def _b_project_rec(tokens: str):
+    """Кэш базы проекта (volumes._project_corpus) по её пулу слов — как _raw_of_tokens."""
+    if not tokens:
+        return None
+    try:
+        from ..pipeline import volumes as _V
+        for _mt, rec in list(_V._PROJECT_KEYS.values()):
+            if rec.get("tokens") is tokens:
+                return rec
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _b_stamp_code(rec: dict, fname: str, suffix: str) -> str:
+    """Самый частый шифр «<цифры…>-<suffix>» на первых 5 страницах файла (штамп, титул): «117-24/С -ИЭИ.ТЧ» → «117-24/С-ИЭИ»."""
+    key = (id(rec), fname, suffix)
+    if key in _B_SHIFR_CACHE:
+        return _B_SHIFR_CACHE[key]
+    from collections import Counter
+    rx = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё])(\d[0-9A-Za-zА-Яа-яЁё/\-‐‑–]{2,20}?)[ 	]*[-‐‑–][ 	]*" + re.escape(suffix)
+                    + r"(?![А-Яа-яЁёA-Za-z])")
+    cnt: Counter = Counter()
+    pages = rec.get("pages") or {}
+    for (f, pg), parts in pages.items():
+        if f == fname and isinstance(pg, int) and pg <= 5:
+            for m in rx.finditer(decode_garbled(" ".join(parts) if isinstance(parts, list) else str(parts))):
+                cnt[re.sub(r"\s+", "", m.group(1)) + "-" + suffix] += 1
+    code = cnt.most_common(1)[0][0] if cnt else ""
+    if len(_B_SHIFR_CACHE) > 200:
+        _B_SHIFR_CACHE.clear()
+    _B_SHIFR_CACHE[key] = code
+    return code
+
+
+def _b_shifr(s: str, pools: tuple, pools_req: tuple, out: list) -> list:
+    rec = _b_project_rec(pools[1] if len(pools) > 1 else "")
+    if not rec or not s:
+        return out
+    files = {f for f, _p in (rec.get("pages") or {})}
+    res = list(out)
+    for f in sorted(files):
+        stem = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", f)
+        if (" " in stem or "_" in stem or len(stem) < 6 or not re.search(r"\d", stem)
+                or not re.search(r"[А-Яа-яЁёA-Za-z]", stem) or stem not in s):
+            continue
+        rx = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё\-/])" + re.escape(stem) + r"(?![0-9A-Za-zА-Яа-яЁё]|\.[A-Za-z]{2,4}\b)")
+        if not rx.search(s):
+            continue
+        tok = _tok_norm(stem).strip()
+        if any(_tok_near(pl, tok) for pl in pools_req):
+            continue                          # шифр есть в тексте базы/тома — настоящий
+        suf = re.split(r"[-‐‑–]", stem)[-1]
+        code = _b_stamp_code(rec, f, suf) if re.fullmatch(r"[А-ЯЁA-Z]{2,6}", suf) else ""
+        if _tok_norm(code).strip() == tok:
+            continue
+        lab = f"{stem} (шифр документа не подтверждён" + (f"; в самом документе — {code})" if code else ")")
+        if lab not in res:
             res.append(lab)
     return res
