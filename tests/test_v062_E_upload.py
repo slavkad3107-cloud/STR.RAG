@@ -90,8 +90,13 @@ def test_d06_real_rtf_conversion_with_libreoffice(prj):
     from docx import Document
     from pmoos.ingest.uploads import save_bytes
     from pmoos.paths import project_paths
+    import time
     rtf = rb"{\rtf1\ansi Spravka CGMS: fonovye koncentracii.\par}"
-    r = save_bytes(prj, "a.zip", _zip({"spravka.rtf": rtf}))
+    for _try in range(3):     # LibreOffice после предыдущего теста (test_convert_sources_to_docx) может ещё закрываться
+        r = save_bytes(prj, "a.zip", _zip({"spravka.rtf": rtf}))
+        if list(r):
+            break
+        time.sleep(3)
     assert list(r) == ["spravka.docx"], r.skipped
     d = Document(str(project_paths(prj)["uploads"] / "spravka.docx"))
     assert "fonovye" in " ".join(p.text for p in d.paragraphs)
