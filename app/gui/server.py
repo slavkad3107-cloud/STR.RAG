@@ -205,7 +205,8 @@ def api_index(q, body):
 def api_index_state(q, body):
     from pmoos.index.indexer import read_state, write_state
     p = q["project"]
-    st = _stale_fix(read_state(p), lambda s: write_state(p, s), "Индексация")
+    from pmoos.index.indexer import log_path as _lp
+    st = _stale_fix(read_state(p), lambda s: write_state(p, s), "Индексация", log=_lp(p))
     out = {k: st.get(k) for k in ("status", "message", "total_files", "done_files",
                                   "total_chunks", "object_type", "current_file")}
     try:
@@ -338,13 +339,17 @@ def api_answers_ctl(q, body):
             if cand:
                 rp = str(cand[0])
         pid = B.start_answers_background(p, object_type=_ot(p), remarks_path=rp)
+        if not pid:   # D-08: процесс не запустился — причина, а не «Уже идёт.»
+            st0 = B.read_answers_state(p)
+            if st0.get("status") == "error":
+                raise RuntimeError(str(st0.get("message") or "фоновый процесс не запустился"))
         return {"pid": pid, "remarks": Path(rp).name if rp else ""}
     if action == "stop":
         B.stop_answers(p, hard=bool(body.get("hard")))
     return {"ok": True}
 
 
-def _stale_fix(st: dict, write, label: str) -> dict:
+def _stale_fix(st: dict, write, label: str, log=None) -> dict:
     """ЗАВИСШИЙ СТАТУС (07.09.2026): фоновый процесс умер (перезапуск сервера,
     закрытое окно), а state остался «running» — интерфейс вечно показывал
     «останавливаюсь после пакета…». Признак смерти — pid процесса не жив
@@ -364,12 +369,25 @@ def _stale_fix(st: dict, write, label: str) -> dict:
             age = (datetime.now() - datetime.fromisoformat(hb)).total_seconds()
         except (ValueError, TypeError):
             age = 1e9
+        if st.get("status") == "starting":
+            # D-08: «starting» без pid — процесс так и не запустился (раньше 15 мин ожидания и
+            # «готовое сохранено, повторный запуск продолжит» без причины)
+            if age < 90:
+                return st
+            st.update({"status": "error", "pid": 0,
+                       "message": f"⚠ {label}: процесс не запустился — см. журнал "
+                                  f"{log or ''} (кнопка «Журнал»)." + _log_tail_note(log, 5)})
+            try:
+                write(st)
+            except Exception:  # noqa: BLE001
+                pass
+            return st
         if age < 900:
             return st
         why = f"нет пульса {int(age // 60)} мин"
     st.update({"status": "paused", "pid": 0,
                "message": f"⏹ {label} прервался ({why}) — готовое сохранено, "
-                          f"повторный запуск продолжит с места остановки."})
+                          f"повторный запуск продолжит с места остановки." + _log_tail_note(log, 2)})
     try:
         write(st)
     except Exception:  # noqa: BLE001
@@ -380,8 +398,9 @@ def _stale_fix(st: dict, write, label: str) -> dict:
 def api_answers_state(q, body):
     from pmoos.pipeline.block1_answers import read_answers_state, write_answers_state
     p = q["project"]
+    from pmoos.pipeline.block1_answers import answers_log_path
     st = _stale_fix(read_answers_state(p), lambda s: write_answers_state(p, s),
-                    "Поиск ответов")
+                    "Поиск ответов", log=answers_log_path(p))
     return {k: st.get(k) for k in ("status", "message", "total", "done")}
 
 
@@ -1324,7 +1343,8 @@ def api_gen(q, body):
 def api_gen_state(q, body):
     from pmoos.pipeline.section_gen import read_state, write_state
     p = q["project"]
-    st = _stale_fix(read_state(p), lambda s: write_state(p, s), "Генерация раздела")
+    from pmoos.pipeline.section_gen import log_path as _lp
+    st = _stale_fix(read_state(p), lambda s: write_state(p, s), "Генерация раздела", log=_lp(p))
     return {k: st.get(k) for k in ("status", "message", "total", "done", "target", "output")}
 
 
@@ -1521,6 +1541,46 @@ def api_ai_state(q, body):
 
 
 ROUTES_JSON["ai_state"] = api_ai_state
+
+
+def _log_tail_note(log, n: int) -> str:
+    """D-08: последние строки журнала для сообщения о прерванном/не запустившемся процессе."""
+    if not log:
+        return ""
+    try:
+        from pmoos.core.bgcheck import log_tail
+        tail = log_tail(log, n)
+    except Exception:  # noqa: BLE001
+        tail = []
+    return ("\nПоследние строки журнала:\n" + "\n".join(tail)) if tail else ""
+
+
+_LOG_KINDS = {"index": ("pmoos.index.indexer", "log_path"),
+              "answers": ("pmoos.pipeline.block1_answers", "answers_log_path"),
+              "gen": ("pmoos.pipeline.section_gen", "log_path")}
+
+
+def api_log_tail(q, body):
+    """D-08: хвост журнала фонового процесса — кнопка «Журнал» на вкладках БАЗА, ОТВЕТЫ, ВЫГРУЗКА
+    (раньше причина сбоя была только в файле, который интерфейс не показывал)."""
+    import importlib
+    from pmoos.core.bgcheck import log_tail
+    p = str(q.get("project") or "").strip()
+    if not p:
+        raise ValueError("объект не выбран")
+    kind = str(q.get("kind") or "")
+    if kind not in _LOG_KINDS:
+        raise ValueError(f"неизвестный журнал: {kind}")
+    mod, fn = _LOG_KINDS[kind]
+    path = Path(getattr(importlib.import_module(mod), fn)(p))
+    try:
+        n = min(max(int(q.get("n") or 80), 1), 400)
+    except ValueError:
+        n = 80
+    return {"path": str(path), "exists": path.exists(), "lines": log_tail(path, n)}
+
+
+ROUTES_JSON["log_tail"] = api_log_tail
 
 
 def _no_proxy_opener():

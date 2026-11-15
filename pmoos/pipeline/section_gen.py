@@ -8873,6 +8873,10 @@ def start_background(project: str, target: str = "OOS",
         write_state(project, st)
         return 0
     logf.close()
+    # D-08: ребёнок умер сразу — ошибка с хвостом журнала, а не «Запуск…» на 15 минут
+    from ..core.bgcheck import watch_start
+    watch_start(proc, read_state=lambda: read_state(project), write_state=lambda s: write_state(project, s),
+                log_path=lp, label="Генерация раздела")
     return proc.pid
 
 

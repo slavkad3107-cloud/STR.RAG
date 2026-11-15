@@ -83,12 +83,13 @@ def close_stale_sessions() -> list[str]:
                         continue
                     if _age_sec(stt.get("heartbeat") or stt.get("updated_at") or "") <= 120:
                         continue  # живой процесс — не трогаем
+                    btn = "«▶ Индексировать»" if title == "индексация" else "«① Найти ответы»"  # D-08
                     stt.update({"status": "paused", "pid": 0, "pause_requested": False,
                                 "message": "Прошлый сеанс закрыт при старте приложения "
-                                           "(пульс пропал). «⏯ Продолжить» возобновит."})
+                                           f"(пульс пропал). {btn} продолжит."})
                     write_(prj, stt)
                     notes.append(f"«{prj}»: прерванный сеанс ({title}) закрыт — "
-                                 f"можно «⏯ Продолжить»")
+                                 f"можно продолжить: {btn}")
                 except Exception:  # noqa: BLE001
                     continue
     except Exception:  # noqa: BLE001

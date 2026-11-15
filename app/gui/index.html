@@ -451,6 +451,8 @@ function renderIndex() {
     <button class="sec" onclick="idx('stop')">⏹ Стоп</button>
     <div class="bar"><i id="idxBar"></i></div>
     <div class="msg" id="idxMsg">—</div>
+    <button class="sec" onclick="showLog('index', 'idxLog')" title="журнал индексации: ход и причина сбоя">📄 Журнал</button>
+    <div id="idxLog"></div>
   </div>
   <div class="card"><h3>Найденные данные (после индексации — подробно в ДАННЫХ)</h3>
     <div id="foundBox">—</div>
@@ -462,6 +464,18 @@ async function idx(action) {
   if ($("otSel") && (action === "start" || action === "reindex")) body.object_type = $("otSel").value;
   try { await api("index", body); toast("Команда отправлена."); }
   catch (e) { err(e); }
+}
+/* D-08: хвост журнала фонового процесса (причина сбоя раньше была только в файле) */
+async function showLog(kind, boxId) {
+  const box = $(boxId);
+  if (!box || !P) return;
+  if (box.dataset.open === "1") { box.dataset.open = ""; box.innerHTML = ""; return; }
+  try {
+    const r = await api("log_tail", undefined, {project: P, kind, n: 80});
+    box.dataset.open = "1";
+    box.innerHTML = `<div class="msg">Журнал: ${esc(r.path)}${r.exists ? " (последние строки; нажмите «Журнал» ещё раз — скрыть)" : " — файла пока нет"}</div>` +
+      (r.lines && r.lines.length ? `<pre style="max-height:40vh;overflow:auto;background:#f7f9fb;border:1px solid var(--line);border-radius:6px;padding:6px;font-size:12.5px;white-space:pre-wrap">${esc(r.lines.join("\n"))}</pre>` : "");
+  } catch (e) { err(e); }
 }
 function idxReindex() {
   if (confirm("Стереть базу проекта и переиндексировать заново?\n" +
@@ -563,6 +577,8 @@ async function renderAnswers() {
          <button class="act" onclick="ansCtl('start')">🔁 Дозаполнить ${noAi} ответов</button></div>` : ""}
     <div class="bar"><i id="ansBar"></i></div>
     <div class="msg" id="ansMsg">—</div>
+    <button class="sec" onclick="showLog('answers', 'ansLog')" title="журнал поиска ответов: ход и причина сбоя">📄 Журнал</button>
+    <div id="ansLog"></div>
     <details style="margin-top:6px"><summary>📝 Доп. задание ИИ (необязательно)</summary>
       <textarea id="aiTask" rows="2" placeholder="Например: «всегда указывай пункт норматива»">${esc(task.value)}</textarea>
       <button class="sec" onclick="saveTask()">Сохранить задание</button>
@@ -1211,6 +1227,8 @@ async function renderExport() {
     <button class="act" id="genStart" onclick="genStart()">🏗 Сформировать раздел ИИ</button>
     <button class="sec" id="genStop" onclick="genStop()" disabled>⏹ Остановить</button>
     <div class="msg" id="genBox"></div>
+    <button class="sec" onclick="showLog('gen', 'genLog')" title="журнал генерации: ход и причина сбоя">📄 Журнал</button>
+    <div id="genLog"></div>
   </div>
   <div class="card"><h3>Документы для экспертизы (папка out проекта)</h3>
     <button class="act" onclick="doExport('answers_docx')">📋 Таблица ответов (docx)</button>
