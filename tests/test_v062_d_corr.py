@@ -67,6 +67,8 @@ def test_d01_unloaded_volume_not_written_into_other_volume():
     assert rep["missing_volumes"][0]["volume"] == "6.3" and rep["missing_volumes"][0]["numbers"] == ["900"]
     rdoc = "\n".join(p.text for p in Document(rep["report_docx"]).paragraphs)
     assert "✗ том 6.3 не загружен" in rdoc
+    from pmoos.output.changes_table import statuses_warning           # и строкой в ТАБЛИЦЕ изменений
+    assert "✗ том 6.3 не загружен" in statuses_warning("Д01")
 
 
 def test_d01_single_volume_and_no_target_as_before():
@@ -168,6 +170,8 @@ def test_d04_locked_volume_skipped_others_and_report_written():
     rep = DW.last_report("Д04")
     assert (pp["out"] / "КОРР_финал-проверка.json").stat().st_mtime_ns != old_json   # перечень записан
     assert [v.get("error", "")[:4] for v in rep["volumes"]][1] == "файл"
+    from pmoos.output.changes_table import statuses_warning
+    assert "Раздел ООС_том 6.2.docx не записан при последней корректировке" in statuses_warning("Д04")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="блокировка файла как в Excel — только Windows")

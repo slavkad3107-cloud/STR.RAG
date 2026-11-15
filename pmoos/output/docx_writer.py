@@ -6357,9 +6357,11 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
                 aux.save(str(aux_path))
         except PermissionError as e:
             # v0.62, D-04: файл открыли в Word уже во время записи — понятная ошибка у тома, остальные тома дальше
-            _bmsg = busy_text([Path(str(getattr(e, "filename", "") or out)).name])
+            _bname = Path(str(getattr(e, "filename", "") or out)).name
+            _bmsg = busy_text([_bname])
             failed.append(f"{src.name}: {_bmsg}")
-            report["volumes"].append({"volume": src.name, "error": _bmsg, "rows": [], "from_pdf": from_pdf})
+            report["volumes"].append({"volume": src.name, "error": _bmsg, "rows": [], "from_pdf": from_pdf,
+                                      "busy": [_bname]})
             print(f"[m5] {src.name}: {_bmsg}", flush=True)
             continue
         # документ мутирован — из кэша вон, иначе повторная запись легла бы
