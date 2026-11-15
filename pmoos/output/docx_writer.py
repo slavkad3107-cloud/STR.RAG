@@ -494,11 +494,14 @@ class _Index:
         # v0.62 (аудит, C-01): ЯЧЕЙКА ТАБЛИЦЫ Word каждого абзаца — путь ближайшего w:tc («» — абзац вне таблицы). Окно
         # замены из абзацев РАЗНЫХ ячеек (или ячейки и текста вне таблицы) склеивало ячейки: весь текст «стало» вставал в
         # первую, остальные пустели, статус «✓ заменено». Путь, а не id элемента: lxml отдаёт временные прокси
-        _tree = doc.element.getroottree()
+        # проверка R_C, п. 5: номер w:tc за один проход, а не getpath() на каждый абзац ячейки (том с 400 таблицами строился
+        # в 4 раза дольше); список ячеек держится в индексе — пока на элементы есть ссылки, прокси lxml постоянны
+        self._tcs = list(doc.element.body.iter(_qn("w:tc")))
+        _tc_num = {tc: n for n, tc in enumerate(self._tcs)}
         self.cell: list[str] = []
         for p in self.pars:
             _tc = next(iter(p._p.iterancestors(_qn("w:tc"))), None)
-            self.cell.append(_tree.getpath(_tc) if _tc is not None else "")
+            self.cell.append(f"tc{_tc_num[_tc]}" if _tc is not None else "")
         # ДЕРЖАТЕЛИ НЕТЕКСТОВОГО СОДЕРЖИМОГО: абзацы с рисунком, текстовой
         # рамкой (в PDF-конверсиях один «пустой» абзац держит до 1500 рамок =
         # страницы тома) или полем. В окно замены такие абзацы НЕ попадают —
@@ -4833,6 +4836,11 @@ def _unsafe_replace(ix: "_Index", i: int, k: int, was: str) -> str:
     _lw = _whole_was_reason(ix, was, long_only=True)
     if _lw:
         return _lw
+    # проверка R_C, п. 2: «было» НЕ дословно, но длиннее найденного окна, и соседняя строка тома продолжает цитату — окно
+    # 11 строк набирало сходство ≥ 0,80, заменялась часть, остаток старого текста оставался в томе рядом с новым
+    _tail = _was_runs_past_window(ix, i, k, was)
+    if _tail:
+        return _tail
     lines = [decode_garbled(ix.text[j]).strip() for j in range(i, i + k)]
     nonempty = [l for l in lines if l]
     short = [l for l in nonempty if len(l) < 28]
@@ -6531,4 +6539,43 @@ def _whole_was_reason(ix: "_Index", was: str, long_only: bool = False) -> str:
     if not long_only and any(j in ix.noise for j in rows):
         return ("«было» есть в томе дословно, но часть его строк повторяется в томе пять и более раз (повторяющиеся "
                 "заголовки и строки) — по таким строкам программа место не определяет: внести вручную")
+    return ""
+
+
+# ───────────── проверка R_C, п. 2: «было» длиннее найденного окна (не дословно) — хвост старого текста ─────────────
+def _was_runs_past_window(ix: "_Index", i: int, k: int, was: str) -> str:
+    """«было» заметно длиннее окна [i, i+k), и ближайшая непустая строка тома за окном (или перед ним) почти целиком
+    входит в «было» — цитата продолжается за окном: замена окна оставила бы в томе остаток старого текста. Заголовок
+    пункта перед окном, штамп и номер листа (их окно и так не трогает) не считаются. → причина или «»."""
+    wn = _norm(was or "")
+    rest = len(wn) - len("".join(ix.norm[i:i + k]))        # сколько знаков «было» не вошло в окно
+    if rest < 30:
+        return ""
+    wg = _grams(wn)
+
+    def inside(j: int) -> bool:                             # строка тома почти целиком входит в «было»
+        g = _grams(ix.norm[j])
+        return bool(g) and len(g & wg) / len(g) >= 0.6
+
+    def service(j: int) -> bool:                            # заголовок/штамп/номер листа: _trim_window их не заменяет
+        t = decode_garbled(ix.text[j])
+        return bool(_HEAD_LINE_RX.match(t) or j in ix.caps_head_lines or _stamp_line(ix.text[j])
+                    or _page_num_line(ix.text[j]))
+
+    jb = i - 1
+    for h in range(i - 1, max(-1, i - 4), -1):
+        # заголовок пункта перед окном (_trim_window оставляет его строкой, kept: в т. ч. вторая строка заголовка)
+        if (_HEAD_LINE_RX.match(decode_garbled(ix.text[h])) or h in ix.caps_head_lines) and ix.heading_end(h) >= i - 1:
+            rest -= len("".join(ix.norm[h:i]))
+            jb = h - 1
+            break
+    for j, step in ((i + k, 1), (jb, -1)):
+        while 0 <= j < len(ix.norm) and (not ix.norm[j] or (service(j) and inside(j))):
+            rest -= len(ix.norm[j])                         # такие строки «было» остаются в томе по правилу окна
+            j += step
+        if rest < 30 or not (0 <= j < len(ix.norm)) or len(ix.norm[j]) < 15 or j in ix.noise or j in ix.holders:
+            continue
+        if inside(j) and rest >= 0.5 * len(ix.norm[j]):
+            return ("«было» длиннее найденного места: цитата продолжается в соседних строках тома — замена оставила бы "
+                    "в томе часть старого текста рядом с новым: сократите «было» до изменяемого места или внесите вручную")
     return ""
