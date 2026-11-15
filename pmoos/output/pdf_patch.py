@@ -181,7 +181,7 @@ def find_location(doc, location: str, lines: list | None = None):
     заголовок пункта → «стр. N». Строки оглавления (хвост — номер страницы или
     отточие) пропускаются. → (pno, bbox, как нашли) либо None."""
     # v0.62 (A-04): скобка «(«было»: стр. N)» — страница цитаты, а «было» в кавычках — не название места
-    loc = re.sub(r"\(«было»:\s*", "(", location or "")
+    loc = re.sub(r"\(«было»:\s*(?:том\s+\d+(?:\.\d+)*,\s*)?", "(", location or "")
     lines = lines if lines is not None else page_lines(doc)
     toc_pages = {pno for pno, pl in enumerate(lines)
                  if sum(1 for t, _ in pl if re.search(r"\.{5,}|…{3,}", t)) >= 6}

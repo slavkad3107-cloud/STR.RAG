@@ -1688,10 +1688,39 @@ def _fix_was_src_page(project: str | None, a: dict) -> bool:
     src["page_ok"] = True
     el = str(a.get("edit_location") or "")
     if not _expert_field(a, "edit_location"):
-        for old in (f"({loc})", f"(«было»: {loc})"):
-            if old in el:
-                a["edit_location"] = el.replace(old, old.replace(loc, new))
-                break
+        m2 = re.search(r"\((?:«было»:\s*(?:том\s+[\d.]+,\s*)?)?" + re.escape(loc) + r"\)", el)
+        if m2:
+            a["edit_location"] = el[:m2.start()] + m2.group(0).replace(loc, new) + el[m2.end():]
+    return True
+
+
+def was_note(loc: str, src: dict) -> str:
+    """v0.62 (A-04/A-05): скобка страницы цитаты «было» для «где править»: «(«было»: стр. 29)»; адрес называет
+    несколько томов — «(«было»: том 6.1, стр. 70)» (том — файла, где найдена цитата)."""
+    page = str((src or {}).get("loc") or "")
+    vt = volume_token(str((src or {}).get("file") or ""))
+    if vt and len(_vol_tokens_of(loc or "")) > 1:
+        return f"(«было»: том {vt}, {page})"
+    return f"(«было»: {page})"
+
+
+def _was_note_volume(a: dict) -> bool:
+    """v0.62 (A-05): сохранённый ответ, адрес на несколько томов со скобкой прежнего вида «(стр. 70)» (страница одного
+    тома, приписанная ко всем — №73 на Опочке: «Том 6.1, 6.2, 6.3, п. 4.4 (стр. 70)», стр. 70 — только у тома 6.1) →
+    «(«было»: том 6.1, стр. 70)». Только скобка, которую дописала программа (= странице edit_was_src), и не адрес
+    эксперта. → изменено ли."""
+    src = a.get("edit_was_src")
+    el = str(a.get("edit_location") or "")
+    if not isinstance(src, dict) or not el or _expert_field(a, "edit_location"):
+        return False
+    page = str(src.get("loc") or "").strip()
+    old = f"({page})"
+    if not page.startswith("стр.") or not el.rstrip().endswith(old) or len(_vol_tokens_of(el)) < 2:
+        return False
+    new = was_note(el, src)
+    if new == f"(«было»: {page})":
+        return False                                  # том файла не определился — не трогаем
+    a["edit_location"] = el.rstrip()[: -len(old)] + new
     return True
 
 
@@ -3001,6 +3030,8 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         try:
             if _fix_was_src_page(project, a):
                 changed += 1
+            if _was_note_volume(a):                   # v0.62 (A-05): страница одного тома в адресе на несколько
+                changed += 1
         except Exception:  # noqa: BLE001 — проверка вторична
             pass
         # МЕСТО ПРАВКИ ПРОТИВ АДРЕСА ЗАМЕЧАНИЯ (v0.58) — заново на каждой перепроверке: чужой том (location_mismatch) и
@@ -3573,7 +3604,7 @@ _APP_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:прил\.?|приложе�
 _PAGE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])стр\.?\s*(\d+)(?:\s*[-‑–—]\s*(\d+))?", re.I)
 
 
-_WAS_PAGE_OPEN_RX = re.compile(r"\(«было»:\s*")
+_WAS_PAGE_OPEN_RX = re.compile(r"\(«было»:\s*(?:том\s+\d+(?:\.\d+)*,\s*)?")
 
 
 def loc_plain(loc: str) -> str:

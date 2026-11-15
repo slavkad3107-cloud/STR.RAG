@@ -2766,6 +2766,10 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
 _VOL_IN_LOC_RX = re.compile(r"(?i)том\w*\s*№?\s*(\d+(?:\.\d+)+)")
 
 
+# v0.62 (A-05): страница цитаты «было» в адресе на несколько томов — с номером своего тома
+_WAS_VOL_NOTE_RX = re.compile(r"\s*\(«было»:\s*том\s+(\d+(?:\.\d+)*),\s*стр\.[^()]{0,30}\)")
+
+
 def _loc_volumes(loc: str) -> set[str]:
     """v0.62 (A-02): тома, названные в «где править», — С ПЕРЕЧНЯМИ («Том 6.1, 6.2, 6.3, п. 4.4», «Тома 6.1–6.3»,
     «в томах 6.1 и 6.2»): раньше бралось только первое число после слова «Том», и строка тома 6.2 сообщала «в ответе
@@ -2779,6 +2783,14 @@ def loc_for_volume(loc: str, tok: str) -> str:
     loc = (loc or "").strip()
     if not loc or not tok:
         return loc
+    # v0.62 (A-05): скобка «(«было»: том 6.1, стр. 70)» адреса на несколько томов — страница ОДНОГО тома: у строки своего
+    # тома она остаётся, у других не показывается (раньше «(стр. 70)» тома 6.1 стояла и в строках томов 6.2 и 6.3)
+    wm = _WAS_VOL_NOTE_RX.search(loc)
+    if wm:
+        core = (loc[:wm.start()] + loc[wm.end():]).strip()
+        part = loc_for_volume(core, tok)
+        return f"{part} {wm.group(0).strip()}" if wm.group(1) == str(tok) and \
+            not part.startswith(f"Том {tok} (в ответе:") else part
     named = _loc_volumes(loc)
     if not named:
         return loc
