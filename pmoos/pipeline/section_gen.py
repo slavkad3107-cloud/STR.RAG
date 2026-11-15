@@ -7768,36 +7768,25 @@ def _repeats(lines: list[str]) -> str:
     if len(sents) < 3:
         return ""
     top, c = Counter(sents).most_common(1)[0]
-    total = len(re.sub(r"\W+", " ", " ".join(whole).lower()).strip()) or 1
+    # доля — по тексту БЕЗ ссылок (перепроверка R-E-13: 12 одинаковых строк со ссылкой — снова сбой)
+    total = len(re.sub(r"\W+", " ", _REF_STRIP_RX.sub(" ", " ".join(whole)).lower()).strip()) or 1
     return f"одна и та же фраза повторена {c} раз" if c >= 3 and c * len(top) >= 0.8 * total else ""
+
+
+# пометка «◈ …» внутри строки: до «;», конца предложения или начала ссылки «[» (ссылка остаётся). Ветви цикла
+# не пересекаются по первому знаку — один проход без отката (перепроверка R-E-12: прежний поиск был квадратичным)
+_MARK_FRAG_RX = re.compile(r"◈(?:[^;\[\n.!?…]|[.!?…](?![\s\]]|$))*(?:;|[.!?…]|(?=\[)|$)")
 
 
 def _unmark(line: str) -> str:
     """Строка без пометок «◈ …» (доработка по проверке): пометка в начале строки — вся строка; пометка ВНУТРИ строки
-    («Уровни шума ◈ ВНЕСТИ: …; по ПК 1 — 65 дБА [Шум.pdf, с. 2].») — только её фрагмент: до «;» или конца
-    предложения (точки внутри ссылок [ … ] не в счёт). Линейно."""
+    («Расстояние до жилья составляет ◈ ВНЕСТИ: расстояние [ПЗ.pdf, с. 5].») — только она сама: до «;», конца
+    предложения или следующей ссылки; ссылка на источник после пометки остаётся (R-E-14). Линейно."""
     if "◈" not in line:
         return line
     if line.lstrip(" \t*_#>-•").startswith("◈"):
         return ""
-    masked = _REF_STRIP_RX.sub(lambda m: "x" * len(m.group(0)), line)
-    out: list[str] = []
-    pos = 0
-    while True:
-        i = line.find("◈", pos)
-        if i < 0:
-            out.append(line[pos:])
-            break
-        out.append(line[pos:i])
-        j = len(line)
-        k = masked.find(";", i)
-        if k >= 0:
-            j = k + 1
-        m = re.compile(r"[.!?…](?=\s|$)").search(masked, i)
-        if m and m.end() < j:
-            j = m.end()
-        pos = j
-    return "".join(out)
+    return _MARK_FRAG_RX.sub("", line)
 
 
 def _incoherent(text: str, strict: bool = False) -> str:
