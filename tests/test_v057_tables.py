@@ -271,7 +271,8 @@ def test_waste_totals_not_computed_and_sum_mismatch_marked(VT):
         "Итого 4-го класса опасности \n81,59 \n50,995 \nИтого: \n81,59 \n50,995 \n", "")
     t = VT.parse_waste_tables(stitch_chunks(_chunks(F63, {95: no_tot}))[F63])[0]
     assert not [it for it in t["items"] if it["type"] == "total"]   # итогов в томе нет — программа их не считает
-    assert t["ok"] and "итогов в томе нет" in t["status"]
+    # v0.62 (аудит, C-04): без итогов полноту проверить нечем — не «сверено», а «проверить» (было: t["ok"])
+    assert not t["ok"] and "итогов в томе нет" in t["status"] and t["status"].startswith("проверить:")
     assert "Итого" not in VT.waste_md(dict(t, kind="waste", pk="3", file=F63), "9.3.1")
     bad = P63_95.replace("Итого: \n81,59 \n50,995", "Итого: \n81,59 \n52,995")
     t2 = VT.parse_waste_tables(stitch_chunks(_chunks(F63, {95: bad}))[F63])[0]

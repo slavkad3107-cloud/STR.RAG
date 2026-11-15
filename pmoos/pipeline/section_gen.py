@@ -5557,7 +5557,10 @@ def _vt_fill(text: str, plan: dict | None, vt, n: str, info: dict | None = None)
                     if not t.get("ok"):
                         why = "; ".join(t.get("problems") or []) or t.get("status", "")
                         pg = ", ".join(str(x) for x in (t.get("pages") or []))
-                        parts.append(f"◈ ПРОВЕРИТЬ: таблица тома не разобрана полностью — сверьте со стр. {pg or '…'} "
+                        # v0.62 (аудит, C-04): таблица без итогов в томе — разобрана, но полноту проверить нечем
+                        _head = ("полноту таблицы тома программа проверить не может" if "полноту таблицы программа "
+                                 "проверить не может" in why else "таблица тома не разобрана полностью")
+                        parts.append(f"◈ ПРОВЕРИТЬ: {_head} — сверьте со стр. {pg or '…'} "
                                      f"тома {volume_token(t['file']) or t['file']} ({_clip(why, 220)}).")
                     parts.append(table_md(t, num))
                     placed.append({"num": num, "kind": p["kind"], "pk": pk, "period": per, "file": t["file"],
