@@ -177,7 +177,7 @@ def statuses_warning(project: str) -> str:
 def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> Path:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
-    from .answers_table import save_xlsx
+    from .answers_table import save_xlsx, xl_text
     rows = changes_rows(project)
     wb = Workbook()
     ws = wb.active
@@ -202,10 +202,10 @@ def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> P
     for r in rows:
         # статус и пометки проверки — те же, что в таблице ответов (Т8, C5); Т13, п.7: и статус строки перечня тома
         # («в томе: ⚠ заменено — …», «в томе: вручную — причина») — тот же, что в перечне, PDF и примечании Word
-        ws.append([r["number"], r["location"], r["was"], r["shall"], r["attachments"],
+        ws.append([xl_text(x) for x in (r["number"], r["location"], r["was"], r["shall"], r["attachments"],   # v0.62, C-07
                    " · ".join([st_ru.get(r["status"], r["status"])] + list(r.get("flags") or [])
                               + ([r["vol_status"]] if r.get("vol_status") else [])),
-                   r.get("calc_task") or "", r.get("reason") or ""])
+                   r.get("calc_task") or "", r.get("reason") or "")])
         if r.get("flags") or r["status"] == "proposed" or str(r.get("vol_status") or "").startswith("в томе: ⚠") \
                 or str(r.get("vol_status") or "").startswith("в томе: ✗"):
             ws.cell(row=ws.max_row, column=6).fill = warn_fill

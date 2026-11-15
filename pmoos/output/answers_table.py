@@ -1408,6 +1408,7 @@ def shared_strings(path: str | Path) -> Path:
 def save_xlsx(wb, out: Path) -> Path:
     """Сохранить книгу openpyxl для Excel 2003: строки — в sharedStrings (см. shared_strings). Не вышло перевести
     — остаётся файл openpyxl (его конвертер тоже открывает, если нет форматированных строк)."""
+    xl_strings_not_formulas(wb)               # v0.62 (аудит, C-07): текст «=…» — строкой, не формулой
     wb.save(str(out))
     try:
         shared_strings(out)
@@ -1517,7 +1518,7 @@ def build_answers_table_xlsx(project: str, *, out_path: str | Path | None = None
             _status_ru(a),
         ]
         for c, v in enumerate(values, 1):
-            cell = ws.cell(row=r, column=c, value=v)
+            cell = ws.cell(row=r, column=c, value=xl_text(v))      # v0.62, C-07
             cell.alignment = wrap
             cell.border = border
         if str(a.get("status") or "proposed") == "proposed" or review_flags(a):
@@ -1577,3 +1578,44 @@ if __name__ == "__main__":
         raise SystemExit(2)
     for _k, _v in build_deliverables(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None).items():
         print(f"{_k}: {_v}")
+
+
+# ─────────────── v0.62 (аудит, C-07): текст ячейки xlsx ───────────────
+XL_CELL_MAX = 32767                # предел длины текста ячейки Excel; openpyxl молча обрезает до него
+XL_FULL_TEXT = "в «Ответы на замечания» (docx)"
+_XL_FORMULA_START = ("=", "+", "-", "@")
+_XL_NUMBER_RX = re.compile(r"[+\-]?\d+(?:[.,]\d+)?(?:[eE][+\-]?\d+)?")
+
+
+def xl_text(v, full: str = XL_FULL_TEXT):
+    """Значение для ячейки xlsx: без управляющих символов (openpyxl на них падает: IllegalCharacterError) и не длиннее
+    предела ячейки Excel — длинный текст обрезается С ПОМЕТКОЙ, где полный текст (раньше openpyxl молча обрезал до 32 767
+    знаков). Не строка — как есть."""
+    if not isinstance(v, str):
+        return v
+    from .common import clean_ctrl
+    v = clean_ctrl(v)
+    if len(v) > XL_CELL_MAX:
+        n = len(v)
+        mark = f" … [обрезано: в ячейке Excel не больше {XL_CELL_MAX} знаков, а текст — {n}; полный текст — {full}]"
+        v = v[:XL_CELL_MAX - len(mark)].rstrip() + mark
+    return v
+
+
+def xl_strings_not_formulas(wb) -> int:
+    """Текст, который начинается с «=», «+», «-», «@», — СТРОКА, а не формула: openpyxl записывал «= 10191,18*0,005 = …»
+    (цитата формулы тома) формулой, Excel показывал ошибку или предлагал «восстановить» файл. Такой ячейке ставится тип
+    «строка» и признак «текст» (quotePrefix: при правке ячейки в Excel она не станет формулой). Число («-5») не трогается.
+    Программа сама формул в сдаточные не пишет. → сколько ячеек исправлено."""
+    n = 0
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for cell in row:
+                v = cell.value
+                if not isinstance(v, str) or not v.startswith(_XL_FORMULA_START) or _XL_NUMBER_RX.fullmatch(v):
+                    continue
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+                cell.quotePrefix = True
+                n += 1
+    return n

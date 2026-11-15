@@ -28,6 +28,7 @@ from docx.shared import Pt, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 
 from ..paths import project_paths
+from .common import clean_ctrl  # v0.62 (аудит, C-07)
 from .common import (
     accepted_answers, final_answer_text, source_ref, set_default_font,
     add_title, add_heading,
@@ -1791,6 +1792,9 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         was = decode_garbled((a.get("edit_was") or "").strip())
         loc = decode_garbled((a.get("edit_location") or "").strip())
         remark = decode_garbled((a.get("remark") or "").strip())
+        # v0.62 (аудит, C-07): управляющие символы (текстовый слой PDF, OCR) — иначе запись тома, «_РУЧНЫХ_ПРАВОК» и
+        # перечня падала целиком (ValueError «All strings must be XML compatible»)
+        shall, was, loc, remark = clean_ctrl(shall), clean_ctrl(was), clean_ctrl(loc), clean_ctrl(remark)
         e = {"number": num, "mode": "manual", "idx": -1, "k": 0, "score": 0.0,
              "par_text": "", "shall": shall, "was": was, "location": loc,
              "sources": [f"{s.get('file', '')} {s.get('loc', '')}".strip()
@@ -1819,6 +1823,10 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
              "_ents": ([str(x) for x in (a.get("unsupported_entities_shall") or [])]
                        if "unsupported_entities_shall" in a else None),
              "_reqs": [str(x) for x in (a.get("unsupported_requisites") or [])]}
+        # v0.62 (аудит, C-07): и в остальных полях, которые попадают в документы
+        e["calc_task"] = clean_ctrl(e["calc_task"])
+        e["sources"] = [clean_ctrl(x) for x in e["sources"]]
+        e["attachments"] = [clean_ctrl(x) for x in e["attachments"]]
         # Т13, п.3: место правки в ответе не совпадает с адресом замечания — правка в том не вносится (место, принятое
         # экспертом кнопкой «Принять место», — его решение); причина нужна и ручной строке по другой причине
         e["loc_why"] = "" if (e["place_accepted"] or str(a.get("_insert_after") or "").strip()) else _loc_reason(a, loc)
