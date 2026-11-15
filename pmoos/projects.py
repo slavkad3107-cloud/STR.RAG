@@ -106,6 +106,7 @@ def delete_project(name: str) -> dict:
         dst = trash / f"{d.name}_{datetime.now():%Y%m%d_%H%M%S}"
         d.rename(dst)
         trashed = str(dst)
+    db_warn = ""
     try:
         from .index.vectorstore import VectorStore
         from .config import load_config
@@ -114,15 +115,21 @@ def delete_project(name: str) -> dict:
             store.drop_collection(name)
         finally:
             store.close()
-    except Exception:  # noqa: BLE001 — базы могло и не быть
-        pass
+    except Exception as e:  # noqa: BLE001 — базы могло и не быть
+        # v0.62, D-14: «базы нет» и «база занята» — разные вещи; занята — данные поиска остались, сказать об этом
+        if collection_listed(name):
+            db_warn = (f"данные поиска объекта не удалены — база занята ({_busy_why(e)}). Повторите после окончания: "
+                       f"при создании объекта «{name}» старые данные поиска удалятся сами")
+    if not db_warn and collection_listed(name):
+        db_warn = (f"данные поиска объекта не удалены — повторите после окончания индексации, поиска ответов или "
+                   f"генерации: при создании объекта «{name}» старые данные поиска удалятся сами")
     forget_project(name)
     # пока шло удаление, опрос интерфейса мог пересоздать пустую папку —
     # подчищаем призрак сразу (и list_projects его тоже не покажет)
     if d.exists() and _is_ghost_dir(d):
         import shutil
         shutil.rmtree(d, ignore_errors=True)
-    return {"ok": True, "trashed": trashed}
+    return {"ok": True, "trashed": trashed} | ({"warning": db_warn} if db_warn else {})
 
 
 def export_project(name: str, out_dir=None):
@@ -187,3 +194,44 @@ def import_project(zip_path, *, name: str | None = None) -> str:
             pass
     register_project(name)
     return name
+
+
+# ─────────── v0.62, D-14: данные поиска, оставшиеся от удалённого объекта ───────────
+def collection_listed(name: str) -> bool:
+    """Есть ли коллекция объекта во встроенной базе — по её списку (qdrant/meta.json), без открытия базы."""
+    from .index.vectorstore import collection_name
+    from .paths import qdrant_dir
+    try:
+        meta = json.loads((qdrant_dir() / "meta.json").read_text(encoding="utf-8"))
+        return collection_name(name) in (meta.get("collections") or {})
+    except Exception:  # noqa: BLE001 — базы нет или не читается
+        return False
+
+
+def _busy_why(e: Exception) -> str:
+    s = str(e)
+    return ("идёт индексация, поиск ответов или генерация, или открыто второе окно программы"
+            if "занята" in s or "already accessed" in s else s[:120])
+
+
+def drop_leftover_collection(name: str) -> str:
+    """Новый объект с именем, у которого в базе остались данные поиска удалённого объекта (удаление при занятой базе),
+    — удалить их сейчас; база занята — вернуть предупреждение (иначе старые фрагменты смешались бы с новыми, а старая
+    редакция тома считалась бы «дубликатом»)."""
+    if not collection_listed(name):
+        return ""
+    try:
+        from .index.vectorstore import VectorStore
+        from .config import load_config
+        store = VectorStore(load_config(), dim=1024)
+        try:
+            store.drop_collection(name)
+        finally:
+            store.close()
+    except Exception as e:  # noqa: BLE001
+        return (f"в базе остались данные поиска удалённого объекта «{name}», удалить их сейчас нельзя — база занята "
+                f"({_busy_why(e)}). Перед индексацией нажмите «♻ Переиндексировать заново» — иначе старые данные "
+                f"смешаются с новыми")
+    return ("" if not collection_listed(name) else
+            f"в базе остались данные поиска удалённого объекта «{name}» — перед индексацией нажмите "
+            f"«♻ Переиндексировать заново»")

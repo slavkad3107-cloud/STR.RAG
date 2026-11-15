@@ -311,7 +311,9 @@ def reverify_answers(project: str, answers: list[dict] | None = None) -> dict:
                     ed["edit_was_unverified"] = ""
                     verified += 1
     reflagged = _reflag(project, data.get("answers", []), texts)
-    if own and (verified or reflagged["changed"]):
+    # v0.62, D-02: все ответы перепроверены по томам — отметка «пометки не перепроверены» снимается
+    unstaled = sum(1 for a in data.get("answers", []) if a.pop("flags_stale", None) is not None)
+    if own and (verified or reflagged["changed"] or unstaled):
         _save(project, data)
     return {"checked": checked, "verified": verified, "volumes": sorted(texts),
             "reflagged": reflagged["changed"], "numbers_cleared": reflagged["cleared"],

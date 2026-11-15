@@ -1711,6 +1711,9 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
     passport}; hits_per[k] — все найденные фрагменты замечания k с метками, в контекст ответа их отбирает
     _select_context."""
     retr = HybridRetriever(cfg)
+    global _GAPS_CUR
+    gaps: dict[int, list[str]] = {}             # v0.62, D-16: сбои прицельного поиска по замечаниям
+    _GAPS_CUR = gaps
     try:
         queries = [r.text for r in remarks]
         # ПОИСК ПО ВСЕЙ БАЗЕ (07.09.2026, замечание юзера: «план был — RAG по
@@ -1738,8 +1741,10 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
             oos_per = retr.batch_search(
                 project, queries, sections=[_target], top=1, use_expansion=False,
                 candidates=int(cfg.get("retrieval.oos_candidates", 16)))
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             oos_per = []
+            for _k in range(len(remarks)):      # v0.62, D-16
+                _gap(_k, f"поиск тома ООС не выполнен ({str(e)[:80]})")
     finally:
         # освобождаем embedded-Qdrant СРАЗУ: он однопроцессный, и удержание
         # блокировки ломало фоновую индексацию («already accessed»)
@@ -1784,6 +1789,8 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
                 except Exception as e:  # noqa: BLE001
                     print(f"[block1] поиск по тому {tok}: {e}", flush=True)
                     res = [[] for _ in idxs]
+                    for i in idxs:                      # v0.62, D-16
+                        _gap(i, f"поиск по тому {tok} не выполнен ({str(e)[:80]})")
                 for i, hs in zip(idxs, res):
                     for h in hs:
                         h["payload"] = dict(h.get("payload") or {}, _tag=f"ТОМ-АДРЕСАТ {tok}")
@@ -1829,6 +1836,9 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
             retr6.close()
     except Exception as e:  # noqa: BLE001 — листы вторичны: остаётся общий поиск по основанию
         print(f"[block1] листы основания: {e}", flush=True)
+        for _k, _toks in ref_by_idx.items():    # v0.62, D-16
+            if _toks:
+                _gap(_k, f"поиск листов основания не выполнен ({str(e)[:80]})")
     for _k, _toks in _sheet_done.items():
         ref_by_idx[_k] = [t for t in ref_by_idx.get(_k, []) if t not in _toks]
     per_ref: dict[str, list[int]] = {}
@@ -1846,6 +1856,8 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
                 except Exception as e:  # noqa: BLE001
                     print(f"[block1] поиск по основанию {tok}: {e}", flush=True)
                     res = [[] for _ in idxs]
+                    for i in idxs:                      # v0.62, D-16
+                        _gap(i, f"поиск по тому основания {tok} не выполнен ({str(e)[:80]})")
                 for i, hs in zip(idxs, res):
                     hs = [h for h in hs if not looks_like_toc(h.get("hit_text") or h.get("text") or "")]   # v0.58: не содержание тома
                     for h in hs:
@@ -1878,6 +1890,7 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
                     except Exception as e:  # noqa: BLE001
                         print(f"[block1] поиск по догруженным №{_r.number}: {e}", flush=True)
                         _hs = []
+                        _gap(_k, f"поиск по догруженным документам не выполнен ({str(e)[:80]})")   # v0.62, D-16
                     for h in _hs:
                         h["payload"] = dict(h.get("payload") or {}, _tag=f"ДОЗАГРУЖЕНО для №{_r.number}")
                     _seen = {str(h.get("id")) for h in hits_per[_k]}
@@ -1886,6 +1899,8 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
                 retr5.close()
     except Exception as e:  # noqa: BLE001
         print(f"[block1] догруженные документы: {e}", flush=True)
+        for _k in range(len(remarks)):          # v0.62, D-16
+            _gap(_k, f"поиск по догруженным документам не выполнен ({str(e)[:80]})")
 
     # ОБЯЗАТЕЛЬНЫЕ ИСТОЧНИКИ ПО ТЕМЕ ЗАМЕЧАНИЯ (тестировщики №2/№4: у расчётных замечаний
     # суть ответа 0,26 из 2 — общий поиск не приносит приложения тома и листы ТКР, где лежат
@@ -1950,6 +1965,7 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
                     except Exception as e:  # noqa: BLE001
                         print(f"[block1] поиск по теме «{_label}»: {e}", flush=True)
                         _hs = []
+                        _gap(_k, f"поиск по теме «{_label}» не выполнен ({str(e)[:80]})")   # v0.62, D-16
                     _pk = None
                     _tvk = tv_by_idx.get(_k, [])
                     if len(_tvk) == 1:
@@ -1972,9 +1988,11 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
                 retr4.close()
     except Exception as e:  # noqa: BLE001 — тематический поиск не должен ронять ответы
         print(f"[block1] источники по теме: {e}", flush=True)
-
+        for _k in range(len(remarks)):          # v0.62, D-16
+            _gap(_k, f"поиск источников по теме не выполнен ({str(e)[:80]})")
+    _GAPS_CUR = None
     return {"hits_per": hits_per, "tv_by_idx": tv_by_idx, "vol_hits_by_idx": vol_hits_by_idx, "oos_map": oos_map,
-            "oos_files": oos_files, "oos_by_num": oos_by_num, "passport": passport}
+            "oos_files": oos_files, "oos_by_num": oos_by_num, "passport": passport, "gaps": gaps}
 
 
 def _location_item_reason(project: str, a: dict) -> str:
@@ -2102,6 +2120,7 @@ def _app_hits(project: str, cfg: Config, retr, remarks: list, tv_by_idx: dict, o
             except Exception as e:  # noqa: BLE001
                 print(f"[block1] поиск по приложению {app} тома {tok}: {e}", flush=True)
                 hs = []
+                _gap(k, f"поиск по приложению {app} тома {tok} не выполнен ({str(e)[:80]})")   # v0.62, D-16
             out = []
             for h in hs:
                 p = _hit_page(h)
@@ -2136,6 +2155,7 @@ def _sheet_hits(project: str, cfg: Config, retr, remarks: list, oos_map: dict, f
             except Exception as e:  # noqa: BLE001
                 print(f"[block1] поиск по листу {code} тома {tok}: {e}", flush=True)
                 hs = []
+                _gap(k, f"поиск по листу {code} тома {tok} не выполнен ({str(e)[:80]})")   # v0.62, D-16
             hs = [_regroup_pages(h, ch, pages) for h in hs]      # весь лист — его страницы, без соседних листов
             for h in hs:
                 h["payload"] = dict(h.get("payload") or {}, _tag=f"ОСНОВАНИЕ том {tok}, лист {code}")
@@ -2274,8 +2294,10 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         # подтверждено» (такой ответ не станет заменой в томе)
         from .volumes import verify_was, unsupported_requisites
         _vh_all = vol_hits_by_idx.get(idx) or {}
+        # v0.62, D-16: без «or hits» — «было» сверяется ТОЛЬКО с фрагментами тома ООС; раньше при сбое поиска по тому
+        # цитата из чужого документа (ПОС) получала «подтверждено в томе»
         _pool = [h for hs in _vh_all.values() for h in hs] or [
-            h for h in hits if (h.get("payload") or {}).get("file") in oos_files] or hits
+            h for h in hits if (h.get("payload") or {}).get("file") in oos_files]
         was_verified, was_score = False, 0.0
         if (data.get("edit_was") or "").strip():
             vw = verify_was(data["edit_was"], _pool)
@@ -2416,7 +2438,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             _tv0 = (tv_by_idx.get(idx) or [""])[0]
             data["edit_location"] = (f"Том {_tv0}, " if _tv0 else "") + (_from_remark or "место уточнить")
         if was_verified:
-            _src = _locate_in_hits(data.get("edit_was", ""), hits) or {}
+            _src = _locate_in_hits(data.get("edit_was", ""), _pool) or {}     # v0.62, D-16: страница — из тома
             if _src.get("loc") and _src["loc"] not in (data.get("edit_location") or ""):
                 data["edit_location"] = (data.get("edit_location") or "").rstrip(" ;") + f" ({_src['loc']})"
         # МЕСТО ПРАВКИ ПРОТИВ АДРЕСА ЗАМЕЧАНИЯ (v0.58; Т9/Т11: сверялся только номер тома) — пункт/таблица/приложение/
@@ -2481,7 +2503,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             "edit_shall": data.get("edit_shall", ""),
             # ГДЕ НАЙДЕНО «БЫЛО» (ТЗ 08.09: «как было — том, страница, текст
             # страницы»): фрагмент контекста, в котором цитата действительно есть
-            "edit_was_src": _locate_in_hits(data.get("edit_was", ""), hits) or {},
+            "edit_was_src": _locate_in_hits(data.get("edit_was", ""), _pool) or {},   # v0.62, D-16: из тома
             "edit_was_unverified": data.get("edit_was_unverified", ""),
             "was_verified": was_verified,
             "was_score": was_score,
@@ -2521,6 +2543,14 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             "user_answer": None,
             "error": res.get("error"),
         })
+        # v0.62, D-16: фактически ответившая модель (ответил запасной — и почему) и сбои прицельного поиска
+        _ai = res.get("ai") or {}
+        if _ai.get("model"):
+            answers[-1]["ai_model"] = f"{_ai.get('provider')} · {_ai.get('model')}"
+            if _ai.get("fallback"):
+                answers[-1]["ai_fallback"] = f"основной ИИ ({_ai.get('primary')}) недоступен: {_ai.get('reason') or '—'}"
+        if (_col.get("gaps") or {}).get(idx):
+            answers[-1]["context_gaps"] = list(dict.fromkeys(_col["gaps"][idx]))
         if progress:
             progress(idx + 1, len(remarks), f"Замечание {r.number}")
 
@@ -2607,6 +2637,13 @@ def _save_merged(project: str, remarks: list, by_num: dict[str, dict],
         "provenance": _provenance(cfg, object_type),   # снимок пайплайна (атрибуция регрессий)
         "answers": ordered,
     }
+    _am: dict[str, int] = {}                    # v0.62, D-16: какие модели фактически ответили (запасные — с пометкой)
+    for _a in ordered:
+        if _a.get("ai_model"):
+            _k = _a["ai_model"] + (" (запасной)" if _a.get("ai_fallback") else "")
+            _am[_k] = _am.get(_k, 0) + 1
+    if _am:
+        out["provenance"]["answer_models"] = _am
     _save(project, out)
     return out
 
@@ -2629,6 +2666,7 @@ def _save(project: str, data: dict) -> Path:
     # одного процесса (пути без замка) не переименуют один и тот же tmp
     tmp = p.with_suffix(f".{os.getpid()}-{_threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    _backup_answers(p)                          # v0.62, D-18: прежняя (целая) версия — в answers.json.bak
     _replace_atomic(tmp, p)
     return p
 
@@ -2697,7 +2735,10 @@ def load_answers(project: str) -> dict[str, Any]:
     p = project_paths(project)["answers"]
     if not p.exists():
         return {}
-    return json.loads(p.read_text(encoding="utf-8"))
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except ValueError as e:                     # v0.62, D-18: понятная ошибка и где резервная копия
+        raise AnswersFileBroken(_broken_answers_text(p, e)) from e
 
 
 def _audit_entry(data: dict, number: str, status: str,
@@ -2925,8 +2966,22 @@ def _edit_answer(project: str, number: str, fields: dict) -> dict:
                 _reflag(project, [a], _texts)
                 a["flags_rechecked_at"] = datetime.now().isoformat(timespec="seconds")
                 a.pop("flags_stale", None)   # ревью v0.59b (F14): отметки до правки ставились без своей перепроверки
-        except Exception:  # noqa: BLE001 — перепроверка вторична, правка сохраняется
+            else:
+                # v0.62, D-02: томов нет — раньше перепроверка молча не выполнялась, и выдуманные ссылки и числа правки
+                # уходили в сдаточные без пометок. Теперь — сверка с источниками ответа (без текста томов) и отметка
+                # «пометки не перепроверены» до полной перепроверки по томам
+                a["flags_stale"] = True
+                warnings.append(STALE_NO_VOLUMES)
+                try:
+                    _reflag(project, [a], {})
+                except Exception as _ex:  # noqa: BLE001
+                    print(f"[m4] сверка правки №{number} с источниками не выполнена: {_ex}", flush=True)
+        except Exception as ex:  # noqa: BLE001 — перепроверка вторична, правка сохраняется
             a["flags_stale"] = True
+            # v0.62, D-02: сбой — не молча (раньше даже не печатался)
+            print(f"[m4] перепроверка пометок №{number} после правки не выполнена: {ex}", flush=True)
+            warnings.append(f"пометки ответа не перепроверены после правки (сбой: {str(ex)[:120]}) — нажмите "
+                            f"«🔎 Проверить размещение правок»")
     _save(project, data)
     dec = project_paths(project)["decisions"]
     with dec.open("a", encoding="utf-8") as f:
@@ -3298,10 +3353,95 @@ def _main() -> None:
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         st = read_answers_state(a.project)
+        # v0.62, D-18: файл ответов повреждён — не обещать «готовые сохранены»; кнопка — настоящая («⏯ Продолжить» нет)
         st.update({"status": "error", "pid": 0,
-                   "message": f"Ошибка: {e}. Готовые ответы сохранены — "
-                              f"«⏯ Продолжить» доделает остальные."})
+                   "message": (f"Ошибка: {e}" if isinstance(e, AnswersFileBroken) else
+                               f"Ошибка: {e}. Готовые ответы сохранены — повторное нажатие "
+                               f"«① Найти ответы» доделает остальные.")})
         write_answers_state(a.project, st)
+
+
+# ─────────── v0.62, D-16: сбои прицельного поиска по замечаниям (context_gaps) ───────────
+_GAPS_CUR: "dict[int, list[str]] | None" = None
+
+
+def _gap(k: int, text: str) -> None:
+    """Записать сбой поиска для замечания k текущего сбора контекста (collect_context_hits)."""
+    if _GAPS_CUR is not None:
+        _GAPS_CUR.setdefault(k, []).append(text)
+
+
+# ─────────── v0.62, D-18: резервная копия answers.json и понятная ошибка при битом файле ───────────
+class AnswersFileBroken(ValueError):
+    """answers.json не читается (обрезан, испорчен) — текст говорит, что делать и где резервная копия."""
+
+
+def _backup_answers(p: Path) -> None:
+    """Перед заменой answers.json — копия прежнего в answers.json.bak, только если прежний читается (битый файл
+    резервную копию не затирает). Сбой копирования запись ответов не роняет."""
+    import shutil
+    try:
+        if p.exists():
+            json.loads(p.read_text(encoding="utf-8"))
+            shutil.copy2(p, p.with_name(p.name + ".bak"))
+    except Exception as e:  # noqa: BLE001
+        print(f"[block1] резервная копия answers.json не сделана: {e}", flush=True)
+
+
+def _broken_answers_text(p: Path, e: Exception) -> str:
+    bak = p.with_name(p.name + ".bak")
+    why = str(e)[:90]
+    try:
+        n = len(json.loads(bak.read_text(encoding="utf-8")).get("answers") or [])
+        when = datetime.fromtimestamp(bak.stat().st_mtime).strftime("%d.%m.%Y %H:%M")
+        return (f"файл ответов answers.json повреждён ({why}). Есть резервная копия answers.json.bak от {when} "
+                f"(ответов: {n}). Восстановить: закройте программу и в папке {p.parent} замените answers.json "
+                f"файлом answers.json.bak")
+    except Exception:  # noqa: BLE001
+        return (f"файл ответов answers.json повреждён ({why}), резервной копии нет. Восстановите answers.json из "
+                f"экспорта объекта или удалите его (в папке {p.parent}) и сформируйте ответы заново «① Найти ответы» — "
+                f"решения эксперта при этом пропадут")
+
+
+# ─────────── v0.62, D-02: пометки ответов, правленых без перепроверки (flags_stale) ───────────
+STALE_LABEL = "пометки не перепроверены"
+STALE_NO_VOLUMES = ("исходные тома во ВЫГРУЗКУ не загружены — ссылки и числа «стало» сверены только с источниками ответа; "
+                    "загрузите тома и нажмите «🔎 Проверить размещение правок»")
+
+
+def recheck_stale_flags(project: str) -> dict:
+    """Перепроверить пометки только у ответов с flags_stale (правленых без перепроверки) по текстам томов — перед
+    сдаточными документами. Под замком записи answers.json: копии — вне замка, слияние — только если поля эксперта за
+    это время не менялись (как reverify_answers_locked). Томов нет — ничего не меняется, отметка остаётся."""
+    import copy
+    with _ANSWERS_LOCK:
+        data = load_answers(project) or {}
+        stale = [copy.deepcopy(a) for a in data.get("answers", []) if a.get("flags_stale")]
+        base = {str(a.get("number")): {k: copy.deepcopy(a.get(k)) for k in REVERIFY_KEEP_KEYS} for a in stale}
+    if not stale:
+        return {"stale": 0, "rechecked": 0}
+    from .volumes import _reflag, volume_texts
+    texts = volume_texts(project)
+    if not texts:
+        return {"stale": len(stale), "rechecked": 0, "error": STALE_NO_VOLUMES}
+    _reflag(project, stale, texts)
+    now = datetime.now().isoformat(timespec="seconds")
+    for a in stale:
+        a["flags_rechecked_at"] = now
+        a.pop("flags_stale", None)
+    n = 0
+    with _ANSWERS_LOCK:
+        data = load_answers(project) or {}
+        by = {str(a.get("number")): a for a in data.get("answers", [])}
+        for a in stale:
+            cur = by.get(str(a.get("number")))
+            if cur is not None and all(cur.get(k) == base[str(a.get("number"))].get(k) for k in REVERIFY_KEEP_KEYS):
+                cur.clear()
+                cur.update(a)
+                n += 1
+        if n:
+            _save(project, data)
+    return {"stale": len(stale), "rechecked": n}
 
 
 if __name__ == "__main__":

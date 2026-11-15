@@ -169,9 +169,18 @@ def statuses_warning(project: str) -> str:
         meta = volume_statuses_meta(project)
     except Exception:  # noqa: BLE001
         return ""
+    if meta.get("broken"):                     # v0.62, D-03: перечень повреждён — не молчать
+        return "⚠ " + str(meta.get("note") or "перечень корректировки томов повреждён — сформируйте тома заново")
+    # v0.62, D-01/D-04: незагруженный том и том, не записанный при последней корректировке (файл был открыт), — статусов
+    # «в томе» у их правок нет; сказать почему
+    rep_ = meta.get("report") or {}
+    extra = [str(m.get("text")) for m in rep_.get("missing_volumes") or [] if isinstance(m, dict) and m.get("text")]
+    extra += [f"⚠ {v.get('volume')} не записан при последней корректировке: {v.get('error')}"
+              for v in rep_.get("volumes") or [] if isinstance(v, dict) and v.get("busy")]
     if not meta.get("stale") or meta.get("changed"):
-        return ""
-    return "⚠ статусы «в томе» — " + str(meta.get("note") or "по записи томов; ответы менялись позже — перезапишите тома")
+        return "; ".join(extra)
+    return "; ".join(["⚠ статусы «в томе» — " + str(meta.get("note") or "по записи томов; ответы менялись позже — "
+                                                                       "перезапишите тома")] + extra)
 
 
 def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> Path:

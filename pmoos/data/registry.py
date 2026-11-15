@@ -312,7 +312,9 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
                 continue
 
     reg["scanned_chunks"] = seen
-    save_registry(project, reg)
+    with _REG_LOCK:                             # v0.62, D-09: ввод эксперта за время сбора — поверх собранного
+        _keep_expert_values(project, inds)
+        save_registry(project, reg)
     return reg
 
 
@@ -364,32 +366,34 @@ def render_source_page(project: str, file: str, loc: str) -> bytes | None:
 def set_value(project: str, key: str, value: str, *, unit: str = "",
               note: str = "") -> dict:
     """Ручной ввод/правка значения (ТЗ: «возможность внесения вручную»)."""
-    reg = load_registry(project)
-    rec = reg.setdefault("indicators", {}).setdefault(key, {})
-    meta = _BY_KEY.get(key, {})
-    rec.setdefault("label", meta.get("label", key))
-    rec["unit"] = unit or rec.get("unit") or meta.get("unit", "")
-    rec["value"] = _norm_num(value)
-    rec["source"] = "manual"
-    rec["note"] = note
-    rec["provenance"] = {"file": "введено вручную", "section": "", "loc": ""}
-    rec["conflict"] = False
-    save_registry(project, reg)
+    with _REG_LOCK:                             # v0.62, D-09: чтение-изменение-запись — под замком сбора
+        reg = load_registry(project)
+        rec = reg.setdefault("indicators", {}).setdefault(key, {})
+        meta = _BY_KEY.get(key, {})
+        rec.setdefault("label", meta.get("label", key))
+        rec["unit"] = unit or rec.get("unit") or meta.get("unit", "")
+        rec["value"] = _norm_num(value)
+        rec["source"] = "manual"
+        rec["note"] = note
+        rec["provenance"] = {"file": "введено вручную", "section": "", "loc": ""}
+        rec["conflict"] = False
+        save_registry(project, reg)
     return reg
 
 
 def choose_variant(project: str, key: str, value: str) -> dict:
     """Выбрать, какое из расходящихся значений считать верным."""
-    reg = load_registry(project)
-    rec = reg.setdefault("indicators", {}).setdefault(key, {})
-    for v in rec.get("variants", []):
-        if v["value"] == value:
-            rec["value"] = value
-            rec["source"] = "chosen"
-            rec["provenance"] = (v.get("sources") or [{}])[0]
-            rec["conflict"] = False
-            break
-    save_registry(project, reg)
+    with _REG_LOCK:                             # v0.62, D-09
+        reg = load_registry(project)
+        rec = reg.setdefault("indicators", {}).setdefault(key, {})
+        for v in rec.get("variants", []):
+            if v["value"] == value:
+                rec["value"] = value
+                rec["source"] = "chosen"
+                rec["provenance"] = (v.get("sources") or [{}])[0]
+                rec["conflict"] = False
+                break
+        save_registry(project, reg)
     return reg
 
 
@@ -413,3 +417,25 @@ def summary(project: str) -> dict:
             "не найдено": len(INDICATORS) - len(filled),
             "расхождений": len(conflicts(project)),
             "просмотрено фрагментов": reg.get("scanned_chunks", 0)}
+
+
+# ─────────── v0.62, D-09: ввод эксперта во время сбора показателей не теряется ───────────
+import threading as _threading
+
+_REG_LOCK = _threading.RLock()     # ручной ввод / выбор варианта / итог сбора — в процессе интерфейса по очереди
+
+
+def _keep_expert_values(project: str, inds: dict) -> None:
+    """Перед сохранением собранного: значения, которые эксперт вписал или выбрал (source manual/chosen) в файле
+    реестра — в том числе ЗА ВРЕМЯ сбора (десятки секунд), — переносятся поверх собранного. Раньше сбор писал свою
+    копию, прочитанную в начале, и ручное значение молча пропадало. (Между процессами — индексация пишет реестр в своём
+    процессе — замок не действует, но перечитывание прямо перед записью сужает окно до долей секунды.)"""
+    fresh = (load_registry(project).get("indicators") or {})
+    for key, frec in fresh.items():
+        if not isinstance(frec, dict) or frec.get("source") not in ("manual", "chosen"):
+            continue
+        rec = inds.setdefault(key, {})
+        for k in ("value", "source", "provenance", "note", "unit"):
+            if k in frec:
+                rec[k] = frec[k]
+        rec["conflict"] = False

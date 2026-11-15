@@ -8945,10 +8945,6 @@ def _main() -> None:
         write_state(a.project, st)
 
 
-if __name__ == "__main__":
-    _main()
-
-
 # ───────────── v0.62 (аудит, C-05): таблица разметки ИИ → таблица Word ─────────────
 _MD_ESC_PIPE = "\ue001"
 _MD_LIST_PIPE_RX = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+(?=\|)")
@@ -8988,3 +8984,7 @@ def _md_subheader(row: list[str], h_n: int, ncols: int) -> bool:
     left = [row[j] if j < len(row) else "" for j in range(0, h_n - 1)]
     return (all(c.strip() and len(c) <= 40 and not _MD_NUMLIKE_RX.fullmatch(c) for c in extra)
             and not any(c.strip() for c in left))
+
+
+if __name__ == "__main__":
+    _main()

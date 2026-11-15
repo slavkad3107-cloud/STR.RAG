@@ -79,6 +79,9 @@ def _ocr_cache_put(key: str, val: str) -> None:
         pass
 
 
+_OCR_WARNED = False  # v0.62, D-07
+
+
 def _ocr_page(pix_bytes: bytes, lang: str) -> str:
     key = hashlib.sha256(lang.encode("utf-8") + b"\x00" + pix_bytes).hexdigest()
     cached = _ocr_cache_get(key)
@@ -90,7 +93,12 @@ def _ocr_page(pix_bytes: bytes, lang: str) -> str:
         import pytesseract
         img = Image.open(io.BytesIO(pix_bytes))
         txt = pytesseract.image_to_string(img, lang=lang) or ""
-    except Exception:
+    except Exception as e:  # noqa: BLE001
+        # v0.62, D-07: сбой распознавания — в журнал индексации (один раз за процесс), а не молча
+        global _OCR_WARNED
+        if not _OCR_WARNED:
+            _OCR_WARNED = True
+            print(f"[loaders] распознавание (OCR) не работает: {type(e).__name__}: {str(e)[:200]}", flush=True)
         return ""
     _ocr_cache_put(key, txt)
     return txt

@@ -520,9 +520,9 @@ def test_apply_safety_rules(tmp_path, monkeypatch):
     import docx.document
     monkeypatch.setattr(docx.document.Document, "save",
                         lambda self, p: (_ for _ in ()).throw(PermissionError("open in Word")))
-    import pytest as _pt
-    with _pt.raises(PermissionError):
-        DW.write_corrected_volumes("БЕЗ", [str(src)])
+    # v0.62, D-04: файл открыт в Word — не исключение на весь раздел, а понятная ошибка у тома (остальные тома пишутся)
+    outs_b, failed_b = DW.write_corrected_volumes("БЕЗ", [str(src)])
+    assert not outs_b and any("открыт в другой программе" in f for f in failed_b)
     assert not any(k[0] == str(src) for k in DW._PLAN_CACHE)
     monkeypatch.undo()
     monkeypatch.setattr(_DWflag, "INSERT_UNDER_HEADING", True)   # undo() снял флаг — ставим снова

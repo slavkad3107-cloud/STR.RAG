@@ -84,7 +84,8 @@ def test_p1_server_passes_volume_edits_and_returns_warnings(data_dir):
     r = S.api_answer_edit({}, {"project": "Т9П1", "number": "34", "fields": {
         "edit_shall": "Высота 7 м",
         "volume_edits": {"6.2": {"edit_shall": "Высота источника 2 м", "was_verified": False, "junk": 1}}}})
-    assert r["ok"] and r["status"] == "edited" and r["warnings"] == []
+    # v0.62, D-02: томов во ВЫГРУЗКЕ нет — единственное предупреждение: пометки сверены только с источниками
+    assert r["ok"] and r["status"] == "edited" and [w for w in r["warnings"] if "не загружены" not in w] == []
     a = load_answers("Т9П1")["answers"][0]
     assert a["volume_edits"]["6.2"]["edit_shall"] == "Высота источника 2 м"
     assert a["volume_edits"]["6.2"]["edit_was"] == "Высота 5 м"          # не присланное не тронуто
