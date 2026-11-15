@@ -1873,26 +1873,36 @@ def _start_note(text: str):
     if not _UI_NOTES or os.environ.get("STRRAG_NO_MSGBOX"):
         return lambda: None
     title = "СТРОЙ.RAG — запуск (проверка)"
+    import time
+    done = threading.Event()
+    tid = {"id": 0}
     try:
         import ctypes
-        user32 = ctypes.windll.user32
-        th = threading.Thread(target=lambda: user32.MessageBoxW(None, text, title, 0x40 | 0x10000 | 0x40000),
-                              daemon=True)
+        user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+
+        def show() -> None:
+            tid["id"] = kernel32.GetCurrentThreadId()
+            if not done.is_set():              # проверка уже кончилась — окно не нужно
+                user32.MessageBoxW(None, text, title, 0x40 | 0x10000 | 0x40000)
+        th = threading.Thread(target=show, daemon=True)
         th.start()
     except Exception:  # noqa: BLE001
         return lambda: None
 
     def close() -> None:
+        """Перепроверка R-E-15: закрыть ВСЕГДА — признак до показа и WM_CLOSE окнам потока окна, пока поток жив
+        (окно, появившееся позже, тоже закроется); не дольше 5 с."""
+        done.set()
         try:
-            for _ in range(10):
-                hwnd = user32.FindWindowW(None, title)
-                if hwnd:
-                    user32.PostMessageW(hwnd, 0x0010, 0, 0)        # WM_CLOSE
-                    return
-                time.sleep(0.05)
+            proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(
+                lambda hwnd, _l: bool(user32.PostMessageW(hwnd, 0x0010, 0, 0)) or True)      # WM_CLOSE
+            t_end = time.time() + 5
+            while th.is_alive() and time.time() < t_end:
+                if tid["id"]:
+                    user32.EnumThreadWindows(tid["id"], proc, 0)
+                th.join(0.1)
         except Exception:  # noqa: BLE001
             pass
-    import time
     return close
 
 
