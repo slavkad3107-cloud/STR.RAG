@@ -3531,7 +3531,8 @@ def _novol_norm(s: str) -> str:
 
 def _novol_in_old(label, old_norm: str) -> bool:
     """Пометка относится к тексту, который был и до правки (тогда её не ставим): сущность — по тексту; число — по
-    самому числу (с запятой или точкой), как отдельное число."""
+    самому числу (с запятой или точкой), как отдельное число; число с единицей («2 м», «2 га», «27 м3») — вместе с
+    единицей (повторная проверка R_D, R-D-08: «2 м» не считалось новым, если где-то в прежнем тексте было «2»)."""
     s = str(label)
     if s.endswith(_CALC_LABEL):
         s = s[: -len(_CALC_LABEL)]
@@ -3542,8 +3543,12 @@ def _novol_in_old(label, old_norm: str) -> bool:
     if not m:
         return False
     num = m.group(1)
+    unit = _novol_norm(s[m.end():]).split(" ")[0] if s[m.end():].strip() else ""
     for v in {num, num.replace(",", "."), num.replace(".", ",")}:
-        if re.search(r"(?<![\d.,])" + re.escape(v) + r"(?![\d])", old_norm):
+        if unit:
+            if re.search(r"(?<![\d.,])" + re.escape(v) + r"\s?" + re.escape(unit) + r"(?![а-яa-z0-9])", old_norm):
+                return True
+        elif re.search(r"(?<![\d.,])" + re.escape(v) + r"(?![\d])", old_norm):
             return True
     return False
 
