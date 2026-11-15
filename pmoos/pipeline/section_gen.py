@@ -249,12 +249,31 @@ def form_units(target: str) -> list[dict]:
 _STATUS_RX = re.compile(r"^[\s*_#>]*СТАТУС\s*:\s*[*_]*\s*(ДОСТАТОЧНО|НЕДОСТАТОЧНО|ЧАСТИЧНО)[^\n]*", re.I | re.M)
 
 
+def _status_search(text: str):
+    """То же, что _STATUS_RX.search(text), но за линейное время: регэксп с «^[\\s…]*» в режиме re.M на ряду пустых строк
+    (сбой модели — тысячи переводов строк) с каждой строки заново пробегал весь ряд (20 тыс. строк — 10 с). Ищем слово
+    «СТАТУС», от него назад — начало самой ранней строки, от которой до слова только пробелы и знаки разметки, и
+    сверяем регэкспом с этого места (финальная приёмка v0.59c)."""
+    for mm in re.finditer(r"СТАТУС", text, re.I):
+        q = mm.start()
+        while q > 0 and (text[q - 1].isspace() or text[q - 1] in "*_#>"):
+            q -= 1
+        if q > 0:                             # слева текст: совпадение — с начала следующей строки
+            q = text.find("\n", q, mm.start()) + 1
+            if q <= 0:
+                continue
+        m = _STATUS_RX.match(text, q)
+        if m:
+            return m
+    return None
+
+
 def _parse_status(text: str) -> tuple[bool, str, str]:
     """(достаточно?, что нужно, текст без строки статуса). Модель может обернуть
     строку статуса в markdown («**СТАТУС: …**») и продолжить перечень «нужно»
     списком на следующих строках — забираем его целиком (16.09.2026).
     «СТАТУС: ЧАСТИЧНО» (ответ на повторный запрос) — текст есть."""
-    m = _STATUS_RX.search(text or "")
+    m = _status_search(text or "")
     if not m:
         return True, "", (text or "").strip()
     ok = m.group(1).upper() in ("ДОСТАТОЧНО", "ЧАСТИЧНО")
@@ -1774,10 +1793,11 @@ def _fix_permille(text: str, context: str) -> str:
     if not text or not context:
         return text
     ctx = _norm_fragment(context)
-    per = {_gcanon(m.group(1)) for m in re.finditer(r"(\d+(?:[.,]\d+)?)\s?‰", ctx)}
+    # («(?<!\d)» — число берётся с первой цифры; без него ряд цифр без разделителей разбирался с каждой цифры заново)
+    per = {_gcanon(m.group(1)) for m in re.finditer(r"(?<!\d)(\d+(?:[.,]\d+)?)\s?‰", ctx)}
     if not per:
         return text
-    pct = {_gcanon(m.group(1)) for m in re.finditer(r"(\d+(?:[.,]\d+)?)\s?%", ctx)}
+    pct = {_gcanon(m.group(1)) for m in re.finditer(r"(?<!\d)(\d+(?:[.,]\d+)?)\s?%", ctx)}
     cand = per - pct
     if not cand:
         return text
@@ -3602,11 +3622,48 @@ def _num_on_page(src: "_Src", f: str, p: int, num: str) -> bool:
 # теле тома по тексту (номера страниц в оглавлении устаревают: «кадры … 78», а раздел на стр. 86); заголовка нет —
 # страница тома, где утверждение подтверждается лучше всего (≥ 75 %, единственная). Нашлось — номер меняется сам
 # (журнал), нет — «◈ ПРОВЕРИТЬ: ссылка на оглавление».
-_TOC_ENTRY_RX = re.compile(r"([^…|]{4,220}?)\s*\.?\s*(?:\.{3,}|…{2,}|(?:\.\s){3,})\s*(\d{1,3})(?!\d)")
+# Ревизия v0.59c (поиск опасных регэкспов): прежняя строка оглавления «([^…|]{4,220}?)\s*\.?\s*(?:\.{3,}|…{2,}|(?:\.\s){3,})
+# \s*(\d{1,3})» на странице из точек без номера страницы росла кубически (ленивый заголовок × откат отточия × позиции:
+# «. » × 400 — 3,7 с, × 2000 — минуты; такая страница — черта из точек или OCR-мусор). Теперь ищется само отточие — только с
+# начала ряда (lookbehind), заголовок — текст перед ним (_toc_entry_pairs); время линейно.
+_TOC_LEADER_RX = re.compile(r"(?:(?<![.…])\.{3,}|(?<!…)…{2,}|(?<![.…])(?<!\.\s)\.(?:\s\.){2,})\s*(\d{1,3})(?!\d)")
+
+
+def _toc_entry_pairs(text: str) -> list[tuple[str, str]]:
+    """Строки оглавления страницы: [(текст перед отточием — заголовок с номером раздела, номер страницы)]: заголовок — до
+    220 знаков перед отточием, после предыдущей строки и после последнего «…» / «|» (как у прежнего регэкспа)."""
+    out: list[tuple[str, str]] = []
+    prev = 0
+    for m in _TOC_LEADER_RX.finditer(text or ""):
+        raw = text[max(prev, m.start() - 220):m.start()]
+        cut = max(raw.rfind("…"), raw.rfind("|"))
+        if cut >= 0:
+            raw = raw[cut + 1:]
+        prev = m.end()
+        if len(raw.strip(" .")) >= 4:
+            out.append((raw, m.group(1)))
+    return out
 _TOC_LEAD_RX = re.compile(r"^\s*(?:\d+\s*\(продолжение\s+таблицы\)\s*)?(?:\d+(?:\.\d+)*[.)]?\s+)?")
 _TOC_HYPH_RX = re.compile(r"(?<=[а-яёa-z])[-‑]\s*(?=[а-яёa-z])")
-_TOC_ABOUT_DOC_RX = re.compile(r"(?<![а-яё])том\w*\s+\d|(?<![а-яё])отч[её]т\w*\s+(?:по|об?)\s|состав\w*\s+(?:проект|тома|"
-                               r"документац)|(?<![а-яё])раздел\w*\s+(?:ПД|проектн)", re.I)
+# v0.59c (Т14в, 1.4): речь о составе / перечне документов, томов, разделов, чертежей — «Проектная документация включает в
+# себя следующие основные документы [том 3.8.2, стр. 3]:», «перечень документов и чертежей», «Том 3.8.1 включает чертежи и
+# пояснительную записку»; одно правило и для ссылки на страницу содержания (fix_toc_refs — содержание и есть источник), и для
+# просьбы «◈ ВНЕСТИ» о составе (_vn_named — страница содержания, названная ИИ, проверяется). Ревизия v0.59c: слова «том»,
+# «раздел», «документ» — только целым словом («автомобилей», «потом» — не «том»).
+_DOC_WORD = r"(?<![а-яё])(?:документ\w*|чертеж\w*|том(?:а|ов|е|у|ом|ами|ах|ы)?|раздел\w*|лист\w*|материал\w*|графическ\w*|" \
+            r"пояснительн\w*\s+записк\w*|записк\w*|ведомост\w*)(?![а-яё])"
+_DOC_COMPOSITION = (r"(?<![а-яё])(?:перечень|перечн\w*|состав\w*|содержани\w*|список\w*|ведомост\w*)\s+(?:\w+\s+){0,3}?" + _DOC_WORD
+                    + r"|(?<![а-яё])(?:документ\w*|чертеж\w*|том(?:а|ов|е|у|ом|ами|ах|ы)?|раздел\w*)(?![а-яё])\s+(?:\w+\s+){0,2}?"
+                    r"(?<![а-яё])(?:перечн|состав|содержан)"
+                    r"|документаци\w*\s+(?:включает|состоит|содержит)|(?:включает|содержит|состоит)\s+(?:в\s+себя\s+|из\s+)?"
+                    r"(?:следующ\w+\s+)?(?:основн\w+\s+)?" + _DOC_WORD)
+_TOC_ABOUT_DOC_RX = re.compile(r"(?<![а-яё])том\w*\s+\d|(?<![а-яё])отч[её]т\w*\s+(?:по|об?)\s|(?<![а-яё])состав\w*\s+(?:проект|"
+                               r"тома|документац)|(?<![а-яё])раздел\w*\s+(?:ПД|проектн)|" + _DOC_COMPOSITION, re.I)
+# пункт перечня документов тома («— Чертежи (план расстановки …)», «— Пояснительная записка», «— Ведомости …») со ссылкой
+# на страницу содержания — сам строка содержания; на страницу «мероприятий» по совпадению слов его не уводим (v0.59c)
+_TOC_DOC_ITEM_RX = re.compile(r"^\s*(?:чертеж|пояснительн\w+\s+записк|ведомост|состав\s+проектн|содержани[ея](?=\s*$)|"
+                              r"графическ\w+\s+(?:часть|материал)|текстов\w+\s+часть|приложени|спецификаци|сводн\w+\s+"
+                              r"ведомост|план\w*\s+(?:расстановки|организации)|схем\w*\s+(?:установки|организации))", re.I)
 # v0.59 (проверка gen, Р-1): слово «Содержание» в начале страницы — оглавление только как ЗАГОЛОВОК: дальше «тома»,
 # «отчётной документации», штамп («Стадия Лист Листов»), номер («Содержание 8»), черта таблицы, строка оглавления с
 # большой буквы («Содержание Общая характеристика …», «Оглавление Светотехнический расчет») или конец текста.
@@ -3626,19 +3683,47 @@ def _toc_page(src: "_Src", f: str, p: int) -> bool:
     return src._ptxt[key]
 
 
+def _toc_doclist(src: "_Src", f: str, p: int) -> bool:
+    """Страница — «Содержание тома»: перечень документов (ПЗ, ведомости, чертежи), а не разделов текста (v0.59c)."""
+    key = ("tocdoc", f, p)
+    if key not in src._ptxt:
+        src._ptxt[key] = bool(_VN_CONTENTS_RX.search(src.page_text(f, p)))
+    return src._ptxt[key]
+
+
+def _toc_doc_entry(src: "_Src", f: str, p: int, claim: str) -> bool:
+    """Утверждение — пункт перечня документов на странице «Содержание тома»: короткое (до 8 слов) название, которое стоит
+    на этой странице ЦЕЛИКОМ («Ведомость установки дорожных знаков», «Пояснительная записка»; скобки не в счёт); совсем
+    короткое (до 4 слов) — хватает всех основ. Ревизия v0.59c: раньше хватало ≤ 6 слов, и «Расчётная скорость принята
+    80 км/ч [стр. 3]», «Мероприятия по безопасности движения предусмотрены [стр. 3]» (все основы есть на странице
+    содержания) тоже считались пунктом — ни пометки, ни замены на страницу раздела."""
+    core = re.sub(r"\([^()]*\)", " ", _norm_chars(claim or ""))
+    words = re.findall(r"[А-Яа-яЁёA-Za-z]{2,}", core)
+    if not words or len(words) > 8:
+        return False
+    t = _TOC_HYPH_RX.sub("", re.sub(r"\s+", " ", _claim_page_text(src, f, p)))
+    phrase = _TOC_HYPH_RX.sub("", re.sub(r"\s+", " ", " ".join(words).lower().replace("ё", "е")))
+    if phrase in t:
+        return True
+    _nums, stems = _claim_tokens(core)
+    if not stems:
+        return len(words) <= 4
+    return len(words) <= 4 and all(st in t for st in stems)
+
+
 def _toc_entries(src: "_Src", f: str, p: int) -> list[tuple[str, int]]:
     """Строки оглавления страницы: [(заголовок без номера раздела, страница по оглавлению)]."""
     out: list[tuple[str, int]] = []
     seen: set[str] = set()
-    for m in _TOC_ENTRY_RX.finditer(src.page_text(f, p)):
-        title = _TOC_LEAD_RX.sub("", m.group(1)).strip(" .")
+    for raw, pg in _toc_entry_pairs(src.page_text(f, p)):
+        title = _TOC_LEAD_RX.sub("", raw.strip()).strip(" .")
         if len(re.findall(r"[А-Яа-яЁёA-Za-z]{3,}", title)) < 2:
             continue
         key = title.lower()
         if key in seen:
             continue
         seen.add(key)
-        out.append((title, int(m.group(2))))
+        out.append((title, int(pg)))
     return out
 
 
@@ -3714,8 +3799,8 @@ def fix_toc_refs(text: str, src: "_Src | None", log: list | None = None) -> str:
                 claim = re.sub(r"^\s*(?:[—–\-•*]|\d{1,2}[.)])\s*", "", _REF_RX.sub(" ", core[pos:m.start()]))
                 inner = inner0 = _norm_chars(m.group(1))
                 # утверждение о самом томе («Том 3.8.1 (ТСОДД) – данные о …», «состав проекта») — его содержание и
-                # есть источник, ссылка на «Содержание тома» верна
-                about_doc = bool(_TOC_ABOUT_DOC_RX.search(claim))
+                # есть источник, ссылка на «Содержание тома» верна; v0.59c: и пункт перечня документов тома
+                about_doc = bool(_TOC_ABOUT_DOC_RX.search(claim) or _TOC_DOC_ITEM_RX.match(claim))
                 for f0, pgs in _parse_refs(inner):
                     f = src.resolve(f0)
                     if not f or not pgs or len(pgs) > 4 or about_doc:
@@ -3723,6 +3808,8 @@ def fix_toc_refs(text: str, src: "_Src | None", log: list | None = None) -> str:
                     for p in pgs:
                         if not _toc_page(src, f, p):
                             continue
+                        if _toc_doclist(src, f, p) and _toc_doc_entry(src, f, p, claim):
+                            continue          # v0.59c: название документа со страницы «Наименование документа» — её пункт
                         q, title = _toc_target(src, f, p, claim)
                         if q is not None and q != p:
                             new = _ref_replace_page(inner, f0, p, q)
@@ -5919,7 +6006,9 @@ _VN_ABBR = {
 _VN_NUMERIC_RX = re.compile(r"составля|значени|величин|глубин|площад|расстояни|численност|продолжительн|количеств|"
                             r"объ[её]м|протяж[её]нн|высот|ширин|скорост|температур|осадк|уровн|дба|мощност|расход|"
                             r"сколько|размер|показател", re.I)
-_VN_NUM = r"\d+(?:[.,]\d+)?\s*"
+# (?<!\d) — число только с начала (ревизия v0.59c, поиск опасных регэкспов: без него на ряду из 2000 цифр без единицы
+# «\d+» откатывался с каждой позиции — 1,7 с, квадратично)
+_VN_NUM = r"(?<!\d)\d+(?:[.,]\d+)?\s*"
 _VN_VALUE_RX = re.compile(_VN_NUM + r"(?:м\b|м²|м2|м³|м3|км|га|%|чел|мес|дн|сут|дб|мм|см|°|т\b|т/|кг|лет|год|"
                           r"шт|ед|л/|м/с)", re.I)
 # единица — по тому, о какой величине просят («площадь» — м² или га, а не «46 шт»)
@@ -6002,9 +6091,13 @@ _VN_CONJ = (r"так\s+как|поскольку|потому\s+что|т\.\s*к
             r"что(?:бы)?(?![а-яё])|котор\w+|где(?![а-яё])|когда(?![а-яё])|если(?![а-яё])")
 _VN_PK_TAIL = (r"(?:по|для|на|в)\s+(?:все[мх]|каждо\w+|обо\w+|разбивке|разрезе)(?![а-яё])|по\s+(?:ПК|пусков\w+)(?![а-яё])|"
                r"отдельно(?![а-яё])")
-_VN_CONT_RX = re.compile(r"\s*(?:" + _VN_CONJ + r"|а\s+не(?![а-яё])|но(?![а-яё])|" + _VN_PK_TAIL +
+_VN_CONT_RX = re.compile(r"(?<!\s)\s*(?:" + _VN_CONJ + r"|а\s+не(?![а-яё])|но(?![а-яё])|" + _VN_PK_TAIL +
                          r"|для\s+(?:обосновани|оценк|разработк|определени|выбор)|с\s+целью)", re.I)
-_VN_CLAUSE_RX = re.compile(r"\s*,?\s+(" + _VN_CONJ + r"|(?:а|но)\s+не(?![а-яё])|но(?![а-яё]))(?![а-яё])(.*)$", re.I)
+# Ревизия v0.59c (поиск опасных регэкспов): было «\s*,?\s+(союз…)» — два соседних повтора пробелов делили ряд пробелов
+# всеми способами с каждой позиции (кубично: «\t » × 1000 — зависание > 30 с; у _VN_PURPOSE_RX то же). Теперь: начало только
+# после не-пробела, пробелы ИЛИ запятая с пробелами — одним повтором; «слово,так» (без пробела) тоже союз.
+_VN_GAP = r"(?<![\s,])(?:\s+|\s*,\s*)"
+_VN_CLAUSE_RX = re.compile(_VN_GAP + r"(" + _VN_CONJ + r"|(?:а|но)\s+не(?![а-яё])|но(?![а-яё]))(?![а-яё])(.*)$", re.I)
 _VN_LEAD_CLAUSE_RX = re.compile(r"^\s*(?:так\s+как|поскольку|потому\s+что|т\.\s*к\.|ибо|хотя|в\s+связи\s+с|ввиду|из-за|"
                                 r"вследствие|если|когда|учитывая|с\s+учетом|с\s+учётом)(?![а-яё])", re.I)
 
@@ -6027,27 +6120,249 @@ def _vn_comma_split(s: str, stop: Any = None) -> list[str]:
     return parts
 
 
+# v0.59c (Т14в, Введение прогона 13): «Сведения о топографических, инженерно-геологических, гидрогеологических,
+# метеорологических и климатических условиях участка» резалось по запятым перечня однородных определений к одному
+# существительному → «◈ ВНЕСТИ: инженерно-геологических.» (обрывок без предмета) в теле и ведомости, хотя вся просьба
+# закрыта одной страницей (3.2.1.1, стр. 12). Устойчивое правило вместо ещё одного списка союзов: часть просьбы после
+# разбиения должна быть САМОСТОЯТЕЛЬНОЙ — со своим существительным-предметом; кусок до запятой, который кончается
+# определением без существительного («о топографических»), предлогом / союзом («участка из», «ОКН и») или вовсе без
+# существительного («инженерно-геологических»), — не часть, запятая за ним не граница. Существительное узнаётся по
+# окончанию: слово с окончанием прилагательного / причастия (-ых, -их, -ого, -ому, -ая, -ое, -ую, -ые, -ыми …, а также
+# -ий/-ой/-ей/-им/-ом после суффиксов -ск-, -чн-, -льн-, -нн-, -тн- …) предметом не считается; служебные слова и
+# числительные — тоже. Последняя часть без существительного («…, валовых и максимально разовых») присоединяется к предыдущей.
+_VN_FUNC_WORDS = {"из", "в", "во", "на", "по", "для", "с", "со", "от", "до", "к", "ко", "о", "об", "обо", "при", "у", "без",
+                  "над", "под", "за", "перед", "между", "через", "около", "возле", "и", "или", "а", "также", "либо", "не", "то",
+                  "что", "как", "согласно", "включая", "кроме", "а также"}
+_VN_TAIL_PUNCT = " ,;:—–-"
+
+
+def _vn_strip_tail(s: str) -> str:
+    """Срезать висящие предлоги / союзы в конце куска просьбы («…условиях участка из», «…чертежей из и») — v0.59c, Т14в.
+    Ревизия v0.59c: словом, не регэкспом — регэксп с вложенным повтором «(?:слово\\s*…\\s*)+$» на цепочке «и и и …» (слабая
+    модель) уходил в экспоненциальный откат и вешал генерацию; срезается только слово в нижнем регистре — «СО» (оксид
+    углерода), «К» (коэффициент), «А» (участок А) — предмет, а не союз."""
+    s = (s or "").rstrip(_VN_TAIL_PUNCT)
+    while s:
+        i = len(s)
+        while i > 0 and s[i - 1] not in " \t([":
+            i -= 1
+        tok = s[i:]
+        if not tok or tok != tok.lower() or tok.replace("ё", "е") not in _VN_FUNC_WORDS:
+            break
+        s = s[:i].rstrip(_VN_TAIL_PUNCT)
+    return s
+
+
+_VN_ADJ_END_RX = re.compile(r"(?:ый|ая|яя|ое|ее|ую|юю|ые|ых|ым|ыми|ого|его|ому|ему|их|ими)$")
+_VN_AMBIG_END_RX = re.compile(r"(?:ой|ей|им|ом|ем|ий)$")
+_VN_LIST_NUM_RX = re.compile(r"\s*\d{1,2}(?:\)|\.(?=\s+[А-Яа-яЁё]))\s*")
+# нумерованные пункты внутри одной просьбы: «1. площадь … 2. протяжённость … 3. категория …», «1) … 2) …» — без «;» / «,»
+# перед номером (ревизия v0.59c); номер не после цифры / запятой / точки («1,5. Мощность» — десятичная дробь)
+_VN_LIST_MARK_RX = re.compile(r"(?<![\d,.])(\d{1,2})[.)]\s+(?=[А-Яа-яЁёA-Z])")
+# местоимение, отсылающее к предыдущей части («…грунтовых вод, направление их движения») — часть не самостоятельна
+_VN_ANAPHORA = {"их", "его", "ее", "него", "нее", "них", "ним", "ними", "ней", "нем", "этих", "этого", "этой", "этим", "этими",
+                "данных", "данного", "данной", "указанных", "указанного", "указанной", "таких", "такого", "такой", "последних",
+                "последнего", "последней", "соответствующих", "соответствующего", "соответствующей", "тех", "того", "той"}
+_VN_NONINSTR_PREP = {"о", "об", "обо", "в", "во", "на", "по", "при", "для", "до", "из", "от", "к", "ко", "у", "без", "около",
+                     "возле", "кроме", "согласно"}
+_VN_ADJ_SUF_RX = re.compile(r"(?:ск|чн|льн|ивн|овн|евн|жн|зн|тн|рн|вн|нн|дн|мн|шн|щн|кн|гн|бн|пн|ющ|ящ|ущ|ащ|вш|общ|"
+                            r"рабоч|проч|друг)(?:ий|ой|им|ей|ом|ем)$")
+
+
+def _vn_adjish(w: str) -> bool:
+    """Слово — определение (прилагательное / причастие / порядковое), а не предмет: по окончанию последней части
+    («инженерно-геологических» → «геологических»)."""
+    lw = w.lower().replace("ё", "е").split("-")[-1]
+    if len(lw) < 4 or re.fullmatch(r"[a-z]+", lw):
+        return False
+    return bool(_VN_ADJ_END_RX.search(lw) or _VN_ADJ_SUF_RX.search(lw))
+
+
+def _vn_words(s: str) -> list[str]:
+    return re.findall(r"[А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z-]*", _REF_STRIP_RX.sub(" ", s or ""))
+
+
+_VN_ADV_RX = re.compile(r"(?:льно|ично|ально|ельно|енно|онно|имо|емо|ески|ично|ельно)$")
+
+
+def _vn_noun_like(w: str) -> bool:
+    """Слово может быть предметом части: не служебное, не числительное, не определение и не наречие («максимально
+    разовых»); сокращения «ОКН», «СЗЗ» — да."""
+    lw = w.lower().replace("ё", "е")
+    if len(lw) < 3 or lw in _VN_STOP or lw in _VN_FUNC_WORDS or lw in _VN_UNITS:
+        return False
+    if w.isupper() and len(w) >= 2:
+        return True
+    return not _vn_adjish(w) and not (len(lw) >= 6 and _VN_ADV_RX.search(lw))
+
+
+def _vn_has_noun(part: str) -> bool:
+    return any(_vn_noun_like(w) for w in _vn_words(part))
+
+
+def _vn_dangling(head: str, has_noun: bool | None = None) -> bool:
+    """Кусок просьбы перед запятой не самостоятелен: в нём нет существительного, или он кончается предлогом / союзом,
+    или определением, за которым предмет ещё не назван («Сведения о топографических,» — предмет «условиях» дальше;
+    «численность работающих,» — предмет есть, часть целая). has_noun — уже известно, есть ли в куске существительное
+    (длинный кусок: head — только его хвост, _vn_split)."""
+    if has_noun is False:
+        return True
+    ws = _vn_words(_VN_PAREN_RX.sub(" ", head))
+    if not ws:
+        return True
+    if has_noun is None and not any(_vn_noun_like(w) for w in ws):
+        return True
+    last = ws[-1].lower().replace("ё", "е")
+    if last in _VN_FUNC_WORDS:
+        return True
+    prev = ws[-2].lower().replace("ё", "е") if len(ws) >= 2 else ""
+    if _vn_adjish(ws[-1]):
+        return not prev or prev in _VN_FUNC_WORDS or prev in _VN_STOP or _vn_adjish(ws[-2])
+    # «до жилой,» / «о санитарной,» — окончание -ой / -ей / -им / -ом двусмысленно (и прилагательное, и существительное в
+    # творительном падеже); после предлога не творительного падежа это определение без предмета
+    return bool(prev in _VN_NONINSTR_PREP and _VN_AMBIG_END_RX.search(last.split("-")[-1]) and len(last) >= 4)
+
+
+def _vn_adj_row(head: str, rest: str) -> bool:
+    """Ревизия v0.59c: запятая между однородными определениями к одному слову, которое стоит дальше («ООПТ федерального,
+    регионального и местного значения»; «численность работающих, площадь» — нет): кусок кончается определением, а за
+    запятой идёт определение с тем же окончанием (согласование в ряду), и предмет у них общий."""
+    ws = _vn_words(_VN_PAREN_RX.sub(" ", head))
+    # наречие перед определением («потенциально плодородного», «максимально разовых») — не в счёт
+    nxt = [w for w in _vn_words(rest) if not (len(w) >= 6 and _VN_ADV_RX.search(w.lower().replace("ё", "е")))]
+    if not ws or not nxt or not _vn_adjish(ws[-1]) or not _vn_adjish(nxt[0]):
+        return False
+    a, b = ws[-1].lower().replace("ё", "е").split("-")[-1], nxt[0].lower().replace("ё", "е").split("-")[-1]
+    return a[-3:] == b[-3:] or a[-2:] == b[-2:]
+
+
+def _vn_anaphoric(part: str) -> bool:
+    """Часть отсылает к предыдущей местоимением («направление их движения») — не самостоятельна (ревизия v0.59c)."""
+    return any(w.lower().replace("ё", "е") in _VN_ANAPHORA for w in _vn_words(_VN_PAREN_RX.sub(" ", part))[:4])
+
+
+_VN_OBLIQUE_END_RX = re.compile(r"(?:ов|ев|ей|ам|ям|ами|ями|ах|ях|ом|ем|ою|ею)$")
+
+
+def _vn_headless(part: str) -> bool:
+    """Ревизия v0.59c (находка проверяющих): часть просьбы без своего главного слова — одни зависимые существительные
+    общего предмета, который остался в другой части («…мониторинга атмосферного воздуха, почв и вод» → «почв и вод»;
+    «…, о реквизитах договоров с ними»): нет сокращения / определения, а каждое существительное стоит в косвенном падеже
+    (-ов, -ей, -ах, -ами …) или коротким словом без окончания («почв», «вод», «тип»). Для такой части страница подсказки
+    должна содержать ещё и слово из остальной просьбы (предмет) — иначе «почвы … подземной воды» на любой странице."""
+    ws = [w for w in _vn_words(_VN_PAREN_RX.sub(" ", part or "")) if w.lower().replace("ё", "е") not in _VN_FUNC_WORDS]
+    nouns = [w for w in ws if _vn_noun_like(w)]
+    if not nouns or any(_vn_adjish(w) for w in ws):
+        return not nouns
+    for w in nouns:
+        if w.isupper() or re.search(r"\d", w):
+            return False
+        lw = w.lower().replace("ё", "е")
+        if _VN_OBLIQUE_END_RX.search(lw) or (len(lw) <= 5 and re.search(r"[бвгджзклмнпрстфхцчшщ]$", lw)):
+            continue
+        return False
+    return True
+
+
+_VN_HEAD_WIN = 400                # кусок просьбы не длиннее — разбирается целиком (как в v0.59b)
+_VN_HEAD_TAIL = 240               # длиннее — на границе смотрим хвост: два последних слова + скобка до 160 знаков
+
+
+def _vn_head_tail(head: str) -> str:
+    """Хвост длинного накопленного куска просьбы (с начала слова) — для проверок на границе-запятой: последнее слово и
+    определение перед ним; проверка не зависит от длины куска (финальная приёмка v0.59c)."""
+    if len(head) <= _VN_HEAD_WIN:
+        return head
+    t = head[-_VN_HEAD_TAIL:]
+    i = t.find(" ")
+    return t[i + 1:] if i >= 0 else t
+
+
+# личное местоимение в первых двух словах ПЕРВОЙ части («направление их движения, уровень грунтовых вод», «их
+# агрессивность, …») — предмет назван в соседней части; такая часть не отрывается и одна не ищется (финальная приёмка
+# v0.59c: порядок «…вод, направление их движения» закрывал _vn_anaphoric, обратный — нет)
+_VN_PRONOUNS = {"их", "его", "ее", "них", "ним", "ними", "ней", "нем", "него", "нее"}
+
+
+def _vn_lead_pronoun(head: str) -> bool:
+    return any(w.lower().replace("ё", "е") in _VN_PRONOUNS for w in _vn_words(_VN_PAREN_RX.sub(" ", head))[:2])
+
+
+def _vn_numbered(s: str) -> list[str]:
+    """Нумерованные пункты просьбы без «;» перед номером («1. площадь … 2. протяжённость … 3. категория») → куски;
+    нумерация — только подряд с 1 (от двух пунктов) и только с начала просьбы или после двоеточия / тире; иначе —
+    [s] (ревизия v0.59c; «1,5. Мощность» — дробь, «ПК 1. …» — не нумерация)."""
+    ms = list(_VN_LIST_MARK_RX.finditer(s))
+    nums = [int(m.group(1)) for m in ms]
+    run = 0
+    while run < len(nums) and nums[run] == run + 1:
+        run += 1
+    if run < 2:
+        return [s]
+    ms = ms[:run]
+    lead = s[:ms[0].start()]
+    if lead.strip() and not re.search(r"[:;—–-]\s*$", lead):
+        return [s]
+    # зачин перед перечнем («Привести: 1) …», «Указать — 1. …», «показатели: 1. …») без своего предмета поиска — не
+    # часть просьбы (финальная приёмка v0.59c: попадал в «не нашлось: «Привести»»)
+    out = [lead] if lead.strip(" :;—–-") and _vn_keys(lead) else []
+    for i, m in enumerate(ms):
+        end = ms[i + 1].start() if i + 1 < len(ms) else len(s)
+        out.append(s[m.end():end])
+    return out
+
+
 def _vn_split(what: str) -> list[tuple[str, str]]:
-    """Части просьбы → [(как написал ИИ, текст для поиска)]: граница — «;» или «,» вне скобок, не перед числом, не перед
-    придаточным / целью / хвостом «по каждому ПК» (_VN_CONT_RX) и не после вводного придаточного («Так как …,»);
-    текст для поиска — без скобок, цели, придаточного и фразы о ПК (_vn_clean_what). Часть, в которой нет ничего, кроме
-    фразы о ПК («; по каждому ПК»), остаётся в тексте ИИ предыдущей части."""
+    """Части просьбы → [(как написал ИИ, текст для поиска)]: граница — нумерация пунктов (_vn_numbered), «;» или «,» вне
+    скобок, не перед числом, не перед придаточным / целью / хвостом «по каждому ПК» (_VN_CONT_RX), не после вводного
+    придаточного («Так как …,»), не после куска без своего существительного-предмета (_vn_dangling, v0.59c: перечень
+    определений к одному слову), не внутри ряда согласованных определений (_vn_adj_row) и не перед частью с местоимением
+    (_vn_anaphoric); текст для поиска — без скобок, цели, придаточного и фразы о ПК (_vn_clean_what). Часть, в которой
+    нет ничего, кроме фразы о ПК («; по каждому ПК»), или нет существительного, остаётся в тексте ИИ предыдущей части."""
     s = what or ""
 
-    def _stop(head: str, rest: str) -> bool:
-        return bool(re.match(r"\s*\d", rest) or _VN_CONT_RX.match(rest) or _VN_LEAD_CLAUSE_RX.match(head))
+    def _mk_stop() -> Any:
+        # Финальная приёмка v0.59c: кусок до 400 знаков разбирается целиком (как раньше); у более длинного на каждой
+        # запятой смотрим только хвост (_vn_head_tail) и начало остатка (rest[:160]), а «есть ли в куске существительное»
+        # копится по мере роста куска — разбор всего растущего куска заново давал квадратичное время на цепочке
+        # «и, и, и …» слабой модели (20 тыс. знаков — 12 с на один вызов; в v0.59b было линейно)
+        seen = {"key": None, "upto": 0, "noun": False}
+
+        def _has_noun(head: str, rest: str) -> bool:
+            key = len(head) + len(rest)           # один и тот же растущий кусок: начало не менялось
+            if seen["key"] != key:
+                seen.update(key=key, upto=0, noun=False)
+            if not seen["noun"]:
+                seen["noun"] = _vn_has_noun(_VN_PAREN_RX.sub(" ", head[seen["upto"]:]))
+            seen["upto"] = len(head)
+            return seen["noun"]
+
+        def _stop(head: str, rest: str) -> bool:
+            nxt = rest[:160]
+            long_head = len(head) > _VN_HEAD_WIN
+            tail = _vn_head_tail(head)
+            noun = _has_noun(head, rest) if long_head else None
+            if _VN_LIST_NUM_RX.match(nxt) and not re.search(r"\d\s*$", tail[-40:]):
+                return False                  # v0.59c: «…; 2) продолжительность …» — нумерация пунктов, граница
+                #                               (ревизия: «1,5. Мощность» — дробь, не номер)
+            return bool(re.match(r"\s*\d", nxt) or _VN_CONT_RX.match(nxt) or _VN_LEAD_CLAUSE_RX.match(head[:80])
+                        or _vn_dangling(tail, noun) or _vn_adj_row(tail, nxt)
+                        or _vn_anaphoric(_vn_comma_split(nxt)[0]) or _vn_lead_pronoun(head[:80]))
+        return _stop
 
     out: list[tuple[str, str]] = []
-    for p in _vn_comma_split(s, _stop):
-        disp = _VN_LEAD_RX.sub("", p.strip(" .;:—–-"))
-        if not disp:
-            continue
-        if _VN_ALL_PK_RX.search(disp) and not _vn_keys(_VN_ALL_PK_RX.sub(" ", disp)):
-            if out:                           # «…; по каждому ПК» — не часть, а уточнение к предыдущей
-                out[-1] = (out[-1][0] + ", " + disp, out[-1][1])
+    for chunk in _vn_numbered(s):
+        for p in _vn_comma_split(chunk, _mk_stop()):
+            p = _VN_LIST_NUM_RX.sub("", p, count=1) if _VN_LIST_NUM_RX.match(p) else p
+            disp = _VN_LEAD_RX.sub("", _vn_strip_tail(p.strip(" .;:—–-")).strip(" .;:—–-"))
+            if not disp:
                 continue
-        srch = _VN_LEAD_RX.sub("", _vn_clean_what(disp).strip(" .;:—–-"))
-        out.append((disp, srch or disp))
+            if (_VN_ALL_PK_RX.search(disp) and not _vn_keys(_VN_ALL_PK_RX.sub(" ", disp))) or not _vn_has_noun(disp):
+                if out:                       # «…; по каждому ПК», «…, валовых и разовых» — уточнение к предыдущей
+                    out[-1] = (out[-1][0] + ", " + disp, out[-1][1])
+                    continue
+            srch = _VN_LEAD_RX.sub("", _vn_clean_what(disp).strip(" .;:—–-"))
+            out.append((disp, srch or disp))
     return out
 
 
@@ -6098,10 +6413,22 @@ def _vn_keys(item: str) -> list[tuple[tuple[str, ...], Any]]:
         if st in _VN_KEY_SYN_IF and _VN_KEY_SYN_IF[st][0].search(bare):     # ревизия Т14б: синоним по условию
             keys.append((_VN_KEY_SYN_IF[st][1][0], re.compile(_VN_KEY_SYN_IF[st][1][1]), wi))
             continue
-        keys.append(((st,), re.compile(r"(?<![а-яa-z])" + re.escape(st) + _VN_STEM_NOT.get(st, "")), wi))
+        # ревизия v0.59c: короткая основа (≤ 4 букв: «вод», «почв», «шум») — только само слово с окончанием, не начало
+        # сложного слова («вод» → «водородного показателя почвы» давало ложную подсказку для «почв и вод»)
+        # (слова о действии — «мер» → «мероприятия», «оценк» — ищутся как прежде, по началу слова: _vn_doc_heading)
+        # (финальная приёмка v0.59c: «до 6 любых букв» цепляло другое слово — «сумм» → «суммарному показателю»; теперь
+        # только формы самого слова и прилагательного от него: «воды / водами / водных», «шума / шумового»)
+        tail = _VN_STEM_NOT.get(st, "") if (len(st) > 4 or _vn_soft(st)) else \
+            _VN_STEM_NOT.get(st, "") + _VN_SHORT_TAIL
+        keys.append(((st,), re.compile(r"(?<![а-яa-z])" + re.escape(st) + tail), wi))
     return keys
 
 
+# окончания короткой основы (≤ 4 букв): падежные формы существительного или прилагательное от него (суффикс + окончание)
+# («почвенно-растительный», «водно-болотные» — первая часть сложного прилагательного: суффикс + «о»)
+_VN_SHORT_TAIL = (r"(?:(?:н|нн|енн|ян|ан|ов|ев)?(?:ый|ий|ой|ая|яя|ое|ее|ую|юю|ые|ие|ых|их|ым|им|ыми|ими|ого|его|ому|ему|"
+                  r"ом|ем)|(?:н|енн|ян|ан|ов|ев)о|иями|ями|ами|иях|иям|ием|ьями|ьях|ьям|ьев|ах|ях|ам|ям|ов|ев|ей|ою|ею|"
+                  r"ью|ия|ие|ию|ии|ья|ье|ьи|[аяуюыиеоьй])?(?![а-яa-z])")
 _VN_STEM_NOT = {"площад": r"(?!о?к)", "участ": r"(?!н|и|в)", "зон": r"(?!д|т)", "сток": r"(?!ий|ого|ая)"}
 # основа → (подстроки для отбора страниц, регэксп): так же пишут в томах (ревью v0.57, р. 2: «Результаты расчёта
 # рассеивания ЗВ в атмосфере на период реконструкции» не находились по «загрязняющих веществ в атмосферном воздухе»)
@@ -6192,19 +6519,26 @@ class _VnIndex:
 
     def __init__(self, pages: dict | None):
         self.pages: list[tuple[str, str, str, str]] = []
+        # v0.59c (Т14в): страницы оглавления / «Содержание тома» — отдельно: в общий поиск не идут, но страница, которую
+        # ИИ сам назвал в просьбе о составе / перечне документов, томов, разделов, чертежей, проверяется и здесь
+        self.toc: list[tuple[str, str, str, str]] = []
         self.fpk: dict[str, str | None] = {}
         self.ftok: dict[str, str] = {}
+        self._fkey: dict[str, str] = {}
         for (f, pg), texts in (pages or {}).items():
             if _ORS_FILE_RX.search(_norm_chars(f or "")):
                 continue                      # оценка рыночной стоимости — не исходные данные раздела (Т8, Н18)
             uniq = list(dict.fromkeys(t for t in texts if t))
             clean = _vn_clean("\n".join(uniq))
-            if not clean or len(_VN_TOC_RX.findall(clean)) >= 4 or re.search(r"СОДЕРЖАНИЕ|ОГЛАВЛЕНИЕ", clean[:300]):
+            if not clean:
                 continue
-            if _VN_CONTENTS_RX.search(clean):
-                continue                      # v0.59: «Содержание тома» (перечень документов и чертежей) — не данные
-            self.pages.append((f, str(pg), clean, clean.lower().replace("ё", "е")))
+            if len(_VN_TOC_RX.findall(clean)) >= 4 or re.search(r"СОДЕРЖАНИЕ|ОГЛАВЛЕНИЕ", clean[:300]) \
+                    or _VN_CONTENTS_RX.search(clean):     # v0.59: «Содержание тома» (перечень документов) — не данные
+                self.toc.append((f, str(pg), clean, clean.lower().replace("ё", "е")))
+            else:
+                self.pages.append((f, str(pg), clean, clean.lower().replace("ё", "е")))
             if f not in self.fpk:
+                self._fkey.setdefault(_file_key(f), f)
                 try:
                     from .volumes import volume_token
                     self.ftok[f] = volume_token(f) or ""
@@ -6212,6 +6546,29 @@ class _VnIndex:
                 except Exception:  # noqa: BLE001
                     self.fpk[f] = None
                     self.ftok[f] = ""
+
+    def resolve(self, f0: str) -> str | None:
+        """Имя файла из ссылки ИИ → файл корпуса (точно или без пробелов / дефисов / регистра) — v0.59c."""
+        f0 = _norm_chars(f0 or "").strip()
+        if f0 in self.fpk:
+            return f0
+        return self._fkey.get(_file_key(f0))
+
+    def named_pages(self, refs: list[tuple[str, list[int]]] | None) -> list[tuple[str, str, str, str, bool]]:
+        """Страницы корпуса, названные ИИ в ссылках просьбы: [(файл, стр., текст, нижний регистр, это оглавление)] —
+        в порядке ссылок (v0.59c, Т14в: ссылки ИИ в просьбе проверяются первыми)."""
+        want: list[tuple[str, str]] = []
+        for f0, pgs in refs or []:
+            f = self.resolve(f0)
+            if f:
+                for p in pgs or []:
+                    if (f, str(p)) not in want:
+                        want.append((f, str(p)))
+        if not want:
+            return []
+        at = {(f, pg): (f, pg, c, low, False) for f, pg, c, low in self.pages if (f, pg) in set(want)}
+        at.update({(f, pg): (f, pg, c, low, True) for f, pg, c, low in self.toc if (f, pg) in set(want)})
+        return [at[k] for k in want if k in at]
 
     def siblings(self, f: str, pk: str) -> set[str]:
         """Тома той же серии, что f, но пускового комплекса pk («5.1.2» → «5.1.1.1»; «6.2» → «6.1», «6.3») — v0.59."""
@@ -6236,18 +6593,24 @@ class _VnIndex:
 
     def find(self, keys: list, numeric, topic: list[str], hint_files: set[str], only_files: set[str] | None = None,
              pks: set[str] | None = None, aspect: set[str] | None = None, period: str = "",
-             pk_only: bool = False, prefer: set[str] | None = None) -> dict | None:
+             pk_only: bool = False, prefer: set[str] | None = None, only_pages: set[tuple[str, str]] | None = None,
+             strict: bool = False, ctx_any: list | None = None) -> dict | None:
         """Лучшее место корпуса, где рядом (окно ~300 знаков) стоят все ключи (при 5 и более — все, кроме одного; самый
         редкий — обязательно); numeric — регэксп величины, которая должна стоять в окне (True — любое число с единицей).
         Один ключ — только сокращение / год или слово, которое есть не больше чем на 40 страницах. Окно с выводом
         («отсутствуют», «расположен», «составляет») выше окна-перечня требований («наличии (отсутствии) …»).
         aspect (_vn_aspect): «result» — в окне нужен результат, а не исходные данные / методика; «presence» — нужен вывод
-        в том же предложении, перечень требований не берётся; period — окно только о другом периоде не берётся."""
+        в том же предложении, перечень требований не берётся; period — окно только о другом периоде не берётся.
+        v0.59c: only_pages — только страницы, названные ИИ в просьбе (в т. ч. из оглавлений — они там и так есть);
+        strict — просьба из нескольких частей ищется целиком: нужны все ключи, а не «все, кроме одного»; ctx_any (ревизия
+        v0.59c) — ключи соседней части для части без своего главного слова (_vn_headless): на странице должна стоять
+        хотя бы половина из них (предмет: «мониторинг … воздуха» для «почв и вод»)."""
         if not keys:
             return None
-        need = len(keys) if len(keys) <= 4 else len(keys) - 1
+        need = len(keys) if (len(keys) <= 4 or strict) else len(keys) - 1
         cands = []
-        for f, pg, clean, low in self.pages:
+        src_pages = self.pages if only_pages is None else [x for x in self.pages + self.toc if (x[0], x[1]) in only_pages]
+        for f, pg, clean, low in src_pages:
             if only_files is not None and f not in only_files:
                 continue
             if pks and self.fpk.get(f) and self.fpk[f] not in pks:
@@ -6256,6 +6619,9 @@ class _VnIndex:
                 continue                      # v0.59: просят данные по ПК — только тома пусковых комплексов
             hit = [i for i, k in enumerate(keys) if any(lit in low for lit in k[0]) and k[1].search(low)]
             if len(hit) >= need:
+                if ctx_any and sum(1 for k in ctx_any if any(lit in low for lit in k[0]) and k[1].search(low)) \
+                        < (len(ctx_any) + 1) // 2:
+                    continue                  # часть без главного слова: на странице нет предмета соседней части
                 cands.append((f, pg, clean, low, hit))
         if not cands:
             return None
@@ -6263,7 +6629,7 @@ class _VnIndex:
         # ревизия Т14б) — нет: «земельные участки / полоса отвода» стоит на сотнях страниц
         phrase1 = len(keys[0]) > 2 and keys[0][2] is None
         single_ok = len(keys) > 1 or bool(re.fullmatch(r"\d{4}", keys[0][0][0])) or (len(keys[0][0]) > 1 and not phrase1)
-        if not single_ok and len(cands) > 40 and not only_files:
+        if not single_ok and len(cands) > 40 and not only_files and not only_pages:
             return None                       # одно слово на сотне страниц — не «нашлось», а совпадение
         df = [sum(1 for c in cands if i in c[4]) for i in range(len(keys))]
         rarest = min(range(len(keys)), key=lambda i: df[i] if df[i] else 10 ** 9)
@@ -6285,7 +6651,7 @@ class _VnIndex:
                     continue
                 if vrx is not None and not vrx.search(clean[a:b]):
                     continue
-                if _VN_TOC_RX.search(clean[a:b]):
+                if _VN_TOC_RX.search(clean[a:b]) and not only_pages:
                     continue
                 if aspect and "result" in aspect and not _VN_RESULT_WIN_RX.search(win):
                     continue                  # просят результат, а здесь исходные данные / методика / упоминание
@@ -6421,16 +6787,21 @@ def _vn_segments(line: str) -> list[tuple[int, int, str]]:
     return out
 
 
-def _vn_what(seg: str, line: str, start: int) -> tuple[str, list[str]]:
-    """(что просят — без ссылок и хвостовой пунктуации, файлы из ссылок пометки). «◈ ВНЕСТИ: …» без текста — по
-    предложению перед пометкой («Глубина промерзания почвы составляет ◈ ВНЕСТИ: …»)."""
-    files = [f for f, _p in _line_refs(seg)]
+def _vn_what(seg: str, line: str, start: int) -> tuple[str, list[str], str, list[tuple[str, list[int]]]]:
+    """(что просят — без ссылок и хвостовой пунктуации, файлы из ссылок пометки, просьба как написал ИИ — со ссылками,
+    ссылки [(файл, страницы)]). «◈ ВНЕСТИ: …» без текста — по предложению перед пометкой («Глубина промерзания почвы
+    составляет ◈ ВНЕСТИ: …»). v0.59c (Т14в): после вырезания ссылок не остаётся висящих предлогов / союзов («…условиях
+    участка из», «…чертежей из и»)."""
+    refs = _line_refs(seg)
+    files = [f for f, _p in refs]
     what = _REF_STRIP_RX.sub(" ", seg)
-    what = re.sub(r"\s+", " ", what).strip(" .;,:—–-…")
+    what = _vn_strip_tail(re.sub(r"\s+", " ", what).strip(" .;,:—–-…")).strip(" .;,:—–-…")
+    orig = re.sub(r"\s+", " ", seg).strip(" .;,:—–-…")
     if len(re.findall(r"[А-Яа-яЁё]", what)) < 3:
         before = _REF_STRIP_RX.sub(" ", line[:start])
         what = re.split(r"(?<=[.!?])\s+", before.strip())[-1].strip(" .;,:—–-…") if before.strip() else ""
-    return what, files
+        orig = what
+    return what, files, orig, refs
 
 
 def _vn_pks(what: str, valid: set[str] | None) -> set[str]:
@@ -6637,7 +7008,7 @@ def _vn_doc_sentence(keys: list, results: list[dict], unit_n: str) -> dict | Non
 # «исполнитель» в томах названы иначе («Потребность в основных строительных машинах», «Аккредитованная организация»).
 # Теперь: просьба без цели и скобок; пункты перечня под «◈ ВНЕСТИ:» ищутся по одному; для типовых просьб — подписи
 # разделов томов (_VN_PHRASES); «стройплощадка» = «строительная площадка»; «данные о выбросах» — таблицы программы.
-_VN_PURPOSE_RX = re.compile(r"\s*,?\s+(?:для|с\s+целью)\s+(?:обосновани|оценк|разработк|определени|выбор)\w*\b.*$", re.I)
+_VN_PURPOSE_RX = re.compile(_VN_GAP + r"(?:для|с\s+целью)\s+(?:обосновани|оценк|разработк|определени|выбор)\w*\b.*$", re.I)
 _VN_PAREN_RX = re.compile(r"\s*\([^()]{0,160}\)")
 # (просьба, подпись в томе, окно рядом с подписью — необязательно, слова, без которых подписи на странице нет — отбор
 # страниц до регэкспа, поиск идёт по всему корпусу): подписи разделов томов, где эти данные стоят
@@ -6739,18 +7110,240 @@ def _vn_clean_what(what: str) -> str:
         if not m:
             break
         head = w[:m.start()]
-        if len(re.findall(r"[А-Яа-яЁё]", head)) >= 3 and _vn_keys(head):
+        hk = [k for k in _vn_keys(head) if k[0][0] not in _VN_META]
+        if len(re.findall(r"[А-Яа-яЁё]", head)) >= 3 and hk:
             w = head
             break
         if len(re.findall(r"[А-Яа-яЁё]", head)) < 3 and not _vn_keys(m.group(2)):
             break
-        w = head + " " + m.group(2)
+        # ревизия v0.59c: «ссылка на том 6.2 [стр. 73], где приведены характеристики отходов» — главная часть только о
+        # ссылке / томе / странице (_VN_META), предмет — в придаточном; слова о ссылке в поиск не идут
+        w = m.group(2) if _VN_META_RX.search(head) else head + " " + m.group(2)
     return re.sub(r"\s+", " ", w).strip(" .;,:—–-…") or (what or "")
 
 
+_VN_META = {"ссылк", "ссылки", "страниц", "пункт", "пункта", "отсылк", "сноск"}
+_VN_META_RX = re.compile(r"(?<![а-яё])(?:ссылк|отсылк|сноск|страниц|пункт)\w*", re.I)
+
+
+# v0.59c (Т14в, Введение прогона 13): просьба о составе / перечне документов, томов, разделов, чертежей — для неё страница
+# СОДЕРЖАНИЯ, которую назвал сам ИИ, и есть источник (из общего поиска оглавления исключены)
+_VN_LISTREQ_RX = re.compile(_DOC_COMPOSITION, re.I)      # ревизия v0.59c: то же правило, что у fix_toc_refs
+# виды документов, которые просят перечислить («чертежи», «пояснительную записку», «ведомости»): на странице содержания
+# должен стоять именно этот вид — иначе страница не источник (ревизия v0.59c: «перечень чертежей из [оглавление текста]»
+# давало «есть на странице, которую назвал ИИ» без слова «чертеж» на ней)
+_VN_DOC_KINDS = [(re.compile(rx, re.I), re.compile(rx)) for rx in (
+    r"чертеж", r"пояснительн\w*\s+записк|(?<![а-я])записк", r"(?<![а-я])ведомост", r"спецификац", r"(?<![а-я])схем",
+    r"(?<![а-я])план(?:ы|ов|а|е)?(?![а-я])", r"приложени", r"графическ\w*\s+(?:часть|материал)", r"текстов\w*\s+часть",
+    r"(?<![а-я])разрез", r"(?<![а-я])профил")]
+# цитата со страницы содержания, когда вид документа / ключ просьбы на ней не стоит: по порядку — строка «Состав проектной
+# документации», шапка перечня «Наименование документа», «Содержание тома», само слово «Содержание» (ревизия v0.59c:
+# одним регэкспом с «|» бралось самое левое — «СОДЕРЖАНИЕ Стадия Лист Листов …» штампа вместо перечня документов)
+_VN_TOC_ANY_RXS = [re.compile(rx) for rx in (r"состав\s+проектной\s+документации", r"наименование\s+документа",
+                                              r"содержание\s+тома", r"содержание|оглавление")]
+
+
+def _vn_item_lookup(it: str, what_c: str, keys: list, hint: list[str], n: str, results: list[dict], idx: "_VnIndex",
+                    valid: set[str] | None, topic: list[str], ch_per: str, stat: dict, pks_req: set[str],
+                    each_pk: list[str], strict: bool = False, ctx_any: list | None = None) -> str | None:
+    """Поиск одной части просьбы (или просьбы целиком, strict — нужны все ключи): таблица по номеру → подраздел формы с
+    тем же названием → типовая подпись раздела тома → по каждому ПК → корпус → предложения / заголовки документа.
+    → подсказка «возможно, есть …» или None."""
+    numeric: Any = bool(_VN_NUMERIC_RX.search(it))
+    for frx, urx in _VN_UNIT_FAM:
+        if frx.search(it):
+            numeric = urx
+            break
+    prefer = {f for f in idx.fpk for rq, frx in _VN_DOC_KIND if rq.search(it) and frx.search(f)}
+    hit = None
+    got = None
+    it_tabs = _VN_TABNO_RX.findall(it)
+    for tn in it_tabs:           # «по таблице 5.3 [том 6.2]» — подпись таблицы с этим номером
+        cap = re.compile(r"(?<![а-я])таблица\s*" + re.escape(tn) + r"(?![\d.]\d)")
+        got = idx.find([((f"таблица {tn}", f"таблица{tn}"), cap)], False, topic, set(hint),
+                       only_files=set(hint) or None, pks=pks_req)
+        if got:
+            break
+    dt = None if (got or it_tabs) else _vn_doc_title(keys, results, n)
+    if dt:
+        hit = f"возможно, есть — см. подраздел {dt['n']} «{_clip(dt['title'], 80)}»"
+        stat["doc"] += 1
+    else:
+        it_per = _text_period(it)
+        per = it_per if it_per in _VN_PER_WIN else ch_per
+        asp = _vn_aspect(it, what_c)
+        if got is None and not it_tabs and not strict:
+            # типовая просьба — сначала подпись раздела тома (точнее совпадения слов); не для просьбы из нескольких
+            # частей целиком (v0.59c: «…исполнителях по контролю…» внутри просьбы 11.2 закрывало бы её одной страницей ПЭК)
+            got = _vn_phrase(it, idx, set(hint), per)
+        if got is None and not it_tabs and each_pk and keys:
+            # по каждому ПК: сначала в томах той серии, где нашлось у первого ПК (ППО 2.1 → 2.2, 2.3), иначе в любых
+            # томах этого ПК; нашлось хоть у одного — подсказка по ПК, остальные — «не нашлось»
+            by_pk: dict[str, dict] = {}
+            series: str | None = None
+            for pk in each_pk:
+                g = None
+                if series:
+                    sib = idx.siblings(series, pk)
+                    if sib:
+                        g = idx.find(keys, numeric, topic, set(hint), only_files=sib, pks={pk}, aspect=asp,
+                                     period=per, pk_only=True, prefer=prefer, strict=strict, ctx_any=ctx_any)
+                if g is None:
+                    g = idx.find(keys, numeric, topic, set(hint), pks={pk}, aspect=asp, period=per, pk_only=True,
+                                 prefer=prefer, strict=strict, ctx_any=ctx_any)
+                if g:
+                    by_pk[pk] = g
+                    series = series or g["file"]
+            if len(by_pk) >= 2:           # нашлось у одного ПК — обычная подсказка одним местом (как v0.57)
+                parts = [f"ПК {pk} — {_vn_loc(g['file'], g['page'])} — «{g['quote']}»" for pk, g in by_pk.items()]
+                miss = [pk for pk in each_pk if pk not in by_pk]
+                hit = "возможно, есть: " + "; ".join(parts) + (f"; ПК {', '.join(miss)} — не нашлось" if miss else "")
+                stat["corpus"] += 1
+        if hit is None and got is None and not it_tabs:
+            got = idx.find(keys, numeric, topic, set(hint), pks=pks_req, aspect=asp, period=per, prefer=prefer,
+                           strict=strict, ctx_any=ctx_any)
+        if hit is None and got:
+            hit = f"возможно, есть в {_vn_loc(got['file'], got['page'])} — «{got['quote']}»"
+            stat["corpus"] += 1
+        elif hit is None and strict:
+            return None                       # просьба целиком — только сильное совпадение; предложения и заголовки
+            #                                   самого документа — по частям (у них источники с ПК и страницами точнее)
+        elif hit is None:
+            ds = _vn_doc_sentence(keys, results, n)
+            if ds:
+                hit = f"возможно, есть — см. подраздел {ds['n']}: «{ds['quote']}»"
+                stat["doc"] += 1
+            else:
+                dh = _vn_doc_heading(keys, results, n)      # v0.59: предмет — в заголовках документа
+                if dh:
+                    hit = f"возможно, есть — см. {dh}"
+                    stat["doc"] += 1
+    return hit
+
+
+def _vn_named(what_c: str, keys: list, refs: list[tuple[str, list[int]]] | None, idx: "_VnIndex",
+              ch_per: str) -> str | None:
+    """v0.59c (Т14в): страницы, которые ИИ сам назвал в просьбе («… из [том 3.8.1, стр. 3] и [том 3.8.2, стр. 3]»),
+    проверяются первыми. Предмет просьбы на названной странице → «есть на странице, которую назвал ИИ: …». Просьба о
+    составе / перечне документов, томов, разделов, чертежей (_VN_LISTREQ_RX): страница содержания / оглавления — верный
+    источник, цитата — с перечня документов. Иначе — обычный поиск (вызывающий)."""
+    named = idx.named_pages(refs)
+    if not named:
+        return None
+    listreq = bool(_VN_LISTREQ_RX.search(what_c or ""))
+    numeric: Any = bool(_VN_NUMERIC_RX.search(what_c))
+    for frx, urx in _VN_UNIT_FAM:
+        if frx.search(what_c):
+            numeric = urx
+            break
+    per = _text_period(what_c)
+    per = per if per in _VN_PER_WIN else ch_per
+    asp = _vn_aspect(what_c, what_c)
+    hits: list[tuple[str, str, str]] = []
+    for f, pg, clean, low, is_toc in named:
+        if is_toc and listreq:
+            hits += _vn_toc_source(f, pg, clean, low, what_c, keys, idx)
+            continue
+        if is_toc or not keys:
+            continue                          # оглавление, а просят не перечень — данных там нет (общий поиск)
+        g = idx.find(keys, numeric, [], {f}, only_pages={(f, pg)}, aspect=asp, period=per)
+        if g:
+            hits.append((f, pg, g["quote"]))
+    if not hits:
+        return None
+    if len(hits) == 1:
+        f, pg, q = hits[0]
+        return f"есть на странице, которую назвал ИИ: {_vn_loc(f, pg)} — «{q}»"
+    return "есть на страницах, которые назвал ИИ: " + "; ".join(f"{_vn_loc(f, pg)} — «{q}»" for f, pg, q in hits)
+
+
+def _vn_toc_source(f: str, pg: str, clean: str, low: str, what_c: str, keys: list,
+                   idx: "_VnIndex") -> list[tuple[str, str, str]]:
+    """Ревизия v0.59c (находка проверяющих): страница оглавления, названная ИИ в просьбе о составе / перечне, — источник,
+    только если на ней есть ПРЕДМЕТ просьбы, а не любое оглавление:
+    • «Содержание тома» (перечень документов — «Наименование документа») отвечает на «перечень / состав документов,
+      томов, разделов»; если просят вид документа («чертежи», «пояснительную записку», «ведомости»), этот вид должен стоять
+      на странице — или на следующей странице того же содержания (чертежи тома ТСОДД — стр. 4, продолжение стр. 3);
+    • оглавление текста (разделы отчёта) отвечает только на просьбу о разделах / содержании тома, либо когда на нём стоят
+      все ключи просьбы (strict).
+    → [(файл, стр., цитата)] — страница ИИ и, при продолжении, следующая; [] — страница не источник."""
+    kinds = [prx for rq, prx in _VN_DOC_KINDS if rq.search(what_c or "")]
+    doclist = bool(_VN_CONTENTS_RX.search(clean))
+    out: list[tuple[str, str, str]] = []
+
+    def _quote(c: str, lo: str, prx_list: list) -> str:
+        m = None
+        for prx in prx_list:
+            m = prx.search(lo)
+            if m:
+                break
+        for prx in ([] if m else _VN_TOC_ANY_RXS):
+            m = prx.search(lo)
+            if m:
+                break
+        if m is None:
+            return _vn_quote(c, 0, min(20, len(c)), lead=0)
+        return _vn_quote(c, m.start(), m.end(), lead=0)
+
+    if doclist:
+        here = [prx for prx in kinds if prx.search(low)]
+        missing = [prx for prx in kinds if prx not in here]
+        cont: list[tuple[str, str, str]] = []
+        if missing and str(pg).isdigit():
+            # продолжение содержания на следующих страницах того же тома (чертежи тома ТСОДД — стр. 4 после стр. 3)
+            nxt = {p: (c, lo) for ff, p, c, lo in idx.toc if ff == f}
+            q = int(pg) + 1
+            while str(q) in nxt and q <= int(pg) + 2:
+                c2, lo2 = nxt[str(q)]
+                found = [prx for prx in missing if prx.search(lo2)]
+                if found:
+                    cont.append((f, str(q), _quote(c2, lo2, found)))
+                    missing = [prx for prx in missing if prx not in found]
+                    if not missing:
+                        break
+                q += 1
+        # ревизия v0.59c (находка проверяющих): просят только вид документа («перечень чертежей тома ТСОДД»), а его нет ни
+        # на странице, ни на продолжении — страница не источник (было: «тома» в просьбе = «о документах вообще»)
+        generic = _vn_generic_doc_req(what_c)
+        if kinds and not here and not cont and not generic:
+            return []
+        if here or not kinds or generic:
+            out.append((f, pg, _quote(clean, low, here or [k[1] for k in keys])))
+        return out + cont
+    # оглавление текста (разделы отчёта): ответ только о разделах / содержании / структуре тома либо о виде документа,
+    # который на нём перечислен («Графическая часть»); о составе документации / перечне томов — нет (ревизия v0.59c:
+    # «Состав проектной документации и перечень томов из [ИЗУ 10.5.1, стр. 9]» → оглавление «СОСТАВ И ОБЪЕМ РАБОТ …»)
+    if re.search(r"(?<![а-яё])(?:раздел|содержани|оглавлени|структур)", what_c or "", re.I) and not kinds:
+        return [(f, pg, _quote(clean, low, [k[1] for k in keys]))]
+    if kinds and all(prx.search(low) for prx in kinds):
+        return [(f, pg, _quote(clean, low, kinds))]
+    return []
+
+
+_VN_GENERIC_DOC_RX = re.compile(r"(?<![а-яё])(?:перечень|перечн\w*|состав\w*|список\w*|содержани\w*)\s+((?:\w+\s+){0,2}?)"
+                                r"(?:документ\w*|том(?:а|ов|ы)?(?![а-яё])|раздел\w*)|документаци\w*\s+(?:включает|состоит|содержит)|"
+                                r"(?<![а-яё])(?:том\w*|раздел\w*|документ\w*)\s+(?:[\d.]+\s+)?(?:\([^)]*\)\s+)?"
+                                r"(?:включает|содержит|состоит)|"
+                                r"состав\w*\s+проектн", re.I)
+
+
+def _vn_generic_doc_req(what_c: str) -> bool:
+    """Просьба — о документах / томах / разделах вообще («перечень документов и чертежей», «состав тома», «том включает …»),
+    а не только о виде документа («перечень чертежей тома» — между «перечень» и «тома» стоит вид) — ревизия v0.59c."""
+    for m in _VN_GENERIC_DOC_RX.finditer(what_c or ""):
+        between = m.group(1) or ""
+        if not any(rq.search(between) for rq, _p in _VN_DOC_KINDS):
+            return True
+    return False
+
+
 def _vn_lookup(what: str, hint: list[str], n: str, results: list[dict], doc_tables: list[dict], idx: "_VnIndex",
-               valid: set[str] | None, topic: list[str], ch_per: str, stat: dict) -> tuple[list[str], list[str]]:
-    """Поиск просимого одной пометкой → (что нашлось — подсказки «возможно, есть …», что не нашлось — пункты)."""
+               valid: set[str] | None, topic: list[str], ch_per: str, stat: dict,
+               refs: list[tuple[str, list[int]]] | None = None) -> tuple[list[str], list[str]]:
+    """Поиск просимого одной пометкой → (что нашлось — подсказки «возможно, есть …», что не нашлось — части просьбы,
+    как написал ИИ). Порядок (v0.59c, Т14в): таблицы программы → страницы, названные ИИ в самой просьбе → просьба
+    ЦЕЛИКОМ (все ключи рядом) → и только если целиком не нашлось — по частям, каждая из которых самостоятельна
+    (_vn_split); у части ИИ сначала тома, которые он назвал, потом весь корпус."""
     found: list[str] = []
     left: list[str] = []
     what_c = _vn_clean_what(what)
@@ -6758,11 +7351,6 @@ def _vn_lookup(what: str, hint: list[str], n: str, results: list[dict], doc_tabl
     if tab:
         stat["tables"] += 1
         return [f"возможно, уже есть — {tab}"], []
-    # v0.59b (Т14б): части просьбы — (как написал ИИ, текст для поиска): придаточные и скобки не отрываются, в оставшейся
-    # «◈ ВНЕСТИ» — исходная формулировка
-    items = _vn_split(what)
-    if len(items) > 6:
-        items = [(what, what_c)]
     pks_req = _vn_pks(what, valid)
     # «по всем / каждому ПК», «ПК 1 и 2» — искать по каждому названному ПК в его томах (v0.59b, Т14б 2.4)
     each_pk: list[str] = []
@@ -6771,76 +7359,63 @@ def _vn_lookup(what: str, hint: list[str], n: str, results: list[dict], doc_tabl
             each_pk = sorted(valid)
         elif len(pks_req) >= 2:
             each_pk = sorted(pks_req)
-    for disp, it in items or [(what, what_c)]:
+    keys_w = _vn_keys(what_c)
+    # «по таблице 5.3 [том 6.2, стр. 73]» — подпись таблицы по номеру точнее, чем слова просьбы на названной странице
+    nm = None if _VN_TABNO_RX.search(what_c) else _vn_named(what_c, keys_w, refs, idx, ch_per)
+    if nm:
+        stat["named"] = stat.get("named", 0) + 1
+        return [nm], []
+    # v0.59b (Т14б): части просьбы — (как написал ИИ, текст для поиска): придаточные и скобки не отрываются, в оставшейся
+    # «◈ ВНЕСТИ» — исходная формулировка; v0.59c: сначала вся просьба целиком
+    items = _vn_split(what)
+    if len(items) > 6:
+        items = [(what, what_c)]
+    whole = _vn_item_lookup(what_c, what_c, keys_w, hint, n, results, idx, valid, topic, ch_per, stat, pks_req, each_pk,
+                            strict=len(items) > 1)
+    if whole:
+        return [whole], []
+    if len(items) <= 1:
+        return [], [what]
+    named_f = {idx.resolve(f0) for f0, _p in refs or []} - {None}
+    for disp, it in items:
         keys = _vn_keys(it)
-        numeric: Any = bool(_VN_NUMERIC_RX.search(it))
-        for frx, urx in _VN_UNIT_FAM:
-            if frx.search(it):
-                numeric = urx
-                break
-        prefer = {f for f in idx.fpk for rq, frx in _VN_DOC_KIND if rq.search(it) and frx.search(f)}
         hit = None
-        got = None
-        it_tabs = _VN_TABNO_RX.findall(it)
-        for tn in it_tabs:           # «по таблице 5.3 [том 6.2]» — подпись таблицы с этим номером
-            cap = re.compile(r"(?<![а-я])таблица\s*" + re.escape(tn) + r"(?![\d.]\d)")
-            got = idx.find([((f"таблица {tn}", f"таблица{tn}"), cap)], False, topic, set(hint),
-                           only_files=set(hint) or None, pks=pks_req)
-            if got:
-                break
-        dt = None if (got or it_tabs) else _vn_doc_title(keys, results, n)
-        if dt:
-            hit = f"возможно, есть — см. подраздел {dt['n']} «{_clip(dt['title'], 80)}»"
-            stat["doc"] += 1
-        else:
-            it_per = _text_period(it)
-            per = it_per if it_per in _VN_PER_WIN else ch_per
-            asp = _vn_aspect(it, what_c)
-            if got is None and not it_tabs:   # типовая просьба — сначала подпись раздела тома (точнее совпадения слов)
-                got = _vn_phrase(it, idx, set(hint), per)
-            if got is None and not it_tabs and each_pk and keys:
-                # по каждому ПК: сначала в томах той серии, где нашлось у первого ПК (ППО 2.1 → 2.2, 2.3), иначе в любых
-                # томах этого ПК; нашлось хоть у одного — подсказка по ПК, остальные — «не нашлось»
-                by_pk: dict[str, dict] = {}
-                series: str | None = None
-                for pk in each_pk:
-                    g = None
-                    if series:
-                        sib = idx.siblings(series, pk)
-                        if sib:
-                            g = idx.find(keys, numeric, topic, set(hint), only_files=sib, pks={pk}, aspect=asp,
-                                         period=per, pk_only=True, prefer=prefer)
-                    if g is None:
-                        g = idx.find(keys, numeric, topic, set(hint), pks={pk}, aspect=asp, period=per, pk_only=True,
-                                     prefer=prefer)
-                    if g:
-                        by_pk[pk] = g
-                        series = series or g["file"]
-                if len(by_pk) >= 2:           # нашлось у одного ПК — обычная подсказка одним местом (как v0.57)
-                    parts = [f"ПК {pk} — {_vn_loc(g['file'], g['page'])} — «{g['quote']}»" for pk, g in by_pk.items()]
-                    miss = [pk for pk in each_pk if pk not in by_pk]
-                    hit = "возможно, есть: " + "; ".join(parts) + (f"; ПК {', '.join(miss)} — не нашлось" if miss else "")
-                    stat["corpus"] += 1
-            if hit is None and got is None and not it_tabs:
-                got = idx.find(keys, numeric, topic, set(hint), pks=pks_req, aspect=asp, period=per, prefer=prefer)
-            if hit is None and got:
-                hit = f"возможно, есть в {_vn_loc(got['file'], got['page'])} — «{got['quote']}»"
+        ctx: list | None = None
+        if _vn_headless(disp):
+            # ревизия v0.59c: у части нет своего главного слова («почв и вод», «о реквизитах договоров с ними») — её предмет
+            # в соседней части (предыдущей, у первой — следующей): «…мониторинга атмосферного воздуха» для «почв и вод»;
+            # страница подсказки должна содержать хотя бы половину ключей той части
+            pos = [d for d, _s in items].index(disp)
+            nb = items[pos - 1][1] if pos > 0 else items[pos + 1][1]
+            own = {k[0][0] for k in keys}
+            ctx = [k for k in _vn_keys(nb) if k[0][0] not in own] or None
+        if named_f and keys:                  # сначала — тома, которые ИИ назвал в просьбе
+            g = idx.find(keys, bool(_VN_NUMERIC_RX.search(it)), topic, named_f, only_files=named_f, pks=pks_req,
+                         aspect=_vn_aspect(it, what_c), period=ch_per, ctx_any=ctx)
+            if g:
+                hit = f"возможно, есть в {_vn_loc(g['file'], g['page'])} — «{g['quote']}»"
                 stat["corpus"] += 1
-            elif hit is None:
-                ds = _vn_doc_sentence(keys, results, n)
-                if ds:
-                    hit = f"возможно, есть — см. подраздел {ds['n']}: «{ds['quote']}»"
-                    stat["doc"] += 1
-                else:
-                    dh = _vn_doc_heading(keys, results, n)      # v0.59: предмет — в заголовках документа
-                    if dh:
-                        hit = f"возможно, есть — см. {dh}"
-                        stat["doc"] += 1
+        if hit is None:
+            hit = _vn_item_lookup(it, what_c, keys, hint, n, results, idx, valid, topic, ch_per, stat, pks_req, each_pk,
+                                  ctx_any=ctx)
         if hit:
-            found.append(hit if len(items) <= 1 else f"{_clip(it, 60)} — {hit}")
+            found.append(f"{_clip(it, 60)} — {hit}")
         else:
             left.append(disp)
     return found, left
+
+
+def _vn_clip_req(s: str, n: int) -> str:
+    """Просьба ИИ для «(ИИ просил внести: …)» — до n знаков, не разрывая ссылку «[файл, стр. N]» (v0.59c)."""
+    s = s or ""
+    if len(s) <= n:
+        return s
+    cut = s.rfind(" ", 0, n)
+    cut = cut if cut > n // 2 else n
+    opened = s.rfind("[", 0, cut)
+    if opened >= 0 and s.find("]", opened) >= cut:
+        cut = max(1, opened)
+    return s[:cut].rstrip(" ,;:—–-") + "…"
 
 
 def resolve_vnesti(results: list[dict], pages: dict | None, valid: set[str] | None = None,
@@ -6851,7 +7426,8 @@ def resolve_vnesti(results: list[dict], pages: dict | None, valid: set[str] | No
     возможно, уже есть …», ненайденные остаются под «◈ ВНЕСТИ:»)."""
     idx = index if index is not None else _VnIndex(pages)
     doc_tables = [dict(t, unit=str(r.get("n"))) for r in results for t in (r.get("vtables") or [])]
-    stat = {"total": 0, "replaced": 0, "partly": 0, "corpus": 0, "doc": 0, "tables": 0, "nopk": 0, "samples": []}
+    stat = {"total": 0, "replaced": 0, "partly": 0, "corpus": 0, "doc": 0, "tables": 0, "nopk": 0, "named": 0,
+            "samples": []}
     for r in results:
         if r.get("placeholder") or "◈ ВНЕСТИ" not in (r.get("text") or ""):
             continue
@@ -6882,15 +7458,19 @@ def resolve_vnesti(results: list[dict], pages: dict | None, valid: set[str] | No
                     for k in items_ix:
                         stat["total"] += 1
                         item = re.sub(r"^\s*(?:[—–\-•*]|\d{1,2}[.)])\s*", "", lines[k]).strip()
-                        what = re.sub(r"\s+", " ", _REF_STRIP_RX.sub(" ", item)).strip(" .;")
+                        what = _vn_strip_tail(re.sub(r"\s+", " ", _REF_STRIP_RX.sub(" ", item)).strip(" .;")).strip(" .;,")
                         found, left = _vn_lookup(what, [f for f, _p in _line_refs(item)], n, results, doc_tables,
-                                                 idx, valid, topic, ch_per, stat)
+                                                 idx, valid, topic, ch_per, stat, refs=_line_refs(item))
                         if found:
                             stat["replaced" if not left else "partly"] += 1
-                            if left:
-                                keep.append(f"— {', '.join(left)}.")
-                            got_l.append(f"— {_clip(_vn_clean_what(what), 120)}"
-                                         + (": " if len(found) > 1 or left else " — ") + "; ".join(found) + ".")
+                            if left:          # v0.59c: пункт остаётся как написал ИИ — обрывков в «◈ ВНЕСТИ» нет
+                                keep.append(lines[k])
+                                got_l.append(f"— {_clip(_vn_clean_what(what), 120)}: часть, возможно, есть — "
+                                             + "; ".join(found) + "; не нашлось: "
+                                             + ", ".join(f"«{_clip(x, 60)}»" for x in left) + ".")
+                            else:
+                                got_l.append(f"— {_clip(_vn_clean_what(what), 120)}"
+                                             + (": " if len(found) > 1 else " — ") + "; ".join(found) + ".")
                             if len(stat["samples"]) < 60:
                                 stat["samples"].append({"unit": n, "what": what, "new": "; ".join(found)})
                         else:
@@ -6907,8 +7487,8 @@ def resolve_vnesti(results: list[dict], pages: dict | None, valid: set[str] | No
             out, pos = [], 0
             for s0, e0, seg in segs:
                 stat["total"] += 1
-                what, hint = _vn_what(seg, line, s0)
-                found, left = _vn_lookup(what, hint, n, results, doc_tables, idx, valid, topic, ch_per, stat)
+                what, hint, orig, refs = _vn_what(seg, line, s0)
+                found, left = _vn_lookup(what, hint, n, results, doc_tables, idx, valid, topic, ch_per, stat, refs=refs)
                 if not found and len(segs) == 1 and not line[:s0].strip() and not line[e0:].strip() \
                         and not _vn_keys(what):
                     # v0.59: «◈ ВНЕСТИ: показатели по пусковым комплексам 1, 2» — по теме предложения над строкой
@@ -6926,16 +7506,19 @@ def resolve_vnesti(results: list[dict], pages: dict | None, valid: set[str] | No
                 tail_dot = seg.rstrip().endswith(".")
                 rep = ""
                 if left:
-                    rep = "◈ ВНЕСТИ: " + ", ".join(left) + ". "
+                    # v0.59c (Т14в): просьба раздроблена и часть не нашлась — в «◈ ВНЕСТИ» остаётся исходная формулировка
+                    # ИИ целиком (обрывок «инженерно-геологических.» ИИ не писал), найденные части — подсказкой рядом
+                    rep = "◈ ВНЕСТИ: " + orig + ". ◈ ПРОВЕРИТЬ: часть просьбы, возможно, есть: " + "; ".join(found) \
+                        + "; не нашлось: " + ", ".join(f"«{_clip(x, 60)}»" for x in left)
                     stat["partly"] += 1
                 else:
                     stat["replaced"] += 1
-                rep += "◈ ПРОВЕРИТЬ: " + "; ".join(found)
-                if not left and len(found) == 1 and not found[0].startswith(_clip(what, 60)):
-                    # v0.59b: с придаточным / величинами в скобках («…так как в разных источниках … (7,3 км для ПК1, …)»)
-                    # просьба ИИ приводится целиком — в ней суть замечания
-                    lim = 240 if (_VN_CLAUSE_RX.search(what) or re.search(r"\(\s*\d", what)) else 100
-                    rep += f" (ИИ просил внести: {_clip(what, lim)})"
+                    rep += "◈ ПРОВЕРИТЬ: " + "; ".join(found)
+                    if len(found) == 1 and not found[0].startswith(_clip(what, 60)):
+                        # v0.59b: с придаточным / величинами в скобках («…так как в разных источниках … (7,3 км для
+                        # ПК1, …)») просьба ИИ приводится целиком — в ней суть замечания; v0.59c: со ссылками ИИ
+                        lim = 240 if (_VN_CLAUSE_RX.search(what) or re.search(r"\(\s*\d", what) or orig != what) else 100
+                        rep += f" (ИИ просил внести: {_vn_clip_req(orig, lim)})"
                 rep += "." if tail_dot or not line[e0:].strip() else ""
                 out.append(line[pos:s0] + rep + (" " if line[e0:e0 + 1] not in ("", " ", ".", ",", ";") else ""))
                 pos = e0
@@ -6946,6 +7529,16 @@ def resolve_vnesti(results: list[dict], pages: dict | None, valid: set[str] | No
             li += 1
         r["text"] = "\n".join(new_lines)
     return stat
+
+
+def _vt_log_label(t: dict) -> str:
+    """Подпись таблицы программы в журнале: «5.4.1 — ПК 1, строительства, 2025 г.»; роза ветров (v0.59c, Т14в: у неё
+    нет ПК и периода — было «2.2.1 — ПК , ») — «2.2.1 — роза ветров (116-25С-ИЭИ, по объекту)»."""
+    if t.get("kind") == "wind" or not (t.get("pk") or t.get("period")):
+        doc = Path(t.get("file") or "").stem
+        what = "роза ветров" if t.get("kind") == "wind" else str(t.get("kind") or "таблица")
+        return f"{t['num']} — {what} ({doc + ', ' if doc else ''}по объекту)"
+    return f"{t['num']} — ПК {t['pk']}, {t['period']}{', ' + t['year'] + ' г.' if t.get('year') else ''}"
 
 
 def literature_hint(pages: dict | None, files: list[str]) -> str:
@@ -7677,8 +8270,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                 if vti.get("tables"):
                     res["vtables"] = vti["tables"]
                     print(f"[gen] подраздел {n}: таблиц из томов ООС {len(vti['tables'])} ("
-                          + ", ".join(f"{t['num']} — ПК {t['pk']}, {t['period']}{', ' + t['year'] + ' г.' if t.get('year') else ''}"
-                                      for t in vti["tables"][:12]) + ")", flush=True)
+                          + ", ".join(_vt_log_label(t) for t in vti["tables"][:12]) + ")", flush=True)
                 for ln in vti.get("log") or []:   # v0.58: роза ветров из таблицы источника, исправленные страницы ссылок
                     print(f"[gen] подраздел {n}: {ln}", flush=True)
                 if vti.get("missing"):        # ревью v0.57, раунд 2: таблиц ПК в томе нет / не разобраны — в журнал
@@ -7750,6 +8342,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                   f"{st_v['replaced']}, частично {st_v['partly']} (по базе {st_v['corpus']}, по документу {st_v['doc']}, "
                   f"таблицы программы {st_v['tables']}"
                   + (f", источник без деления по ПК {st_v['nopk']}" if st_v.get("nopk") else "")
+                  + (f", на странице, названной ИИ {st_v['named']}" if st_v.get("named") else "")
                   + f"); {time.time() - t_v:.1f} с", flush=True)
         except Exception as e:  # noqa: BLE001 — поиск вторичен: пометки остаются как есть
             print(f"[gen] поиск перед «◈ ВНЕСТИ» не выполнен ({str(e)[:160]})", flush=True)

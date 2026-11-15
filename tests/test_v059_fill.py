@@ -153,8 +153,11 @@ def test_fill_placeholders_records_and_idempotent():
     assert n == 1
     assert a["edit_shall"] == SHALL.replace("<дата>", "28.02.2019").replace("<номер>", "206")
     assert a["edit_shall_ai"] == SHALL
-    assert [(r["placeholder"], r["value"], r["how"], r["source"]) for r in a["filled_values"]] == \
-        [("<дата>", "28.02.2019", V.FILL_HOW_WAS, "том 6.1"), ("<номер>", "206", V.FILL_HOW_WAS, "том 6.1")]
+    # v0.59c (ревизия Т14в): без проекта кэша страниц нет — сверки со страницей места не было: source несёт пометку
+    # «страница не сверена» (её печатают все потребители записи), ключ checked=false — для кода
+    assert [(r["placeholder"], r["value"], r["how"], r["source"], r["checked"]) for r in a["filled_values"]] == \
+        [("<дата>", "28.02.2019", V.FILL_HOW_WAS, "том 6.1, " + V.FILL_UNCHECKED, False),
+         ("<номер>", "206", V.FILL_HOW_WAS, "том 6.1, " + V.FILL_UNCHECKED, False)]
     snap = json.dumps(a, ensure_ascii=False, sort_keys=True)
     assert V.fill_placeholders(None, a, {})[0] == 0                 # повтор ничего не меняет
     assert json.dumps(a, ensure_ascii=False, sort_keys=True) == snap
@@ -188,7 +191,8 @@ def test_ready_state_and_flags_until_expert_checks():
     a = _filled_answer()
     rs = B.ready_state(a)
     assert rs["incomplete"] and rs["reason"].startswith("проверить значения, подставленные программой")
-    assert "«<дата>» → «28.02.2019» (из «было»: том 6.1)" in rs["reason"]   # v0.59b, F13: один вид источника
+    # v0.59b, F13: один вид источника; v0.59c: без кэша страниц — «страница не сверена» доходит до причины
+    assert "«<дата>» → «28.02.2019» (из «было»: том 6.1, страница не сверена)" in rs["reason"]
     assert "значения подставлены программой" in T.review_flags(a)
     notes = T.t13_notes(a)
     assert any(x.startswith("◈ ПОДСТАВЛЕНО ПРОГРАММОЙ ВМЕСТО ЗАГЛУШЕК ИИ") and "проверить" in x for x in notes)
@@ -216,8 +220,8 @@ def test_mark_filled_in_printed_text_only():
     a = _filled_answer()
     printed = T.mark_text(a["edit_shall"], a)
     assert "[◈" not in a["edit_shall"]                                     # в само «стало» пометка не пишется
-    assert "от 28.02.2019 [◈ подставлено из «было»: том 6.1 — проверить] № 206 [◈ подставлено из «было»: том 6.1 — " \
-           "проверить] «Об утверждении" in printed
+    assert "от 28.02.2019 [◈ подставлено из «было»: том 6.1, страница не сверена — проверить] № 206 [◈ подставлено из " \
+           "«было»: том 6.1, страница не сверена — проверить] «Об утверждении" in printed      # v0.59c: без кэша страниц
     # короткое значение («2») помечается только на своём месте — по словам перед ним, а не каждое «2» текста
     from pmoos.pipeline import volumes as V
     b = {"number": "36", "status": "accepted", "target_volumes": ["6.2"], "was_verified": True,
@@ -225,7 +229,7 @@ def test_mark_filled_in_printed_text_only():
          "edit_shall": "Расчет 2 вариантов проводился на высоте <значение по МРР-2017> м по методике МРР-2017 над землёй."}
     V.fill_placeholders(None, b, {})
     out = T.mark_text(b["edit_shall"], b)
-    assert out.count("[◈") == 1 and "на высоте 2 [◈ подставлено из «было»: том 6.2 — проверить] м" in out
+    assert out.count("[◈") == 1 and "на высоте 2 [◈ подставлено из «было»: том 6.2, страница не сверена — проверить] м" in out
     # блок печати сдаточных: пометка в «СТАЛО» и строка «◈ ПОДСТАВЛЕНО…»
     blk = T._edit_block(a)
     assert blk.count("[◈") == 2 and "◈ ПОДСТАВЛЕНО ПРОГРАММОЙ ВМЕСТО ЗАГЛУШЕК ИИ" in blk

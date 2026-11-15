@@ -1693,8 +1693,7 @@ def run_block1(project: str, cfg: Config | None = None, *,
     out = _save_merged(project, remarks, by_num, cfg, object_type, partial=False)
     # v0.55: если тома уже загружены во ВЫГРУЗКУ — проверить «было» по их полному тексту
     try:
-        from .volumes import reverify_answers
-        rv = reverify_answers(project)
+        rv = reverify_answers_locked(project)        # v0.59c, Т14в, п.3: без потери отметок/правок эксперта за это время
         if rv.get("verified"):
             print(f"[block1] «было» подтверждено по полному тексту томов: {rv['verified']} из {rv['checked']}",
                   flush=True)
@@ -2612,16 +2611,76 @@ def _save_merged(project: str, remarks: list, by_num: dict[str, dict],
     return out
 
 
+# v0.59c, Т14в, п.3: ЗАМОК ЗАПИСИ answers.json в процессе интерфейса (ThreadingHTTPServer обрабатывает запросы в разных
+# потоках). Все пути «прочитать → изменить → сохранить» (edit_answer, accept_placement, set_decisions, server.set_force_apply,
+# api_reask) идут под ним: две галочки «Проверено — внести» подряд или галочка и правка «стало» в одно время больше не
+# затирают друг друга (гонка Т14в: вторая отметка терялась, decisions.jsonl хранил обе; при тёплом кэше оба потока писали
+# один tmp-файл и второй падал WinError 2). RLock — вызов edit_answer из-под замка вызывающего не висит.
+import threading as _threading
+_ANSWERS_LOCK = _threading.RLock()
+
+
 def _save(project: str, data: dict) -> Path:
     import os
     p = project_paths(project)["answers"]
     p.parent.mkdir(parents=True, exist_ok=True)
-    # атомарно (tmp+replace, tmp уникален для процесса, замена с повторами):
-    # «Стоп»/чтение из GUI не должны оставить answers.json битым (ревью)
-    tmp = p.with_suffix(f".{os.getpid()}.tmp")
+    # атомарно (tmp+replace, tmp уникален для процесса И потока, замена с повторами):
+    # «Стоп»/чтение из GUI не должны оставить answers.json битым (ревью); v0.59c: имя tmp с номером потока — два потока
+    # одного процесса (пути без замка) не переименуют один и тот же tmp
+    tmp = p.with_suffix(f".{os.getpid()}-{_threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     _replace_atomic(tmp, p)
     return p
+
+
+# v0.59c, Т14в, п.3 (ревизия R, apply: гонка_reverify): поля ответа, которые меняют эксперт и его отметки (edit_answer /
+# accept_placement / set_decisions / set_force_apply / api_reask). Если за время долгой перепроверки они изменились — её
+# результат для этого ответа не сливается (правка эксперта уже перепроверила ответ сама, отметка — тоже)
+REVERIFY_KEEP_KEYS = ("answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
+                      "volume_edits", "status", "user_answer", "expert_fields", "placements", "force_apply", "needs_ai")
+
+
+def reverify_answers_locked(project: str) -> dict:
+    """volumes.reverify_answers («Проверить размещение», «Сформировать», конец «① Найти ответы») БЕЗ потери отметок и
+    правок эксперта: раньше она читала answers.json, 40–80 с перепроверяла все ответы по томам и писала весь файл —
+    отметка «Проверено — внести» или правка «стало», поставленная в это окно, затиралась (ревизия R, apply:
+    гонка_reverify.py — mark_lost). Теперь: под замком — копия ответов и снимок полей эксперта; перепроверка — вне замка
+    на копии (reverify_answers(answers=…) файл не пишет); под замком — файл перечитывается, и в него сливаются только те
+    ответы, у которых поля эксперта и отметки (REVERIFY_KEEP_KEYS) с тех пор не менялись. Сводка — как у reverify_answers,
+    плюс merged/skipped."""
+    import copy
+    from .volumes import reverify_answers
+    with _ANSWERS_LOCK:
+        data = load_answers(project) or {}
+        work = copy.deepcopy(data.get("answers", []))
+        orig = copy.deepcopy(work)
+        base = {str(a.get("number")): {k: copy.deepcopy(a.get(k)) for k in REVERIFY_KEEP_KEYS} for a in work}
+    if not work:
+        return {"checked": 0, "verified": 0, "merged": 0, "skipped": 0}
+    rv = reverify_answers(project, work)             # долго — вне замка, на копии
+    merged = skipped = 0
+    with _ANSWERS_LOCK:
+        data = load_answers(project) or {}
+        by = {str(a.get("number")): a for a in data.get("answers", [])}
+        dirty = False
+        for a, o in zip(work, orig):
+            num = str(a.get("number"))
+            cur = by.get(num)
+            if cur is None:
+                continue
+            if all(cur.get(k) == base[num].get(k) for k in REVERIFY_KEEP_KEYS):
+                if a != o:
+                    cur.clear()
+                    cur.update(a)
+                    dirty = True
+                merged += 1
+            else:
+                skipped += 1
+        if dirty:
+            _save(project, data)
+    rv = dict(rv or {})
+    rv["merged"], rv["skipped"] = merged, skipped
+    return rv
 
 
 def reset_answers(project: str) -> None:
@@ -2724,7 +2783,12 @@ def accept_placement(project: str, number: str, volume: str, text: str, mode: st
                      heading: str = "") -> dict:
     """УЗЕЛ 1: эксперт принял найденное программой место — текст абзаца тома становится
     дословным «было» (и в правке по этому тому), правка при записи вносится заменой.
-    Храним текст, а не номер абзаца: том могут перезагрузить."""
+    Храним текст, а не номер абзаца: том могут перезагрузить. v0.59c, Т14в, п.3: под замком записи answers.json."""
+    with _ANSWERS_LOCK:
+        return _accept_placement(project, number, volume, text, mode, heading)
+
+
+def _accept_placement(project: str, number: str, volume: str, text: str, mode: str, heading: str) -> dict:
     data = load_answers(project)
     by_num = {str(a.get("number")): a for a in data.get("answers", [])}
     a = by_num.get(str(number))
@@ -2777,7 +2841,14 @@ def edit_answer(project: str, number: str, fields: dict) -> dict:
     user_answer = ответ; заглушка «без ИИ» снимается. След — в decisions.jsonl.
     Т9: и правки по томам — fields["volume_edits"] = {"6.1": {"edit_shall", "edit_was", "edit_location"}} (только
     присланные поля). Возвращает ответ с ключом warnings (список; в answers.json не пишется): например, эксперт
-    поправил только верхнее «стало», а в тома уходят правки по томам."""
+    поправил только верхнее «стало», а в тома уходят правки по томам.
+    v0.59c, Т14в, п.3: вся правка (чтение → изменение → перепроверка → запись) под замком записи answers.json — параллельная
+    отметка «Проверено — внести» (server.set_force_apply) ждёт и не затирает правку (и наоборот)."""
+    with _ANSWERS_LOCK:
+        return _edit_answer(project, number, fields)
+
+
+def _edit_answer(project: str, number: str, fields: dict) -> dict:
     import re as _re
     data = load_answers(project)
     by_num = {str(a.get("number")): a for a in data.get("answers", [])}
@@ -2928,7 +2999,13 @@ def set_decisions(project: str, decisions: list[dict]) -> dict:
     """ПАКЕТНОЕ принятие решений: [{number, status, user_answer?}, ...].
 
     Один load + один save + один append аудита вместо N полных перезаписей
-    answers.json («Принять ВСЕ» на 75 замечаний — раньше 75 циклов чтения-записи)."""
+    answers.json («Принять ВСЕ» на 75 замечаний — раньше 75 циклов чтения-записи).
+    v0.59c, Т14в, п.3: под замком записи answers.json."""
+    with _ANSWERS_LOCK:
+        return _set_decisions(project, decisions)
+
+
+def _set_decisions(project: str, decisions: list[dict]) -> dict:
     data = load_answers(project)
     by_num = {str(a.get("number")): a for a in data.get("answers", [])}
     applied: list[tuple[str, str, str | None]] = []

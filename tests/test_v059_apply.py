@@ -63,7 +63,8 @@ def test_force_for_and_filled_for(DW):
     a = {"force_apply": {"6.1": True}}
     assert DW.force_for(a, "6.1") and not DW.force_for(a, "6.2") and not DW.force_for({}, "6.1")
     assert DW.force_for({"force_apply": {"*": True}}, "6.3") and DW.force_for({"force_apply": True}, "6.3")
-    assert DW.force_for(a, "")                       # том без номера — любая отметка
+    # v0.59c, Т14в, п.5в: том без номера — только отметка «*» (раньше — любая отметка; test_v059c_apply)
+    assert not DW.force_for(a, "") and DW.force_for({"force_apply": {"*": True}}, "")
     assert not DW.force_for({"force_apply": {"6.1": False}}, "6.1")
     f = [{"placeholder": "<номер>", "value": "206", "source": "ПОС", "page": 12, "how": "из источника ответа"}]
     a2 = {"filled_values": f, "filled_values_volume": {"6.2": [{"placeholder": "<x>", "value": "7", "source": "том"}]}}

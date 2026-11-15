@@ -1053,11 +1053,95 @@ def placeholder_wipes(was: str, shall: str) -> list[str]:
     return out
 
 
-def answer_wipes(a: dict) -> list[str]:
+def _wipe_same(label: str, value: str) -> bool:
+    """Затирание placeholder_wipes («2 м», «1990- 2019», «4.70») — о том же значении «было», что пара _fill_pairs_was
+    («2», «1990-2019», «4.70»): без пробелов совпадают, или за значением в затирании только единица/буквы."""
+    kl = re.sub(r"\s+", "", str(label or ""))
+    kv = re.sub(r"\s+", "", str(value or ""))
+    return bool(kv) and (kl == kv or (kl.startswith(kv) and not re.search(r"\d", kl[len(kv):])))
+
+
+def _wipes_at_place(project: str | None, a: dict, tok: str, ed: dict | None, was: str, shall: str,
+                    labels: list[str]) -> list[str]:
+    """v0.59c, Т14в (мелочь, №11): затирание названо значением из «было» ИИ, которого НА СТРАНИЦЕ МЕСТА ПРАВКИ нет —
+    «было» ИИ дословно стоит на другой странице (абзац стр. 35 тома 6.1, «версия 4.70»), а место правки (edit_was_src)
+    — стр. 29, где «версия 4.6»; перечень/ТАБЛИЦА/Ответы повторяли «4.70» как «значение из тома». Когда страница места
+    надёжна (_fill_place из edit_was_src), кэш страниц есть и значения «было» на странице места в его окружении нет:
+    · значение на странице места по тем же словам-окружению однозначно (_value_by_ctx) → «4.6 (на месте правки, стр.
+      29; в «было» ИИ — «4.70» со стр. 35)» — с единицей затирания, если она была («2 м» → «5 м»);
+    · иначе честно: «в «было» ИИ — «4.70» со стр. 35; на месте правки (стр. 29) в том же окружении не найдено».
+    Остальные затирания (значение стоит на странице места, страница ненадёжна или неизвестна, нет пары «заглушка ↔
+    значение», нет кэша) — как были. Правило сверки — то же, что у подстановки _fill_from_was."""
+    if not project or not labels or not (was or "").strip():
+        return labels
+    try:
+        oos = oos_volumes(project, "OOS")
+    except Exception:  # noqa: BLE001
+        return labels
+    vols = [tok] if tok else [str(t) for t in (a.get("target_volumes") or [])]
+    files = [oos[v] for v in vols if v in oos]
+    place = _fill_place(a, ed if tok else None, files)
+    if not place or not place[2]:
+        return labels
+    pages = (_project_corpus(project).get("pages") or {})
+    if (place[0], place[1]) not in pages:
+        return labels
+    ctx: dict[int, tuple[list[str], list[str], str]] = {}
+    pairs = _fill_pairs_was(was, shall, calc=calc_real(a.get("calc_task")), ctx=ctx)
+    if not pairs:
+        return labels
+    _pref, full = _was_verbatim_pages(project, [k for k, _a, _b in _wtoks(_dehyphen(was))], files)
+    text, toks = _fill_page_toks(project, place[0], place[1])
+    keys = [k for k, _a, _b in toks]
+    other = sorted({pg for f, pg in full if (f, pg) != (place[0], place[1])})
+    where_was = (" со стр. " + ", ".join(str(p) for p in other)) if other else ""
+    out: list[str] = []
+    for lab in labels:
+        idx = [i for i, (v, _fam) in pairs.items() if _wipe_same(lab, v)]
+        if len(idx) != 1:
+            out.append(lab)
+            continue
+        val = pairs[idx[0]][0]
+        before, vkeys, after = ctx.get(idx[0]) or ([], [], "")
+        if not vkeys or _was_on_page(keys, before, vkeys, after):
+            out.append(lab)                               # значение стоит на странице места — затирание честное
+            continue
+        here = _value_by_ctx(text, toks, before, vkeys, after, val)
+        if here:
+            kl, kv = re.sub(r"\s+", "", lab), re.sub(r"\s+", "", val)
+            unit = kl[len(kv):] if kl.startswith(kv) else ""
+            out.append(f"{here}{(' ' + unit) if unit else ''} (на месте правки, стр. {place[1]}; "
+                       f"в «было» ИИ — «{lab}»{where_was})")
+        else:
+            # ревизия Т14в: не «его нет» (проверено лишь то же окружение слов, как у _fill_from_was — значение на странице
+            # может стоять в пересказанных ИИ словах), а честно про то, что проверялось
+            out.append(f"в «было» ИИ — «{lab}»{where_was}; на месте правки (стр. {place[1]}) в том же окружении не найдено")
+    return out
+
+
+def wipes_for_volume(project: str | None, a: dict, tok: str, was: str, shall: str) -> list[str]:
+    """v0.59c, Т14в (ревизия): затирания ОДНОГО «стало» (правка по тому tok или верхнее «стало» при tok «») — то же
+    правило, что у answer_wipes(a, project), но без сводки по томам: для перечня/PDF/КОРР и «Что сделать», где
+    docx_writer.plan_corrections считает placeholder_wipes сам по (was, shall) и у №11 пишет «4.70» рядом с честным
+    полем ответа «4.6 (на месте правки, стр. 29; …)». Без project — ровно placeholder_wipes(was, shall)."""
+    labels = placeholder_wipes(was, shall)
+    if labels and project:
+        ve = a.get("volume_edits") or {}
+        ed = ve.get(tok) if tok and isinstance(ve.get(tok), dict) else None
+        try:
+            labels = _wipes_at_place(project, a, tok, ed, was, shall, labels)
+        except Exception:  # noqa: BLE001 — уточнение подписи вторично, затирание остаётся
+            pass
+    return labels
+
+
+def answer_wipes(a: dict, project: str | None = None) -> list[str]:
     """placeholder_wipes по всем «стало» ИИ, которые проверяются (checked_shalls; «стало» эксперта — его решение),
     каждое — со своим подтверждённым «было» (правка по тому — со своим; непроверенный пересказ ИИ — не «было»).
     Одно значение в нескольких «стало» (верхнее и правки по томам 6.1–6.3 с одним текстом, прогон 6 №74) — один раз:
-    без тома, если оно и в верхнем «стало», иначе «тома 6.1, 6.2: …»."""
+    без тома, если оно и в верхнем «стало», иначе «тома 6.1, 6.2: …».
+    v0.59c, Т14в: с project затирание, значения которого на странице места правки нет, называется значением со
+    страницы места / честно про конфликт (_wipes_at_place); без project — как раньше."""
     ve = a.get("volume_edits") or {}
     top_was = (a.get("edit_was") or "").strip() if a.get("was_verified") or not a.get("edit_was_unverified") else ""
     vols: dict[str, list[str]] = {}
@@ -1068,7 +1152,13 @@ def answer_wipes(a: dict) -> list[str]:
         was = top_was
         if isinstance(ed, dict) and (ed.get("edit_was") or "").strip():
             was = ed["edit_was"]
-        for x in placeholder_wipes(was, s):
+        labels = placeholder_wipes(was, s)
+        if labels and project:
+            try:
+                labels = _wipes_at_place(project, a, tok, ed if isinstance(ed, dict) else None, was, s, labels)
+            except Exception:  # noqa: BLE001 — уточнение подписи вторично, затирание остаётся
+                pass
+        for x in labels:
             t = tok if tok and len(ve) > 1 else ""
             if t not in vols.setdefault(x, []):
                 vols[x].append(t)
@@ -1365,6 +1455,10 @@ def _alnum_key_v(t: str) -> str:
 # исходное «стало» ИИ (edit_shall_ai) и держит правку «не завершённой», пока эксперт подставленное не проверит.
 FILL_HOW_WAS = "из «было»"
 FILL_HOW_SRC = "из источника ответа"
+# v0.59c, Т14в (ревизия): пометка записи «из «было»» без сверки со страницей места (кэша страниц тома не было) — в
+# source («том 6.1, страница не сверена»), потому что потребители (answers_table.fill_source_text, docx_writer.filled_for
+# копирует только пять ключей) печатают из записи ровно how/source/page; ключ "checked": false дублирует её для кода
+FILL_UNCHECKED = "страница не сверена"
 # заглушка сама говорит, что значение должно стать ДРУГИМ (пересчёт, уточнение, новое, перспектива) — старое значение
 # «было» не возвращается: «<значение по пересчёту> т» (№17), «<уточнённое значение>» (№12), «<расчётное значение>» (№21)
 _FILL_NEW_RX = re.compile(r"расч[её]т|пересч[её]т|рассчит|уточн|нов(?:ое|ый|ая|ые)|обновл|актуал|скоррект|перспект|"
@@ -1636,16 +1730,26 @@ def _value_by_ctx(text: str, toks: list[tuple[str, int, int]], before: list[str]
     return ""
 
 
-def _fill_rec(placeholder: str, value: str, source: str, page, how: str, was_value: str | None = None) -> dict:
+def _fill_rec(placeholder: str, value: str, source: str, page, how: str, was_value: str | None = None,
+              checked: bool | None = None) -> dict:
     """Запись подстановки — всегда с ключами placeholder, value, source, page (int или «»), how (потребители:
     карточка, сдаточные, «Проверено — внести» читают только их). Необязательный was_value (доработка после проверки,
     R6): значение взято с страницы места по словам-окружению, а в «было» ИИ стояло ДРУГОЕ («4.6» при «было» «4.70») —
-    для пометки «в «было» ИИ — «4.70»», чтобы «из «было»» не спорило с «было», которое эксперт видит рядом."""
+    для пометки «в «было» ИИ — «4.70»», чтобы «из «было»» не спорило с «было», которое эксперт видит рядом.
+    v0.59c, Т14в (мелочь): необязательный checked=False — значение взято из «было» БЕЗ сверки со страницей места (кэша
+    страниц тома нет, page «»): в source дописывается «, страница не сверена» (FILL_UNCHECKED) — так пометку печатают
+    все потребители записи (карточка, «Ответы», ТАБЛИЦА, перечень, PDF: «из «было»: том 6.1, страница не сверена»),
+    не зная нового ключа; ключ "checked": false — для кода. checked=True/None в запись не пишется (сверенная запись —
+    как раньше)."""
     rec = {"placeholder": str(placeholder or ""), "value": str(value or ""), "source": str(source or ""),
            "page": page if isinstance(page, int) else (int(page) if str(page or "").isdigit() else ""),
            "how": str(how or "")}
     if was_value and str(was_value) != rec["value"]:
         rec["was_value"] = str(was_value)
+    if checked is False:
+        rec["checked"] = False
+        if FILL_UNCHECKED not in rec["source"]:
+            rec["source"] = (rec["source"] + ", " if rec["source"] else "") + FILL_UNCHECKED
     return rec
 
 
@@ -1756,7 +1860,9 @@ def _fill_from_was(a: dict, tok: str, shall: str, was: str, *, project: str | No
         out.append(shall[pos: m.start()])
         out.append(val)
         pos = m.end()
-        recs.append(_fill_rec(m.group(0), val, src, page, FILL_HOW_WAS, was_value=was_val))
+        # v0.59c, Т14в: без кэша страниц сверки со страницей места не было — запись помечается checked=False
+        recs.append(_fill_rec(m.group(0), val, src, page, FILL_HOW_WAS, was_value=was_val,
+                              checked=None if has_corpus else False))
     out.append(shall[pos:])
     return "".join(out), recs
 
@@ -1992,6 +2098,72 @@ def _fill_reconstruct(ai: str, recs: list) -> str:
     return "".join(out) if all(used) else ""
 
 
+def _fill_positions(ai: str, shall: str) -> list[tuple[str, str]] | None:
+    """Что стоит в заполненном «стало» (shall) на месте каждой заглушки исходного «стало» ИИ (ai), по порядку:
+    [(заглушка, текст на её месте — значение или сама заглушка)]. Текст между заглушками ищется в shall слева направо;
+    не нашёлся (эксперт переписал «стало») или две заглушки подряд без текста между ними — None."""
+    rx = _ph_rx()
+    ms = list(rx.finditer(ai or ""))
+    if not ms:
+        return None
+    out: list[tuple[str, str]] = []
+    pos_ai = pos_sh = 0
+    for k, m in enumerate(ms):
+        lit = ai[pos_ai: m.start()]
+        if lit:
+            j = shall.find(lit, pos_sh)
+            if j < 0:
+                return None
+            start = j + len(lit)
+        elif k == 0:
+            start = 0
+        else:
+            return None
+        nxt = ai[m.end(): ms[k + 1].start()] if k + 1 < len(ms) else ai[m.end():]
+        if nxt:
+            end = shall.find(nxt, start)
+            if end < 0:
+                return None
+        elif k + 1 == len(ms):
+            end = len(shall)
+        else:
+            return None
+        out.append((m.group(0), shall[start: end]))
+        pos_ai, pos_sh = m.end(), end
+    return out
+
+
+def _fill_order(ai: str, shall: str, recs: list) -> list:
+    """v0.59c, Т14в (мелочь, №61): записи подстановки — в порядке заглушек в «стало», а не в порядке истории
+    перепроверок (на Опочке в проде «26 %» первой — v0.59.0 подставил её, а 4500/200 добавила миграция v0.59b; при
+    чистом проходе — «4500 мг/л» первой). Место записи — позиция заглушки исходного «стало» ИИ (ai), на которой в
+    текущем «стало» (shall) стоит её значение (_fill_positions); не нашлась (эксперт переписал текст) — первая заглушка
+    ai с тем же текстом; без заглушки в ai — в конец. Записи с одинаковым ключом сохраняют взаимный порядок; состав
+    записей не меняется."""
+    items = [r for r in recs if isinstance(r, dict)]
+    if len(items) < 2 or len(items) != len(recs):
+        return list(recs)
+    rx = _ph_rx()
+    phs = [m.group(0) for m in rx.finditer(ai or "")]
+    seq = _fill_positions(ai or "", shall or "") or []
+    used = [False] * len(seq)
+    keyed: list[tuple[int, int, dict]] = []
+    for n_, r in enumerate(items):
+        ph, val = str(r.get("placeholder") or ""), str(r.get("value") or "")
+        idx = len(phs)
+        for p, (sph, sval) in enumerate(seq):
+            if not used[p] and sph == ph and sval == val:
+                used[p] = True
+                idx = p
+                break
+        else:
+            if ph in phs:
+                idx = phs.index(ph)
+        keyed.append((idx, n_, r))
+    keyed.sort(key=lambda x: (x[0], x[1]))
+    return [r for _i, _n, r in keyed]
+
+
 def _refill_unpaged(a: dict, tok: str, shall: str, recs: list, files: list[str], pages: dict) -> bool:
     """Доработка после проверки (R1): записи «из «было»» БЕЗ СТРАНИЦЫ (v0.59.0 на Опочке: №11 «4.70», стр. «» ×4; №36)
     сделаны без сверки со страницей места — когда кэш страниц тома теперь есть, «стало» возвращается к исходному ИИ
@@ -2007,7 +2179,11 @@ def _refill_unpaged(a: dict, tok: str, shall: str, recs: list, files: list[str],
     if not isinstance(holder, dict):
         return False
     ai = str(holder.get("edit_shall_ai") or "")
-    if not ai or _fill_reconstruct(ai, recs) != shall:
+    # v0.59c, Т14в (ревизия, идемпотентность): записи — сначала в порядок по месту (_fill_order), и только потом сверка
+    # с текущим «стало»: две записи v0.59.0 с ОДНОЙ заглушкой («<значение>» ×2) в историческом порядке наоборот иначе
+    # не сходились с «стало», первый проход их лишь переставлял, а откатывал уже второй — «повтор ничего не меняет»
+    # нарушалось
+    if not ai or _fill_reconstruct(ai, _fill_order(ai, shall, recs)) != shall:
         return False
     holder["edit_shall"] = ai
     if tok:
@@ -2101,6 +2277,25 @@ def fill_placeholders(project: str | None, a: dict, texts: dict[str, str]) -> tu
             if isinstance(r, dict):
                 for k in ("placeholder", "value", "source", "page", "how"):
                     r.setdefault(k, "")
+    # v0.59c, Т14в (мелочь, №61): порядок записей — по положению заглушки в «стало» (_fill_order), независимо от истории
+    # перепроверок; перепроверка существующих записей приводит порядок к тому же виду (это изменение — ответ сохраняется),
+    # повторный проход ничего не меняет
+    if isinstance(a.get("filled_values"), list):
+        srt = _fill_order(str(a.get("edit_shall_ai") or a.get("edit_shall") or ""), str(a.get("edit_shall") or ""),
+                          a["filled_values"])
+        if srt != a["filled_values"]:
+            a["filled_values"] = srt
+            changed += 1
+    if isinstance(a.get("filled_values_volume"), dict):
+        for t, lst in a["filled_values_volume"].items():
+            if not isinstance(lst, list):
+                continue
+            holder = ve.get(str(t)) if isinstance(ve.get(str(t)), dict) else a
+            srt = _fill_order(str(holder.get("edit_shall_ai") or holder.get("edit_shall") or ""),
+                              str(holder.get("edit_shall") or ""), lst)
+            if srt != lst:
+                a["filled_values_volume"][t] = srt
+                changed += 1
     # страницы, откуда взяты значения (все записи ответа, не только этого прохода — иначе на повторной перепроверке
     # контекст сверки чисел другой и флаги «плавают»)
     for r in filled_records(a):
@@ -2168,6 +2363,8 @@ def filled_text(recs: list, n: int = 3) -> str:
         where = ", ".join(x for x in (how, src, f"стр. {pg}" if pg else "") if x)
         if wv:
             where = (where + "; " if where else "") + f"в «было» ИИ — «{wv[:40]}»"
+        if r.get("checked") is False and FILL_UNCHECKED not in src:   # v0.59c, Т14в: без кэша страниц (старая запись)
+            where = (where + "; " if where else "") + FILL_UNCHECKED
         parts.append(f"«{str(r.get('placeholder') or '')[:40]}» → «{str(r.get('value') or '')[:60]}»" +
                      (f" ({where})" if where else ""))
     return "; ".join(parts) + (f" и ещё {len(recs) - n}" if len(recs) > n else "")
@@ -2389,7 +2586,7 @@ def _reflag_t13(project: str | None, a: dict, texts: dict[str, str], toks: list[
     src = source_texts(project, a)
     new: dict = {f: [] for f in _T13_FIELDS}
     new["missing_data_contradicts"] = ""
-    new["shall_placeholder_wipes"] = answer_wipes(a)
+    new["shall_placeholder_wipes"] = answer_wipes(a, project)      # v0.59c: затирание — значением со страницы места
     # данные для заглушки — не из окрестности самого «было» (ТОМ-АДРЕСАТ): её значения — затирание, а не «данные»
     tps: list[set] = []
     new["shall_data_in_sources"] = placeholder_data(
@@ -2579,7 +2776,10 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                 if _u:
                     _side[_k] = _u
         if _side != (a.get("unsupported_numbers_side") or {}):
-            a["unsupported_numbers_side"] = _side
+            # v0.59c, Т14в (ревизия, для сведения): опустевший список — null, как у ответа, где меток не было никогда
+            # (иначе №21 после пути «без кэша страниц → кэш появился» нёс {} против null в проде — одно и то же пусто,
+            # но результат перепроверки зависел от пути)
+            a["unsupported_numbers_side"] = _side or None
             changed += 1
         # РАСЧЁТНЫЕ ЧИСЛА (узел 4) перепроверкой не снимаются, пока стоят в правке: в расчётном ответе
         # любое число с единицей — догадка ИИ до расчёта (ревью кода Т7, дефект 4: _reflag стирал метку

@@ -704,7 +704,8 @@ function forceOn(a, tok) { const fa = a.force_apply || {}; return !!(fa["*"] || 
    что у «ПРАВКА НЕ ЗАВЕРШЕНА» (block1_answers._PLACEHOLDER_RX) + «[… уточнить …]»/«(уточнить)»; с ними правка при записи не
    вносится и по отметке «Проверено — внести» (docx_writer.shall_placeholders) */
 function phRx() {
-  return /<[^<>\n]{2,80}>|_{3,}(?:\s*\(\s*уточнить\s*\))?|(?<![А-Яа-яA-Za-z])(?:ХХ+|XX+)(?![А-Яа-яA-Za-z])|\[[^\[\]\n]{0,40}(?:назван|наименован|номер|дат[аы]|значени|адрес|указать|уточнить)[^\[\]\n]{0,40}\]|\(\s*уточнить\s*\)/gi;
+  // v0.59c, Т14в, п.5г: окно «[… уточнить …]» — 60 знаков, как в Python (_PH_EXTRA_RX); у остальных «[…]» — 40 (_PLACEHOLDER_RX)
+  return /<[^<>\n]{2,80}>|_{3,}(?:\s*\(\s*уточнить\s*\))?|(?<![А-Яа-яA-Za-z])(?:ХХ+|XX+)(?![А-Яа-яA-Za-z])|\[[^\[\]\n]{0,40}(?:назван|наименован|номер|дат[аы]|значени|адрес|указать)[^\[\]\n]{0,40}\]|\[[^\[\]\n]{0,60}уточнить[^\[\]\n]{0,60}\]|\(\s*уточнить\s*\)/gi;
 }
 function shallPlaceholders(text) {
   const out = [];
@@ -733,8 +734,12 @@ function forceBox(a) {
   if (!String(a.edit_shall || "").trim() && !Object.values(a.volume_edits || {}).some(e => e && String(e.edit_shall || "").trim())) return "";
   const vols = forceVolumes(a);
   const toks = vols.length ? vols : ["*"];
-  return `<div class="mut" style="margin-top:4px"><b>ПРОВЕРЕНО — ВНЕСТИ</b> (ваше решение: правка вносится в том при записи, даже если программа увела её вручную — чужой ПК, противоречие с другой правкой, косметика, подставленные значения; защиты структуры тома и запрет на заглушки «<…>»/«____» в «стало» остаются; в документах — «⚠ внесено по решению эксперта»):</div>` +
-    toks.map(t => `<label style="display:inline-block;margin-right:12px"><input type="checkbox" data-force="${esc(t)}" ${forceOn(a, t) ? "checked" : ""}> внести в ${t === "*" ? "все тома" : "том " + esc(t)}</label>` +
+  // v0.59c, Т14в, п.5б: у ответа «предложен» галочка недоступна — в том идут только принятые и исправленные ответы, отметка
+  // молча ничего не давала (тост обещал «правка встанет в том»); сервер такую отметку тоже не принимает
+  const dis = a.status === "proposed" || !a.status;
+  return `<div class="mut" style="margin-top:4px"><b>ПРОВЕРЕНО — ВНЕСТИ</b> (ваше решение: правка вносится в том при записи, даже если программа увела её вручную — чужой ПК, противоречие с другой правкой, косметика, подставленные значения; защиты структуры тома и запрет на заглушки «<…>»/«____»/«{…}» и служебный текст в «стало» остаются; в документах — «⚠ внесено по решению эксперта»):</div>` +
+    (dis ? `<div class="warn">сначала примите ответ (кнопка «✅ Принять») — отметка «Проверено — внести» действует только у принятого или исправленного ответа</div>` : "") +
+    toks.map(t => `<label style="display:inline-block;margin-right:12px"><input type="checkbox" data-force="${esc(t)}" ${forceOn(a, t) ? "checked" : ""}${dis ? " disabled" : ""}> внести в ${t === "*" ? "все тома" : "том " + esc(t)}</label>` +
                   (t === "*" ? "" : placeholderWarn(forcePlaceholders(a, t)))).join("") +
     (toks.length === 1 && toks[0] === "*" ? placeholderWarn(forcePlaceholders(a, "*")) : "");
 }
@@ -964,6 +969,10 @@ function showAns(i) {
     if (on && flagged(a) && !confirm(`Ответ №${a.number} — пометки проверки: ${a.review_flags.join("; ")}.\n\n` +
         `Внести правку в ${where} по вашему решению? Программа сама её не внесла бы; в документах статус будет ` +
         "«⚠ внесено по решению эксперта», защиты структуры тома (таблица, список, граница пункта) остаются.")) { cb.checked = false; return; }
+    // v0.59c, Т14в, п.3: пока запрос идёт (перепроверка до полуминуты), остальные галочки «Проверено — внести» заблокированы —
+    // вторая отметка за это время раньше терялась (гонка записи answers.json; сервер теперь тоже под замком)
+    const boxes = [...$("ansDetail").querySelectorAll("[data-force]")];
+    boxes.forEach(b => { b.disabled = true; });
     try {
       // ревью v0.59b (F14): сервер после отметки перепроверяет флаги ответа по текстам томов (первый раз — загрузка томов,
       // до полминуты) — сказать об этом сразу, а не молчать
@@ -974,6 +983,7 @@ function showAns(i) {
       if (window._previewCh) delete window._previewCh[String(a.number)];   // предпросмотр устарел
       const sel = window._ansSel; await renderAnswers(); showAns(sel);
     } catch (e) { cb.checked = !on; err(e); }
+    finally { boxes.forEach(b => { if (b.isConnected) b.disabled = false; }); }
   });
   $("ansDetail").querySelectorAll("[data-scan]").forEach(b => b.onclick = () => {
     $("scanBox2").innerHTML = `<img class="scan" src="${b.dataset.scan}&t=${Date.now()}"

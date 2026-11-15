@@ -978,6 +978,27 @@ def _seq_at(hay: list[str], seq: list[str]) -> list[int]:
     return [p for p in range(0, len(hay) - n + 1) if hay[p:p + n] == seq] if n else []
 
 
+def _wipe_label(label: str, field) -> str:
+    """v0.59c, Т14в: подпись затирания из поля ответа shall_placeholder_wipes, если оно уточняет то же значение
+    («4.70» → «4.6 (на месте правки, стр. 29; в «было» ИИ — «4.70» со стр. 35)»); иначе — как есть."""
+    lab = str(label or "").strip()
+    if not lab or not isinstance(field, list):
+        return label
+    # подпись плана — «было» → «заглушка» (««4.70» → «<версия программы>»»); поле ответа — значение («4.70») или
+    # уточнённая подпись; сверяем по значению «было»
+    m = re.match(r"^«(.+?)» → («.*»)$", lab)
+    val, tail = (m.group(1), " → " + m.group(2)) if m else (lab, "")
+    for f in field:
+        if not isinstance(f, str):
+            continue
+        body = re.sub(r"^тома?\s+[\d.,\s]+:\s*", "", f.strip())
+        if body == val:
+            return label
+        if body.startswith(val + " (") or f"«{val}»" in body:
+            return body + tail
+    return label
+
+
 def placeholder_wipes(was: str, shall: str) -> list[str]:
     """Т13, п.5 (№11, 17, 23, 38, 39, 55, 62): «стало» с заглушкой там, где в «было» стоит конкретное значение,
     реквизит, имя файла или название («РОСС RU.CG04.H00023» → «<номер сертификата>», «от 28.02.2019 № 206» →
@@ -1387,11 +1408,16 @@ def _loc_reason(a: dict, loc: str) -> str:
 # вместо заглушек ИИ (filled_values / filled_values_volume: [{placeholder, value, source, page, how}])
 FILLED_REASON = "значения подставлены программой"
 FORCED_VIA = "по решению эксперта («Проверено — внести»)"
+# v0.59c, Т14в, п.2: вид отказа force-пути по служебному тексту / полю для заполнения (_META_RX) в «стало»
+FORCE_META_KIND = "в «стало» служебный текст / поле для заполнения"
 
 
 def force_for(a: dict, tok: str = "") -> bool:
     """v0.59, п.2: эксперт отметил «Проверено — внести» для тома tok — force_apply {"6.1": true} или {"*": true}
-    (ставит интерфейс через правку ответа). Том без номера («» — единственный том без «6.x» в имени) — любая отметка."""
+    (ставит интерфейс через правку ответа). v0.59c, Т14в, п.5в: том без номера («» — том без «6.x» в имени) — не любая
+    отметка: «*» (все тома) или отметки у ВСЕХ томов-адресатов верхнего «стало» — то же правило, что у
+    volumes._force_fn (fill_placeholders / filled_unreviewed), иначе карточка считала подстановки проверенными, а план
+    держал строку вручную «отметьте «Проверено — внести»» — тупик (ревизия R, apply: unnamed_volume_rule)."""
     fa = a.get("force_apply")
     if fa is True:
         return True
@@ -1399,7 +1425,30 @@ def force_for(a: dict, tok: str = "") -> bool:
         return False
     if fa.get("*") or (tok and fa.get(str(tok))):
         return True
-    return not tok and any(bool(v) for v in fa.values())
+    if tok:
+        return False
+    try:
+        from ..pipeline.volumes import _force_fn
+        return bool(_force_fn(a)(""))
+    except Exception:  # noqa: BLE001 — без общего правила безымянный том форсирует только «*»
+        return False
+
+
+def filled_reviewed(a: dict, tok: str = "") -> bool:
+    """v0.59c, Т14в, п.4: подстановки программы в «стало», которое ПРАВИЛ ЭКСПЕРТ (expert_fields: «edit_shall» или
+    «volume_edits.<том>.edit_shall» — поле, чьё «стало» идёт в этот том; _volume_answers кладёт его в «_filled_field»),
+    считаются проверенными — как volumes.filled_unreviewed и подпись «(проверено экспертом)» в карточке. Такая правка
+    идёт обычным путём v0.58 (со всеми его защитами), а не вручную с «проверьте и отметьте «Проверено — внести»»."""
+    field = str(a.get("_filled_field") or "").strip()
+    if not field:
+        ve = (a.get("volume_edits") or {}).get(str(tok)) if tok else None
+        own = str(ve.get("edit_shall") or "").strip() if isinstance(ve, dict) else ""
+        field = f"volume_edits.{tok}.edit_shall" if own and own == str(a.get("edit_shall") or "").strip() else "edit_shall"
+    try:
+        from ..pipeline.volumes import _expert_field
+        return bool(_expert_field(a, field))
+    except Exception:  # noqa: BLE001 — то же правило без импорта
+        return field in (a.get("expert_fields") or [])
 
 
 def filled_for(a: dict, tok: str = "") -> list[dict]:
@@ -1506,16 +1555,95 @@ def shall_placeholders(shall: str) -> list[str]:
     return out
 
 
-_SVC_NOTE_RX = re.compile(r"см\.\s*поле|edit_shall|edit_was", re.I)
+_SVC_NOTE_RX = re.compile(r"см\.\s*поле|edit_shall|edit_was|^\s*attachments\s*$", re.I | re.M)
 
 
-def force_shall_placeholders(a: dict) -> dict[str, list[str]]:
+def prepare_force_shall(shall: str, was: str, novel: list, requisites: list) -> dict:
+    """v0.59c, Т14в, п.1–2: ОДИН путь подготовки «стало» к записи по решению эксперта («Проверено — внести») — им
+    пользуются и карточка (force_shall_placeholders → предупреждение у галочки), и запись (_force_one), поэтому они видят
+    одно и то же «стало» и одни и те же заглушки. Шаги: _clean_shall → сторож новизны (неподтверждённые реквизиты и
+    организации из списка перепроверки unsupported_entities_shall / unsupported_requisites → «____ (уточнить)»; в сыром
+    «стало» этой заглушки нет — её ставит сама программа) → снятие указаний исполнителю → заглушки «<…>», «____»,
+    «[Название …]» (shall_placeholders) + служебный текст / поля для заполнения по _META_RX («{значение по расчёту}»,
+    «(см. таблицу выше)», «было → стало»), которые обычный путь уводит вручную (Т14в, №2).
+    Раньше _force_one обезвреживания не повторял: строки, ушедшие вручную РАННИМ выходом плана (заявление о сделанном,
+    утверждение о документах, служебный текст) до сторожа новизны не доходили, и по отметке в тело тома уходил
+    неподтверждённый реквизит как есть (Опочка №15/№60: «том 1.2»), хотя карточка обещала отказ.
+    → {shall: подготовленный текст, svc: служебная пометка вместо текста, defused: обезвреженные реквизиты,
+       instr: убранные указания, instr_only: кроме указаний текста нет, placeholders: заглушки (с служебным текстом),
+       real_placeholders: заглушки без служебного текста, meta: первое совпадение _META_RX или «»,
+       remaining: неподтверждённые ссылки, которые заглушкой не обезвреживаются (нормативы, статьи, коды методик,
+       километраж) — в том по отметке идут, но запись называет их в forced_warn/статусе «ссылки без источника», как
+       обычный путь (ревизия R, apply: a_unsupported_norm_early_exit — раньше терялись молча)}."""
+    out: dict = {"shall": "", "svc": False, "defused": [], "instr": [], "instr_only": False,
+                 "placeholders": [], "real_placeholders": [], "meta": "", "remaining": []}
+    t = decode_garbled((shall or "").strip()).replace("\\n", "\n").replace("\\t", " ")
+    t = _clean_shall(t)
+    out["shall"] = t
+    if not t:
+        return out
+    if _SVC_NOTE_RX.search(t):
+        out["svc"] = True
+        return out
+    was = decode_garbled((was or "").strip())
+    ents = [str(x) for x in (novel or []) if str(x).strip() and _entity_in(str(x), t) and not _entity_in(str(x), was)]
+    if ents:
+        t, defused, _rem = _defuse_requisites(t, ents)
+        out["defused"] += defused
+        out["remaining"] += [x for x in _rem if x not in out["remaining"]]
+    left = [str(x) for x in (requisites or []) if str(x).strip() and str(x).strip() in t]
+    if left:
+        t, defused3, _rem3 = _defuse_requisites(t, left)
+        out["defused"] += [x for x in defused3 if x not in out["defused"]]
+        out["remaining"] += [x for x in _rem3 if x not in out["remaining"]]
+    sw, instr = _strip_instructions(t)
+    if instr:
+        out["instr"] = instr
+        if len(_norm(sw)) < 30:
+            out["instr_only"] = True
+        else:
+            t = sw
+    out["shall"] = t
+    real = shall_placeholders(t)
+    out["real_placeholders"] = list(real)
+    phs = list(real)
+    spans: list[tuple[int, int]] = []
+    for p in real:
+        for m in re.finditer(re.escape(p), re.sub(r"\s+", " ", t)):
+            spans.append(m.span())
+    tn = re.sub(r"\s+", " ", t)
+    for m in _META_RX.finditer(tn):
+        if any(s <= m.start() < e for s, e in spans):
+            continue                         # «<…>» уже в списке заглушек
+        frag = m.group(0).strip()
+        if re.search(r"→|->|=>", frag):
+            frag = tn[max(0, m.start() - 20):m.end() + 20].strip()   # «ОНД-86 → МРР-2017» целиком, а не «6 → М»
+        if frag and not out["meta"]:
+            out["meta"] = frag
+        if frag and frag not in phs:
+            phs.append(frag)
+    # ревизия R (apply, meta_line2_dobavit): якорные альтернативы _META_RX («^В раздел … добавить») ловятся только в
+    # начале СТРОКИ — план смотрит «стало» с переносами (строка 2), а здесь пробелы уже свёрнуты; смотрим и исходный текст
+    for m in _META_RX.finditer(t):
+        frag = re.sub(r"\s+", " ", m.group(0)).strip()
+        if frag and not any(frag in p or p in frag for p in phs):
+            if not out["meta"]:
+                out["meta"] = frag
+            phs.append(frag)
+    out["placeholders"] = phs
+    return out
+
+
+def force_shall_placeholders(a: dict, texts: "dict[str, str] | None" = None, project: str = "") -> dict[str, list[str]]:
     """Ревью v0.59b (F1, п.1): заглушки, которые ОСТАНУТСЯ в «стало» каждого тома при записи, — так, как их увидит
     _force_one: после _clean_shall, обезвреживания неподтверждённых реквизитов (сторож новизны / unsupported_requisites →
     «____ (уточнить)» — его ставит сама программа, в сыром «стало» карточки его нет: 6.2 №37) и снятия указаний
     исполнителю. {том: [заглушки], "*": [по верхнему «стало»]} — для карточки (api_answers → force_placeholders):
-    предупреждение у галочки «Проверено — внести» и confirm совпадают с причиной отказа при записи. Без тома (индекса)
-    сторож новизны сам сущности не ищет — берётся список перепроверки unsupported_entities_shall, как в плане."""
+    предупреждение у галочки «Проверено — внести» и confirm совпадают с причиной отказа при записи. Список сущностей —
+    как у плана: перепроверки (unsupported_entities_shall), а у ответа БЕЗ этого ключа (не перепроверялся) — тот же сторож
+    _novel_index по тексту тома (texts = volumes.volume_texts(project), даёт сервер; без текстов — по замечанию и
+    источникам: строже записи, но при незагруженных томах записи и нет). Ревизия R (apply, card_vs_write_no_recheck_list):
+    раньше у такого ответа карточка заглушек не показывала, а запись отказывала «____ (уточнить)»."""
     out: dict[str, list[str]] = {}
     if not isinstance(a, dict):
         return out
@@ -1525,26 +1653,27 @@ def force_shall_placeholders(a: dict) -> dict[str, list[str]]:
     toks += [str(t) for t in ve_all if str(t).strip() and str(t) not in toks]
     fa = a.get("force_apply") if isinstance(a.get("force_apply"), dict) else {}
     toks += [str(t) for t in fa if str(t).strip() and str(t) != "*" and str(t) not in toks]
+    rechecked = "unsupported_entities_shall" in a
+    basis = str(a.get("remark") or "") + " " + " ".join(str(s.get("snippet") or "") for s in (a.get("sources") or [])[:8]
+                                                        if isinstance(s, dict))
 
-    def one(shall_raw: str, was: str) -> list[str]:
-        shall = decode_garbled((shall_raw or "").strip()).replace("\\n", "\n").replace("\\t", " ")
-        shall = _clean_shall(shall)
-        if not shall or _SVC_NOTE_RX.search(shall):
+    def one(shall_raw: str, was: str, tok: str = "") -> list[str]:
+        # v0.59c, Т14в, п.1: тот же путь, что у записи (_force_one) — prepare_force_shall
+        if rechecked:
+            ents = [str(x) for x in (a.get("unsupported_entities_shall") or [])]
+        else:
+            vt = (texts or {}).get(tok, "") if tok else ""
+            if not vt and texts and len(texts) == 1:
+                vt = next(iter(texts.values()))
+            ents = _novel_index(_clean_shall(decode_garbled((shall_raw or "").strip())), was, basis, None,
+                                project=project or "", volume_text=vt)
+        prep = prepare_force_shall(shall_raw, was, ents, a.get("unsupported_requisites") or [])
+        if prep["svc"]:
             return []                        # служебная пометка вместо текста — отказ по другой причине
-        novel = [str(x) for x in (a.get("unsupported_entities_shall") or [])
-                 if _entity_in(str(x), shall) and not _entity_in(str(x), was)]
-        if novel:
-            shall = _defuse_requisites(shall, novel)[0]
-        left = [str(x) for x in (a.get("unsupported_requisites") or []) if str(x).strip() and str(x).strip() in shall]
-        if left:
-            shall = _defuse_requisites(shall, left)[0]
-        sw, instr = _strip_instructions(shall)
-        if instr and len(_norm(sw)) >= 30:
-            shall = sw
-        return shall_placeholders(shall)
+        return prep["placeholders"]
     top = str(a.get("edit_shall") or a.get("correction") or "")
     try:
-        out["*"] = one(top, was_top)
+        out["*"] = one(top, was_top, toks[0] if len(toks) == 1 else "")
     except Exception:  # noqa: BLE001 — предупреждение в карточке вторично
         out["*"] = shall_placeholders(top)
     for t in toks:
@@ -1553,7 +1682,7 @@ def force_shall_placeholders(a: dict) -> dict[str, list[str]]:
         shall_t = own if own and not _SVC_NOTE_RX.search(own) else top
         was_t = str(ve.get("edit_was") or "").strip() if own else was_top
         try:
-            out[t] = one(shall_t, decode_garbled(was_t))
+            out[t] = one(shall_t, decode_garbled(was_t), t)
         except Exception:  # noqa: BLE001
             out[t] = shall_placeholders(shall_t)
     return out
@@ -1669,7 +1798,14 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
              # строки по любой первой причине)
              "vol": vol_token, "shared_top": [str(x) for x in (a.get("_shared_top") or [])],
              # v0.59, п.2/п.3: эксперт отметил «Проверено — внести» для этого тома; значения, подставленные программой
-             "force": force_for(a, vol_token), "filled": filled_for(a, vol_token)}
+             "force": force_for(a, vol_token), "filled": filled_for(a, vol_token),
+             # v0.59c, Т14в, п.4: подстановки в «стало», которое правил эксперт, — проверенные (обычный путь v0.58)
+             "filled_reviewed": filled_reviewed(a, vol_token),
+             # v0.59c, Т14в, п.1: списки перепроверки для сторожа новизны в force-пути (_force_one → prepare_force_shall);
+             # None — ответ не перепроверялся, сущности ищет сам план (_novel_index), как в обычном пути
+             "_ents": ([str(x) for x in (a.get("unsupported_entities_shall") or [])]
+                       if "unsupported_entities_shall" in a else None),
+             "_reqs": [str(x) for x in (a.get("unsupported_requisites") or [])]}
         # Т13, п.3: место правки в ответе не совпадает с адресом замечания — правка в том не вносится (место, принятое
         # экспертом кнопкой «Принять место», — его решение); причина нужна и ручной строке по другой причине
         e["loc_why"] = "" if (e["place_accepted"] or str(a.get("_insert_after") or "").strip()) else _loc_reason(a, loc)
@@ -1680,7 +1816,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         if not shall or a.get("no_change") or _same_text(was, shall):
             # нет текста правки / «стало» = «было»
             e["mode"] = "skip"
-            if shall and e["filled"]:
+            if shall and e["filled"] and not e["filled_reviewed"]:
                 # v0.59b, Т14а, п.4 (6.1 №11, 6.2 №36): ИИ лишь заменил значения тома заглушками, программа вернула их —
                 # «стало» совпало с томом. Это не «менять нечего», а пустая правка ИИ: причина об этом в перечне,
                 # ТАБЛИЦЕ и выноске PDF («⚠ ПРАВКА НЕ СОСТАВЛЕНА»), не только в «Ответах»
@@ -1698,6 +1834,10 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         # v0.59b, Т14а, п.2 (6.1 №23): значение «было», которое программа вернула в «стало» (filled_values), затёртым
         # не считается — оставшиеся заглушки относятся к другому месту текста
         _ph = _wipes_not_filled(_ph, was, shall, e["filled"])
+        # v0.59c, Т14в (6.1 №11): подпись затирания — та же, что в поле ответа (volumes.answer_wipes сверяет значение со
+        # страницей места: «4.6 (на месте правки, стр. 29; в «было» ИИ — «4.70» со стр. 35)»), чтобы перечень, PDF,
+        # КОРР и ТАБЛИЦА не называли «значением из тома» то, чего на месте правки нет
+        _ph = [_wipe_label(x, a.get("shall_placeholder_wipes")) for x in _ph]
         if _ph:
             e["placeholder_wipes"] = _ph
             e["hint"] = ("заглушка вместо значения из тома: " + "; ".join(_ph[:4]) + " — заполнить значениями и внести "
@@ -1790,16 +1930,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             novel = [x for x in (a.get("unsupported_entities_shall") or [])
                      if _entity_in(str(x), shall) and not _entity_in(str(x), was)]
         else:
-            _pname = _PLAN_PROJECT.get("name", "")
-            try:
-                from ..pipeline.volumes import project_text_key, project_text_tokens, project_volume_tokens
-                _pkey = project_text_key(_pname) if _pname else ""
-                _ptok = project_text_tokens(_pname) if _pname else ""
-                _pvols = project_volume_tokens(_pname) if _pname else set()
-            except Exception:  # noqa: BLE001
-                _pkey, _ptok, _pvols = "", "", set()
-            novel = _novel_entities(shall, was + " " + e["basis"], None, extra_key=_pkey, extra_tokens=_ptok,
-                                    known_volumes=_pvols, volume_tokens=_ix_tokens(ix), volume_text=_ix_raw(ix))
+            novel = _novel_index(shall, was, e["basis"], ix)   # v0.59c: общий с force-путём (_force_one)
         if novel:
             e["suspect"] = True
             # СТОРОЖ НОВИЗНЫ: сущности «стало», которых нет ни в «было», ни в замечании, ни в
@@ -1885,9 +2016,10 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             e["hint"] = cosm + _dry_place(ix, was, shall, remark, used)
             plan.append(e)
             continue
-        if e["filled"] and not e["force"]:
+        if e["filled"] and not e["force"] and not e["filled_reviewed"]:
             # v0.59, п.3: заглушки ИИ программа заполнила значениями из «было»/источников — это её догадка о месте
-            # значения; автоматически не вносится, пока эксперт не проверит и не отметит «Проверено — внести»
+            # значения; автоматически не вносится, пока эксперт не проверит и не отметит «Проверено — внести».
+            # v0.59c, Т14в, п.4: «стало», которое правил сам эксперт (expert_fields), — проверено: обычный путь
             e["hint"] = _filled_hint(e["filled"]) + _dry_place(ix, was, shall, remark, used)
             plan.append(e)
             continue
@@ -2254,12 +2386,16 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             # Т13, п.7: «место правки не совпадает с адресом замечания» — во всех документах (было только в Ответах и
             # ТАБЛИЦЕ: у ручных по другой причине в перечне, PDF и «_РУЧНЫХ_ПРАВКАХ» его не было)
             e["hint"] = (h0.rstrip("; ") + "; " if h0 else "") + lw
-        if e["mode"] == "manual" and e.get("filled") and not _has_reason(e.get("hint") or "", FILLED_REASON):
+        if e["mode"] == "manual" and e.get("filled") and not e.get("filled_reviewed") \
+                and not _has_reason(e.get("hint") or "", FILLED_REASON):
             # v0.59, п.3: подставленные значения — причина и у строки, ушедшей вручную по другой причине
+            # (v0.59c, Т14в, п.4: не у «стало», которое правил эксперт, — оно проверено)
             h0 = (e.get("hint") or "").rstrip("; ")
             e["hint"] = (h0 + "; " if h0 else "") + _filled_hint(e["filled"], forced=bool(e.get("force")))
         e.pop("_kept", None)
         e.pop("_own", None)
+        e.pop("_ents", None)
+        e.pop("_reqs", None)
     for e in plan:
         if e["mode"] == "manual" and not e.get("candidate") and not e.get("candidate_blocked"):
             # Т9 (приёмка: у 89 строк кандидата нет, а причины нет — интерфейс не мог объяснить, почему нет кнопки
@@ -2342,6 +2478,46 @@ def _force_struct(ix: "_Index", i: int, k: int, was: str, shall: str, kept_h: st
         or _list_to_paragraph(ix, i, k, shall) or _eats_caption(ix, i, k, shall) or _heading_reason(shall, kept_h)
 
 
+def _novel_index(shall: str, was: str, basis: str, ix: "_Index | None", *, project: str | None = None,
+                 volume_text: str | None = None) -> list[str]:
+    """Сторож новизны по индексу тома (ответ без списка перепроверки unsupported_entities_shall): сущности «стало»,
+    которых нет ни в «было», ни в замечании и источниках (basis), ни в остальной базе проекта, ни в томе. v0.59c, Т14в,
+    п.1: вынесен из plan_corrections, чтобы force-путь (_force_one) искал сущности тем же способом, что обычный.
+    Ревизия R (apply, card_vs_write_no_recheck_list): карточка (force_shall_placeholders) ищет сущности тем же сторожем
+    без индекса — по тексту тома (volume_text из volumes.volume_texts) и имени проекта (project)."""
+    _pname = _PLAN_PROJECT.get("name", "") if project is None else project
+    try:
+        from ..pipeline.volumes import project_text_key, project_text_tokens, project_volume_tokens
+        _pkey = project_text_key(_pname) if _pname else ""
+        _ptok = project_text_tokens(_pname) if _pname else ""
+        _pvols = project_volume_tokens(_pname) if _pname else set()
+    except Exception:  # noqa: BLE001
+        _pkey, _ptok, _pvols = "", "", set()
+    if ix is None and volume_text:
+        raw, toks = _volume_text_ctx(volume_text)
+    else:
+        raw, toks = _ix_raw(ix), _ix_tokens(ix)
+    return _novel_entities(shall, (was or "") + " " + (basis or ""), None, extra_key=_pkey, extra_tokens=_ptok,
+                           known_volumes=_pvols, volume_tokens=toks, volume_text=raw)
+
+
+_VT_CTX: dict[int, tuple[str, str]] = {}
+
+
+def _volume_text_ctx(text: str) -> tuple[str, str]:
+    """Текст тома (volumes.volume_texts) → (декодированный текст, текст словами _tok_norm) — то же, что _ix_raw/_ix_tokens
+    у индекса; кэш по хэшу текста (карточка считает заглушки у каждого ответа)."""
+    key = hash(text)
+    hit = _VT_CTX.get(key)
+    if hit is None:
+        raw = decode_garbled(text)
+        hit = (raw, _tok_norm(raw))
+        if len(_VT_CTX) > 8:
+            _VT_CTX.clear()
+        _VT_CTX[key] = hit
+    return hit
+
+
 def _force_rows(plan: list[dict], ix: "_Index", own_pk: str, used: set[int]) -> None:
     """v0.59, п.2: ПРОВЕРЕНО — ВНЕСТИ (решение эксперта, force_apply этого тома). Ручная строка вносится, даже если её
     увели вручную СОДЕРЖАТЕЛЬНЫЕ правила (чужой ПК, противоречие, заглушка, косметика, новый норматив, «правка не
@@ -2354,7 +2530,8 @@ def _force_rows(plan: list[dict], ix: "_Index", own_pk: str, used: set[int]) -> 
         if not e.get("force"):
             continue
         if e.get("mode") in ("replace", "insert"):
-            if e.get("filled"):
+            if e.get("filled") and not e.get("filled_reviewed"):
+                # (v0.59c, Т14в, п.4: подстановки в «стало» эксперта проверены — строка остаётся обычной)
                 e["forced"] = True
                 e["forced_warn"] = _filled_hint(e["filled"], forced=True)
             continue
@@ -2372,7 +2549,8 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
     lw = (e.get("loc_why") or "").split(" — в том автоматически")[0]
     warn = _forced_warn_text("; ".join(x for x in (
         hint0, lw if lw and lw not in hint0 else "",
-        _filled_hint(e["filled"], forced=True) if e.get("filled") and not _has_reason(hint0, FILLED_REASON) else "")
+        _filled_hint(e["filled"], forced=True) if e.get("filled") and not e.get("filled_reviewed")
+        and not _has_reason(hint0, FILLED_REASON) else "")
         if x))
     shall, was = e["shall"], (e.get("was") or "").strip()
 
@@ -2380,31 +2558,53 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
         e["force_failed"] = True
         e["hint"] = f"отмечено «внести», но {kind}: {why}" + (f"; {hint0}" if hint0 else "")
         # кандидат места остаётся при «место не найдено» и при заглушках (v0.59b, п.1: причина не в месте, а в тексте)
-        if kind not in ("место в томе не найдено", "в «стало» остались заглушки"):
+        if kind not in ("место в томе не найдено", "в «стало» остались заглушки", FORCE_META_KIND):
             e.pop("candidate", None)
             e["candidate_blocked"] = e["hint"]
 
     if e.get("stamp"):
         return fail("замена небезопасна", f"в «стало» штамп/колонтитул листа («{e['stamp'][:50]}») — это не текст тома")
-    if re.search(r"см\.\s*поле|edit_shall|edit_was|^\s*attachments\s*$", shall, re.I | re.M):
+    # v0.59c, Т14в, п.1: «стало» к записи готовит ОДИН путь — prepare_force_shall, тот же, что у карточки
+    # (force_shall_placeholders): сторож новизны (неподтверждённые реквизиты → «____ (уточнить)») повторяется здесь,
+    # потому что строки раннего выхода плана (заявление о сделанном, утверждение о документах, служебный текст) до него
+    # не дошли — и по отметке в тело тома уходило «том 1.2» как есть (Опочка №15/№60). Список сущностей — тот же, что у
+    # плана: перепроверки (e["_ents"]) или свой поиск по индексу (_novel_index); записывается только подготовленный текст
+    ents = e.get("_ents")
+    if ents is None:
+        ents = _novel_index(shall, was, e.get("basis") or "", ix)
+    prep = prepare_force_shall(shall, was, ents, e.get("_reqs") or [])
+    if prep["svc"]:
         return fail("замена небезопасна", "в «стало» служебная пометка (ссылка на поле ответа) вместо текста правки")
-    if not e.get("instr_removed"):
-        sw, instr = _strip_instructions(shall)
-        if instr:
-            if len(_norm(sw)) < 30:
-                return fail("замена небезопасна", f"в «стало» только указание исполнителю, а не текст тома: «{instr[0][:80]}»")
-            shall = sw
-            e["shall"] = sw
-            e["instr_removed"] = instr
-            e["instr_note"] = "из «стало» убрано указание исполнителю (выполнить вручную): «" + \
-                "; ".join(x[:80] for x in instr) + "»"
+    if prep["instr_only"]:
+        return fail("замена небезопасна", f"в «стало» только указание исполнителю, а не текст тома: «{prep['instr'][0][:80]}»")
     # v0.59b, Т14а, п.1: в «стало» (после подстановок программы) остались заглушки «<…>», «____», «[Название …]» — в том
     # не вносится и по решению эксперта: отметка стояла, а значения не вписаны (6.2 №27 внесла в том «<5920 м>», №37 —
     # «____ (уточнить)» сторожа новизны). Распознаватель — тот же, что у «ПРАВКА НЕ ЗАВЕРШЕНА» (shall_placeholders)
-    phs = shall_placeholders(shall)
-    if phs:
+    phs = prep["placeholders"]
+    if prep["real_placeholders"]:
         return fail("в «стало» остались заглушки", "«" + "», «".join(p[:60] for p in phs[:4]) + "»"
-                    + (f" и ещё {len(phs) - 4}" if len(phs) > 4 else "") + " — впишите значение и отметьте снова")
+                    + (f" и ещё {len(phs) - 4}" if len(phs) > 4 else "")
+                    + ((" (вместо неподтверждённых реквизитов: " + "; ".join(x[:60] for x in prep["defused"][:4]) + ")")
+                       if prep["defused"] else "")
+                    + " — впишите значение и отметьте снова")
+    if phs:
+        # v0.59c, Т14в, п.2: «{значение по расчёту}», «(см. таблицу выше)», «было → стало» — служебный текст / поле для
+        # заполнения (_META_RX): обычный путь уводит вручную, force раньше вносил без предупреждения
+        return fail(FORCE_META_KIND, "«" + "», «".join(p[:60] for p in phs[:4]) + "»"
+                    + (f" и ещё {len(phs) - 4}" if len(phs) > 4 else "") + " — впишите текст правки и отметьте снова")
+    if prep["shall"] != shall:
+        shall = prep["shall"]
+        e["shall"] = shall
+    if prep["instr"] and not e.get("instr_removed"):
+        e["instr_removed"] = prep["instr"]
+        e["instr_note"] = "из «стало» убрано указание исполнителю (выполнить вручную): «" + \
+            "; ".join(x[:80] for x in prep["instr"]) + "»"
+    if prep["remaining"] and "ссылки без источника" not in warn:
+        # ревизия R (apply, a_unsupported_norm_early_exit): норматив/статья/код методики без источника заглушкой не
+        # обезвреживается — по отметке в том идёт, но причина «ссылки без источника: …» должна быть в forced_warn,
+        # статусе и перечне, как у строки, дошедшей до сторожа обычным путём (у раннего выхода она терялась молча)
+        warn = _forced_warn_text((warn.rstrip("; ") + "; " if warn else "") + "в «стало» ссылки без источника: "
+                                 + "; ".join(_ent_note(x) for x in prep["remaining"][:5]) + " — проверить")
     # место, которое строка занимала до проверки противоречий, — снова её
     excl = set(used) - set(e.get("_own") or [])
     heads_all = [(h, ix.find_heading(h, kind), kind) for kind, h in _loc_hints(e.get("location") or "")]
@@ -2876,7 +3076,8 @@ _CALC_FIELD_RX = re.compile(r"(?<!_)_{3,}(?!_)(?!\s*\(уточнить\))")
 _META_RX = re.compile(r"см\.\s*поле|edit_shall|edit_was|<[^<>\n]{2,80}>|\{[^{}\n]{2,60}\}|"
                       r"\(существующ\w+\s+(?:строк|данн|текст|значен)[^)]{0,80}\)|см\.\s*(?:таблиц\w*\s*)?(?:выше|ниже)|"
                       r"паспорт\w*\s+проекта|служебн\w+\s+справк\w+|фрагмент\w*\s*\[\d+\]|раздел\w*\s+OOS\b|attachments|таблиц\w*\s+[XХ](?:[./][YУ])?\b|№\s*[\w\-]*(?:…|\.{3})|"
-                      r"^\s*в\s+раздел\w*\s+[^.]{0,60}\bдобавить|"
+                      # ревизия R (apply, b_meta_anchor): точка внутри номера пункта («В раздел 7.1 добавить») не обрывает окно
+                      r"^\s*в\s+раздел\w*\s+(?:[^.\n]|\.(?=\d)){0,60}?\bдобавить|"
                       # «(см. текст выше…)» с любыми словами между (интерфейс Т7: «Принять место» №18 вставил бы заглушку)
                       r"\(\s*см\.\s*[^)\n]{0,40}?(?:выше|ниже)[^)\n]{0,30}\)|см\.\s*(?:[а-яё]+\s+){1,3}(?:выше|ниже)|"
                       # журнал замен вместо текста тома (Т7, 6.3 №65: «ссылки заменены: ОНД-86 → …»)
@@ -5325,7 +5526,8 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                     note += "; внесено по решению эксперта («Проверено — внести»)" + \
                         (f": программа не внесла бы правку сама — {fw}" if fw else "")
                 elif e.get("filled"):
-                    note += "; " + _filled_hint(e["filled"], forced=True)
+                    note += "; " + _filled_hint(e["filled"], forced=True) + \
+                        (" — «стало» проверено экспертом" if e.get("filled_reviewed") else "")   # v0.59c, Т14в, п.4
                 if expected > 1:
                     # Т9: у каждого места — его пункт тома («п. 1», «п. 2.1.4»): раньше перечень и выноски называли
                     # одно «где» из ответа («п. 1, п. 2.1.4 (стр. 16)») для обоих мест
@@ -5817,6 +6019,7 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
             a2["edit_was"] = ve.get("edit_was") or a.get("edit_was", "")
             if has_fill:
                 a2["_filled"] = top_fill
+                a2["_filled_field"] = "edit_shall"            # v0.59c, Т14в, п.4: в том идёт верхнее «стало»
             out.append(a2)
         elif isinstance(ve, dict) and (ve.get("edit_shall") or "").strip():
             a2 = dict(a)
@@ -5825,9 +6028,11 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
             a2["edit_shall"] = ve["edit_shall"]
             if has_fill:
                 a2["_filled"] = list(fvv.get(tok) or [])
+                # v0.59c, Т14в, п.4: чьё «стало» идёт в том — правки по тому (filled_reviewed смотрит expert_fields)
+                a2["_filled_field"] = f"volume_edits.{tok}.edit_shall"
             out.append(a2)
         else:
-            out.append(dict(a, _filled=top_fill) if has_fill else a)
+            out.append(dict(a, _filled=top_fill, _filled_field="edit_shall") if has_fill else a)
     # Т13, п.1: ОДНО верхнее «стало» (без своей правки по тому) уходит в тома РАЗНЫХ пусковых комплексов — план
     # не вносит его автоматически, если в нём есть данные, зависящие от ПК (_pk_dependent)
     if tok:
@@ -5984,6 +6189,9 @@ def _pdf_items(plan: list[dict], ix: "_Index", warn_after: dict | None = None) -
               "edit_shall_marked": filled_mark(_marked(e["shall"], e), e.get("filled")),
               # v0.59, п.2/п.3: внесено по решению эксперта; что программа подставила (строка «◈» в выноске)
               "forced": bool(e.get("forced")), "filled_note": filled_note(e.get("filled")),
+              # v0.59c, Т14в, п.5д: отметка стояла, а внести не удалось — у выноски единая шапка «ОТМЕЧЕНО «ВНЕСТИ», НЕ
+              # ВНЕСЕНА» (раньше у №27 «НЕ ПОДТВЕРЖДЕНА ПРОГРАММОЙ», у №55 — без шапки)
+              "force_failed": bool(e.get("force_failed")),
               # v0.58, Т13в, п.1: «ГДЕ» — по этому тому (как «Куда» в «_РУЧНЫХ_ПРАВКАХ»)
               "edit_location": where_for_volume(e), "remark": e.get("remark", ""),
               # Т13, п.3: и пункт не тот, что в замечании («не совпадает с адресом замечания») — у пункта из ответа

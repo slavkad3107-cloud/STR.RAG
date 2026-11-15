@@ -283,7 +283,8 @@ def test_unpaged_records_stay_without_page_cache(monkeypatch):
     old = [V._fill_rec("<год>", "1990-2019", "том 6.1", "", V.FILL_HOW_WAS)]
     m = _a11(edit_shall=SHALL11.replace("<год>", "1990-2019"), edit_shall_ai=SHALL11, filled_values=copy.deepcopy(old))
     V.fill_placeholders("СИНТ", m, {})
-    assert m["filled_values"][0] == old[0] and m["filled_values"][0]["page"] == ""
+    # v0.59c: записи — по положению заглушки в «стало» («<год>» последняя), старая запись как была (без checked)
+    assert m["filled_values"][-1] == old[0] and m["filled_values"][-1]["page"] == ""
 
 
 # ─────────────── п. 2: пары заглушек одной единицы — по отличительным словам, взаимно однозначно ───────────────
@@ -384,10 +385,11 @@ def test_records_always_have_all_keys(corpus):
     a["edit_shall"] = SHALL11.replace("<год>", "1990-2019")
     a["filled_values"] = [{"placeholder": "<год>", "value": "1990-2019", "how": V.FILL_HOW_WAS}]
     V.fill_placeholders("СИНТ", a, {})
-    assert a["filled_values"][0] == {"placeholder": "<год>", "value": "1990-2019", "how": V.FILL_HOW_WAS, "source": "",
-                                     "page": ""}
+    # v0.59c: записи — по положению заглушки в «стало» («<год>» последняя)
+    assert a["filled_values"][-1] == {"placeholder": "<год>", "value": "1990-2019", "how": V.FILL_HOW_WAS,
+                                      "source": "", "page": ""}
     assert all({"placeholder", "value", "source", "page", "how"} <= set(r) for r in a["filled_values"])
-    assert all(isinstance(r["page"], int) for r in a["filled_values"][1:])
+    assert all(isinstance(r["page"], int) for r in a["filled_values"][:-1])
 
 
 def test_62_container_volume_under_source_placeholder_stays(corpus):

@@ -408,21 +408,42 @@ def _ve_override(a: dict) -> list[str]:
     return out
 
 
-def _force_placeholders(a: dict) -> dict:
+def _force_placeholders(a: dict, project: str = "", texts: "dict | None" = None) -> dict:
     """Ревью v0.59b (F1): docx_writer.force_shall_placeholders — заглушки «стало» по томам так, как их увидит запись
-    («____ (уточнить)» сторожа новизны включительно); сбой — {} (карточка тогда считает по сырому тексту)."""
+    («____ (уточнить)» сторожа новизны включительно); сбой — {} (карточка тогда считает по сырому тексту).
+    v0.59c (ревизия R, apply): у ответа без списка перепроверки сущности ищутся по тексту тома (texts) — как при записи."""
     try:
         from pmoos.output.docx_writer import force_shall_placeholders
-        return force_shall_placeholders(a)
+        return force_shall_placeholders(a, texts, project)
     except Exception:  # noqa: BLE001 — предупреждение в карточке вторично
         return {}
+
+
+def _card_texts(project: str) -> "dict | None":
+    """Тексты томов для карточки (force_shall_placeholders у ответов без списка перепроверки) — только из ТЁПЛОГО кэша
+    volumes.volume_texts (после «Проверить размещение»/отметки): первая загрузка томов занимает до полминуты, список
+    ответов её ждать не должен; без текстов карточка считает сущности по замечанию и источникам (строже записи)."""
+    try:
+        from pmoos.paths import project_paths
+        from pmoos.pipeline import volumes as V
+        cdir = project_paths(project)["root"] / "corr_sources"
+        files = sorted(cdir.glob("*.docx")) if cdir.exists() else []
+        if files and all(str(f) in V._VOL_TEXTS for f in files):
+            return V.volume_texts(project)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
 
 
 def api_answers(q, body):
     from pmoos.pipeline.block1_answers import load_answers
     from pmoos.output.answers_table import review_flags, ready_info
     out = []
-    for a in (load_answers(q["project"]) or {}).get("answers", []):
+    answers = (load_answers(q["project"]) or {}).get("answers", [])
+    # v0.59c (ревизия R, apply): тексты томов для заглушек карточки — один раз на запрос и только если есть ответы без
+    # списка перепроверки (у перепроверенных сущности берутся из unsupported_entities_shall)
+    texts = _card_texts(q["project"]) if any("unsupported_entities_shall" not in a for a in answers) else None
+    for a in answers:
         srcs = a.get("sources") or []
         unverified = False
         if not srcs:
@@ -483,7 +504,7 @@ def api_answers(q, body):
                # ревью v0.59b (F1, п.1): заглушки, которые останутся в «стало» каждого тома при записи (в т. ч.
                # «____ (уточнить)», которое ставит сама программа вместо неподтверждённого реквизита — №37) — карточка
                # предупреждает у галочки «Проверено — внести» по ним, а не по регэкспу на сыром тексте
-               "force_placeholders": _force_placeholders(a),
+               "force_placeholders": _force_placeholders(a, q["project"], texts),
                "attachments": a.get("attachments") or [],
                "edit_was_src": a.get("edit_was_src") or {},
                "sources": [{"file": s.get("file", ""), "loc": s.get("loc", ""),
@@ -544,16 +565,18 @@ def api_reask(q, body):
     except ImportError:
         pass
     nums = {str(n) for n in (body.get("numbers") or [])}
-    data = load_answers(p) or {}
-    n = 0
-    for a in data.get("answers", []):
-        if str(a.get("number")) in nums:
-            a["needs_ai"] = True
-            if a.get("status") in ("accepted", "edited"):
-                a["status"] = "proposed"
-            n += 1
-    if n:
-        _save(p, data)
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK
+    with _ANSWERS_LOCK:                          # v0.59c, Т14в, п.3: запись answers.json — под общим замком
+        data = load_answers(p) or {}
+        n = 0
+        for a in data.get("answers", []):
+            if str(a.get("number")) in nums:
+                a["needs_ai"] = True
+                if a.get("status") in ("accepted", "edited"):
+                    a["status"] = "proposed"
+                n += 1
+        if n:
+            _save(p, data)
     return {"ok": True, "marked": n}
 
 
@@ -575,46 +598,95 @@ def _force_map(raw) -> dict:
     return {str(t): True for t, v in raw.items() if v and str(t).strip()}
 
 
-def set_force_apply(project: str, number: str, volume: str, on: bool, recheck: bool = True) -> dict:
+# v0.59c, Т14в, п.3: поля ответа, которые пишет ЭКСПЕРТ (edit_answer / accept_placement / set_decisions). Если за время
+# перепроверки флагов после отметки (до 30 с, вне замка) хоть одно из них изменилось — флаги, посчитанные по старому
+# «стало», в файл не сливаются (их уже пересчитала сама правка эксперта)
+_EXPERT_KEYS = ("answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
+                "volume_edits", "status", "user_answer", "expert_fields", "placements")
+
+
+def _force_volumes(a: dict) -> list[str]:
+    """Тома-адресаты ответа для раскладки отметки «*» по томам (target_volumes + правки по томам), как forceVolumes в карточке."""
+    toks = [str(t) for t in (a.get("target_volumes") or []) if str(t).strip()]
+    toks += [str(t) for t in (a.get("volume_edits") or {}) if str(t).strip() and str(t) not in toks]
+    return toks
+
+
+def set_force_apply(project: str, number: str, volume: str, on: bool, recheck: bool = True,
+                    allow_proposed: bool = False) -> dict:
     """v0.59, п.1: «ПРОВЕРЕНО — ВНЕСТИ» (решение эксперта): отметка force_apply[том] ответа — правка этого тома при записи
     вносится, даже если программа увела её вручную содержательным правилом (чужой ПК, противоречие, заглушка, косметика,
     подставленные значения…); структурные защиты остаются. volume «*» — все тома. Снятие галочки — убрать отметку.
     block1_answers.edit_answer новое поле не пропускает (_EDIT_FIELDS) — пишем прямо в answers.json его же атомарной
     записью (_save: tmp + replace) и, как другие решения, строкой в decisions.jsonl.
     recheck=False (ревью v0.59b, F14): флаги не пересчитывать — вызывающий сделает это сам один раз (api_answer_edit:
-    несколько галочек + правка полей = одна перепроверка, а не по одной на каждую)."""
-    from pmoos.pipeline.block1_answers import _audit_entry, _save, load_answers
+    несколько галочек + правка полей = одна перепроверка, а не по одной на каждую).
+    v0.59c, Т14в, п.3 (гонка отметок): отметка ставится и сохраняется ПОД ЗАМКОМ записи answers.json (быстро), долгая
+    перепроверка флагов (загрузка томов, до 30 с) идёт вне замка на копии ответа, затем файл перечитывается и под замком
+    в него сливается только СВОЙ ответ — force_apply берётся с диска (вторая галочка за это время не теряется); если за
+    это время эксперт правил поля ответа (_EXPERT_KEYS) — флаги не сливаются (их пересчитала сама правка).
+    п.5а: снятие галочки тома при отметке «*» раскладывает «*» на явные тома минус снятый (раньше «*» оставалась — галочка
+    не снималась). п.5б: у ответа «предложен»/«отклонён» отметка не ставится — запись берёт только принятые и
+    исправленные ответы, отметка молча ничего не давала; allow_proposed=True — для api_answer_edit, где правка полей в том
+    же запросе делает ответ исправленным."""
+    import copy
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, _audit_entry, _save, load_answers
     from pmoos.paths import project_paths
     tok = str(volume or "").strip() or "*"
-    data = load_answers(project) or {}
-    a = next((x for x in data.get("answers", []) if str(x.get("number")) == str(number)), None)
-    if a is None:
-        raise KeyError(f"замечание №{number} не найдено")
-    fa = _force_map(a.get("force_apply"))
-    if on:
-        fa[tok] = True
-    else:
-        fa.pop(tok, None)
-        if tok == "*":
-            fa = {}
-    if fa:
-        a["force_apply"] = fa
-    else:
-        a.pop("force_apply", None)
+    with _ANSWERS_LOCK:
+        data = load_answers(project) or {}
+        a = next((x for x in data.get("answers", []) if str(x.get("number")) == str(number)), None)
+        if a is None:
+            raise KeyError(f"замечание №{number} не найдено")
+        st = str(a.get("status") or "proposed")
+        if on and st in ("proposed", "rejected") and not allow_proposed:
+            raise ValueError(f"ответ №{number} {'отклонён' if st == 'rejected' else 'ещё не принят'} — сначала примите "
+                             f"ответ (кнопка «Принять»): отметка «Проверено — внести» действует только у принятого или "
+                             f"исправленного ответа, в том идут только они")
+        fa = _force_map(a.get("force_apply"))
+        if on:
+            fa[tok] = True
+        else:
+            if tok != "*" and fa.get("*"):
+                fa.pop("*", None)
+                for t in _force_volumes(a):
+                    if t != tok:
+                        fa[t] = True
+            fa.pop(tok, None)
+            if tok == "*":
+                fa = {}
+        if fa:
+            a["force_apply"] = fa
+        else:
+            a.pop("force_apply", None)
+        a["flags_stale"] = True              # до перепроверки (ниже или вызывающим)
+        _save(project, data)
+        snap = copy.deepcopy(a)
+        base = {k: copy.deepcopy(a.get(k)) for k in _EXPERT_KEYS}
     # v0.59b, Т14а, п.5: флаги ответа — заново, как после правки эксперта (edit_answer → volumes._reflag): отметка
     # снимает «значения подставлены программой» (volumes.filled_unreviewed), а сохранённая причина «ПРАВКА НЕ
     # ЗАВЕРШЕНА» (overclaim_reason) без пересчёта продолжала бы требовать «проверить значения, подставленные
     # программой»; снятие отметки — причина возвращается
     if recheck:
-        _recheck_answer_flags(project, a)
-    else:
-        a["flags_stale"] = True              # до перепроверки вызывающим
-    _save(project, data)
+        _recheck_answer_flags(project, snap)                 # долго — вне замка, на копии
+        with _ANSWERS_LOCK:
+            data = load_answers(project) or {}
+            cur = next((x for x in data.get("answers", []) if str(x.get("number")) == str(number)), None)
+            if cur is not None and all(cur.get(k) == base.get(k) for k in _EXPERT_KEYS) \
+                    and _force_map(cur.get("force_apply")) == _force_map(snap.get("force_apply")):
+                # ревизия R (apply, 5_same_answer_first_slower): флаги зависят от отметок (filled_unreviewed смотрит
+                # forced(том)) — сливаются только если отметки на диске те же, с какими их считали; иначе их уже посчитала
+                # (или досчитает) перепроверка той галочки, что изменила отметки, — своё не сливаем
+                cur.clear()
+                cur.update(snap)
+                _save(project, data)
+            if cur is not None:
+                fa = _force_map(cur.get("force_apply"))      # отметки — с диска (вторая галочка за это время не теряется)
     what = ("отмечено" if on else "снято") + " «Проверено — внести»" + (" (все тома)" if tok == "*" else f", том {tok}")
     try:
         dec = project_paths(project)["decisions"]
         dec.parent.mkdir(parents=True, exist_ok=True)
-        with dec.open("a", encoding="utf-8") as f:
+        with _ANSWERS_LOCK, dec.open("a", encoding="utf-8") as f:
             f.write(json.dumps(_audit_entry(data, str(number), "force_apply", what), ensure_ascii=False) + "\n")
     except OSError as ex:  # noqa: BLE001 — журнал решений не должен ронять саму отметку
         print(f"[m4] decisions.jsonl: {ex}", flush=True)
@@ -699,7 +771,9 @@ def api_answer_edit(q, body):
         items = list(fa_req.items())
         will = any(k in fields for k in ("edit_shall", "edit_was", "answer", "attachments", "correction", "volume_edits"))
         for i, (tok, on) in enumerate(items):
-            set_force_apply(p, num, str(tok), bool(on), recheck=(i == len(items) - 1) and not will)
+            # v0.59c, п.5б: правка полей в этом же запросе делает ответ исправленным — отметка у «предложен» допустима
+            set_force_apply(p, num, str(tok), bool(on), recheck=(i == len(items) - 1) and not will,
+                            allow_proposed=bool(fields))
     res = edit_answer(p, num, fields) if (fields or fa_req is None) else (before, [])
     if isinstance(fa_req, dict):
         if isinstance(res, tuple):
@@ -952,9 +1026,11 @@ def api_corr_preview(q, body):
     if not srcs:
         raise FileNotFoundError("сначала загрузите исходные тома (.docx)")
     # v0.55: перед раскладкой — повторная проверка «было» по ПОЛНОМУ тексту томов
+    # (v0.59c, Т14в, п.3, ревизия R: под замком записи answers.json со слиянием — отметка «Проверено — внести» или правка
+    # эксперта за эти 40–80 с раньше затиралась записью всего файла)
     try:
-        from pmoos.pipeline.volumes import reverify_answers
-        rv = reverify_answers(body["project"])
+        from pmoos.pipeline.block1_answers import reverify_answers_locked
+        rv = reverify_answers_locked(body["project"])
     except Exception as e:  # noqa: BLE001
         rv = {"error": str(e)[:120]}
     out = preview_corrections(body["project"], [str(s) for s in srcs])
@@ -973,8 +1049,8 @@ def api_corr_write(q, body):
     # как перед предпросмотром — перепроверка флагов по полному тексту томов (ревью кода Т7: запись
     # без предпросмотра брала флаги до ручных правок)
     try:
-        from pmoos.pipeline.volumes import reverify_answers
-        reverify_answers(p)
+        from pmoos.pipeline.block1_answers import reverify_answers_locked
+        reverify_answers_locked(p)                  # v0.59c, Т14в, п.3: без потери отметок/правок за время перепроверки
     except Exception as e:  # noqa: BLE001
         _log(f"corr_write: перепроверка не выполнена: {e}")
     outs, failed = write_corrected_volumes(p, [str(s) for s in srcs])
