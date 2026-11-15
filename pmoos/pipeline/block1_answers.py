@@ -1540,6 +1540,11 @@ def run_block1(project: str, cfg: Config | None = None, *,
     cfg = cfg or load_config()
     object_type = object_type or cfg.get("object_type", "площадной")
     paths = project_paths(project)
+    try:
+        from .volumes import use_project as _use_project
+        _use_project(project)                         # v0.62 (A-10): схема пусковых комплексов объекта
+    except Exception as e:  # noqa: BLE001
+        print(f"[block1] схема пусковых комплексов: {e}", flush=True)
 
     # 1) замечания
     if remarks_path is None:
@@ -1788,7 +1793,7 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
         per_file: dict[tuple[str, int], list[int]] = {}
         for _k, tv in tv_by_idx.items():
             _top = 3 if len(tv) == 1 else max(1, int(cfg.get("answers.volume_frags_multi", 3)))
-            for tok in tv[:3]:
+            for tok in tv:                          # v0.62 (A-10): все тома-адресаты (было — не больше трёх)
                 per_file.setdefault((oos_map[tok], _top), []).append(_k)
         retr2 = HybridRetriever(cfg, embedder=getattr(retr, 'embedder', None), reranker=getattr(retr, 'reranker', None))
         try:

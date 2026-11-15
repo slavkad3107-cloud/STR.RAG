@@ -670,6 +670,19 @@ def _pk_from_token(tok: str, valid: set[str] | None = None) -> str | None:
     у «Раздел 10, том 10.2» вторая цифра — не пусковой комплекс, а у трёхкомпонентных томов раздела 10 (ИПИ 10.3.N,
     ОРС 10.4.N, ИЗУ 10.5.N) третья — пусковой комплекс (Т8, Н16: участок № 64 «837 м²» из ИПИ 10.3.3 — это ПК 3,
     а подавался как отвод ПК 1)."""
+    # v0.62 (A-10): схема пусковых комплексов объекта (volumes.use_project): «none» — ПК нет; том ООС объекта — ПК по
+    # последней цифре его номера при любом номере раздела (тома ООС 5.1/5.2, 8.1/8.2 — не только 6.x)
+    try:
+        from .volumes import active_pk_mode, active_oos_tokens
+        _mode = active_pk_mode()
+    except Exception:  # noqa: BLE001
+        _mode = None
+    if _mode == "none":
+        return None
+    if _mode == "by_number" and str(tok or "") in active_oos_tokens() and "." in str(tok):
+        _last = str(tok).split(".")[-1]
+        if _last.isdigit():
+            return (_last if _last in valid else None) if valid else (_last if 1 <= int(_last) <= 9 else None)
     comps = [c for c in str(tok or "").split(".") if c]
     if len(comps) >= 3 and comps[0] == "10":
         comps = ["5"] + comps[1:]               # «10.3.3» → ПК — третья цифра, как у «5.1.3»
@@ -7986,6 +7999,11 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
     from ..config import load_config
     from ..ingest.sections import target_name
     cfg = cfg or load_config()
+    try:
+        from .volumes import use_project as _use_project
+        _use_project(project)                         # v0.62 (A-10): схема пусковых комплексов объекта
+    except Exception as e:  # noqa: BLE001
+        print(f"[gen] схема пусковых комплексов: {e}", flush=True)
     if object_type is None:
         try:
             from ..index.indexer import read_state as _rs

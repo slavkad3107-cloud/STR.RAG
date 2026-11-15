@@ -30,17 +30,17 @@ _ROMAN = {"I": "1", "II": "2", "III": "3", "IV": "4", "V": "5"}
 
 def volume_token(name: str) -> str:
     """«Раздел ПД №6_ООС_том 6.1.pdf» → '6.1'; «Том 5.1.1.1_717-…-ПОС1.pdf» → '5.1.1.1'."""
-    stem = Path(str(name)).stem
-    m = VOL_RX.search(stem)
-    if m:
-        return m.group(1)
-    m = re.search(r"(?<![\d.])(\d{1,2}\.\d+(?:\.\d+)*)(?![\d.])", stem)
-    return m.group(1) if m else ""
+    # v0.62 (A-10): общий разборщик (volnum) — и том без точки («…_том 8.pdf» → «8»)
+    from .volnum import file_volume_token
+    return file_volume_token(str(name))
 
 
 def pk_of(token: str) -> str | None:
     """Индекс пускового комплекса — последняя компонента номера тома
-    (только для многокомпонентных номеров; '10.1' → '1', '6' → None)."""
+    (только для многокомпонентных номеров; '10.1' → '1', '6' → None).
+    v0.62 (A-10): у объекта без признака пусковых комплексов (схема «none», см. pk_scheme) — None всегда."""
+    if getattr(_PK_TL, "mode", None) == "none":
+        return None
     if not token or "." not in token:
         return None
     return token.split(".")[-1]
@@ -92,7 +92,8 @@ def target_volumes(remark_text: str, oos_map: dict[str, str]) -> list[str]:
     if not oos_map:
         return []
     text = remark_text or ""
-    found = [t for t in re.findall(r"том[аеу]?\s*№?\s*(\d+(?:\.\d+)+)", text, re.I) if t in oos_map]
+    from .volnum import volume_numbers            # v0.62 (A-10): перечни, диапазоны, том без точки
+    found = [t for t in volume_numbers(text) if t in oos_map]
     # «I пусковой комплекс» → том с ПК 1
     for rom, num in _ROMAN.items():
         if re.search(rf"\b{rom}\s+пусков", text):
@@ -106,7 +107,8 @@ def target_volumes(remark_text: str, oos_map: dict[str, str]) -> list[str]:
 
 def ref_volumes(remark_text: str, oos_map: dict[str, str]) -> list[str]:
     """Смежные тома, названные в замечании/основании (не тома ООС)."""
-    toks = re.findall(r"том[аеу]?\s*№?\s*(\d+(?:\.\d+)+)", remark_text or "", re.I)
+    from .volnum import volume_numbers            # v0.62 (A-10): общий разборщик номера тома
+    toks = volume_numbers(remark_text or "")
     return list(dict.fromkeys(t for t in toks if t not in oos_map))
 
 
@@ -240,6 +242,7 @@ def reverify_answers(project: str, answers: list[dict] | None = None) -> dict:
     становятся подтверждёнными (с дословной подстановкой). Возвращает сводку;
     при answers=None читает и сохраняет answers.json."""
     from .block1_answers import load_answers, _save
+    use_project(project)                              # v0.62 (A-10): схема пусковых комплексов объекта
     own = answers is None
     data = load_answers(project) if own else {"answers": answers}
     texts = volume_texts(project)
@@ -4488,3 +4491,153 @@ def foreign_volume_reason(a: dict, vols: list[str], tok: str = "") -> str:
     to = f"том {tok}" if tok else ("том " + ", ".join(tv) if tv else "этот том")
     return (f"в «стало» ссылка на другой том ООС ({', '.join('том ' + v for v in vols)}), а правка — в {to}: проверьте "
             f"ссылку и внесите вручную")
+
+
+# ───────────── v0.62 (A-10): пусковые комплексы — по признаку объекта, а не по последней цифре номера тома ─────────────
+# Раньше ПК тома = последняя цифра его номера (pk_of): у Опочки это так (тома ООС 6.1/6.2/6.3 — I/II/III пусковой
+# комплекс), но у объекта с книгами одного тома (8.1 — текст, 8.2 — приложения) книги стали бы «разными ПК»: поиск
+# выбрасывал бы фрагменты второй книги, а проверки «показатель другого ПК» срабатывали бы ложно. Теперь признак ПК
+# берётся из титулов томов (первые страницы: «Часть 2. II пусковой комплекс», «2-й пусковой комплекс», «пусковой
+# комплекс № 2») и хранится в проекте (pk_scheme.json):
+#   · титулы называют ПК, и он совпадает с последней цифрой номера тома → «by_number» (как раньше);
+#   · титулы ПК не называют или номер ПК в титуле другой → «none»: pk_of → None, фильтры и проверки чужого ПК не
+#     применяются (безопасно: ничего не выбрасывается, ничего ложно не помечается);
+#   · кэша страниц нет (сверить нечем) → как раньше («by_number»), в файл не пишется.
+# Эксперт может задать вручную: в pk_scheme.json поле "mode": "by_number" или "none" ("auto" — определять по титулам).
+# Схема действует в потоке, где её включили (use_project: ответы, перепроверка, корректировка, генерация); без этого
+# (вызов функций напрямую) — прежнее правило.
+import threading as _pk_threading
+
+PK_SCHEME_FILE = "pk_scheme.json"
+_PK_TL = _pk_threading.local()
+_PK_CACHE: dict[str, tuple] = {}
+_PK_ROMAN = {"I": "1", "II": "2", "III": "3", "IV": "4", "V": "5", "VI": "6", "VII": "7", "VIII": "8", "IX": "9", "X": "10"}
+_PK_TITLE_RX = re.compile(
+    r"(?<![А-Яа-яЁёA-Za-z0-9])(?:(X|IX|VIII|VII|VI|V|IV|III|II|I)|(\d{1,2})(?:[ \t]*-?[ \t]*(?:ый|ой|ий|й|го|ого))?)"
+    r"[ \t ]+[Пп]усков[а-яё]{0,4}[ \t ]+комплекс")
+_PK_TITLE_NO_RX = re.compile(r"[Пп]усков[а-яё]{0,4}[ \t ]+комплекс[а-яё]{0,3}[ \t ]*№[ \t ]*(\d{1,2})(?!\d)")
+
+
+def _pk_by_number(token: str) -> str | None:
+    """Прежнее правило: ПК — последняя компонента составного номера тома."""
+    if not token or "." not in token:
+        return None
+    return token.split(".")[-1]
+
+
+def title_pks(text: str) -> set[str]:
+    """Номера пусковых комплексов, названные в тексте страницы («I пусковой комплекс», «2-й пусковой комплекс»,
+    «пусковой комплекс № 2»)."""
+    out: set[str] = set()
+    for m in _PK_TITLE_RX.finditer(text or ""):
+        out.add(_PK_ROMAN[m.group(1)] if m.group(1) else str(int(m.group(2))))
+    for m in _PK_TITLE_NO_RX.finditer(text or ""):
+        out.add(str(int(m.group(1))))
+    return out
+
+
+def detect_pk_scheme(project: str) -> dict:
+    """Схема ПК объекта по титулам томов (см. выше): {"mode", "why", "volumes": {том: ПК по титулу}, "checked"}.
+    Тома — тома ООС проекта; их нет (генерация раздела с нуля) — все тома с составным номером."""
+    try:
+        pages = (_project_corpus(project).get("pages") or {}) if project else {}
+    except Exception:  # noqa: BLE001
+        pages = {}
+    if not pages:
+        return {"mode": "by_number", "checked": False, "volumes": {},
+                "why": "кэша страниц нет — сверить нечем, ПК по номеру тома (как раньше)"}
+    by_file: dict[str, list[int]] = {}
+    for (f, pg) in pages:
+        if isinstance(pg, int):
+            by_file.setdefault(f, []).append(pg)
+    try:
+        vols = {t: f for t, f in oos_volumes(project, "OOS").items() if f in by_file}
+    except Exception:  # noqa: BLE001
+        vols = {}
+    if not vols:
+        vols = {t: f for f in by_file for t in [volume_token(f)] if "." in t}
+    found: dict[str, str] = {}
+    looked = 0
+    for tok, f in sorted(vols.items()):
+        title = sorted(p for p in (by_file.get(f) or []) if p <= 3)     # титульные страницы (1–3) тома
+        looked += bool(title)
+        for pg in title:
+            pks = title_pks("\n".join(pages.get((f, pg)) or []))
+            if len(pks) == 1:                           # титул; страница с несколькими ПК — перечень состава, не титул
+                found[tok] = next(iter(pks))
+                break
+    if not looked:
+        return {"mode": "by_number", "checked": False, "volumes": {},
+                "why": "титульных страниц томов в кэше нет — сверить нечем, ПК по номеру тома (как раньше)"}
+    if not found:
+        return {"mode": "none", "checked": True, "volumes": {},
+                "why": "в титулах томов пусковой комплекс не назван — проверки по пусковым комплексам не применяются"}
+    bad = sorted(t for t, pk in found.items() if _pk_by_number(t) != pk)
+    if bad:
+        return {"mode": "none", "checked": True, "volumes": found,
+                "why": "номер пускового комплекса в титуле не совпадает с номером тома (" + ", ".join(
+                    f"том {t} — ПК {found[t]}" for t in bad) + ") — проверки по пусковым комплексам не применяются; "
+                    "при необходимости задайте схему вручную"}
+    return {"mode": "by_number", "checked": True, "volumes": found,
+            "why": "в титулах томов назван пусковой комплекс, он совпадает с последней цифрой номера тома"}
+
+
+def pk_scheme(project: str) -> dict:
+    """Схема ПК проекта: ручная (pk_scheme.json, "mode": "by_number" / "none") или определённая по титулам (итог
+    записывается в pk_scheme.json). Кэш на процесс — пока не изменились кэш страниц и файл схемы."""
+    if not project:
+        return {"mode": "by_number", "checked": False, "volumes": {}, "why": "проект не указан"}
+    from ..paths import project_paths
+    root = project_paths(project)["root"]
+    fp, cp = root / PK_SCHEME_FILE, root / "bm25_corpus.pkl"
+
+    def _mt(p) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+    key = (_mt(cp), _mt(fp))
+    hit = _PK_CACHE.get(project)
+    if hit and hit[0] == key:
+        return hit[1]
+    saved: dict = {}
+    try:
+        saved = json.loads(fp.read_text(encoding="utf-8")) if fp.exists() else {}
+    except Exception:  # noqa: BLE001
+        saved = {}
+    user = str(saved.get("mode") or "auto")
+    if user in ("by_number", "none"):
+        sc = {"mode": user, "checked": True, "volumes": saved.get("volumes") or {}, "why": "задано вручную", "user": True}
+    else:
+        sc = detect_pk_scheme(project)
+        if sc.get("checked") and (saved.get("detected") or {}).get("mode") != sc["mode"]:
+            try:
+                fp.write_text(json.dumps({"mode": "auto", "detected": sc}, ensure_ascii=False, indent=1), encoding="utf-8")
+            except OSError:
+                pass
+    _PK_CACHE[project] = ((_mt(cp), _mt(fp)), sc)
+    return sc
+
+
+def use_project(project: str | None) -> dict:
+    """Включить схему ПК проекта в этом потоке (ответы, перепроверка, корректировка, генерация); None — снять."""
+    if not project:
+        _PK_TL.mode = None
+        _PK_TL.oos = set()
+        return {}
+    sc = pk_scheme(project)
+    _PK_TL.mode = sc.get("mode")
+    try:
+        _PK_TL.oos = set(oos_volumes(project, "OOS"))
+    except Exception:  # noqa: BLE001
+        _PK_TL.oos = set()
+    return sc
+
+
+def active_pk_mode() -> str | None:
+    """Схема ПК, включённая в этом потоке: «by_number», «none» или None (не включалась — прежнее правило)."""
+    return getattr(_PK_TL, "mode", None)
+
+
+def active_oos_tokens() -> set[str]:
+    return set(getattr(_PK_TL, "oos", None) or ())

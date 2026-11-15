@@ -256,7 +256,13 @@ def _sub_bounded(needle: str, hay: str) -> bool:
 
 def _volume_tokens(text: str) -> set[str]:
     """Номера томов, названные в тексте: «Том 6.1», «том 6.2,», «тома 6.1–6.3»
-    → {'6.1','6.2'}. Диапазон «6.1–6.3» раскрывается по последней цифре."""
+    → {'6.1','6.2'}. Диапазон «6.1–6.3» раскрывается по последней цифре.
+    v0.62 (A-10): общий разборщик (pipeline.volnum) — и «том 8» без точки, «томом 3.1.2»; прежний разбор ниже — запас."""
+    try:
+        from ..pipeline.volnum import volume_numbers
+        return set(volume_numbers(text))
+    except Exception:  # noqa: BLE001
+        pass
     import re as _re
     out: set[str] = set()
     low = (text or "").lower().replace("ё", "е")
@@ -284,6 +290,11 @@ def _volume_tokens(text: str) -> set[str]:
 def _src_volume_token(src: Path) -> str:
     """Номер тома из имени файла: «Раздел ПД №6_ООС_том 6.1.docx» → '6.1'."""
     import re as _re
+    try:
+        from ..pipeline.volnum import file_volume_token     # v0.62 (A-10): общий разборщик, и «том 8» без точки
+        return file_volume_token(str(src))
+    except Exception:  # noqa: BLE001
+        pass
     m = _re.search(r"том[аеу]?\s*№?\s*(\d+(?:\.\d+)+)", src.stem.lower())
     if m:
         return m.group(1)
@@ -905,7 +916,14 @@ def pk_ranges(ix: "_Index") -> dict[str, tuple[float, float]]:
 
 
 def _own_pk(vol_token: str) -> str:
-    """Номер ПК тома по номеру тома (6.2 → «2»); без составного номера — «»."""
+    """Номер ПК тома по номеру тома (6.2 → «2»); без составного номера — «».
+    v0.62 (A-10): у объекта без признака пусковых комплексов (схема «none») — «»: проверки чужого ПК не применяются."""
+    try:
+        from ..pipeline.volumes import active_pk_mode
+        if active_pk_mode() == "none":
+            return ""
+    except Exception:  # noqa: BLE001
+        pass
     tok = (vol_token or "").strip()
     return tok.split(".")[-1] if "." in tok and tok.split(".")[-1].isdigit() else ""
 
@@ -6060,11 +6078,28 @@ def _answers_key(answers: list[dict]) -> tuple:
     return (len(answers), h.hexdigest())
 
 
+def _use_pk_scheme(project: str) -> None:
+    """v0.62 (A-10): включить схему пусковых комплексов проекта (volumes.use_project) — сбой не роняет корректировку."""
+    try:
+        from ..pipeline.volumes import use_project
+        use_project(project)
+    except Exception as e:  # noqa: BLE001
+        print(f"[m5] схема пусковых комплексов: {e}", flush=True)
+
+
+def _pk_mode_key() -> str:
+    try:
+        from ..pipeline.volumes import active_pk_mode
+        return str(active_pk_mode() or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _plan_for(src, mine: list[dict]):
     """(doc, plan, ix) для тома — из кэша, если том и ответы не менялись."""
     import time as _t
     from docx import Document
-    key = (str(src), src.stat().st_mtime, _answers_key(mine))
+    key = (str(src), src.stat().st_mtime, _answers_key(mine), _pk_mode_key())   # v0.62 (A-10): и схема ПК
     hit = _PLAN_CACHE.get(key)
     if hit and _t.time() - hit[3] < _PLAN_TTL:
         return hit[0], hit[1], hit[2]
@@ -6190,6 +6225,7 @@ def _placed_text(e: dict) -> str:
 
 def preview_corrections(project: str, sources: list) -> dict:
     _PLAN_PROJECT["name"] = project
+    _use_pk_scheme(project)                       # v0.62 (A-10): схема пусковых комплексов объекта
     """DRY-RUN: тот же план, что и при записи — что и КУДА встанет, с цитатой
     заменяемого фрагмента (декодированной) и оценкой сходства."""
     from docx import Document
@@ -6354,6 +6390,7 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
     """Откорректированные тома: план → применение → *_КОРР.docx."""
     from docx import Document
     _PLAN_PROJECT["name"] = project
+    _use_pk_scheme(project)                       # v0.62 (A-10): схема пусковых комплексов объекта
     data = _load_answers(project)
     answers = [a for a in data.get("answers", [])
                if a.get("status") in ("accepted", "edited")]
