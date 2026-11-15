@@ -157,6 +157,7 @@ def _xd_paths(src: Path, dst: Path) -> list[str]:
             out += [str(p) for p in (base / "projects").glob("*/tmp_uploads")]
         except OSError:
             pass
+        out += _service_dirs(base)   # D-13: _trash, _проверка_*, _wt_* — не данные программы; /MIR их не трогает
     return out
 
 
@@ -178,10 +179,13 @@ def _robocopy(src: Path, dst: Path) -> tuple[bool, str]:
     return True, ""
 
 
-def _measure(root: Path) -> tuple[int, int]:
+def _measure(root: Path, legacy: bool = False) -> tuple[int, int]:
     """(файлов, байт) в дереве без исключаемых каталогов и наших мета-файлов.
-    У OneDrive-плейсхолдеров метаданные (имя+размер) доступны без скачивания."""
+    У OneDrive-плейсхолдеров метаданные (имя+размер) доступны без скачивания.
+    D-13: служебные папки «_*» верхнего уровня не считаются (legacy=True — как до v0.62, для старых манифестов)."""
     excl = {str(root / n).lower() for n in EXCLUDE_DIR_NAMES}
+    if not legacy:
+        excl |= {s.lower() for s in _service_dirs(root)}
     try:  # исходники томов не переносятся — и в манифесте не учитываются
         excl |= {str(p).lower() for p in (root / "projects").glob("*/tmp_uploads")}
     except OSError:
@@ -291,6 +295,9 @@ def sync_in(dest: str, force: bool = False) -> tuple[bool, str]:
         return False, "Манифест выгрузки не читается — повторите выгрузку на той стороне."
     n_files, n_bytes = _measure(dpath)
     if n_files != int(man.get("files", -1)) or n_bytes != int(man.get("bytes", -1)):
+        # выгрузка версии до v0.62 считала и служебные папки «_*» — сверяем и так (D-13)
+        n_files, n_bytes = _measure(dpath, legacy=True)
+    if n_files != int(man.get("files", -1)) or n_bytes != int(man.get("bytes", -1)):
         return False, (f"OneDrive ещё не досинхронизировал папку переноса: в ней "
                        f"{n_files} файлов ({n_bytes:,} байт), а выгружено "
                        f"{man.get('files')} ({man.get('bytes'):,}). Дождитесь "
@@ -307,12 +314,19 @@ def sync_in(dest: str, force: bool = False) -> tuple[bool, str]:
         return False, f"Сейчас нельзя: {reason}."
     lock.close()
     _checkpoint_sqlite()
-    # СТРАХОВКА: копия локальной базы в НОВУЮ папку с датой (D-13: раньше — одна папка, и повторное
-    # «Забрать» затирало страховку уже заменённой базой); при сбое — автооткат
+    # СТРАХОВКА: копия локальной базы в НОВУЮ папку с датой; прежняя удаляется только ПОСЛЕ удачной новой
+    # (D-13: раньше — одна папка, и повторное «Забрать» затирало страховку); при сбое — автооткат
+    short = _backup_space_problem()
+    if short:
+        return False, short
     bdir = _new_backup_dir()
     ok, err = _robocopy(data_root(), bdir)
     if not ok:
-        return False, f"Не удалось сделать страховочную копию ({err}) — перенос отменён."
+        import shutil
+        shutil.rmtree(bdir, ignore_errors=True)       # недоделанная копия не остаётся на диске
+        return False, (f"Не удалось сделать страховочную копию ({err}) — перенос отменён, локальная база "
+                       f"не тронута.")
+    _prune_backups(keep_dir=bdir)
     ok, err = _robocopy(dpath, data_root())
     if not ok:
         r_ok, r_err = _robocopy(bdir, data_root())
@@ -325,7 +339,6 @@ def sync_in(dest: str, force: bool = False) -> tuple[bool, str]:
                        f"напишите в поддержку/ассистенту.")
     extra = ""
     _write_last(man)
-    _prune_backups()
     from .. import __version__
     if str(man.get("version", "")) not in ("", __version__):
         extra = (f" Внимание: база выгружена версией v{man.get('version')}, у вас "
@@ -339,7 +352,8 @@ def sync_in(dest: str, force: bool = False) -> tuple[bool, str]:
 # ───────────── D-13 (v0.62): не затирать более новое, показывать, что пропадёт ─────────────
 NEED_CONFIRM = "НУЖНО ПОДТВЕРЖДЕНИЕ: "
 BACKUPS_SUFFIX = ".backups"
-KEEP_BACKUPS = 3
+KEEP_BACKUPS = 1            # доработка по проверке: одна копия (каждая — полная копия базы, место на диске)
+BACKUP_RESERVE = 2 * 1024 ** 3
 
 
 def _read_json(p: Path) -> dict | None:
@@ -466,8 +480,9 @@ def _new_backup_dir() -> Path:
     return d
 
 
-def _prune_backups(keep: int = KEEP_BACKUPS) -> None:
-    """Хранить последние keep страховочных копий (место на диске)."""
+def _prune_backups(keep: int = KEEP_BACKUPS, keep_dir: Path | None = None) -> None:
+    """Хранить последние keep страховочных копий (место на диске); keep_dir — только что сделанная, она остаётся.
+    Прежняя единственная папка <данные>.backup (до v0.62) удаляется после первой удачной копии с датой."""
     import shutil
     root = data_root()
     base = root.parent / (root.name + BACKUPS_SUFFIX)
@@ -475,8 +490,43 @@ def _prune_backups(keep: int = KEEP_BACKUPS) -> None:
         dated = sorted(d for d in base.iterdir() if d.is_dir())
     except OSError:
         return
+    if keep_dir is not None:
+        dated = [d for d in dated if d != keep_dir] + [keep_dir]
     for d in dated[:-keep] if keep > 0 else []:
         shutil.rmtree(d, ignore_errors=True)
+    legacy = root.parent / (root.name + BACKUP_SUFFIX)
+    if keep_dir is not None and legacy.is_dir():
+        shutil.rmtree(legacy, ignore_errors=True)
+
+
+def _service_dirs(base: Path) -> list[str]:
+    """Служебные папки верхнего уровня каталога данных: имя начинается с «_» (_trash — удалённые объекты,
+    _проверка_*, _wt_* — проверки и копии кода). Программе для работы не нужны: не переносятся, не входят в
+    страховочную копию, /MIR их не удаляет."""
+    try:
+        return [str(d) for d in base.iterdir() if d.is_dir() and d.name.startswith("_")]
+    except OSError:
+        return []
+
+
+def _backup_space_problem() -> str:
+    """Сообщение об отказе, если на диске нет места для страховочной копии (размер базы + запас 2 ГБ), иначе «»."""
+    import shutil
+    root = data_root()
+    _n, size = _measure(root)
+    try:
+        free = shutil.disk_usage(str(root.parent)).free
+    except OSError:
+        return ""
+    need = size + BACKUP_RESERVE
+    if free >= need:
+        return ""
+    gb = 1024 ** 3
+    old = _backup_dir()
+    hint = (f" Прежнюю страховочную копию можно удалить вручную: {old}." if old.is_dir() else "")
+    return (f"Мало места на диске для страховочной копии: нужно {need / gb:.1f} ГБ (копия базы {size / gb:.1f} ГБ "
+            f"+ запас 2 ГБ), свободно {free / gb:.1f} ГБ. Освободите место и повторите — локальная база не тронута."
+            + hint)
 
 
 def _ask(prompt: str) -> bool:

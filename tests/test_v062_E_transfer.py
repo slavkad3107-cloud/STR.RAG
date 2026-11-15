@@ -102,12 +102,20 @@ def test_d13_backups_are_dated_and_not_overwritten(env, monkeypatch):
     assert ok, msg
     first = T._backup_dir()
     assert r("projects/B/answers.json", first) == '{"b": "только локально"}'
+    assert first.parent.name.endswith(".backups")
+    # доработка по проверке: копия ОДНА; сорвалась новая — прежняя цела, недоделанной папки нет
+    real = T._robocopy
+    monkeypatch.setattr(T, "_robocopy", lambda s, d: (False, "robocopy code 16: нет места")
+                        if ".backups" in str(d) else real(s, d))
+    ok, msg = T.sync_in(str(cloud), force=True)
+    assert not ok and "не тронута" in msg
+    assert [d.name for d in first.parent.iterdir()] == [first.name]
+    assert r("projects/B/answers.json", first) == '{"b": "только локально"}'
+    monkeypatch.setattr(T, "_robocopy", real)
     ok, msg = T.sync_in(str(cloud), force=True)                            # повтор «на всякий случай»
     assert ok, msg
     second = T._backup_dir()
-    assert second != first
-    assert r("projects/B/answers.json", first) == '{"b": "только локально"}'   # первая страховка цела
-    assert first.parent.name.endswith(".backups")
+    assert second != first and [d.name for d in first.parent.iterdir()] == [second.name]   # одна копия
 
 
 def test_d13_local_changes_after_last_sync_reported(env, monkeypatch):
