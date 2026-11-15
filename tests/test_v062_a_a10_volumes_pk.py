@@ -134,7 +134,8 @@ def test_a10_books_of_one_pk_second_title_without_pk(tmp_path, monkeypatch, p82)
     assert V.pk_of("8.1", "КНИГИ-ПК") == "1" and V.pk_of("8.2", "КНИГИ-ПК") is None
     assert _kept(V, [F("8.1"), F("8.2")], "8.1", om, "КНИГИ-ПК") == [F("8.1"), F("8.2")]
     assert _kept(V, [F("8.1"), F("8.2")], "8.2", om, "КНИГИ-ПК") == [F("8.1"), F("8.2")]
-    assert V.pk_note("КНИГИ-ПК") == ""
+    # R2-01: у части томов ООС ПК есть, у 8.2 нет — подсказка задать его вручную
+    assert V.pk_note("КНИГИ-ПК").startswith("у тома 8.2 пусковой комплекс по титулу не определён")
 
 
 def test_a10_phrase_on_page_two_is_not_a_title(tmp_path, monkeypatch):

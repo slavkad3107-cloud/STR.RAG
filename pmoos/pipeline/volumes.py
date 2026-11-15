@@ -4706,6 +4706,26 @@ _PK_MANY_RX = re.compile(r"пусков[а-яё]{0,4}[ \t ]+комплекс(?:
 _PK_SEG_SPLIT_RX = re.compile(r"[\n;|]|\.(?!\S)")
 _PK_WORD_RX = re.compile(r"[А-Яа-яЁёA-Za-z]{2,}")
 _PK_STRUCT_WORDS = {"часть", "книга", "том", "этап", "очередь", "раздел", "подраздел", "выпуск"}
+# R2-01: титульная страница — короткая, с «Том N» или «Проектная/Рабочая документация», без основной надписи («Изм.»,
+# «Кол.уч») листа текста; на ней ПК ищется и внутри длинной строки названия — в скобках и после запятой
+_PK_TITLE_TOM_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])том[ \t\u00a0]*(?:№[ \t\u00a0]*)?\d{1,3}(?:[.\-‑–]\d{1,3})*"
+                              r"[ \t\u00a0]*$", re.I)        # «Том 5.1.1.2» — в конце строки, без точки
+_PK_TITLE_DOC_RX = re.compile(r"(?:проектная|рабочая)[ \t\u00a0]+документация|титульный[ \t\u00a0]+лист", re.I)
+_PK_PREPS = {"в", "во", "на", "для", "из", "по", "при", "к", "ко", "у", "о", "об", "от", "до", "с", "со", "за", "под",
+             "над", "через"}
+_PK_STAMP_RX = re.compile(r"Кол\.?[ \t\u00a0]*уч")          # вместе с «Изм.» — основная надпись листа текста
+_PK_PART_SPLIT_RX = re.compile(r"[(),]")
+
+
+def _is_title_page(text: str) -> bool:
+    """R2-01: страница похожа на титул (обложку) тома: до 3000 знаков; строка кончается на «Том N» или строка —
+    «Проектная документация» (ссылка «см. том 5.1.» в тексте — не признак); основной надписи листа текста («Изм.»,
+    «Кол.уч») нет."""
+    t = text or ""
+    if len(t) > 3000 or ("Изм." in t and _PK_STAMP_RX.search(t)):
+        return False
+    return any(len(ln) <= 400 and bool(_PK_TITLE_TOM_RX.search(ln) or _PK_TITLE_DOC_RX.fullmatch(ln.strip()))
+               for ln in t.split("\n"))
 
 
 def _pk_value(m) -> str | None:
@@ -4722,12 +4742,16 @@ def _pk_value(m) -> str | None:
     return None
 
 
-def title_pks(text: str) -> set[str]:
+def title_pks(text: str, title_page: bool = False) -> set[str]:
     """Номера пусковых комплексов, названные в СТРОКАХ ТИТУЛА текста страницы (см. выше); «*» — названо сразу несколько
-    («I и II пусковые комплексы»)."""
+    («I и II пусковые комплексы»). title_page=True (страница — титул, _is_title_page): ещё и внутри длинной строки
+    названия — части в скобках и между запятыми («…км 52+000 (I пусковой комплекс)», «…, I пусковой комплекс»),
+    только в именительном падеже («в составе 1 пускового комплекса» — не название)."""
     out: set[str] = set()
     for seg in _PK_SEG_SPLIT_RX.split(text or ""):
         seg = seg.strip()
+        if title_page and seg and len(seg) <= 1000 and not _PK_MANY_RX.search(seg):
+            out |= _title_parts_pks(seg)
         if not seg or len(seg) > 160:
             continue
         if _PK_MANY_RX.search(seg):
@@ -4746,16 +4770,45 @@ def title_pks(text: str) -> set[str]:
         for s, e, _v, _o in sorted(found, key=lambda x: -x[0]):
             rest = rest[:s] + " " + rest[e:]
         extra = [w for w in _PK_WORD_RX.findall(rest) if w.lower() not in _PK_STRUCT_WORDS]
+        if any(x[3] for x in found) and _PK_PREPS & {w.lower() for w in re.findall(r"[А-Яа-яЁё]+", rest)}:
+            continue                                    # «в составе 1 пускового комплекса» — фраза, не название
         if len(extra) > (1 if any(x[3] for x in found) else 2):
             continue                                    # фраза текста, а не строка титула
         out |= {x[2] for x in found}
     return out
 
 
+def _title_parts_pks(seg: str) -> set[str]:
+    """R2-01: ПК в частях строки названия на титуле (в скобках, между запятыми): «I пусковой комплекс» / «Пусковой
+    комплекс № 1» в именительном падеже, кроме ПК — не больше двух слов."""
+    out: set[str] = set()
+    for part in _PK_PART_SPLIT_RX.split(seg):
+        part = part.strip()
+        if not part or len(part) > 160:
+            continue
+        found = []
+        for rx in (_PK_BEFORE_RX, _PK_AFTER_RX):
+            for m in rx.finditer(part):
+                v = _pk_value(m)
+                if v and (m.group("w") or "").lower() == "пусковой" and not m.group("e"):
+                    found.append((m.start(), m.end(), v))
+        if not found:
+            continue
+        rest = part
+        for s, e, _v in sorted(found, key=lambda x: -x[0]):
+            rest = rest[:s] + " " + rest[e:]
+        if len([w for w in _PK_WORD_RX.findall(rest) if w.lower() not in _PK_STRUCT_WORDS]) <= 2:
+            out |= {x[2] for x in found}
+    return out
+
+
 def _title_pk_of(pages: dict[int, str]) -> tuple[str | None, int | None]:
-    """(ПК, страница) по первым страницам тома (1–3): первая страница, где назван ровно один ПК; нет — (None, None)."""
+    """(ПК, страница) по первым страницам тома (1–3): первая ТИТУЛЬНАЯ страница (_is_title_page; R2-01: фраза текста на
+    стр. 2 тома без обложки — не титул), где назван ровно один ПК; нет — (None, None)."""
     for pg in sorted(p for p in pages if isinstance(p, int) and p <= 3):
-        pks = title_pks(pages[pg])
+        if not _is_title_page(pages[pg]):
+            continue
+        pks = title_pks(pages[pg], title_page=True)
         if len(pks) == 1 and "*" not in pks:
             return next(iter(pks)), pg
     return None, None
@@ -4848,6 +4901,8 @@ def pk_scheme(project: str | None) -> dict:
     if mode == "none":
         vols = {}
     note = PK_OFF_NOTE if mode == "none" else ("" if vols else PK_NONE_NOTE)
+    if mode != "none" and vols:
+        note = _pk_partial_note(project, vols, manual)
     sc = {"mode": mode, "volumes": vols, "detected": det, "manual": {k: v or "" for k, v in manual.items()},
           "note": note, "problem": problem}
     if problem:
@@ -4864,6 +4919,23 @@ def pk_scheme(project: str | None) -> dict:
                 print(f"[pk] {PK_SCHEME_FILE} не записан: {e}", flush=True)
     _PK_CACHE[project] = ((_mt(cp), _mt(fp)), sc)
     return sc
+
+
+def _pk_partial_note(project: str, vols: dict, manual: dict) -> str:
+    """R2-01: у части томов ООС ПК по титулу есть, у других нет (титул — скан, ПК в нём не назван) — их фрагменты шли бы
+    в ответы к томам другого ПК как общие: строка для журнала и предпросмотра. Том, которому эксперт сам задал «без ПК»
+    (manual ""), не называется."""
+    try:
+        oos = [str(t) for t in oos_volumes(project, "OOS")]
+    except Exception:  # noqa: BLE001
+        return ""
+    miss = sorted((t for t in oos if t not in vols and t not in manual),
+                  key=lambda x: tuple(int(p) for p in x.split(".") if p.isdigit()))
+    if not miss or not any(t in vols for t in oos):
+        return ""
+    one = len(miss) == 1
+    return (f"у {'тома' if one else 'томов'} {', '.join(miss)} пусковой комплекс по титулу не определён — задайте его в "
+            f"{PK_SCHEME_FILE} (или проверьте {'титул' if one else 'титулы'})")
 
 
 def use_project(project: str | None) -> dict:
