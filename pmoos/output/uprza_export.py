@@ -131,6 +131,7 @@ def _cp1251(s: Any) -> str:
     прочие символы вне 1251 — «?»."""
     t = "" if s is None else str(s)
     t = t.translate(_CP1251_FIX)
+    t = _csv_text_safe(t)                       # v0.62 (аудит, C-07)
     return t.encode(CSV_ENCODING, "replace").decode(CSV_ENCODING)
 
 
@@ -758,3 +759,22 @@ def _summary_for_task(rows: list[dict]) -> list[dict]:
             it["others"] = [x for x in (r.get("names_other") or []) if _name_key(x) != _name_key(it["name"])]
         out.append(it)
     return out
+
+
+# ─────────────── v0.62 (аудит, C-07): текстовое поле CSV для Excel ───────────────
+_CSV_FORMULA_START = ("=", "+", "-", "@")
+_CSV_NUMBER_RX = re.compile(r"[+\-]?\d+(?:[.,]\d+)?(?:[eE][+\-]?\d+)?")
+CSV_CELL_MAX = 32000
+
+
+def _csv_text_safe(t: str) -> str:
+    """Текстовое поле CSV: без управляющих символов (в тексте томов из PDF они бывают); текст, который Excel при открытии
+    CSV принял бы за формулу («=…», «+…», «-…», «@…»: ошибка #ИМЯ? вместо текста), — с апострофом впереди; длиннее
+    предела ячейки Excel — с пометкой. Числа («-5»), прочерк «-» и пустое — как есть."""
+    from .common import clean_ctrl
+    t = clean_ctrl(t)
+    if t.startswith(_CSV_FORMULA_START) and t.strip() not in ("-", "+") and not _CSV_NUMBER_RX.fullmatch(t.strip()):
+        t = "'" + t
+    if len(t) > CSV_CELL_MAX:
+        t = t[:CSV_CELL_MAX].rstrip() + " … [обрезано — полный текст в томе]"
+    return t

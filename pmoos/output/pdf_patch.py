@@ -425,8 +425,8 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                             + f"{alt}{fhead}\n"
                             + (f"{wpref}{warn}\n" if warn else "") + fx
                             + f"ГДЕ: {it.get('edit_location') or '—'}\n"
-                            + (f"БЫЛО ({nf_}): {was[:400]}\n" if was else "")
-                            + f"СТАЛО / ДОБАВИТЬ: {shall_show[:1300]}", icon="Insert")
+                            + (f"БЫЛО ({nf_}): {_cut_note(was, NOTE_WAS_MAX, applied)}\n" if was else "")
+                            + f"СТАЛО / ДОБАВИТЬ: {_cut_note(shall_show, NOTE_SHALL_MAX, applied)}", icon="Insert")
                         note.set_info(title=f"STR.RAG №{num}")
                         note.update()
                         toc.append([1, f"☆ ПРАВКА №{num} (у похожего текста"
@@ -454,8 +454,8 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                         head_ + (f"{wpref}{warn}\n" if warn else "") + fx
                         +
                         f"ГДЕ: {it.get('edit_location') or '—'}\n"
-                        + (f"БЫЛО ({nf_}): {was[:400]}\n" if was else "")
-                        + f"СТАЛО / ДОБАВИТЬ: {shall_show[:1300]}", icon="Insert")
+                        + (f"БЫЛО ({nf_}): {_cut_note(was, NOTE_WAS_MAX, applied)}\n" if was else "")
+                        + f"СТАЛО / ДОБАВИТЬ: {_cut_note(shall_show, NOTE_SHALL_MAX, applied)}", icon="Insert")
                     note.set_info(title=f"STR.RAG №{num}")
                     note.update()
                     toc.append([1, f"☆ ПРАВКА №{num} (у {label}) — стр. {pno + 1}", pno + 1])
@@ -496,7 +496,8 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                                            f"ГДЕ: {it.get('edit_location') or '—'}\n"
                                            + (f"ЭТО МЕСТО: {lab}, стр. {pno + 1} (место {h_no + 1} из {len(hits)})\n"
                                               if len(hits) > 1 and lab else "")
-                                           + f"БЫЛО: {was[:400]}\nСТАЛО: {shall_show[:1300]}",
+                                           + f"БЫЛО: {_cut_note(was, NOTE_WAS_MAX, applied)}\n"
+                                           + f"СТАЛО: {_cut_note(shall_show, NOTE_SHALL_MAX, applied)}",
                                            icon="Comment")
                 note.set_info(title=f"STR.RAG №{num}")
                 note.update()
@@ -533,7 +534,8 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                    "⚠ ПРОВЕРИТЬ ВНЕСЁННОЕ: " if forced_l else "⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: ")
                 + f"{_clip_phrases(_dedup_reasons(why_s), 1200)}\n"
                 f"ГДЕ: {loc}\n"
-                + (f"БЫЛО: {was[:400]}\n" if was else "") + f"СТАЛО / ДОБАВИТЬ: {shall[:1300]}",
+                + (f"БЫЛО: {_cut_note(was, NOTE_WAS_MAX, bool(forced_l) and not nc_l)}\n" if was else "")
+                + f"СТАЛО / ДОБАВИТЬ: {_cut_note(shall, NOTE_SHALL_MAX, bool(forced_l) and not nc_l)}",
                 icon="Help")
             note.set_info(title=f"STR.RAG №{num}")
             note.update()
@@ -550,3 +552,19 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
         doc.close()
     return {"output": str(out_pdf), "placed": placed, "at_heading": at_heading, "loose": len(loose),
             "total": len(items), "rows": report}
+
+
+# ───────────── v0.62 (аудит, C-02): текст выноски не обрезается молча ─────────────
+NOTE_WAS_MAX = 1500        # «было» в выноске (до v0.62 — 400 знаков без пометки)
+NOTE_SHALL_MAX = 4000      # «стало» в выноске (до v0.62 — 1300 знаков без пометки)
+
+
+def _cut_note(t: str, n: int, applied: bool = False) -> str:
+    """Текст для выноски PDF не длиннее n знаков; обрезанный — с пометкой, где полный текст. Раньше «было» обрывалось на
+    400, «стало» — на 1300 знаках без единого знака об этом: посреди слова и посреди таблицы (Опочка: 8 выносок с
+    обрезанным «стало», 20 — с обрезанным «было»). applied — правка внесена в рабочую копию (в файле ручных правок её нет)."""
+    t = t or ""
+    if len(t) <= n:
+        return t
+    where = "в таблице изменений" if applied else "в файле ручных правок"
+    return t[:n].rstrip() + f" … [обрезано — полный текст {where}]"

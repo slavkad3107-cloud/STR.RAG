@@ -5557,7 +5557,10 @@ def _vt_fill(text: str, plan: dict | None, vt, n: str, info: dict | None = None)
                     if not t.get("ok"):
                         why = "; ".join(t.get("problems") or []) or t.get("status", "")
                         pg = ", ".join(str(x) for x in (t.get("pages") or []))
-                        parts.append(f"◈ ПРОВЕРИТЬ: таблица тома не разобрана полностью — сверьте со стр. {pg or '…'} "
+                        # v0.62 (аудит, C-04): таблица без итогов в томе — разобрана, но полноту проверить нечем
+                        _head = ("полноту таблицы тома программа проверить не может" if "полноту таблицы программа "
+                                 "проверить не может" in why else "таблица тома не разобрана полностью")
+                        parts.append(f"◈ ПРОВЕРИТЬ: {_head} — сверьте со стр. {pg or '…'} "
                                      f"тома {volume_token(t['file']) or t['file']} ({_clip(why, 220)}).")
                     parts.append(table_md(t, num))
                     placed.append({"num": num, "kind": p["kind"], "pk": pk, "period": per, "file": t["file"],
@@ -8556,9 +8559,17 @@ def _md_rows(lines: list[str]) -> list[list[str]]:
     for l in lines:
         if l.count("|") < 2:
             continue
-        cells = [c.strip() for c in l.strip().strip("|").split("|")]
+        # v0.62 (аудит, C-05): срезается ровно ОДНА крайняя «|» с каждой стороны (раньше strip("|") срезал все — «|| Итого |
+        # 1,851 |» сдвигал итог в графу «Наименование»); «\|» — знак внутри ячейки, а не граница; маркер списка перед
+        # таблицей («- | … |») — не графа
+        s = _MD_LIST_PIPE_RX.sub("", l.strip()).replace("\\|", _MD_ESC_PIPE)
+        s = s[1:] if s.startswith("|") else s
+        s = s[:-1] if s.endswith("|") else s
+        cells = [c.strip().replace(_MD_ESC_PIPE, "|") for c in s.split("|")]
         if all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
             continue
+        if len(rows) == 1 and any(cells) and all(_MD_SEP_ANY_RX.fullmatch(c) for c in cells if c):
+            continue                       # строка-разделитель под шапкой: «|-|-|», «| — | — |»
         rows.append(cells)
     return rows
 
@@ -8573,10 +8584,22 @@ def _add_table(doc, rows: list[list[str]]) -> None:
     for i, row in enumerate(rows):
         for j in range(ncols):
             _set_cell(tbl.cell(i, j), row[j] if j < len(row) else "")
-    for c in tbl.rows[0].cells:
-        for p in c.paragraphs:
-            for r in p.runs:
-                r.bold = True
+    # v0.62 (аудит, C-05): ИИ записал объединённую шапку тома в две строки («… | Выброс загрязняющего вещества |» и
+    # «|  |  |  |  | г/с | т/год |»): в первой строке граф меньше — графа оставалась без заголовка (прогоны 8, 9: по 9
+    # таблиц). Последняя ячейка шапки объединяется над подзаголовками, обе строки — шапка
+    h_n = len(rows[0])
+    sub = len(rows) >= 2 and 0 < h_n < ncols and _md_subheader(rows[1], h_n, ncols)
+    if sub:
+        for j in range(h_n, ncols):                 # пустые ячейки — без пустых прогонов: иначе лишний абзац при объединении
+            for p in tbl.cell(0, j).paragraphs:
+                for r in list(p.runs):
+                    r._r.getparent().remove(r._r)
+        tbl.cell(0, h_n - 1).merge(tbl.cell(0, ncols - 1))
+    for row_ in tbl.rows[:2 if sub else 1]:
+        for c in row_.cells:
+            for p in c.paragraphs:
+                for r in p.runs:
+                    r.bold = True
     doc.add_paragraph()
 
 
@@ -8630,11 +8653,19 @@ def _write_body(doc, text: str, n: str, level: int) -> None:
             j = i
             while j < len(lines) and lines[j].count("|") >= 2:
                 j += 1
+            j = _md_block_end(lines, j)            # v0.62 (аудит, C-05): строки таблицы через пустую строку
             rows = _md_rows(lines[i:j])
-            if j - i >= 2 and rows:
+            if (j - i >= 2 or _md_table_line(line)) and rows:     # v0.62: и таблица из одной строки «| … | … |»
                 _add_table(doc, rows)
                 i = j
                 continue
+        if _MD_CAPTION_RX.match(line) and _md_table_line(next((x for x in lines[i + 1:i + 4] if x.strip()), "")):
+            # v0.62 (аудит, C-05): подпись «Таблица N …» над таблицей — абзац, а не нумерованный заголовок («5.4.1. Таблица 1.
+            # Результаты расчета…» в оглавлении — прогоны 6, 8, 9)
+            p = doc.add_paragraph()
+            _add_marked(p, re.sub(r"^\s*#+\s*", "", line).strip())
+            i += 1
+            continue
         h = _heading_of(line)
         if h is not None and not line.lstrip().startswith("#") and re.match(r"^\s*\d{1,2}[.)]\s", line):
             nxt = next((x for x in lines[i + 1:] if x.strip()), "")
@@ -8916,3 +8947,44 @@ def _main() -> None:
 
 if __name__ == "__main__":
     _main()
+
+
+# ───────────── v0.62 (аудит, C-05): таблица разметки ИИ → таблица Word ─────────────
+_MD_ESC_PIPE = "\ue001"
+_MD_LIST_PIPE_RX = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+(?=\|)")
+_MD_SEP_ANY_RX = re.compile(r":?[-–—]+:?")
+_MD_CAPTION_RX = re.compile(r"^\s*#*\s*Таблица\s+(?:№\s*)?\d")
+_MD_NUMLIKE_RX = re.compile(r"[\d\s.,%+\-–—]*")
+
+
+def _md_table_line(s: str) -> bool:
+    """Строка таблицы разметки «| … | … |» (начинается и кончается «|», ячеек не меньше двух)."""
+    t = _MD_LIST_PIPE_RX.sub("", (s or "").strip())
+    return t.startswith("|") and t.endswith("|") and t.count("|") >= 3
+
+
+def _md_block_end(lines: list[str], j: int) -> int:
+    """Конец блока таблицы с учётом строк, разделённых пустыми строками («| a | b |», «», «| c | d |» — одна таблица).
+    Следующий кусок, который начинается со своей шапки и строки-разделителя, — новая таблица, не продолжение."""
+    while j < len(lines) and _md_table_line(lines[j - 1]):
+        k = j
+        while k < len(lines) and not lines[k].strip():
+            k += 1
+        if k == j or k >= len(lines) or not _md_table_line(lines[k]):
+            break
+        nxt = lines[k + 1] if k + 1 < len(lines) else ""
+        if nxt.count("|") >= 2 and not _md_rows([lines[k], nxt])[1:]:
+            break                                   # «шапка + разделитель» — своя таблица
+        j = k
+        while j < len(lines) and lines[j].count("|") >= 2:
+            j += 1
+    return j
+
+
+def _md_subheader(row: list[str], h_n: int, ncols: int) -> bool:
+    """Вторая строка таблицы — подзаголовки граф объединённой шапки: под последней ячейкой шапки и лишними графами —
+    короткие подписи без чисел-значений («г/с», «т/год», «м³»), левее — пусто."""
+    extra = [row[j] if j < len(row) else "" for j in range(h_n - 1, ncols)]
+    left = [row[j] if j < len(row) else "" for j in range(0, h_n - 1)]
+    return (all(c.strip() and len(c) <= 40 and not _MD_NUMLIKE_RX.fullmatch(c) for c in extra)
+            and not any(c.strip() for c in left))

@@ -111,7 +111,7 @@ def build_gaps_xlsx(project: str, *, out_path: str | Path | None = None) -> Path
     """Ведомость недостающих данных в xlsx (по одной строке на пробел)."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
-    from .answers_table import save_xlsx
+    from .answers_table import save_xlsx, xl_text
     g = collect_gaps(project)
     wb = Workbook()
     ws = wb.active
@@ -128,9 +128,9 @@ def build_gaps_xlsx(project: str, *, out_path: str | Path | None = None) -> Path
     ST_RU = {"proposed": "не проверен", "accepted": "принят",
              "edited": "правка", "rejected": "отклонён"}
     for r in sorted(g["rows"], key=lambda x: (x["kind_human"], len(x["number"]), x["number"])):
-        ws.append([r["number"], r["kind_human"], r["need"], r["volume"],
+        ws.append([xl_text(x) for x in (r["number"], r["kind_human"], r["need"], r["volume"],   # v0.62, C-07
                    r["location"], r["category"],
-                   " · ".join([ST_RU.get(r["status"], r["status"])] + list(r.get("flags") or [])), r["remark"]])
+                   " · ".join([ST_RU.get(r["status"], r["status"])] + list(r.get("flags") or [])), r["remark"])])
     for col, width in zip("ABCDEFGH", (12, 26, 60, 26, 26, 20, 22, 60)):
         ws.column_dimensions[col].width = width
     for row in ws.iter_rows(min_row=2):

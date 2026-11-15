@@ -228,7 +228,7 @@ def _w_values(lines: list[tuple], j: int, n_vals: int, limit: int = 4) -> tuple[
         if re.fullmatch(r"\d{1,3}", s):
             # целое без дробной части, а за ним наименование — это № следующей строки, а не количество
             nxt = next((lines[q][1].strip() for q in range(k + 1, min(len(lines), k + 4)) if lines[q][1].strip()), "")
-            if re.match(r"[А-ЯЁA-Z(]", nxt):
+            if _W_NAME_START_RX.match(nxt):
                 break
         if _W_NUM_RX.match(s) or _W_NUMS_RX.match(s):
             for tok in s.split():
@@ -261,7 +261,7 @@ def _w_row_name(lines: list[tuple], j: int, known_total) -> tuple[str, str, int,
     code, pg = "", None
     k = j
     n = len(lines)
-    while k < n and len(parts) < 12:
+    while k < n and len(parts) < _W_NAME_MAX_LINES:
         s = lines[k][1].strip()
         if not s:
             k += 1
@@ -331,7 +331,7 @@ def parse_waste_tables(units: list[tuple]) -> list[dict]:
                 if not t:
                     j += 1
                     continue
-                if _W_ROWNO_RX.match(t) and j + 1 < n and re.match(r"[А-ЯЁA-Z(]", lines[j + 1][1].strip() or "x") \
+                if _W_ROWNO_RX.match(t) and j + 1 < n and _W_NAME_START_RX.match(lines[j + 1][1].strip() or "x") \
                         and head:
                     break
                 if is_total(t) and head:
@@ -376,7 +376,7 @@ def parse_waste_tables(units: list[tuple]) -> list[dict]:
             continue
         mno = _W_ROWNO_RX.match(s)
         nxt = next((lines[k][1].strip() for k in range(i + 1, min(n, i + 4)) if lines[k][1].strip()), "")
-        if mno and re.match(r"[А-ЯЁA-Z(]", nxt):
+        if mno and _W_NAME_START_RX.match(nxt):
             name, code, k, pgc = _w_row_name(lines, i + 1, is_total)
             klass = ""
             while k < n and not lines[k][1].strip():
@@ -392,17 +392,23 @@ def parse_waste_tables(units: list[tuple]) -> list[dict]:
                 cur["unexplained"] = 0
                 i = k2
                 continue
+            if name:
+                # v0.62 (аудит, C-04): номер и наименование строки прочитаны, значения — нет («менее 0,01», наименование
+                # длиннее предела): строка тома не разобрана — статус таблицы не «сверено»
+                cur.setdefault("dropped", []).append(mno.group(1))
         if s in cur["head_set"] or _W_UNIT_RX.match(s) or _W_HEAD_LINE_RX.search(s):
             i += 1                          # повтор шапки на следующей странице (итоги и строки разобраны выше)
             continue
         cur["unexplained"] += 1
         if cur["unexplained"] > 8:         # обычный текст после таблицы без общего итога
+            cur["cut"] = True              # v0.62 (аудит, C-04): таблица закрыта по тексту, а не по итогу «Итого:»
             close()
         i += 1
     close()
     for t in tables:
         t.pop("head_set", None)
         t.pop("unexplained", None)
+        _w_dropped_only(t)                 # v0.62 (аудит, C-04)
         t["pages"] = sorted({it["page"] for it in t["items"] if it.get("page") is not None})
         t["status"] = waste_status(t)
         t["ok"] = t["status"].startswith("сверено")
@@ -430,12 +436,18 @@ def waste_status(t: dict) -> str:
         miss = sorted(set(range(nos[0], max(nos) + 1)) - set(nos))
         return ("проверить: строки тома разобраны не все" + (f" (нет № {', '.join(map(str, miss[:5]))})" if miss
                                                               else " (номера строк не по порядку)"))
+    why = _completeness_problem(t, rows, nos)          # v0.62 (аудит, C-04)
+    if why:
+        return why
     short = [r["no"] for r in rows if len(r["vals"]) < nv]
     if short:
         return f"проверить: у строки № {short[0]} разобраны не все значения ({nv} граф количества)"
     nocode = [r["no"] for r in rows if not r.get("code")]
     if not tots:
-        return (f"сверено по номерам строк ({len(rows)}); итогов в томе нет — программа их не считает"
+        # v0.62 (аудит, C-04): без итогов полноту таблицы проверить нечем — последняя строка, потерянная при разборе, не
+        # видна по номерам (раньше «сверено по номерам строк», и таблица шла в раздел без пометки)
+        return (f"проверить: {NO_TOTALS_WORDS} (разобрано строк {len(rows)}, № {nos[0] if nos else 1}–"
+                f"{nos[-1] if nos else len(rows)} подряд) — сверьте с томом, особенно последние строки"
                 + (f"; без кода ФККО: № {', '.join(nocode[:5])}" if nocode else ""))
     for tot in tots:
         sel = [r for r in rows if not tot["class"] or r.get("class") == tot["class"]]
@@ -509,6 +521,7 @@ def parse_fee_tables(units: list[tuple]) -> list[dict]:
     lines = _w_lines(units)
     n = len(lines)
     tables: list[dict] = []
+    units_tot = None                         # v0.62 (аудит, C-04): итоги платы тома (fee_totals) — по требованию
     i = 0
     while i < n:
         page, s = lines[i][0], lines[i][1].strip()
@@ -525,7 +538,7 @@ def parse_fee_tables(units: list[tuple]) -> list[dict]:
                 j += 1
                 continue
             if _W_CAP_RX.match(t) or _F_SECTION_RX.match(t) or _F_TOTAL_RX.match(t) or \
-                    (_W_ROWNO_RX.match(t) and head and j + 1 < n and re.match(r"[А-ЯЁA-Z(]", lines[j + 1][1].strip() or "x")):
+                    (_W_ROWNO_RX.match(t) and head and j + 1 < n and _W_NAME_START_RX.match(lines[j + 1][1].strip() or "x")):
                 break
             if not head and len(cap_parts) < 8 and not re.match(r"^(?:N|№)$", t):
                 cap_parts.append(t)
@@ -583,9 +596,9 @@ def parse_fee_tables(units: list[tuple]) -> list[dict]:
                 continue
             mno = _W_ROWNO_RX.match(t)
             nxt = next((lines[x][1].strip() for x in range(k + 1, min(n, k + 4)) if lines[x][1].strip()), "")
-            if mno and re.match(r"[А-ЯЁA-Z(]", nxt):
+            if mno and _W_NAME_START_RX.match(nxt):
                 parts, q = [], k + 1
-                while q < n and len(parts) < 12:
+                while q < n and len(parts) < _W_NAME_MAX_LINES:
                     u = lines[q][1].strip()
                     if not u:
                         q += 1
@@ -607,15 +620,26 @@ def parse_fee_tables(units: list[tuple]) -> list[dict]:
                     unexplained = 0
                     k = q2
                     continue
+                if name:
+                    tab.setdefault("dropped", []).append(mno.group(1))    # v0.62 (аудит, C-04)
             if t in head_set or _F_HEAD_LINE_RX.search(t):
                 k += 1
                 continue
             unexplained += 1
             if unexplained > 8:
+                tab["cut"] = True                    # v0.62 (аудит, C-04): закрыта по тексту, а не по итогу
                 break
             k += 1
         if any(it["type"] == "row" for it in tab["items"]):
             tab["pages"] = sorted({it["page"] for it in tab["items"] if it.get("page") is not None})
+            _w_dropped_only(tab)
+            # v0.62 (аудит, C-04): итоги платы, которые есть в томе рядом с таблицей, а в разобранной таблице их нет
+            if not any(it["type"] == "total" and _dec(it.get("value")) is not None for it in tab["items"]):
+                if units_tot is None:
+                    units_tot = fee_totals(units)
+                p0, p1 = (tab["pages"][0], tab["pages"][-1] + 2) if tab["pages"] else (None, None)
+                tab["vol_totals"] = [x for x in units_tot if p0 is not None and x.get("page") is not None
+                                     and p0 <= x["page"] <= p1]
             tab["status"] = fee_status(tab)
             tab["ok"] = tab["status"].startswith("сверено")
             tables.append(tab)
@@ -630,6 +654,9 @@ def fee_status(t: dict) -> str:
     nos = [int(r["no"]) for r in rows if str(r.get("no", "")).isdigit()]
     if nos and nos != list(range(nos[0], nos[0] + len(nos))):
         return "проверить: строки тома разобраны не все (номера строк не по порядку)"
+    why = _completeness_problem(t, rows, nos)          # v0.62 (аудит, C-04)
+    if why:
+        return why
     short = [r["no"] for r in rows if len(r["vals"]) < 4]
     if short:
         return f"проверить: у строки № {short[0]} разобраны не все значения (масса, ставка, коэффициент, плата)"
@@ -653,7 +680,17 @@ def fee_status(t: dict) -> str:
                     f"тома ({it['value']})")
         since = []
     tots = [it for it in t["items"] if it["type"] == "total" and _dec(it.get("value")) is not None]
-    return (f"сверено: строк {len(rows)}" + (", итоги тома = сумме плат строк" if tots else "; итогов в томе нет"))
+    if not tots:
+        # v0.62 (аудит, C-04): итоги платы тома есть рядом с таблицей, но с ней не прочитаны — строки разобраны не все или
+        # таблица оборвалась; итогов нет вовсе — сверить нечем (раньше в обоих случаях «сверено: строк N; итогов в томе нет»)
+        vt_ = t.get("vol_totals") or []
+        if vt_:
+            x = vt_[-1]
+            return (f"проверить: итог тома «{_clip_label(x['label'])}» — {x['value']} (стр. {x['page']}) с таблицей не "
+                    f"прочитан — строки таблицы разобраны не все или таблица оборвалась после строки № "
+                    f"{rows[-1]['no'] if rows else '—'}; сверьте таблицу с томом")
+        return (f"проверить: {NO_TOTALS_WORDS} (разобрано строк {len(rows)}) — сверьте с томом, особенно последние строки")
+    return f"сверено: строк {len(rows)}, итоги тома = сумме плат строк"
 
 
 def _clip_label(s: str, n: int = 60) -> str:
@@ -874,22 +911,38 @@ def caption(t: dict, num: str) -> str:
 
 
 def emission_md(t: dict, num: str) -> str:
-    """Таблица выбросов тома в markdown: значения — текстом, как в томе (без округления и пересчёта)."""
+    """Таблица выбросов тома в markdown: значения — текстом, как в томе (без округления и пересчёта).
+    v0.62 (аудит, C-08): и графы тома «Использ. критерий» и «Значение критерия, мг/м³» (раньше программа их читала, но в
+    таблицу не выводила); критерий или его значение в томе не прочитаны — прочерк."""
     out = [caption(t, num), "",
-           "| Код | Наименование вещества | Класс опасности | Выброс, г/с | Выброс, т/год |",
-           "| --- | --- | --- | --- | --- |"]
+           "| Код | Наименование вещества | Использ. критерий | Значение критерия, мг/м³ | Класс опасности | Выброс, г/с | "
+           "Выброс, т/год |",
+           "| --- | --- | --- | --- | --- | --- | --- |"]
     multi = len(t["blocks"]) > 1 or any(b["kind"] == ue.KIND_TOTAL for b in t["blocks"])
     for b in t["blocks"]:
         if multi and b["head"] and not (t.get("year") and b["head"].startswith(t["year"])):
-            out.append(f"|  | {_cell(b['head'])} |  |  |  |")
+            out.append(f"|  | {_cell(b['head'])} |  |  |  |  |  |")
         for r in b["rows"]:
-            out.append(f"| {r['code']} | {_cell(r['name'])} | {_cell(r.get('class') or '')} | "
+            out.append(f"| {r['code']} | {_cell(r['name'])} | {_cell(r.get('criterion') or '-')} | "
+                       f"{_cell(_crit_value_text(r))} | {_cell(r.get('class') or '')} | "
                        f"{_cell(r.get('g_s_text') or '-')} | {_cell(r.get('t_year_text') or '')} |")
         tot = b.get("total")
         if tot:
-            out.append(f"|  | Всего веществ: {tot.get('n')} |  | {_cell(tot.get('g_s') or '-')} | "
+            out.append(f"|  | Всего веществ: {tot.get('n')} |  |  |  | {_cell(tot.get('g_s') or '-')} | "
                        f"{_cell(tot.get('t_year') or '')} |")
     return "\n".join(out)
+
+
+def _crit_value_text(r: dict) -> str:
+    """v0.62 (аудит, C-08): значение критерия — текстом, как в томе («0,20000», «50»); разбор прежней версии (без текста)
+    — из числа; не прочитано — прочерк."""
+    t = str(r.get("criterion_value_text") or "").strip()
+    if t:
+        return t
+    v = r.get("criterion_value")
+    if isinstance(v, (int, float)):
+        return ue._num_text(format(v, "f").rstrip("0").rstrip(".") or "0") if v == v else "-"
+    return "-"
 
 
 def waste_md(t: dict, num: str) -> str:
@@ -932,3 +985,44 @@ def table_md(t: dict, num: str) -> str:
     if t["kind"] == "fee":
         return fee_md(t, num)
     return emission_md(t, num) if t["kind"] == "emis" else waste_md(t, num)
+
+
+# ───────────── v0.62 (аудит, C-04): полнота разобранной таблицы отходов / платы ─────────────
+# На Опочке все 9 таблиц разобраны верно, но на той же табл. 5.10 с другой вёрсткой разбор терял строки и писал «сверено»:
+# наименование на 14 строк (предел был 12) — 4 строки из 10 и «сверено: строк 4, итоги тома = сумме строк»; таблица без
+# «Итого» и последняя строка с «менее 0,01» или наименованием в кавычках — 9 из 10, «сверено по номерам строк»; первая
+# строка в кавычках — № 2–10, «сверено»; плата с длинным наименованием — 4 строки из 8 и «итогов в томе нет», хотя итог
+# 126550,92 в томе есть. Теперь: наименование до 30 строк и с кавычки; строка с номером и наименованием, но без значений,
+# — «не разобрана»; нумерация — от 1; таблица, закрытая по тексту без общего итога, и таблица без итогов — «проверить».
+_W_NAME_START_RX = re.compile(r"[А-ЯЁA-Z(«\"„“]")
+_W_NAME_MAX_LINES = 30
+NO_TOTALS_WORDS = "итогов в томе нет — полноту таблицы программа проверить не может"
+
+
+def _w_dropped_only(t: dict) -> None:
+    """Номера «не разобранных» строк — только те, которых нет среди разобранных (номер класса или листа перед «Итого…»
+    тоже похож на начало строки: такой номер уже есть в таблице — не потеря)."""
+    got = {str(it.get("no")) for it in t.get("items") or [] if it.get("type") == "row"}
+    d = [x for x in dict.fromkeys(t.get("dropped") or []) if x not in got]
+    if d:
+        t["dropped"] = d
+    else:
+        t.pop("dropped", None)
+
+
+def _completeness_problem(t: dict, rows: list[dict], nos: list[int]) -> str:
+    """Причина «проверить», если таблица тома разобрана не полностью: строка с номером и наименованием без значений,
+    нумерация не с 1, таблица закрыта по обычному тексту после частичных итогов (общего «Итого:» нет). «» — нет."""
+    if t.get("dropped"):
+        d = t["dropped"]
+        return (f"проверить: строка тома № {', '.join(d[:5])} не разобрана — наименование прочитано, значения нет "
+                f"(в графе не число или наименование длиннее {_W_NAME_MAX_LINES} строк); таблица прочитана не полностью")
+    if nos and nos[0] != 1:
+        return (f"проверить: таблица тома разобрана не с первой строки (первая разобранная — № {nos[0]}); таблица "
+                f"прочитана не полностью")
+    tots = [it for it in t.get("items") or [] if it.get("type") == "total"]
+    if t.get("cut") and "units" in t and tots and not any(not it.get("class") for it in tots):
+        # таблица отходов (итоги платы проверяет fee_status) с итогами классов, но без общего «Итого:», закрыта текстом
+        return (f"проверить: таблица оборвалась после строки № {rows[-1]['no'] if rows else '—'} — общего итога «Итого:» "
+                f"нет; таблица прочитана не полностью")
+    return ""

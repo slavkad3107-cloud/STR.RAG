@@ -28,6 +28,7 @@ from docx.shared import Pt, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 
 from ..paths import project_paths
+from .common import clean_ctrl  # v0.62 (аудит, C-07)
 from .common import (
     accepted_answers, final_answer_text, source_ref, set_default_font,
     add_title, add_heading,
@@ -490,6 +491,14 @@ class _Index:
         from docx.oxml.ns import qn as _qn
         self.pars = list(_all_paragraphs(doc))
         self.text = [(p.text or "") for p in self.pars]
+        # v0.62 (аудит, C-01): ЯЧЕЙКА ТАБЛИЦЫ Word каждого абзаца — путь ближайшего w:tc («» — абзац вне таблицы). Окно
+        # замены из абзацев РАЗНЫХ ячеек (или ячейки и текста вне таблицы) склеивало ячейки: весь текст «стало» вставал в
+        # первую, остальные пустели, статус «✓ заменено». Путь, а не id элемента: lxml отдаёт временные прокси
+        _tree = doc.element.getroottree()
+        self.cell: list[str] = []
+        for p in self.pars:
+            _tc = next(iter(p._p.iterancestors(_qn("w:tc"))), None)
+            self.cell.append(_tree.getpath(_tc) if _tc is not None else "")
         # ДЕРЖАТЕЛИ НЕТЕКСТОВОГО СОДЕРЖИМОГО: абзацы с рисунком, текстовой
         # рамкой (в PDF-конверсиях один «пустой» абзац держит до 1500 рамок =
         # страницы тома) или полем. В окно замены такие абзацы НЕ попадают —
@@ -526,6 +535,11 @@ class _Index:
         # длины вычёркивал 25 % строк тома — всё уходило «вручную»)
         self.noise: set[int] = {i for i, nrm in enumerate(self.norm)
                                 if nrm and 20 <= len(nrm) < 160 and cnt[nrm] >= 5}
+        # v0.62 (аудит, C-03): СТРОКИ ТАБЛИЦ — не колонтитул, хотя и повторяются: вещество с кодом в таблице выбросов по
+        # этапам («0301 Азота диоксид…» — 5–6 раз в томе), «ИТОГО…», строка с кодом ФККО, абзац в ячейке таблицы Word.
+        # Раньше цитата «было» с такой строкой «в томе не находилась» (в томе с таблицами Word — любая ячейка с названием
+        # вещества)
+        self.noise -= {i for i in self.noise if self.cell[i] or _table_line(self.text[i])}
         # ОГЛАВЛЕНИЕ (тестировщик №4: 5 вставок легли в оглавление — двухстрочный
         # пункт оглавления несёт отточие только во второй строке, и первая
         # проходила как «заголовок»). Зона оглавления = самый плотный кластер
@@ -1778,6 +1792,9 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         was = decode_garbled((a.get("edit_was") or "").strip())
         loc = decode_garbled((a.get("edit_location") or "").strip())
         remark = decode_garbled((a.get("remark") or "").strip())
+        # v0.62 (аудит, C-07): управляющие символы (текстовый слой PDF, OCR) — иначе запись тома, «_РУЧНЫХ_ПРАВОК» и
+        # перечня падала целиком (ValueError «All strings must be XML compatible»)
+        shall, was, loc, remark = clean_ctrl(shall), clean_ctrl(was), clean_ctrl(loc), clean_ctrl(remark)
         e = {"number": num, "mode": "manual", "idx": -1, "k": 0, "score": 0.0,
              "par_text": "", "shall": shall, "was": was, "location": loc,
              "sources": [f"{s.get('file', '')} {s.get('loc', '')}".strip()
@@ -1806,6 +1823,10 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
              "_ents": ([str(x) for x in (a.get("unsupported_entities_shall") or [])]
                        if "unsupported_entities_shall" in a else None),
              "_reqs": [str(x) for x in (a.get("unsupported_requisites") or [])]}
+        # v0.62 (аудит, C-07): и в остальных полях, которые попадают в документы
+        e["calc_task"] = clean_ctrl(e["calc_task"])
+        e["sources"] = [clean_ctrl(x) for x in e["sources"]]
+        e["attachments"] = [clean_ctrl(x) for x in e["attachments"]]
         # Т13, п.3: место правки в ответе не совпадает с адресом замечания — правка в том не вносится (место, принятое
         # экспертом кнопкой «Принять место», — его решение); причина нужна и ручной строке по другой причине
         e["loc_why"] = "" if (e["place_accepted"] or str(a.get("_insert_after") or "").strip()) else _loc_reason(a, loc)
@@ -2184,6 +2205,11 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             # абзац (противоречия 66/82 чел. — тестировщик №3) → вручную с подсказкой
             i2, k2, s2 = near
             cand = decode_garbled(" ".join(ix.text[i2:i2 + k2])).strip()
+            # v0.62 (аудит, C-03): цитата стоит в томе дословно, но длиннее окна поиска (таблица по ячейкам) — так и
+            # сказать; «похожее место» (обрывок той же таблицы) кандидатом не предлагается
+            _ww = _whole_was_reason(ix, was)
+            if _ww and not e.get("hint"):
+                e["hint"] = _ww
             if not e.get("hint"):
                 e["hint"] = ("цитата «было» найдена в томе не дословно — сверьте место: "
                              f"«{cand[:120]}»")
@@ -2194,7 +2220,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             # Т8, Б-Т8-3: кандидат — не ниже 0,60 и не через подпись таблицы/заголовок/штамп (6.2 №30: 58 % и подпись
             # табл. 3.2 в окне); сходство уходит в preview — интерфейс показывает его у кнопки
             svc = _window_service(ix, i2, k2, shall)
-            if not _unsafe_replace(ix, i2, k2, cand) and s2 >= CANDIDATE_MIN_SCORE:
+            if not _ww and not _unsafe_replace(ix, i2, k2, cand) and s2 >= CANDIDATE_MIN_SCORE:
                 if cb:
                     e["candidate_blocked"] = cb
                 elif svc:
@@ -2365,7 +2391,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
                              par_text=decode_garbled(" ".join(ix.text[i3:i3 + k3]))[:160])
         if e["mode"] == "manual" and not e.get("hint"):
             # причина есть у КАЖДОЙ ручной строки (приёмка: у 6 строк причины не было)
-            e["hint"] = ("дословная цитата «было» в томе не найдена" if was else
+            e["hint"] = ((_whole_was_reason(ix, was) or "дословная цитата «было» в томе не найдена") if was else
                          "в ответе нет цитаты «было», а заголовок пункта из «где править» в томе не найден")
         plan.append(e)
     # v0.59, п.2: строки тома, которые занимает правка с отметкой «Проверено — внести», — если проверка противоречий
@@ -2444,6 +2470,10 @@ def _more_reasons_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> Non
             e["vol_place"] = decode_garbled(" ".join(ix.text[i:i + k]))[:100]
     kept_h = decode_garbled(" ".join(ix.text[j] for j in kept)) if kept else ""
     more: list[str] = []
+    if was:
+        # v0.62 (аудит, C-03): цитата в томе дословно, но место не берётся (длиннее 11 строк тома / таблица по ячейкам;
+        # место не найдено — и по строкам, принятым за колонтитул)
+        more.append(_whole_was_reason(ix, was, long_only=i >= 0))
     shared = [str(x) for x in (e.get("shared_top") or [])]
     if shared:
         dep = _pk_dependent(shall)
@@ -2625,10 +2655,18 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
                 if i3 >= 0 and s3 >= REPLACE_MIN_SCORE:
                     return fail("место в томе не найдено", "место «было» в томе уже занято другой правкой («"
                                 + decode_garbled(" ".join(ix.text[i3:i3 + k3]))[:80] + "»)")
+                # v0.62 (аудит, C-03): цитата стоит в томе ДОСЛОВНО, но длиннее окна поиска (таблица по ячейкам) или идёт
+                # по строкам, принятым за колонтитул, — раньше «цитата не найдена» / «найдена не дословно (сходство 54 %)
+                # — примите место или поправьте „было“» (править нечего, кандидата места нет)
+                _ww = _whole_was_reason(ix, was)
+                if _ww:
+                    hint0 = "; ".join(p for p in _top_parts(hint0) if not _has_reason(p, _ww))
+                    return fail("замена небезопасна", _ww)
                 if i2 >= 0 and s2 >= 0.5:
                     return fail("место в томе не найдено", f"цитата «было» найдена в томе не дословно (сходство "
                                 f"{int(round(s2 * 100))} %): «{decode_garbled(' '.join(ix.text[i2:i2 + k2]))[:100]}» — "
-                                f"примите место или поправьте «было»")
+                                + ("примите место или поправьте «было»" if e.get("candidate") else
+                                   "поправьте «было» по тексту тома или внесите вручную"))
                 return fail("место в томе не найдено", "дословная цитата «было» в томе не найдена")
         i, k, kept = _trim_window(ix, i, k, was, excl)
         kept_h = decode_garbled(" ".join(ix.text[j] for j in kept))
@@ -3189,6 +3227,12 @@ def _dry_place(ix: "_Index", was: str, shall: str, remark: str, used: set[int]) 
     if not was:
         return ""
     i, k, s = ix.find(was, used)
+    if i < 0 or s < REPLACE_MIN_SCORE:
+        # v0.62 (аудит, C-03): цитата стоит в томе дословно, но программа её место не берёт (таблица по ячейкам длиннее
+        # окна поиска) — причина сразу, а не после того, как эксперт заполнит заглушки и отметит «внести»
+        _ww = _whole_was_reason(ix, was)
+        if _ww:
+            return "; " + _ww
     if i < 0 or s < 0.5:
         return ""
     place = decode_garbled(" ".join(ix.text[i:i + k]))[:100]
@@ -4777,6 +4821,18 @@ def _list_boundary(ix: "_Index", i: int, k: int, was: str) -> str:
 
 def _unsafe_replace(ix: "_Index", i: int, k: int, was: str) -> str:
     """Причина, по которой замену окна [i, i+k) делать нельзя («» — можно)."""
+    # v0.62 (аудит, C-01): окно захватывает абзацы разных ячеек таблицы Word (или ячейку и текст вне таблицы)
+    _cells = {ix.cell[j] for j in range(i, i + k) if ix.norm[j]} if getattr(ix, "cell", None) else set()
+    if len(_cells) > 1:
+        return (("«было» — фрагмент таблицы: захватывает текст вне таблицы и ячейку таблицы" if "" in _cells else
+                 f"«было» — фрагмент таблицы: захватывает несколько ячеек ({len(_cells)})")
+                + " — замена склеила бы ячейки (весь текст встал бы в первую, остальные опустели бы): внести в таблицу "
+                  "вручную")
+    # v0.62 (аудит, C-03): «было» стоит в томе дословно и занимает больше строк, чем окно поиска (11): найденное окно —
+    # лишь его часть, замена оставила бы в томе остаток старого текста рядом с новым
+    _lw = _whole_was_reason(ix, was, long_only=True)
+    if _lw:
+        return _lw
     lines = [decode_garbled(ix.text[j]).strip() for j in range(i, i + k)]
     nonempty = [l for l in lines if l]
     short = [l for l in nonempty if len(l) < 28]
@@ -5121,6 +5177,11 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                 for j in range(w_idx + 1, w_idx + w_k):
                     if j in w_keep:
                         continue
+                    # v0.62 (аудит, C-01), страховка: текст стёрт в ДРУГОЙ ячейке таблицы, чем та, куда встала правка,
+                    # — ячейки склеены; финал-проверка (verify_corrected) скажет об этом вместо «✓ заменено»
+                    _cl = getattr(ix, "cell", None)
+                    if _cl and ix.norm[j] and _cl[j] != _cl[w_idx]:
+                        e.setdefault("cells_glued", []).append(decode_garbled(ix.text[j]).strip()[:80])
                     _blank_par_text(ix.pars[j])
                     _drop_if_empty(ix.pars[j])
             else:  # insert после заголовка
@@ -5184,7 +5245,9 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                 _std_run(ri)
                 ri.italic = True
             if e.get("was"):
-                rw = p.add_run(f"БЫЛО: {e['was'][:600]} ")
+                # v0.62 (аудит, C-02): «было» целиком — раньше обрывалось на 600 знаках без пометки (у правки таблицы —
+                # посреди ячейки, и эксперт не видел, где кончается заменяемый фрагмент)
+                rw = p.add_run(f"БЫЛО: {e['was']} ")
                 _std_run(rw)
                 rw.italic = True
             # Т9 (приёмка: у 29 из 89 записей без «было» — расчётные, заглушки, добавления — текст правки шёл сразу за
@@ -5207,7 +5270,7 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
             _std_run(r3)
             _yellow(r3)
             if e.get("calc_task"):
-                r4 = p.add_run(f" ЗАДАНИЕ РАСЧЁТЧИКУ: {_marked(e['calc_task'][:900], e)}")
+                r4 = p.add_run(f" ЗАДАНИЕ РАСЧЁТЧИКУ: {_marked(e['calc_task'], e)}")   # v0.62, C-02: без обрезки
                 _std_run(r4)
                 r4.italic = True
             if md_rows:
@@ -5575,6 +5638,14 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                     status = ("⚠ заменено, рядом остался устаревший норматив" if status.startswith("✓")
                               else status + "; рядом остался устаревший норматив")
                     note += f"; в соседних строках осталась ссылка на {left} — удалить вручную"
+                if e.get("cells_glued"):
+                    # v0.62 (аудит, C-01), страховка: замена стёрла текст в соседних ячейках таблицы (перенесла его в
+                    # первую ячейку) — без «✓»: таблицу восстановить по исходному тому
+                    _cg = [str(x) for x in e["cells_glued"]]
+                    _cgt = "; ".join(f"«{x[:50]}»" for x in _cg[:4]) + (f" и ещё {len(_cg) - 4}" if len(_cg) > 4 else "")
+                    status = ("⚠ заменено — в таблице опустели ячейки, восстановить таблицу вручную" if status.startswith("✓")
+                              else status + "; в таблице опустели ячейки — восстановить таблицу вручную")
+                    note += f"; замена захватила несколько ячеек таблицы: текст ячеек {_cgt} стёрт — сверьте таблицу с исходным томом"
                 if e.get("similar_places"):
                     # Т9 (Б-Т8-6): похожий, но не тот же текст (другие числа/слова) — не заменён: эксперт сверяет сам
                     sim = "; ".join((f"{x.get('section')} " if x.get("section") else "") + f"«{(x.get('par_text') or '')[:70]}»"
@@ -6402,3 +6473,62 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
     except Exception as e:  # noqa: BLE001
         print(f"[m5] отчёт финал-проверки не записан: {e}", flush=True)
     return outs, failed
+
+
+# ───────────── v0.62 (аудит, C-03): цитата «было» стоит в томе дословно, а место программа не берёт ─────────────
+WHOLE_WAS_MAX_LINES = 11          # окно поиска места (_Index.find): не больше 11 строк тома подряд
+_TABLE_ROW_START_RX = re.compile(r"^\s*(?:[0-3]\d{3}\s+(?!год|г\.)[^\W\d_]|(?:Итого|ИТОГО|Всего|ВСЕГО)(?![^\W\d_]))")
+
+
+def _table_line(t: str) -> bool:
+    """Строка таблицы, которую нельзя принять за колонтитул: начинается с кода вещества и названия («0301 Азота…»), с
+    «Итого» / «Всего» либо содержит код ФККО («4 61 010 01 20 5»)."""
+    t = decode_garbled(t or "")
+    return bool(_TABLE_ROW_START_RX.match(t) or _FKKO_RX.search(t))
+
+
+def _ix_norm_joined(ix: "_Index") -> tuple[str, list[int]]:
+    """Текст тома без пробелов и знаков одной строкой и начало каждой строки тома в нём (кэш на индексе)."""
+    j = getattr(ix, "_norm_joined", None)
+    if j is None:
+        starts, pos = [], 0
+        for t in ix.norm:
+            starts.append(pos)
+            pos += len(t)
+        j = ("".join(ix.norm), starts)
+        ix._norm_joined = j
+    return j
+
+
+def _whole_was_reason(ix: "_Index", was: str, long_only: bool = False) -> str:
+    """Причина для эксперта, когда цитата «было» стоит в томе ДОСЛОВНО (подряд; без пробелов, знаков и регистра), а
+    программа её место не берёт: цитата длиннее окна поиска (в томе из PDF каждая ячейка таблицы — отдельная строка,
+    таблица на 40 строк в 11 не помещается) или идёт по строкам, которые повторяются в томе и приняты за колонтитул.
+    «» — цитаты целиком в томе нет либо она короткая и без таких строк (тогда причина другая). Одна часть, без «; ».
+    long_only — только первая причина (цитата длиннее окна): для проверки уже найденного окна (_unsafe_replace)."""
+    wn = _norm(was or "")
+    if len(wn) < 40:
+        return ""
+    joined, starts = _ix_norm_joined(ix)
+    pos = joined.find(wn)
+    if pos < 0:
+        return ""
+    import bisect
+    i0 = max(0, bisect.bisect_right(starts, pos) - 1)
+    i1 = max(i0, bisect.bisect_right(starts, pos + len(wn) - 1) - 1)
+    rows = [j for j in range(i0, min(len(ix.norm), i1 + 1)) if ix.norm[j]]
+    n = len(rows)
+    if n > WHOLE_WAS_MAX_LINES:
+        lines = [decode_garbled(ix.text[j]).strip() for j in rows]
+        short = sum(1 for l in lines if len(l) < 28)
+        numeric = sum(1 for l in lines if re.fullmatch(r"[\d\s.,%+\-–/()*]+", l))
+        cells = {ix.cell[j] for j in rows} if getattr(ix, "cell", None) else set()
+        if short * 2 >= n or numeric >= 2 or len(cells) > 1:
+            return (f"«было» — фрагмент таблицы (ячейки по строкам, строк тома: {n}): цитата в томе есть дословно, но "
+                    f"таблицы программа сама не переписывает — внести в таблицу вручную")
+        return (f"«было» есть в томе дословно, но занимает строк тома подряд: {n} — программа сама заменяет фрагменты "
+                f"не длиннее {WHOLE_WAS_MAX_LINES} строк: сократите «было» до изменяемого места или внесите вручную")
+    if not long_only and any(j in ix.noise for j in rows):
+        return ("«было» есть в томе дословно, но часть его строк повторяется в томе пять и более раз (повторяющиеся "
+                "заголовки и строки) — по таким строкам программа место не определяет: внести вручную")
+    return ""

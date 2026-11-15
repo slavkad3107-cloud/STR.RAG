@@ -218,8 +218,9 @@ def build_chunks(*, project: str, file_rel: str, section_code: str,
         # рвалась: поиск находил числа без смысла колонок. Приклеиваем заголовок
         # к каждому продолжению (вступает в силу для новой индексации/reindex).
         if is_table and len(pieces) > 1:
-            _header = next((ln.strip() for ln in
-                            (page.get("text", "") or "").splitlines() if ln.strip()), "")
+            # v0.62 (аудит, C-06): шапка — первая строка таблицы с двумя и более ячейками-словами, не рамка листа; раньше
+            # бралась первая строка вообще — у 97 % продолжений Опочки это номер листа («|  | 96», «227») или надпись штампа
+            _header = table_header(normalize_text(page.get("text", "") or ""))
             if _header and len(_header) <= 400:
                 pieces = [pieces[0]] + [
                     (p if p.lstrip().startswith(_header)
@@ -256,3 +257,22 @@ def build_chunks(*, project: str, file_rel: str, section_code: str,
             out.append(chunk)
             idx += 1
     return out
+
+
+# ───────────── v0.62 (аудит, C-06): шапка таблицы для продолжений ─────────────
+_STAMP_WORD_RX = re.compile(r"\bИзм\b|Кол\.?\s*уч|№\s*док|\bПодп\b|\bДата\b|\bЛист\b|\d{3}/\d{2}/\d{2}-", re.I)
+_LETTER_RX = re.compile(r"[^\W\d_]")
+
+
+def table_header(text: str, max_lines: int = 6) -> str:
+    """Строка-шапка таблицы (единица «ячейка | ячейка | …»): первая из первых max_lines строк, где не меньше двух ячеек
+    со словами (3+ буквы) и это не строка рамки листа («Изм | Кол.уч | Лист | № док. | Подп. | Дата»). Нет такой — «»:
+    продолжение таблицы остаётся без приклеенной шапки (лучше, чем с номером листа)."""
+    for ln in (text or "").splitlines()[:max_lines]:
+        s = ln.strip()
+        if not s or len(s) > 400:
+            continue
+        good = [x for x in s.split("|") if len(_LETTER_RX.findall(x)) >= 3]
+        if len(good) >= 2 and len(_STAMP_WORD_RX.findall(s)) < 2:
+            return s
+    return ""

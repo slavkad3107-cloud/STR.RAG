@@ -133,6 +133,7 @@ def set_col_widths(table, widths_in: list[float]) -> None:
 def cell_text(cell, text: str, *, bold: bool = False, size: int = 10,
               color: tuple[int, int, int] | None = None) -> None:
     """Записать текст в ячейку, поддерживая переносы строк как отдельные абзацы."""
+    text = clean_ctrl(str(text))                # v0.62 (аудит, C-07): иначе ValueError — документ не создаётся
     cell.text = ""
     p = cell.paragraphs[0]
     first = True
@@ -145,3 +146,21 @@ def cell_text(cell, text: str, *, bold: bool = False, size: int = 10,
         r.font.size = Pt(size)
         if color:
             r.font.color.rgb = RGBColor(*color)
+
+
+# ─────────────── v0.62 (аудит, C-07): управляющие символы в тексте ───────────────
+# В текстовом слое PDF и в выводе OCR бывают управляющие символы (корпус Опочки: \x0e, \x01, \x0f, \x15… — больше
+# тысячи в 20+ файлах, Tesseract завершает страницу знаком \x0c). Такой знак в тексте ответа срывал выпуск «Ответов»
+# (docx: ValueError «All strings must be XML compatible», xlsx: IllegalCharacterError) и «ТАБЛИЦЫ изменений».
+_CTRL_CHARS = "".join(chr(i) for i in list(range(0, 9)) + [11, 12] + list(range(14, 32)))
+_CTRL_MAP = {ord(ch): None for ch in _CTRL_CHARS}
+_CTRL_MAP[0x0B] = "\n"           # вертикальная табуляция, перевод страницы — граница строки
+_CTRL_MAP[0x0C] = "\n"
+
+
+def clean_ctrl(t):
+    """Текст без управляющих символов, недопустимых в XML (docx / xlsx): \x0b, \x0c → перевод строки, остальные —
+    убираются; табуляция и переводы строк остаются. Не строка — как есть."""
+    if not isinstance(t, str):
+        return t
+    return t.translate(_CTRL_MAP)
