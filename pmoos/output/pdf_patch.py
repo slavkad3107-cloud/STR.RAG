@@ -19,6 +19,7 @@ import re
 from pathlib import Path
 
 from .docx_writer import clip_phrases as _clip_phrases, decode_garbled, dedup_reasons as _dedup_reasons
+from .docx_writer import NO_PLACE_TEXT
 
 _WORD_RX = re.compile(r"[а-яёa-z0-9]+")
 
@@ -381,6 +382,9 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
         cache = page_tokens_cache(doc)
         for it in items:
             num = str(it.get("number", "?"))
+            if not str(it.get("edit_location") or "").strip():
+                # v0.62 (A-13): пустой адрес — одними словами во всех документах (было «ГДЕ: —»)
+                it = dict(it, edit_location=NO_PLACE_TEXT)
             was = (it.get("edit_was") or "").strip()
             shall = (it.get("edit_shall") or "").strip()
             if not shall:

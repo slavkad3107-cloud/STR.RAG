@@ -886,7 +886,7 @@ function showAns(i) {
   const ws = a.edit_was_src || {};
   const ta = (id, v, rows) => `<textarea id="${id}" rows="${rows}" style="width:100%">${esc(v||"")}</textarea>`;
   $("ansDetail").innerHTML = `
-    <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${a.oos_volume ? ` <span class="mut">· том: ${esc(a.oos_volume)}</span>` : ""}
+    <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${(a.target_volumes||[]).length > 1 ? ` <span class="mut">· тома: ${esc(a.target_volumes.join(", "))}</span>` : (a.oos_volume ? ` <span class="mut">· том: ${esc(a.oos_volume)}</span>` : "")}
       <span class="badge ${flagCls(a)}">${esc(({proposed:"новый", accepted:"принят", edited:"правка", rejected:"отклонён"})[a.status] || a.status)}${flagged(a) ? " · ⚠ " + esc(a.review_flags.join(" · ")) : ""}</span></h3>
     ${flagged(a) ? `<div class="warn">⚠ Пометки проверки (так же помечено в сдаточных документах; «Принять все» такой ответ не принимает): ${esc(a.review_flags.join("; "))}.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>

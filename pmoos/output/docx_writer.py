@@ -2784,6 +2784,10 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
 _VOL_IN_LOC_RX = re.compile(r"(?i)том\w*\s*№?\s*(\d+(?:\.\d+)+)")
 
 
+# v0.62 (A-13): пустой адрес правки — одними словами во всех документах (было: «место в замечании не указано» в ручном
+# файле, имя файла тома в ТАБЛИЦЕ изменений, «ГДЕ: —» в PDF)
+NO_PLACE_TEXT = "место правки не указано"
+
 # v0.62 (A-05): страница цитаты «было» в адресе на несколько томов — с номером своего тома
 _WAS_VOL_NOTE_RX = re.compile(r"\s*\(«было»:\s*том\s+(\d+(?:\.\d+)*),\s*стр\.[^()]{0,30}\)")
 
@@ -5281,7 +5285,7 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
             _std_run(r1)
             r1.bold = True
             # v0.58, Т13в, п.1: «Куда» — по ЭТОМУ тому (в 6.2/6.3 у №5 стоял «Том 6.1, п. 6.6, п. 6.7» из ответа)
-            where = where_for_volume(e) or "место в замечании не указано"
+            where = where_for_volume(e) or NO_PLACE_TEXT                 # v0.62 (A-13): одни слова везде
             if e.get("pdf_page"):
                 where += f"; в PDF тома — стр. {e['pdf_page']}{e.get('pdf_sheet') or ''}" +                     (f" ({e['pdf_note']})" if e.get("pdf_note") else "")
             elif e.get("pdf_note"):
@@ -5802,7 +5806,7 @@ def _write_report(project: str, report: dict) -> Path:
                 return t if len(t) <= n else t[:n].rstrip() + " … [обрезано, полностью — в ответе]"
             c[0].text = r["number"]
             c[1].text = _cut(r.get("remark") or "—", 500)
-            c[2].text = (r.get("location") or r.get("where") or "")
+            c[2].text = (r.get("location") or r.get("where") or NO_PLACE_TEXT)   # v0.62 (A-13)
             if len(r.get("places") or []) > 1:
                 # Т9: у правки в нескольких местах — каждое место со своим пунктом и страницей PDF (6.1 №7: п. 1 —
                 # стр. 16, п. 2.1.4 — стр. 19; раньше одно «п. 1, п. 2.1.4 (стр. 16)» из ответа)

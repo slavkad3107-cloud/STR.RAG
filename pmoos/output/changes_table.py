@@ -71,6 +71,7 @@ def changes_rows(project: str) -> list[dict]:
     from ..pipeline.block1_answers import load_answers
     from .answers_table import (_mark_unconfirmed, _reason, _status_ru, edit_incomplete, fkko_not_number, mark_text,
                                 plain_md, review_flags, ru_sections, volume_parts)
+    from .docx_writer import NO_PLACE_TEXT as _NO_PLACE         # v0.62 (A-13)
     try:
         from .docx_writer import volume_statuses
         vst = volume_statuses(project)          # Т13, п.7: статус строки перечня — один источник истины
@@ -142,8 +143,8 @@ def changes_rows(project: str) -> list[dict]:
                 "number": num,
                 "volume": vol_tok,
                 "vol_status": _vol_status(st_v),
-                "location": _mark_unconfirmed(loc, a) if loc else (vol_lab or (a.get("oos_volume") or "").strip()
-                                                                   or "—"),
+                # v0.62 (A-13): пустой адрес — те же слова, что в ручном файле и PDF (было — имя файла тома)
+                "location": _mark_unconfirmed(loc, a) if loc else (f"{vol_lab}: " if vol_lab else "") + _NO_PLACE,
                 "was": was_i or "—",              # цитата тома — дословно
                 "shall": shall_txt,
                 "attachments": "; ".join(mark_text(str(x), a) for x in (a.get("attachments") or [])),

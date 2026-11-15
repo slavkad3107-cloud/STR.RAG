@@ -48,6 +48,7 @@ def collect_gaps(project: str) -> dict[str, Any]:
     """Собрать реестр пробелов из ответов Блока 1."""
     from ..pipeline.block1_answers import load_answers
     from .answers_table import mark_text, review_flags, ru_sections
+    from .answers_table import oos_volume_label as _vol_label     # v0.62 (A-07)
     rows: list[dict] = []
     for a in (load_answers(project) or {}).get("answers", []):
         need: list[str] = []
@@ -72,7 +73,7 @@ def collect_gaps(project: str) -> dict[str, Any]:
                 "kind": key,
                 "kind_human": human,
                 "need": item,
-                "volume": a.get("oos_volume", "") or "",
+                "volume": _vol_label(a),                     # v0.62 (A-07): у замечания к нескольким томам — все
                 # «раздел OOS» → «раздел ООС» (Т8, приёмка)
                 "location": mark_text(ru_sections(a.get("edit_location", "") or ""), a, numbers=False)
                 + (" [⚠ адрес правки не сходится с томом]" if a.get("location_struct") else ""),   # v0.62 (A-04)

@@ -298,6 +298,7 @@ def reverify_answers(project: str, answers: list[dict] | None = None) -> dict:
                     if not a["edit_was_src"]:
                         a["edit_was_src"] = {"file": texts and f"том {r['volume']}", "loc": "",
                                              "snippet": (r["quote"] or "")[:600], "score": r["score"]}
+                        _was_src_normalize(project, a)    # v0.62 (A-13): имя файла тома и страница, как у ответа ИИ
                     verified += 1
                 else:
                     a["edit_was_candidates"] = _candidates(was, toks)
@@ -1697,6 +1698,30 @@ def _fix_was_src_page(project: str | None, a: dict) -> bool:
     return True
 
 
+def _was_src_normalize(project: str | None, a: dict) -> bool:
+    """v0.62 (A-13): edit_was_src, записанный перепроверкой в прежнем виде {"file": "том 6.1", "loc": ""} (№5, 18, 23, 62
+    на Опочке), — в виде ответа ИИ: имя файла тома и страница, где стоит начало цитаты (если она одна по кэшу страниц).
+    Нет проекта / тома / кэша — как было. → изменено ли."""
+    src = a.get("edit_was_src")
+    if not isinstance(src, dict) or not project:
+        return False
+    m = re.fullmatch(r"том (\d+(?:\.\d+)*)", str(src.get("file") or "").strip())
+    if not m or str(src.get("loc") or "").strip():
+        return False
+    try:
+        fname = oos_volumes(project, "OOS").get(m.group(1)) or ""
+    except Exception:  # noqa: BLE001
+        fname = ""
+    if not fname:
+        return False
+    src["file"] = fname
+    sp = _was_start_pages(project, a.get("edit_was") or "", fname)
+    if sp and len(sp) == 1:
+        src["loc"] = f"стр. {sp[0]}"
+        src["page_ok"] = True
+    return True
+
+
 def was_note(loc: str, src: dict) -> str:
     """v0.62 (A-04/A-05): скобка страницы цитаты «было» для «где править»: «(«было»: стр. 29)»; адрес называет
     несколько томов — «(«было»: том 6.1, стр. 70)» (том — файла, где найдена цитата)."""
@@ -3035,6 +3060,8 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             if _fix_was_src_page(project, a):
                 changed += 1
             if _was_note_volume(a):                   # v0.62 (A-05): страница одного тома в адресе на несколько
+                changed += 1
+            if _was_src_normalize(project, a):        # v0.62 (A-13): «том 6.1» без страницы → файл тома и страница
                 changed += 1
         except Exception:  # noqa: BLE001 — проверка вторична
             pass
