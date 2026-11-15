@@ -622,6 +622,7 @@ def mark_text(text: str, a: dict, *, numbers: bool = True) -> str:
     «№» — не номер документа (fkko_not_number). v0.58b (Т13): реквизит тома, заменённый неподтверждённым, и значение
     параметра ИЗА, которого нет в строке ИЗА тома, — своими пометками (_mark_t13)."""
     t = _mark_filled(_mark_t13(_mark_unconfirmed(fkko_not_number(text), a), a), a)
+    t = _mark_foreign(t)                        # v0.62, аудит B-12: посторонние письменности в тексте ИИ
     return _mark_numbers(t, a) if numbers else t
 
 
@@ -1239,6 +1240,7 @@ def _edit_block(a: dict) -> str:
         parts.append(f"НЕ ХВАТАЕТ ДАННЫХ: {mark_text(str(a['missing_data']), a)}{contra}")
     parts += t13_notes(a)
     parts += stale_notes(a)                     # v0.62, аудит B-09: норматив по справочнику программы заменён/отменён
+    parts += foreign_notes(a)                   # v0.62, аудит B-12: посторонние символы в любом поле ответа
     cn = [str(x) for x in (a.get("_corr_notes") or [])]
     if cn and a.get("status") != "rejected":
         # v0.58, Т13в, п.2: то же, что в перечне корректировки и ТАБЛИЦЕ изменений
@@ -1627,3 +1629,34 @@ def stale_notes(a: dict) -> list[str]:
             if note not in seen:
                 seen.append(note)
     return [f"⚠ ПО СПРАВОЧНИКУ ПРОГРАММЫ: {n}" for n in seen[:4]]
+
+
+MARK_FOREIGN = "[⚠ посторонние символы — проверить]"
+
+
+def _mark_foreign(t: str) -> str:
+    """v0.62, аудит B-12: после каждого куска посторонней письменности — пометка (повторно не ставится)."""
+    try:
+        from .docx_writer import B_FOREIGN_RX
+    except Exception:  # noqa: BLE001
+        return t
+    for m in reversed(list(B_FOREIGN_RX.finditer(t or ""))):
+        t = _put_mark(t, m.end(), MARK_FOREIGN)
+    return t
+
+
+def foreign_notes(a: dict) -> list[str]:
+    """v0.62, аудит B-12: посторонние символы в любом поле ответа (и в «Задании расчётчику», которого в таблице нет)."""
+    try:
+        from .docx_writer import foreign_script
+    except Exception:  # noqa: BLE001
+        return []
+    texts = [str(a.get(k) or "") for k in ("answer", "correction", "edit_shall", "calc_task", "missing_data")]
+    texts += [str(x) for x in (a.get("attachments") or [])]
+    texts += [str((ed or {}).get("edit_shall") or "") for ed in (a.get("volume_edits") or {}).values() if isinstance(ed, dict)]
+    found: list[str] = []
+    for t in texts:
+        for x in foreign_script(t):
+            if x not in found:
+                found.append(x)
+    return [f"⚠ В ТЕКСТЕ ПОСТОРОННИЕ СИМВОЛЫ ({'; '.join(found[:3])}) — проверить"] if found else []
