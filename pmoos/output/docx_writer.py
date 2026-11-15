@@ -4181,6 +4181,9 @@ def _entity_in(label: str, shall: str) -> bool:
     def _w(t: str) -> str:
         return re.sub(r"\s+", " ", _cmp_chars(t))
     label, shall = _w(label), _w(shall)
+    bl = b_label_split(label)          # v0.62, B-03: «№ 7794 от 04.12.2025 (дата не подтверждена)» — по самой записи
+    if bl:
+        return bl[0] in shall
     m = re.match(r"название документа «(.+?)»?$", label)
     if m:
         return m.group(1)[:40] in shall
@@ -4357,6 +4360,7 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
         for m in _VOLREF_RX.finditer(s):
             if not _volume_known(m.group(1), known_volumes) and not (named and _volume_known(m.group(1), named)):
                 out.append(m.group(0).strip())             # «Том 8» — в проекте такого нет
+    out = _b_more(s, pools, pools_req, out)                 # v0.62, аудит B: номер и дата одной записью, даты актов
     return list(dict.fromkeys(out))
 
 
@@ -4589,6 +4593,16 @@ def _defuse_requisites(shall: str, novel: list[str]) -> tuple[str, list[str], li
     t = shall or ""
     for ent in novel:
         e = ent.strip()
+        bl = b_label_split(e)
+        if bl:
+            # v0.62, B-02/B-03: дата документа/акта не подтверждена — заглушка только на дате («№ 7794 от ____ (уточнить)»)
+            t2 = b_defuse_label(t, bl)
+            if t2 is not None:
+                t = t2
+                defused.append(e)
+            elif b_defuse_label(shall or "", bl) is None:
+                remaining.append(e)
+            continue
         is_norm = bool(re.match(r"(?:ГОСТ|СП\b|СНиП|СанПиН|РД\b|ОДМ|ВСН|МУ\b|ГН\b|ISO|ИСО|ст\.|стать|название документа|дата закона|\d+-ФЗ)", e, re.I))
         # Т8, Б-Т8-5: код методики («МРОПР-2006»), норматив с реквизитами не из справочника («Минприроды России
         # 17.08.2003 № 87», «приказом … № 87») и километраж («км 35+200») заглушкой не заменяются — остаются причиной
@@ -6433,3 +6447,184 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
     except Exception as e:  # noqa: BLE001
         print(f"[m5] отчёт финал-проверки не записан: {e}", flush=True)
     return outs, failed
+
+
+# ═══════════ v0.62, аудит B (выдуманные реквизиты): номер и дата документа — одной записью; дата акта ═══════════
+# B-03: «справка № 7794 от 04.12.2025» подтверждалась номером («№ 7794» есть в ИЭИ) и датой порознь — 04.12.2025 там дата
+# ЗАПРОСА № АК-40/12-25 из соседней графы. Теперь номер и дата должны стоять в источнике ОДНОЙ записью («№ N от Д»,
+# «от Д № N», между ними — только «от», «г.», «года», «исх.»); иначе сущность «<запись> (дата не подтверждена)»: заглушка
+# только на дате, номер остаётся. B-02: у акта (приказ, постановление…) дата — из справочника; если в справочнике у записи
+# этого номера даты нет (или она другая), а пары «номер + дата» нет и в источниках — «(дата акта не подтверждена)».
+_B_LABEL_RX = re.compile(r"^(.*\S) \((дата не подтверждена|дата акта не подтверждена|шифр документа не подтверждён[^()]*)\)$",
+                         re.S)
+_B_WS = r"[ \t  \n]*"
+_B_DATE = (r"(?:\d{1,2}" + _B_WS + r"\." + _B_WS + r"\d{1,2}" + _B_WS + r"\." + _B_WS + r"(?:19|20)?\d{2}(?!\d)(?![.,]\d)|"
+           r"\d{1,2}[ \t  \n]+(?:январ|феврал|март|апрел|ма[яй]|июн|июл|август|сентябр|октябр|ноябр|декабр)[а-яё]*"
+           r"[ \t  \n]+(?:19|20)\d{2}(?!\d))")
+_B_DATE_RX = re.compile(_B_DATE, re.I)
+_B_N = r"(?:№|(?<![A-Za-zА-Яа-яЁё])N(?=[ \t  ]*\d))"
+_B_NUM = r"[0-9A-Za-zА-Яа-яЁё][0-9A-Za-zА-Яа-яЁё/.\-‐‑–]*"
+_B_REC_RX = re.compile(
+    _B_N + _B_WS + r"(?P<n1>" + _B_NUM + r")" + _B_WS + r"(?:," + _B_WS + r")?от" + _B_WS + r"(?P<d1>" + _B_DATE + r")|"
+    r"(?<![А-Яа-яЁёA-Za-z])от" + _B_WS + r"(?P<d2>" + _B_DATE + r")" + _B_WS + r"(?:(?:г\.?|года)" + _B_WS + r")?(?:,"
+    + _B_WS + r")?" + _B_N + _B_WS + r"(?P<n2>" + _B_NUM + r")", re.I)
+_B_HYPH_RX = re.compile(r"(?<=[0-9A-Za-zА-Яа-яЁё])[-‐‑–][ \t]*\n[ \t]*(?=[0-9A-Za-zА-Яа-яЁё])")
+_B_MON_GEN = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября",
+              "декабря")
+
+
+def b_label_split(label: str) -> "tuple[str, str] | None":
+    """Метка аудита B «<запись> (<что не подтверждено>)» → (запись, пометка) или None (обычная сущность)."""
+    m = _B_LABEL_RX.match(label or "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+def b_defuse_record(rec: str, note: str) -> str:
+    """Запись с неподтверждённой датой → та же запись с «____ (уточнить)» вместо даты; шифр — целиком заглушкой."""
+    if note.startswith("дата"):
+        m = _B_DATE_RX.search(rec)
+        if m:
+            return rec[:m.start()] + "____ (уточнить)" + rec[m.end():]
+    return "____ (уточнить)"
+
+
+def b_defuse_label(t: str, bl: "tuple[str, str]") -> "str | None":
+    """Все вхождения записи метки в тексте t (по границам) → с заглушкой (b_defuse_record); None — записи в тексте нет."""
+    rec, note = bl
+    rx = _bounded_rx(rec)
+    if not rx.search(t or ""):
+        return None
+    return rx.sub(lambda m: b_defuse_record(m.group(0), note), t)
+
+
+def _b_dehyph(s: str) -> "tuple[str, list[int]]":
+    """Перенос строки после дефиса внутри записи («№ 12-\n34/5-р») снят + карта позиций нового текста в исходный."""
+    parts: list[str] = []
+    pos: list[int] = []
+    i = 0
+    for m in _B_HYPH_RX.finditer(s):
+        parts.append(s[i:m.start() + 1])
+        pos.extend(range(i, m.start() + 1))
+        i = m.end()
+    parts.append(s[i:])
+    pos.extend(range(i, len(s)))
+    return "".join(parts), pos
+
+
+def _b_date_parts(d: str) -> "tuple[int, int, int] | None":
+    t = re.sub(r"\s+", " ", (d or "").strip().lower())
+    m = re.match(r"(\d{1,2}) ?\. ?(\d{1,2}) ?\. ?(\d{2,4})$", t)
+    if m:
+        dd, mm, yy = int(m.group(1)), int(m.group(2)), m.group(3)
+    else:
+        m = re.match(r"(\d{1,2}) ([а-яё]+) (\d{4})$", t)
+        if not m:
+            return None
+        w = m.group(2)
+        mm = next((i + 1 for i, st in enumerate(_MONTHS) if w.startswith(st) and (st != "ма" or w in ("мая", "май"))), 0)
+        dd, yy = int(m.group(1)), m.group(3)
+    if len(yy) == 3:
+        return None
+    y = int(yy) if len(yy) == 4 else (2000 + int(yy) if int(yy) < 50 else 1900 + int(yy))
+    if not (1 <= dd <= 31 and 1 <= mm <= 12):
+        return None
+    return dd, mm, y
+
+
+def _b_date_forms(p: "tuple[int, int, int]") -> list[str]:
+    """Дата словами пула (_tok_norm): «04 12 2025», «4 12 2025», «4 декабря 2025», «04 12 25»…"""
+    dd, mm, y = p
+    g = _B_MON_GEN[mm - 1]
+    out = {f"{dd:02d} {mm:02d} {y}", f"{dd} {mm:02d} {y}", f"{dd:02d} {mm} {y}", f"{dd} {mm} {y}", f"{dd} {g} {y}",
+           f"{dd:02d} {g} {y}", f"{dd:02d} {mm:02d} {y % 100:02d}", f"{dd} {mm:02d} {y % 100:02d}"}
+    return sorted(out, key=len, reverse=True)
+
+
+def _b_pair_in(num_t: str, forms: list[str], pool: str, limit: int = 3000) -> bool:
+    """В пуле слов (_tok_norm) номер и дата — одной записью: «N от Д», «от Д [г.|года] N» — со словом «от» (номер,
+    за которым просто стоит дата, — это соседние графы таблицы-скана: в ИЭИ Опочки «№ 7795⏎04.12.2025»). Окна у
+    каждого вхождения номера — линейно по длине пула."""
+    if not pool or not num_t:
+        return False
+    alt = "|".join(re.escape(f) for f in forms)
+    rx_after = re.compile(r"(?:(?:исх|вх) )?от (?:" + alt + r")(?:г|года)?(?= |$)")
+    rx_before = re.compile(r"(?:^| )от (?:" + alt + r")(?:г|года)? (?:(?:г|года|n) ){0,2}$")
+    pat = " " + num_t + " "
+    i = pool.find(pat)
+    n = 0
+    while i >= 0 and n < limit:
+        if rx_after.match(pool, i + len(pat)) or rx_before.search(pool[max(0, i - 60): i + 1]):
+            return True
+        i = pool.find(pat, i + 1)
+        n += 1
+    return False
+
+
+def _b_reg_items(num: str, dtype: str) -> list:
+    """Записи справочника нормативов с тем же номером и тем же видом акта (вид не назван — любые)."""
+    try:
+        from ..normatives.engine import _registry
+        k = _norm_key_cmp(num)
+        if not k:
+            return []
+        out = []
+        for it in _registry().values():
+            if _norm_key_cmp(str(it.get("id") or "")) != k:
+                continue
+            have = _doc_type_of(str(it.get("id") or "") + " " + str(it.get("title") or "")[:40])
+            if dtype and have and have != dtype:
+                continue
+            out.append(it)
+        return out
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _b_more(s: str, pools: tuple, pools_req: tuple, out: list) -> list:
+    """Дополнительные сущности аудита B к списку сторожа новизны (_novel_entities): записи «номер + дата» (B-02, B-03)."""
+    if not s or not re.search(r"от", s, re.I):
+        return out
+    s2, pos = _b_dehyph(s)
+    covered = " " + " ".join(_tok_norm(x).strip() for x in out) + " "
+    res = list(out)
+    for m in _B_REC_RX.finditer(s2):
+        num = (m.group("n1") or m.group("n2") or "").rstrip(".-‐‑–/")
+        dt = m.group("d1") or m.group("d2") or ""
+        if not num or not re.search(r"\d", num) or re.fullmatch(r"\d{1,3}[-‐‑–]ФЗ", num, re.I):
+            continue                         # закон — своя проверка («дата закона …», _DATE_LAW_RX)
+        p = _b_date_parts(dt)
+        if not p:
+            continue
+        num_t = _tok_norm(num).strip()
+        forms = _b_date_forms(p)
+        if " " + num_t + " " in covered:
+            continue                         # номер записи уже назван сторожем
+        date_cov = any(" " + f + " " in covered for f in forms)
+        end = m.start("n2") + len(num) if m.group("n2") else m.end()     # без точки конца фразы после номера
+        rec = s[pos[m.start()]: pos[end - 1] + 1].strip()
+        before = s2[max(0, m.start() - 90): m.start()]
+        if _norm_type_before(before):
+            # АКТ: пара «номер + дата» в замечании/источниках/базе проекта (том — не свидетель) или дата из справочника
+            if any(_b_pair_in(num_t, forms, pl) for pl in pools):
+                continue
+            items = _b_reg_items(num, _doc_type_of(before + " № " + num))
+            dn = f"{p[0]:02d}.{p[1]:02d}.{p[2]}"
+            if any(str(it.get("date") or "") == dn for it in items):
+                continue
+            lab = f"{rec} (дата акта не подтверждена)"
+        else:
+            # ДОКУМЕНТ ПРОЕКТА (письмо, справка, ответ…): пара — в источниках, базе проекта или томе
+            if any(_b_pair_in(num_t, forms, pl) for pl in pools_req):
+                continue
+            if not any(_tok_near(pl, num_t) for pl in pools_req):
+                lab = rec                     # и номера нигде нет — выдуман весь реквизит
+            else:
+                lab = f"{rec} (дата не подтверждена)"
+        if lab != rec and date_cov:
+            continue                         # дата уже названа сторожем — заглушка на ней и так
+        if lab == rec:
+            res = [x for x in res if x not in rec]     # дата/часть записи — внутри целой записи
+        if lab not in res:
+            res.append(lab)
+            covered += num_t + " "
+    return res

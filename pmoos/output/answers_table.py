@@ -175,6 +175,8 @@ def _variants(e: str) -> list[str]:
     """Сущность и её короткие формы: «№ … от …» → «№ …» (от 3 цифр), «Протокол № 12 от …» → «№ 12 от …» и
     «Протокол № 12», «Протокол № 0456/23-01» → «№ 0456/23-01», «ООО «ЭкоТех»» → «ЭкоТех»»."""
     out = [e]
+    if _b_label(e):
+        return out                              # v0.62, аудит B: метка «<запись> (дата не подтверждена)» — без коротких форм
     m = _REQ_DATE_RX.match(e)
     if m:
         if m.group(1):
@@ -199,6 +201,12 @@ def _ent_spans(t: str, e: str) -> list[tuple[int, int, int, str]]:
     → [(начало, конец, место пометки, вид)]; вид: «plain» — обычное, «compound» — составное обозначение
     («ФЗ № 7-ФЗ»: пометка после хвоста), «label» — служебная метка детектора: «название документа «…»» ищется
     по названию (пометка после закрывающей кавычки), «дата закона ДД.ММ.ГГГГ» — по дате (пометка после неё)."""
+    bl = _b_label(e)
+    if bl:
+        # v0.62, аудит B: «№ 7794 от 04.12.2025 (дата не подтверждена)» — ищется сама запись, пометка — после неё
+        rec = re.escape(bl[0])
+        rx = re.compile((rf"(?<![{_W}])" if bl[0][:1].isalnum() else "") + rec + (rf"(?![{_W}])" if bl[0][-1:].isalnum() else ""))
+        return [(mm.start(), mm.end(), mm.end(), "b:" + bl[1]) for mm in rx.finditer(t)]
     m = re.match(r"название документа «(.+?)»?$", e)
     if m:
         out = []
@@ -283,8 +291,31 @@ def _mark_unconfirmed(body: str, a: dict) -> str:
         t = _defuse(t, occ)
         occ = _occurrences(t, ents)             # что осталось после замены: нормативы, составные, метки
     for _s, _e, p, _k in sorted(occ, key=lambda o: o[2], reverse=True):
+        if _k.startswith("b:"):
+            # v0.62, аудит B: дата документа/акта не подтверждена — заглушка только на дате (не в тексте эксперта) и пометка
+            # «[⚠ дата не подтверждена]»; шифр документа — пометка с обоими шифрами, запись остаётся
+            note = _k[2:]
+            if a.get("status") != "edited" and note.startswith("дата") and t[p:p + 3] != " [⚠":
+                try:
+                    from .docx_writer import b_defuse_record
+                    new = b_defuse_record(t[_s:_e], note)
+                    t = t[:_s] + new + t[_e:]
+                    p = _s + len(new)
+                except Exception:  # noqa: BLE001 — без заглушки: только пометка
+                    pass
+            t = _put_mark(t, p, f"[⚠ {note}]")
+            continue
         t = _put_mark(t, p, MARK_ENT)           # с конца: места пометок впереди не сдвигаются
     return t
+
+
+def _b_label(e: str):
+    """Метка аудита B (docx_writer.b_label_split) → (запись, пометка) или None."""
+    try:
+        from .docx_writer import b_label_split
+        return b_label_split(e)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _canon_num(raw: str) -> str:
