@@ -453,6 +453,7 @@ def sync_in_preview(dest: str) -> dict:
     if last:
         since = _man_time(last)
     changes = _local_changes(since)
+    own_lost, own_repl = _own_files_diff(dpath)
     lines = [f"Придёт: выгрузка компьютера {man.get('host', '?')} от {man.get('time', '?')} "
              f"(v{man.get('version', '?')}, файлов {man.get('files', '?')}); объекты: "
              + (", ".join(cloud) or "—") + "."]
@@ -463,10 +464,14 @@ def sync_in_preview(dest: str) -> dict:
     if changes:
         lines.append("ПРОПАДУТ изменения на этом компьютере после последнего переноса: "
                      + "; ".join(changes) + ".")
-    if lost or changes:
+    if own_lost:          # перепроверка R-E-16: собственные файлы каталога данных (настройки, справочник, выгрузки)
+        lines.append("ПРОПАДУТ (их нет в облаке): " + "; ".join(own_lost) + ".")
+    if own_repl:
+        lines.append("Будут заменены облачными: " + "; ".join(own_repl) + ".")
+    if lost or changes or own_lost:
         lines.append("Прежняя база сохранится в страховочной копии (папка с датой рядом с каталогом данных).")
     return {"text": "\n".join(lines), "lost": lost, "new": new, "changes": changes,
-            "needs_confirm": bool(lost or changes)}
+            "own_lost": own_lost, "own_replaced": own_repl, "needs_confirm": bool(lost or changes or own_lost)}
 
 
 def _new_backup_dir() -> Path:
@@ -527,6 +532,48 @@ def _backup_space_problem() -> str:
     return (f"Мало места на диске для страховочной копии: нужно {need / gb:.1f} ГБ (копия базы {size / gb:.1f} ГБ "
             f"+ запас 2 ГБ), свободно {free / gb:.1f} ГБ. Освободите место и повторите — локальная база не тронута."
             + hint)
+
+
+# собственные файлы каталога данных (вне projects/ и базы), которые «Забрать» заменит или удалит (R-E-16)
+_OWN_LABELS = {"config.yaml": "настройки программы", "normatives_user.yaml": "свой справочник нормативов",
+               "exports": "выгрузки объектов", ".env": "ключи ИИ", "graph": "граф связей", "memory": "память"}
+_NOT_OWN = {"projects", "projects.json", "qdrant", "emb_cache", "session.pid", "provider_health.json"}
+
+
+def _own_files_diff(dpath: Path) -> tuple[list[str], list[str]]:
+    """(пропадут, будут заменены) — файлы и папки верхнего уровня каталога данных, кроме базы, проектов, служебных
+    «_*», журналов и кэшей: что «Забрать» (/MIR) удалит (нет в облаке) или заменит (в облаке другой)."""
+    root = data_root()
+
+    def entries(base: Path) -> dict[str, tuple[int, int]]:
+        out: dict[str, tuple[int, int]] = {}
+        try:
+            items = list(base.iterdir())
+        except OSError:
+            return out
+        for e in items:
+            n = e.name
+            if (n in _NOT_OWN or n in EXCLUDE_DIR_NAMES or n in META_FILES or n.startswith("_")
+                    or n.endswith((".log", ".lock", ".tmp", ".sqlite", ".sqlite-wal", ".sqlite-shm"))):
+                continue
+            try:
+                if e.is_dir():
+                    files = [f for f in e.rglob("*") if f.is_file()]
+                    out[n + "\\"] = (len(files), sum(f.stat().st_size for f in files))
+                else:
+                    st = e.stat()
+                    out[n] = (1, st.st_size)
+            except OSError:
+                continue
+        return out
+    loc, cl = entries(root), entries(dpath)
+
+    def label(n: str) -> str:
+        lab = _OWN_LABELS.get(n.rstrip("\\"))
+        return f"{n} ({lab})" if lab else n
+    lost = [label(n) for n in sorted(loc) if n not in cl]
+    repl = [label(n) for n in sorted(loc) if n in cl and loc[n] != cl[n]]
+    return lost, repl
 
 
 def _ask(prompt: str) -> bool:
