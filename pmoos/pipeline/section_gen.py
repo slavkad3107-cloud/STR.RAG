@@ -8615,7 +8615,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
     for r in results:
         for a, b in _mark_stats(r.get("text", "")).items():
             tot_m[a] = tot_m.get(a, 0) + b
-    print(f"[gen] {'завершено' if done_all else 'остановлено'}: сформировано {n_ok} из {total} подразделов"
+    print(f"[gen] {'завершено' if done_all else 'остановлено'}: {n_ok} из {total} подразделов сформировано"
           + f" (с текстом {formed}, пустых по данным {n_ok - formed}"
           + (f"; сбой ИИ/поиска {len(failed_n)}: {', '.join(failed_n)}" if failed_n else "")
           + (f"; повторить {len(redo_n)}: {', '.join(redo_n)}" if redo_n else "") + ")"
