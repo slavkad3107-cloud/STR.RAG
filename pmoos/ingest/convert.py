@@ -62,11 +62,21 @@ def _convert_via_soffice(src: Path, dst_dir: Path, timeout: int = 900) -> Path:
     if src.suffix.lower() == ".pdf":
         args.append("--infilter=writer_pdf_import")
     args += ["--convert-to", "docx:MS Word 2007 XML", "--outdir", str(dst_dir), str(src)]
-    r = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
-                       creationflags=_NOWIN)
+    # v0.62 (D-06): по таймауту снимается ВСЁ дерево процессов этого перевода (soffice.exe → soffice.bin), иначе
+    # зависший soffice.bin держал профиль LibreOffice, и следующие переводы тоже вставали
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=_NOWIN)
+    try:
+        so, se = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, creationflags=_NOWIN)
+        try:
+            proc.communicate(timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+        raise TimeoutError(f"LibreOffice не ответил за {timeout} с")
     out = dst_dir / (src.stem + ".docx")
     if not out.exists():
-        raise RuntimeError((r.stderr or r.stdout or "LibreOffice не создал .docx")[:300])
+        raise RuntimeError((se or so or "LibreOffice не создал .docx")[:300])
     return out
 
 
@@ -181,7 +191,7 @@ _OTHER_PREFER = ("soffice", "word")
 
 
 def to_docx(src: str | Path, dst_dir: str | Path, *,
-            prefer: tuple[str, ...] | None = None) -> dict:
+            prefer: tuple[str, ...] | None = None, timeout: int = 900) -> dict:
     """Привести исходный том к .docx в dst_dir.
 
     Возвращает {"path": Path, "method": "copy|soffice|word|pdf-text|ocr-text",
@@ -223,7 +233,7 @@ def to_docx(src: str | Path, dst_dir: str | Path, *,
                 if method == "soffice":
                     if not soffice_path():
                         raise RuntimeError("LibreOffice не установлен")
-                    out = _convert_via_soffice(src, tmp_dir)
+                    out = _convert_via_soffice(src, tmp_dir, timeout=timeout)
                     if ext == ".pdf" and _docx_text_len(out) < 200:
                         # LibreOffice «успешно» делает пустой docx из скана
                         raise RuntimeError("LibreOffice не извлёк текст из PDF (скан?)")
@@ -239,7 +249,7 @@ def to_docx(src: str | Path, dst_dir: str | Path, *,
                         raise RuntimeError(f"Word {ver:g} не подходит (нужен 2010+)")
                     if ext == ".pdf" and ver < 15:
                         raise RuntimeError(f"Word {ver:g} не открывает PDF (нужен 2013+)")
-                    _convert_via_word(src, tmp)
+                    _convert_via_word(src, tmp, timeout=timeout)
                     return _done("word", "сконвертировано через Word (с оформлением)")
                 if method == "pdf-text" and ext == ".pdf":
                     text = _convert_pdf_fallback(src, tmp)

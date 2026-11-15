@@ -264,6 +264,7 @@ function renderUpload() {
   $("tab0").innerHTML = `
   <div class="card"><h3>Файлы проектной документации</h3>
     ${window._upReport || '<div id="upReport"></div>'}
+    <div class="msg" id="upBusy"></div>
     <div class="drop" id="drop">Перетащите файлы сюда (pdf / docx / xlsx / jpg / png /
       tif / xml / zip — папку можно архивом) или
       <button class="sec" onclick="$('fileInp').click()">выбрать…</button>
@@ -329,6 +330,13 @@ async function loadMissingDocs() {
 }
 /* D-06: загрузка копит итоги и показывает сводку В КОНЦЕ — сообщение об успехе не затирает ошибку,
    пропущенные файлы (формат, размер) перечислены с причиной; сводка держится до следующей загрузки */
+function upBusy(f) {   // доработка: перевод .doc идёт до 2 минут на файл — страница не выглядит зависшей
+  const el = $("upBusy");
+  const t = !f ? "" : /\.(doc|rtf|odt|docm|dot|dotx)$/i.test(f.name) ? `Перевожу ${f.name} в .docx (до 2 минут)…`
+    : /\.zip$/i.test(f.name) ? `Распаковываю ${f.name} (файлы .doc переводятся в .docx — до 2 минут на файл)…`
+    : `Загружаю ${f.name}…`;
+  if (el) el.textContent = t;
+}
 function upCollect(acc, r) {
   acc.n += (r.saved || []).length;
   (r.skipped || []).forEach(s => acc.bad.push(`${s.name} — ${s.reason}`));
@@ -345,9 +353,11 @@ function upSummary(acc, okText) {
 async function upMissing(inp) {
   const n = inp.dataset.missn; const acc = {n: 0, bad: [], conv: 0};
   for (const f of inp.files) {
+    upBusy(f);
     try { upCollect(acc, await apiRaw("upload", {name: encodeURIComponent(f.name), remark: encodeURIComponent(n)}, f)); }
     catch (e) { acc.bad.push(`${f.name} — ${e.message}`); }
   }
+  upBusy(null);
   upSummary(acc, `К замечанию №${n} добавлено файлов: ${acc.n}. Далее — «Индексировать добавленное».`);
   await refreshHeader(); loadMissingDocs();
 }
@@ -400,9 +410,11 @@ async function loadVersions() {
 async function upFiles(files) {
   const acc = {n: 0, bad: [], conv: 0};
   for (const f of files) {
+    upBusy(f);
     try { upCollect(acc, await apiRaw("upload", {name: encodeURIComponent(f.name)}, f)); }
     catch (e) { acc.bad.push(`${f.name} — ${e.message}`); }
   }
+  upBusy(null);
   upSummary(acc, `Добавлено файлов: ${acc.n}. Дальше — вкладка БАЗА.`);
   await refreshHeader(); renderUpload();
 }
