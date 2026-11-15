@@ -282,6 +282,7 @@ def _chat_once(cfg: Config, messages: list[Message], *, provider: str, role: str
         )
 
     key = _cache_key(provider, model, messages, t=temperature, mt=max_tokens, j=json_mode)
+    _CALL_INFO.info = {"provider": provider, "model": model}   # v0.62, D-16: кто отвечает на самом деле
     if use_cache:
         cached = _cache_get(key)
         if cached is not None:
@@ -325,7 +326,8 @@ def _chat_once(cfg: Config, messages: list[Message], *, provider: str, role: str
     if want_json and out:
         # Llama/Mistral/Gemini любят оборачивать JSON в ```json … ``` — снимаем
         out = freellm.strip_json_fence(out)
-    if use_cache and out:
+    # v0.62, D-16: неразбираемый ответ на JSON-запрос в кэш не кладётся — повтор снова спросит ИИ, а не отдаст ту же заглушку
+    if use_cache and out and not (want_json and not _json_parses(out)):
         _cache_put(key, out)
     return out
 
@@ -362,6 +364,7 @@ def chat(cfg: Config, messages: list[Message], *, module: str | None = None,
     max_tokens = cfg.get("ai.max_tokens", 4096) if max_tokens is None else max_tokens
     use_cache = cfg.get("ai.use_cache", True) if use_cache is None else use_cache
 
+    _CALL_INFO.info = None
     try:
         return _chat_once(cfg, messages, provider=provider, role=role, model=model,
                           temperature=temperature, max_tokens=max_tokens,
@@ -407,8 +410,10 @@ def chat(cfg: Config, messages: list[Message], *, module: str | None = None,
                 continue
             seen.add(fbp)
             for alt in alts:
-                print(f"[ai] провайдер '{provider}' недоступен ({last_err}) — "
-                      f"повтор через '{fbp}'" + (f" ({alt})" if alt else ""), flush=True)
+                # v0.62, D-16: причина основного — его ошибка (раньше печаталась ошибка предыдущего запасного)
+                print(f"[ai] провайдер '{provider}' недоступен ({first_err}) — "
+                      f"повтор через '{fbp}'" + (f" ({alt})" if alt else "")
+                      + (f"; предыдущий запасной: {last_err}" if last_err is not first_err else ""), flush=True)
                 try:
                     # модель основного к резервному неприменима — берёт свою (role)
                     out = _chat_once(cfg, messages, provider=fbp, role=role, model=alt,
@@ -427,6 +432,9 @@ def chat(cfg: Config, messages: list[Message], *, module: str | None = None,
                               flush=True)
                     except Exception:  # noqa: BLE001
                         pass
+                # v0.62, D-16: ответил запасной — это видно в ответе (ai_model, ai_fallback)
+                _CALL_INFO.info = dict(last_call_info(), fallback=True, primary=provider,
+                                       reason=str(first_err)[:200])
                 return out
         # в сообщении СНАЧАЛА причина основного провайдера (аудит: раньше
         # пользователь видел только ошибку последнего запасного)
@@ -479,13 +487,33 @@ def batch_chat(cfg: Config, jobs: Iterable[list[Message]], *, processor: Callabl
     def _run(idx: int, msgs: list[Message]):
         try:
             txt = chat(cfg, msgs, **kw)
-            return idx, (processor(txt) if processor else txt), None
+            return idx, (processor(txt) if processor else txt), None, last_call_info()
         except Exception as e:  # noqa: BLE001
-            return idx, None, str(e)
+            return idx, None, str(e), {}
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = [ex.submit(_run, i, j) for i, j in enumerate(jobs)]
         for f in as_completed(futs):
-            idx, val, err = f.result()
+            idx, val, err, info = f.result()
             results[idx] = {"ok": err is None, "result": val, "error": err}
+            if info:
+                results[idx]["ai"] = info           # v0.62, D-16: провайдер и модель, фактически ответившие
     return results
+
+
+# ─────────── v0.62, D-16: кто фактически ответил; неразбираемый ответ — не в кэш ───────────
+_CALL_INFO = threading.local()
+
+
+def last_call_info() -> dict:
+    """Провайдер и модель последнего удачного вызова chat() в ЭТОМ потоке: {provider, model[, fallback, primary,
+    reason]} — fallback=True, если ответил запасной (основной недоступен: reason)."""
+    return dict(getattr(_CALL_INFO, "info", None) or {})
+
+
+def _json_parses(text: str) -> bool:
+    try:
+        extract_json(text, expect="auto")
+        return True
+    except Exception:  # noqa: BLE001
+        return False

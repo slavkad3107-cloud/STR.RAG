@@ -500,6 +500,9 @@ def api_answers(q, body):
                "already_in_volume": bool(a.get("already_in_volume")),
                # v0.62, D-02/D-05: пометки не перепроверены после правки/отметки (томов нет или сбой)
                "flags_stale": bool(a.get("flags_stale")),
+               # v0.62, D-16: какая модель фактически ответила (запасная — с причиной), сбои прицельного поиска
+               "ai_model": a.get("ai_model") or "", "ai_fallback": a.get("ai_fallback") or "",
+               "context_gaps": [str(x) for x in (a.get("context_gaps") or [])],
                "calc_task": a.get("calc_task") or "",
                "calc_numbers": a.get("calc_numbers") or [],
                "was_kept_from_previous": bool(a.get("was_kept_from_previous")),

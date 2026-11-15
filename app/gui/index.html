@@ -545,7 +545,8 @@ function showScan(key, vi) {
 /* ── ОТВЕТЫ ── */
 async function renderAnswers() {
   let d;
-  try { d = await api("answers"); } catch (e) { err(e); return; }
+  // v0.62, D-18: ошибка (например, повреждён answers.json) остаётся на вкладке, а не только во всплывающем
+  try { d = await api("answers"); } catch (e) { err(e); $("tab3").innerHTML = `<div class="card warn">⚠ ${esc(e.message)}</div>`; return; }
   const stRu = {proposed:"⚠ новый", accepted:"принят", edited:"правка", rejected:"отклонён"};
   const task = await api("ai_task").catch(() => ({value: ""}));
   const noAi = d.answers.filter(a => a.needs_ai || !(a.answer||"").trim()).length;
@@ -882,6 +883,8 @@ function showAns(i) {
     ${flagged(a) ? `<div class="warn">⚠ Пометки проверки (так же помечено в сдаточных документах; «Принять все» такой ответ не принимает): ${esc(a.review_flags.join("; "))}.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>
     ${a.needs_ai && a.error ? `<div class="warn">ПРИЧИНА ОТКАЗА ИИ: ${esc(a.error)}</div>` : ""}
+    ${a.ai_fallback ? `<div class="warn">Ответ дал запасной ИИ: ${esc(a.ai_model)} — ${esc(a.ai_fallback)}</div>` : (a.ai_model ? `<div class="mut">Ответ ИИ: ${esc(a.ai_model)}</div>` : "")}
+    ${(a.context_gaps || []).length ? `<div class="warn">⚠ Поиск источников выполнен не полностью: ${a.context_gaps.map(esc).join("; ")} — переспросите замечание.</div>` : ""}
     ${a.low_support ? `<div class="warn">⚠ Поиск не нашёл опоры в ПД — ответ проверить особенно внимательно.</div>` : ""}
     <h3>ОТВЕТ</h3>${ta("edAnswer", a.answer, 6)}
     <div class="mut">ИСТОЧНИКИ ответа (том · место · текст фрагмента; «🖼 лист» — страница, если исходник ещё в объекте):</div>
