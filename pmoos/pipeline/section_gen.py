@@ -8928,6 +8928,8 @@ if __name__ == "__main__":
 # Ссылки ИИ на страницы «[файл, стр. N]» и уже стоящие пометки «◈ …» в проверку не идут.
 _B10_POOL: dict = {}
 _B10_MASK_RX = re.compile(r"\[[^\[\]\n]{0,400}\]")
+_B10_HINT_RX = re.compile(r"\d|[«\"]|(?<![А-Яа-яЁё])(?:ООО|ОАО|ЗАО|ПАО|АО|ИП|ФГБУ|ФГУП|ГУП|МУП|ГБУ|Департамент|Управлени|Комитет|"
+                          r"Министерств|Служб|Инспекци|[Оо]тдел|[А-ЯЁ][а-яё]*надзор|предприяти|лаборатори|завод|полигон)")
 
 
 def _b10_pool(pages: "dict | None") -> tuple[str, str]:
@@ -8962,6 +8964,9 @@ def mark_unsupported_requisites(text: str, context: str, *, pages: "dict | None"
             out.append(line)
             continue
         core = _B10_MASK_RX.sub(lambda m: " " * len(m.group(0)), core)
+        if not _B10_HINT_RX.search(core):
+            out.append(line)                  # ни цифр, ни кавычек, ни имени организации — реквизита нет (быстро)
+            continue
         try:
             ents = _novel_entities(core, context, extra_key=key, extra_tokens=tok)
         except Exception:  # noqa: BLE001 — сбой проверки строки не роняет подраздел

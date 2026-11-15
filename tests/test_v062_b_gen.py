@@ -39,3 +39,14 @@ def test_b10_in_finalize_unit_text():
     raw = "Фоновые концентрации приняты по справке Псковского ЦГМС № 4521 от 01.02.2023."
     t = G.finalize_unit_text(raw, "2.2", "Климатические условия", context=CTX, pages=PAGES)
     assert "◈ ПРОВЕРИТЬ: реквизит «№ 4521 от 01.02.2023» не найден в исходных данных" in t, t
+
+
+def test_b10_b09_pathological_lines_linear_time():
+    """Сбойный ответ ИИ (тысячи цифр, переносов, повторов) — сторожа реквизитов и справочника за линейное время."""
+    import time
+    from pmoos.pipeline import section_gen as G
+    for t in ("Значение " + "1" * 30000 + " т.", "№ 1" + "-\n" * 20000 + "2 от 01.02.2023", "от " * 20000 + "01.02.2023 № 5",
+              "N " * 20000 + "5", ("письмо " * 5000) + "№ 12-34/5-р от 14.03.2024", " ".join(["60:22:0200101:69"] * 3000)):
+        t0 = time.time()
+        G.mark_stale_normatives(G.mark_unsupported_requisites(t, CTX, pages=PAGES))
+        assert time.time() - t0 < 5, t[:30]

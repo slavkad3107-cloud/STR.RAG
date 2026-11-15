@@ -1599,19 +1599,6 @@ def build_deliverables(project: str, out_dir: str | Path | None = None) -> dict[
     }
 
 
-if __name__ == "__main__":
-    # перевыпуск сдаточных документов: python -m pmoos.output.answers_table "<проект>" [папка]
-    import sys
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
-    except Exception:  # noqa: BLE001
-        pass
-    if len(sys.argv) < 2:
-        print("использование: python -m pmoos.output.answers_table <проект> [папка]")
-        raise SystemExit(2)
-    for _k, _v in build_deliverables(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None).items():
-        print(f"{_k}: {_v}")
-
 
 def stale_notes(a: dict) -> list[str]:
     """v0.62, аудит B-09: нормативы ответа (ответ, описание правки, «стало», правки по томам, задание расчётчику), которые
@@ -1660,3 +1647,17 @@ def foreign_notes(a: dict) -> list[str]:
             if x not in found:
                 found.append(x)
     return [f"⚠ В ТЕКСТЕ ПОСТОРОННИЕ СИМВОЛЫ ({'; '.join(found[:3])}) — проверить"] if found else []
+
+
+if __name__ == "__main__":
+    # перевыпуск сдаточных документов: python -m pmoos.output.answers_table "<проект>" [папка]
+    import sys
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        pass
+    if len(sys.argv) < 2:
+        print("использование: python -m pmoos.output.answers_table <проект> [папка]")
+        raise SystemExit(2)
+    for _k, _v in build_deliverables(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None).items():
+        print(f"{_k}: {_v}")

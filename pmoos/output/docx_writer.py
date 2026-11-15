@@ -3497,7 +3497,7 @@ _ORG_RX = re.compile(
     r"сери[ийя]|свит|горизонт|эратем|эонотем)\w*)\s+[а-яё][а-яё\-]{3,}(?:\s+[а-яё][а-яё\-]{3,}){0,3}|"
     r"\b[А-ЯЁ][а-яё]*надзор[а-яё]*", re.U)
 _TITLE_AFTER_REF_RX = re.compile(
-    r"(?:№\s*[\w/\-–‑]*\d[\w/\-–‑]*|\d+-ФЗ)(?:\s*от\s*[\d.]+(?:\s*г\.?)?)?\s*[«\"]([^»\"\n]{12,160})[»\"]")
+    r"(?:№\s*[\w/\-–‑]*\d[\w/\-–‑]*|(?<!\d)\d+-ФЗ)(?:\s*от\s*[\d.]+(?:\s*г\.?)?)?\s*[«\"]([^»\"\n]{12,160})[»\"]")
 _DATE_LAW_RX = re.compile(r"(?:кодекс\w*|закон\w*|ФЗ)[^.;\n]{0,40}?\bот\s+(\d{1,2}\.\d{1,2}\.\d{4})", re.I)
 
 
@@ -5352,7 +5352,7 @@ _REF_RX = re.compile(
     r"(?<![А-Яа-яЁёA-Za-z])(?:ISO|ИСО)(?:\s*/\s*(?:IEC|МЭК))?\s*\d{3,5}(?:[-:–]\d{2,4})*|"
     r"(?:ст\.|стать[яеию])\s*\d+(?:\.\d+)?|"
     r"№\s*[\w/\-–‑]*\d[\w/\-–‑]*(?:\s*от\s*\d{1,2}[.\s][\w.]+\s*\d{2,4})?|"
-    r"\d+-ФЗ", re.I)
+    r"(?<!\d)\d+-ФЗ", re.I)               # v0.62, B-10: с начала ряда цифр — на «1» × 30000 без квадратичного перебора
 
 
 def _new_refs_pos(shall: str, basis: str) -> list[tuple[str, int]]:
@@ -6970,9 +6970,11 @@ def stale_normatives(text: str) -> list[tuple[str, str]]:
         return []
     out: list[tuple[str, str]] = []
     try:
-        from ..normatives.engine import check_text, _registry, _canon, _key
+        from ..normatives.engine import check_text, _registry, _canon, _key, _canon_index
+        if not re.search(r"\d", text):
+            return out                         # без цифр ни обозначения, ни номера акта нет
         reg = _registry()
-        idx = {_canon(str(it.get("id") or "")): it for it in reg.values()}
+        idx = _canon_index()
         for p in check_text(text).get("problems") or []:
             if p.get("status") not in ("replaced", "cancelled"):
                 continue
