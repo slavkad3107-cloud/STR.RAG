@@ -1449,7 +1449,7 @@ async function pollGen() {
   if ($("genStart")) $("genStart").disabled = running;
   if ($("genStop")) $("genStop").disabled = !running;
   if (!s.status || s.status === "idle") { box.textContent = ""; return; }
-  const prog = s.total ? ` ${s.done || 0}/${s.total} глав` : "";
+  const prog = s.total && s.status === "running" ? ` ${s.done || 0}/${s.total} глав` : "";   // итог — в сообщении (один счёт)
   // D-15: «partial» — часть подразделов не сформирована из-за сбоя ИИ/поиска; «paused» — остановлено «Стоп»
   const ru = {running: "⏳ идёт", done: "✅ готово", stopped: "⏹ остановлено", error: "⚠ ошибка",
               partial: "⚠ сформировано не полностью", paused: "⏹ остановлено"}[s.status] || s.status;

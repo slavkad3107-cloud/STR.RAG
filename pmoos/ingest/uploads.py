@@ -140,7 +140,7 @@ def _skip_reason(ext: str) -> str:
 
 def _convert_in(up: Path, flat: str, write_src, out: Saved) -> None:
     """Исходник .doc/.rtf/.odt → временная папка → .docx в папку загрузок (D-06).
-    Переведённый файл называется «<имя> (из .doc).docx» — присланный рядом «<имя>.docx» не перезаписывается, а
+    Переведённый файл называется «<имя> (из doc).docx» — присланный рядом «<имя>.docx» не перезаписывается, а
     повторная загрузка того же .doc заменяет свой же перевод. Перевод — LibreOffice, не дольше CONVERT_TIMEOUT с
     (зависший снимается вместе со своими процессами); Word — только если его версия подходит (2010+, узнаётся один
     раз). Не удалось — в out.skipped понятная причина, подробности — в журнал сервера."""
@@ -171,7 +171,7 @@ def _convert_in(up: Path, flat: str, write_src, out: Saved) -> None:
             out.skipped.append((flat, why or (f"для перевода {ext} в .docx нужен LibreOffice (бесплатный) — "
                                               f"установите его или сохраните файл как .docx в Word и загрузите снова")))
             return
-        dst = up / f"{Path(flat).stem} (из {ext}).docx"
+        dst = up / f"{Path(flat).stem} (из {ext.lstrip('.')}).docx"   # без точки: «X (из doc).docx» — ссылки целы
         shutil.copyfile(str(res["path"]), str(dst))
         out.append(dst.name)
         out.notes.append(f"{flat} → {dst.name} ({res.get('note') or res.get('method')})")

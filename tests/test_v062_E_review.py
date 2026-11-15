@@ -120,9 +120,12 @@ S24 = ("### Шум\nУровни шума от техники ◈ ВНЕСТИ: 
 
 def test_r5_inline_mark_cuts_only_the_mark(G):
     assert G._incoherent(S24) == ""
-    assert G._unmark("Уровни шума ◈ ВНЕСТИ: по ПК 2 [Шум.pdf, с. 3]; по ПК 1 — 65 дБА.") == "Уровни шума  по ПК 1 — 65 дБА."
+    # перепроверка R-E-14: пометка кончается перед ссылкой — ссылка на источник остаётся
+    assert G._unmark("Уровни шума ◈ ВНЕСТИ: по ПК 2 [Шум.pdf, с. 3]; по ПК 1 — 65 дБА.") == \
+        "Уровни шума [Шум.pdf, с. 3]; по ПК 1 — 65 дБА."
     assert G._unmark("◈ ВНЕСТИ: данные о фоне; ещё данные.") == ""
-    assert G._unmark("Фон ◈ ВНЕСТИ: данные о фоне [ИЭИ.pdf, с. 5]. Рельеф равнинный.") == "Фон  Рельеф равнинный."
+    assert G._unmark("Фон ◈ ВНЕСТИ: данные о фоне [ИЭИ.pdf, с. 5]. Рельеф равнинный.") == \
+        "Фон [ИЭИ.pdf, с. 5]. Рельеф равнинный."
     assert G.mark_no_refs(S24, ai_text=S24) == S24                    # ссылка вне пометки — есть
 
 
@@ -294,7 +297,7 @@ def test_r8_doc_next_to_docx_in_same_zip_keeps_both(up, monkeypatch):
         z.writestr("Пояснительная.docx", b"USER-DOCX")
         z.writestr("Пояснительная.doc", b"DOC")
     r = uploads.save_bytes("ЗАГР", "a.zip", buf.getvalue())
-    assert sorted(r) == ["Пояснительная (из .doc).docx", "Пояснительная.docx"]
+    assert sorted(r) == ["Пояснительная (из doc).docx", "Пояснительная.docx"]
     from pmoos.paths import project_paths
     assert (project_paths("ЗАГР")["uploads"] / "Пояснительная.docx").read_bytes() == b"USER-DOCX"
 
