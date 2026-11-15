@@ -2003,12 +2003,12 @@ def _location_item_reason(project: str, a: dict) -> str:
     """Причина несовпадения «где править» с адресом замечания внутри тома (volumes.location_check) или «»;
     диапазоны страниц приложений — из кэша поиска проекта (нет кэша — страницы не сверяются)."""
     try:
-        from .volumes import location_check, volume_appendix_ranges
+        from .volumes import location_check, volume_appendix_ranges, volume_sheet_offsets
         try:
             ranges = volume_appendix_ranges(project)
         except Exception:  # noqa: BLE001
             ranges = {}
-        return location_check(a, ranges)
+        return location_check(a, ranges, volume_sheet_offsets(project))     # v0.62 (A-06): «лист N» → страница PDF
     except Exception as e:  # noqa: BLE001 — проверка вторична
         print(f"[block1] сверка места правки: {e}", flush=True)
         return ""

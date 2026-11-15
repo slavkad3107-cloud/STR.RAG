@@ -2761,6 +2761,7 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         pp_all = None
     vol_tok_cache: dict[str, str] = {}
     app_ranges: dict | None = None
+    sheet_offs: dict = {}
     oos_toks: set | None = None                       # v0.62 (A-03): тома ООС проекта — для ссылок на другой том
     changed = cleared = added = nochange = 0
     for a in answers:
@@ -3043,7 +3044,8 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         try:
             if app_ranges is None:
                 app_ranges = volume_appendix_ranges(project)
-            why = location_check(a, app_ranges)
+                sheet_offs = volume_sheet_offsets(project)        # v0.62 (A-06): «лист N» → страница PDF
+            why = location_check(a, app_ranges, sheet_offs)
             _tvl = {str(t) for t in (a.get("target_volumes") or [])}
             _lvl = _vol_tokens_of(a.get("edit_location") or "")
             vol_mm = bool(_lvl and _tvl and not (_lvl & _tvl))
@@ -3582,10 +3584,12 @@ def location_from_remark(remark: str) -> str:
     parts = []
     for m in re.finditer(r"(?:п\.|пункт[аеу]?)\s*([\d.]+\d)", t, re.I):
         parts.append(f"п. {m.group(1)}")
-    for m in re.finditer(r"(?:табл\.|таблиц[аеы])\s*([\d.]+\d)", t, re.I):
+    for m in re.finditer(r"(?:табл\.|таблиц[аеы])\s*([\d.]+\d(?:[а-яё](?![а-яё]))?)", t, re.I):   # v0.62: «3.8а»
         parts.append(f"табл. {m.group(1)}")
     for m in re.finditer(r"приложени[еяи]\s*([\d.]+\d)", t, re.I):
         parts.append(f"приложение {m.group(1)}")
+    for x in _app_letters(t):                         # v0.62 (A-11): «Приложение А», «прил. Б.1»
+        parts.append(f"приложение {x}")
     return "; ".join(dict.fromkeys(parts))[:160]
 
 
@@ -3602,9 +3606,30 @@ _ADDR_STOP_RX = re.compile(
 _ITEM_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:пп?\.|пункт\w*|подраздел\w*)\s*№?\s*(\d+(?:\.\d+)*)|"
                       r"(?<![А-Яа-яЁёA-Za-z])раздел\w*\s*(\d+\.\d+(?:\.\d+)*)", re.I)
 _NUM_LIST = r"((?:\s*(?:,|и|[-‑–—])\s*\d+(?:\.\d+)*(?![\d.]*\s*(?:г\b|км|м\b)))*)"
-_TABLE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:табл\.?|таблиц\w*)\s*№?\s*(\d+(?:\.\d+)*)" + _NUM_LIST, re.I)
+_TABLE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:табл\.?|таблиц\w*)\s*№?\s*(\d+(?:\.\d+)*(?:[а-яё](?![а-яё]))?)"
+                       + _NUM_LIST, re.I)
 _APP_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:прил\.?|приложени\w*)\s*№?\s*(\d+(?:\.\d+)*)" + _NUM_LIST, re.I)
-_PAGE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])стр\.?\s*(\d+)(?:\s*[-‑–—]\s*(\d+))?", re.I)
+_PAGE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:стр\.?|с\.|страниц[а-яё]{0,3})\s*(\d+)(?:\s*[-‑–—]\s*(\d+))?", re.I)
+# v0.62 (A-11): «п. 5.7, 5.8», «пп. 3.1 и 3.2», «подпункт 3.3.1» — пункты перечнем (в перечне — только номера с точками)
+_ITEM_TAIL_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:пп?\.|пункт[а-яё]{0,3}|подпункт[а-яё]{0,3})[ \t]*№?[ \t]*"
+                           r"\d+(?:\.\d+)*((?:[ \t]*(?:,|и)[ \t]*\d+(?:\.\d+)+)+)", re.I)
+_SUBITEM_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])подпункт[а-яё]{0,3}[ \t]*№?[ \t]*(\d+(?:\.\d+)*)", re.I)
+# «Приложение А», «прил. Б.1» (буквы ГОСТ Р 2.105); «В соответствии…» после «Приложения» — не номер
+_APP_LET_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:[Пп]рил\.?|[Пп]риложени[а-яё]{0,3}|ПРИЛОЖЕНИ[А-ЯЁ]{0,3})[ \t]*№?[ \t]*"
+                         r"([АБВГДЕЖИКЛМНПРСТУФХЦШЩЭЮЯ](?:\.\d+)*)(?![А-Яа-яЁёA-Za-z0-9])")
+# «лист 63», «л. 63» — номер листа в штампе (в страницу PDF переводит location_check, если сдвиг тома надёжен)
+_SHEET_NUM_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:лист[а-яё]{0,2}|л\.)[ \t]*(\d{1,4})(?![\d]|[.,]\d)", re.I)
+
+
+def _app_letters(t: str) -> list[str]:
+    """Буквенные номера приложений в тексте («Приложение А», «прил. Б.1»), без предлогов («Приложения В соответствии»)."""
+    out: list[str] = []
+    for m in _APP_LET_RX.finditer(t or ""):
+        if m.group(1) in ("В", "С", "К", "У") and re.match(r"[ \t]+[а-яё]", t[m.end():m.end() + 3]):
+            continue
+        if m.group(1) not in out:
+            out.append(m.group(1))
+    return out
 
 
 _WAS_PAGE_OPEN_RX = re.compile(r"\(«было»:\s*(?:том\s+\d+(?:\.\d+)*,\s*)?")
@@ -3650,12 +3675,21 @@ def address_refs(text: str) -> dict[str, set]:
     items = {m.group(1) or m.group(2) for m in _ITEM_RX.finditer(t)}
     tables = {x for m in _TABLE_RX.finditer(t) for x in _num_list(m.group(1), m.group(2))}
     apps = {x for m in _APP_RX.finditer(t) for x in _num_list(m.group(1), m.group(2))}
+    # v0.62 (A-11): пункты перечнем, подпункт, буквенные приложения
+    for m in _ITEM_TAIL_RX.finditer(t):
+        items.update(re.findall(r"\d+(?:\.\d+)+", m.group(1)))
+    items.update(m.group(1) for m in _SUBITEM_RX.finditer(t))
+    apps.update(_app_letters(t))
     pages: set[int] = set()
     for m in _PAGE_RX.finditer(t):
         a = int(m.group(1))
         b = int(m.group(2)) if m.group(2) else a
         pages.update(range(a, min(b, a + 30) + 1) if b >= a else {a})
-    return {"items": items, "tables": tables, "apps": apps, "pages": pages}
+    out = {"items": items, "tables": tables, "apps": apps, "pages": pages}
+    sheets = {int(m.group(1)) for m in _SHEET_NUM_RX.finditer(t)}
+    if sheets:
+        out["sheets"] = sheets                    # v0.62 (A-06): номер листа в штампе — не страница PDF
+    return out
 
 
 def remark_address(remark: str) -> dict[str, dict[str, set]]:
@@ -3665,6 +3699,7 @@ def remark_address(remark: str) -> dict[str, dict[str, set]]:
         r = address_refs(seg)
         cur = out.setdefault(tok, {"items": set(), "tables": set(), "apps": set(), "pages": set()})
         for k, v in r.items():
+            cur.setdefault(k, set())
             cur[k] |= v
     return out
 
@@ -3694,12 +3729,28 @@ def _fmt_refs(r: dict) -> str:
     return "; ".join(parts[:8])
 
 
-def _loc_vs_address(tok: str, seg: str, addr: dict[str, dict[str, set]], ranges: dict) -> str:
-    """Место правки (часть «где править» для тома tok) против адреса замечания; причина или «»."""
+def _loc_vs_address(tok: str, seg: str, addr: dict[str, dict[str, set]], ranges: dict, off: int | None = None) -> str:
+    """Место правки (часть «где править» для тома tok) против адреса замечания; причина или «».
+    v0.62 (A-06): off — сдвиг «страница PDF − лист» тома (sheet_offset): «лист N» переводится в страницу PDF; без
+    сдвига номер листа не сверяется."""
     L = address_refs(seg)
+    sh = L.pop("sheets", set())
+    if sh and off is not None:
+        L["pages"] |= {s + off for s in sh}
     if not any(L.values()):
         return ""                                 # «Таблица параметров источников выбросов» — сверить нечем
-    R = addr.get(tok) or {}
+    R = dict(addr.get(tok) or {})
+    rsh = R.pop("sheets", set())
+    if rsh and off is not None:
+        R["pages"] = set(R.get("pages") or set()) | {s + off for s in rsh}
+    if not any((R.get(k) for k in ("items", "tables", "apps"))) and R.get("pages") and L["pages"] \
+            and not (L["items"] or L["tables"] or L["apps"]):
+        # v0.62 (A-06): замечание называет только страницу/лист, «где править» — только страницу: сверить номера (±1)
+        if not any(abs(p - q) <= 1 for p in L["pages"] for q in R["pages"]):
+            rs = sorted(R["pages"])
+            src = f"лист {sorted(rsh)[0]} = стр. {sorted(rsh)[0] + off}" if rsh and off is not None else f"стр. {rs[0]}"
+            return f"место правки ({_fmt_refs(L)}) — не та страница, что в замечании ({src}), том {tok}"
+        return ""
     if not any((R.get(k) for k in ("items", "tables", "apps"))):
         # адреса в этом томе замечание не даёт — но пункт мог прийти из адреса ДРУГОГО тома замечания (Т8, №4:
         # «Том 6.3, п. 24» из «Раздел 5, Том 5.1.3, п.24»)
@@ -3733,7 +3784,7 @@ def _loc_vs_address(tok: str, seg: str, addr: dict[str, dict[str, set]], ranges:
     return f"место правки ({_fmt_refs(L)}) не совпадает с адресом замечания ({_fmt_refs(R)}) в томе {tok}"
 
 
-def location_check(a: dict, ranges: dict[str, dict] | None = None) -> str:
+def location_check(a: dict, ranges: dict[str, dict] | None = None, sheet_offsets: dict | None = None) -> str:
     """Сверка «где править» (общего и по томам) с адресом замечания (v0.58): причина или «». ranges — диапазоны
     страниц приложений томов ({том: {«4.2»: (195, 246)}}, appendix_ranges): без них страницы не сверяются."""
     tv = [str(t) for t in (a.get("target_volumes") or [])]
@@ -3754,10 +3805,23 @@ def location_check(a: dict, ranges: dict[str, dict] | None = None) -> str:
             segs = [(x, s) for x, s in volume_segments(vl) if x == str(t)]
             pairs += segs or ([] if volume_segments(vl) else [(str(t), loc_plain(vl))])
     for t, seg in pairs:
-        why = _loc_vs_address(t, seg, addr, (ranges or {}).get(t) or {})
+        why = _loc_vs_address(t, seg, addr, (ranges or {}).get(t) or {}, (sheet_offsets or {}).get(t))
         if why:
             return why
     return ""
+
+
+def volume_sheet_offsets(project: str | None) -> dict[str, int]:
+    """v0.62 (A-06): {том ООС: сдвиг «страница PDF − лист»} — только тома с надёжным сдвигом (sheet_offset)."""
+    out: dict[str, int] = {}
+    try:
+        for tok, f in (oos_volumes(project, "OOS").items() if project else ()):
+            off = sheet_offset(project, f)
+            if off is not None:
+                out[tok] = off
+    except Exception:  # noqa: BLE001
+        return {}
+    return out
 
 
 # ───────────── приложения тома и листы смежных томов (v0.58) ─────────────
@@ -3765,11 +3829,14 @@ def location_check(a: dict, ranges: dict[str, dict] | None = None) -> str:
 # номером страницы); приложение длится до заголовка следующего приложения, не вложенного в него (3 → до 4; 3.1 → до 3.2)
 _APP_HEAD_RX = re.compile(r"(?m)^[ \t]*(?:ПРИЛОЖЕНИЕ|Приложение)[ \t]+№?[ \t]*(\d+(?:\.\d+)*)\.?(?:[ \t]+\S[^\n]*)?$")
 _TOC_RX = re.compile(r"(?:\.{6,}|…{3,})\s*\d+\s*$", re.M)
+_APP_HEAD_LET_RX = re.compile(r"(?m)^[ \t]*(?:ПРИЛОЖЕНИЕ|Приложение)[ \t]+([АБВГДЕЖИКЛМНПРСТУФХЦШЩЭЮЯ](?:\.\d+)*)\.?"
+                              r"(?![А-Яа-яЁёA-Za-z0-9])(?:[ \t]+\S[^\n]*)?$")
 
 
 def appendix_ranges(chunks: list[dict]) -> dict[str, tuple[int, int]]:
     """{«3.1»: (стр. начала, стр. конца)} по чанкам одного тома ([{page, text}] в порядке следования)."""
     heads: list[tuple[int, str]] = []
+    let_heads: list[tuple[int, str]] = []
     last_page = 0
     for c in chunks:
         p = c.get("page")
@@ -3781,7 +3848,12 @@ def appendix_ranges(chunks: list[dict]) -> dict[str, tuple[int, int]]:
             continue
         for m in _APP_HEAD_RX.finditer(txt):
             heads.append((p, m.group(1)))
-    heads.sort(key=lambda x: x[0])
+        for m in _APP_HEAD_LET_RX.finditer(txt):     # v0.62 (A-11): «Приложение А» (ГОСТ Р 2.105)
+            if not (m.group(1) in ("В", "С", "К", "У") and re.match(r"[ \t]+[а-яё]", txt[m.end(1):m.end(1) + 3])):
+                let_heads.append((p, m.group(1)))
+    if not heads:
+        heads = let_heads                         # буквенная нумерация — только у тома без цифровой (иначе это вложенные
+    heads.sort(key=lambda x: x[0])                # документы приложений: «Приложение А к протоколу»)
     out: dict[str, tuple[int, int]] = {}
     for i, (p, num) in enumerate(heads):
         if num in out:
@@ -4195,8 +4267,10 @@ def passport_text(project: str, oos_map: dict[str, str] | None = None, *, for_an
 _ADDR_HEAD_RX = re.compile(r"^[ \t]*(\d{1,2}(?:\.\d{1,2}){0,3})\.?[ \t]+([А-ЯЁA-Z][^\n|]{2,})$", re.M)
 _ADDR_TOC_NUM_RX = re.compile(r"^[ \t]*(\d{1,2}(?:\.\d{1,2}){0,3})\.?(?:[ \t]+(\S[^\n]*))?$", re.M)
 _ADDR_LINE_NUM_RX = re.compile(r"^[ 	]*(\d{1,2}(?:\.\d{1,2}){1,3})\.?(?=[ 	]|$)", re.M)
-_ADDR_TAB_CAP_RX = re.compile(r"^[ \t]*Таблиц[а-яё]{1,2}[ \t]*№?[ \t]*(\d+(?:\.\d+)*)(?![\d])", re.M | re.I)
-_ADDR_TAB_ANY_RX = re.compile(r"(?<![А-Яа-яЁё])табл(?:\.|иц[а-яё]{1,3})[ \t]*№?[ \t]*(\d+(?:\.\d+)*)", re.I)
+_ADDR_TAB_CAP_RX = re.compile(r"^[ \t]*Таблиц[а-яё]{1,2}[ \t]*№?[ \t]*(\d+(?:\.\d+)*(?:[а-яё](?![а-яё]))?)(?![\d])",
+                              re.M | re.I)
+_ADDR_TAB_ANY_RX = re.compile(r"(?<![А-Яа-яЁё])табл(?:\.|иц[а-яё]{1,3})[ \t]*№?[ \t]*(\d+(?:\.\d+)*(?:[а-яё](?![а-яё]))?)",
+                              re.I)
 _ADDR_APP_ANY_RX = re.compile(r"(?<![А-Яа-яЁё])приложени[а-яё]{1,3}[ \t]*№?[ \t]*(\d+(?:\.\d+)*)", re.I)
 # пример адреса из подсказки ИИ прежних версий (block1_answers.ANSWER_PROMPT до v0.62) — ИИ переписывал его как адрес
 _ADDR_OLD_EXAMPLE = ({"2.1.4"}, {"2.3"})
@@ -4267,6 +4341,7 @@ def address_index(page_texts: dict[int, str], app_ranges: dict | None = None) ->
                 tables[m.group(1)].append(pg)
         table_nums.update(_ADDR_TAB_ANY_RX.findall(t))
         app_nums.update(_ADDR_APP_ANY_RX.findall(t))
+        app_nums.update(_app_letters(t))            # v0.62 (A-11): «Приложение А»
     # номер в начале строки тела — возможный заголовок, не попавший ни в оглавление, ни в распознанные (в сомнении
     # пункт считается существующим: лучше промолчать, чем ложно сказать «нет в томе»)
     loose: set[str] = set()
@@ -4641,3 +4716,47 @@ def active_pk_mode() -> str | None:
 
 def active_oos_tokens() -> set[str]:
     return set(getattr(_PK_TL, "oos", None) or ())
+
+
+# ───────────── v0.62 (A-06): страница PDF и номер листа в штампе ─────────────
+# Везде в документах «стр. N» — порядковая страница PDF-файла тома, а в штампе листа стоит свой номер (на Опочке лист =
+# стр. − 1; эксперт пишет листами: «лист 63» — это стр. 64). Сдвиг определяется по штампам страниц тома, только если он
+# надёжен: не меньше 10 страниц со штампом и у 95 % из них разница «страница − лист» одна и та же; иначе — нет (номер
+# листа не показывается и не пересчитывается).
+PAGE_NOTE = "«стр. N» — номер страницы PDF-файла по порядку, а не номер листа в штампе (они могут отличаться)"
+_STAMP_SHEET_RX = re.compile(r"Лист[ \t]*\n(?:[ \t]*\n){0,12}[ \t]*(\d{1,4})[ \t]*\n[ \t]*Изм")
+
+
+def sheet_offset(project: str | None, file: str) -> int | None:
+    """Сдвиг «страница PDF − номер листа в штампе» тома file (по кэшу страниц проекта), если он надёжен; иначе None."""
+    if not project or not file:
+        return None
+    rec = _project_corpus(project)
+    pages = rec.get("pages") or {}
+    cache = rec.setdefault("_sheet_offset", {})
+    if file in cache:
+        return cache[file]
+    from collections import Counter
+    offs: Counter = Counter()
+    for (f, pg), chunks in pages.items():
+        if f != file or not isinstance(pg, int):
+            continue
+        m = _STAMP_SHEET_RX.search("\n".join(chunks)[:1500])
+        if m:
+            offs[pg - int(m.group(1))] += 1
+    tot = sum(offs.values())
+    best = offs.most_common(1)[0] if offs else None
+    res = best[0] if best and tot >= 10 and best[1] >= 0.95 * tot else None
+    cache[file] = res
+    return res
+
+
+def sheet_note(project: str | None, file: str, page) -> str:
+    """«(лист 18)» к странице PDF 19 тома file — если сдвиг надёжен и номер листа другой; иначе «»."""
+    try:
+        off = sheet_offset(project, file)
+        if off is None or not str(page).isdigit() or off == 0 or int(page) - off < 1:
+            return ""
+        return f" (лист {int(page) - off})"
+    except Exception:  # noqa: BLE001
+        return ""

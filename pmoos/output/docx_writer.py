@@ -5283,7 +5283,7 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
             # v0.58, Т13в, п.1: «Куда» — по ЭТОМУ тому (в 6.2/6.3 у №5 стоял «Том 6.1, п. 6.6, п. 6.7» из ответа)
             where = where_for_volume(e) or "место в замечании не указано"
             if e.get("pdf_page"):
-                where += f"; в PDF тома — стр. {e['pdf_page']}" + (f" ({e['pdf_note']})" if e.get("pdf_note") else "")
+                where += f"; в PDF тома — стр. {e['pdf_page']}{e.get('pdf_sheet') or ''}" +                     (f" ({e['pdf_note']})" if e.get("pdf_note") else "")
             elif e.get("pdf_note"):
                 where += f"; {e['pdf_note']}"
             if e.get("hint"):
@@ -5778,7 +5778,7 @@ def _write_report(project: str, report: dict) -> Path:
                               f"по месту {pdf.get('placed', 0)} (подсветка «было» + выноска со «стало», "
                               f"закладки «★ ПРАВКА №…»), у заголовка пункта или похожего текста {pdf.get('at_heading', 0)} "
                               f"(закладки «☆»), в сводке на первой странице {pdf.get('loose', 0)} — "
-                              f"всего {pdf.get('total', 0)} правок.")
+                              f"всего {pdf.get('total', 0)} правок. {_page_note()}.")
         if not rows:
             doc.add_paragraph("Правок для этого тома нет.")
             continue
@@ -6091,6 +6091,42 @@ def _pk_mode_key() -> str:
     try:
         from ..pipeline.volumes import active_pk_mode
         return str(active_pk_mode() or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _pdf_label_note(label) -> str:
+    """v0.62 (A-08): «выноска у таблицы 5.11» / «у п. 4.3» / «у приложения 4.2» — у чего именно стоит выноска PDF (раньше
+    всегда «выноска у пункта», хотя 8 из 25 таких выносок на Опочке стояли у таблиц); метки нет — как раньше."""
+    lab = str(label or "").strip()
+    if lab.startswith("таблица "):
+        return "выноска у таблицы " + lab[len("таблица "):]
+    if lab.startswith("приложение "):
+        return "выноска у приложения " + lab[len("приложение "):]
+    if lab.startswith("п. "):
+        return "выноска у " + lab
+    if lab.startswith("«"):
+        return f"выноска у заголовка {lab}"
+    if lab.startswith("стр. "):
+        return "выноска в начале страницы"
+    return "выноска у пункта"
+
+
+def _page_note() -> str:
+    """v0.62 (A-06): пояснение в шапке документа: «стр. N» — страница PDF-файла, а не номер листа в штампе."""
+    try:
+        from ..pipeline.volumes import PAGE_NOTE
+        return PAGE_NOTE[:1].upper() + PAGE_NOTE[1:]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _sheet_note(project: str, src, page) -> str:
+    """v0.62 (A-06): «(лист 18)» к странице PDF тома src — если сдвиг «страница − лист» по штампам тома надёжен."""
+    try:
+        from ..pipeline.volumes import oos_volumes, sheet_note
+        f = oos_volumes(project, "OOS").get(_src_volume_token(Path(src))) or ""
+        return sheet_note(project, f, page) if f else ""
     except Exception:  # noqa: BLE001
         return ""
 
@@ -6434,9 +6470,10 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
                     r = by_num.get(str(e["number"]))
                     if r and r.get("page") and r.get("status") != "сводка на стр. 1":
                         e["pdf_page"] = r["page"]
+                        e["pdf_sheet"] = _sheet_note(project, src, r["page"])      # v0.62 (A-06): и лист в штампе
                         e["pdf_note"] = ("цитата «было» подсвечена" if r.get("status") == "аннотация" else
                                          "выноска у похожего текста тома" if r.get("status") == "выноска у похожего текста"
-                                         else "выноска у пункта")
+                                         else _pdf_label_note(r.get("label")))
                     elif r and r.get("status") == "сводка на стр. 1":
                         # строка без страницы (приёмка Т7: 4 такие строки) — где её искать в PDF
                         e["pdf_note"] = "в PDF тома — в сводке правок без места на стр. 1"
@@ -6448,7 +6485,7 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
         _a4_like_volume(aux, doc)
         _h = aux.add_paragraph()
         _hr = _h.add_run(f"СЛУЖЕБНЫЙ ДОКУМЕНТ К ТОМУ «{src.stem}»: правки для ручного размещения и место под "
-                         f"приложения. В сам том не входит — после внесения правок удалить.")
+                         f"приложения. В сам том не входит — после внесения правок удалить. {_page_note()}.")
         _std_run(_hr)
         _hr.bold = True
         stats = _apply_plan(doc, plan, ix, aux_doc=aux)

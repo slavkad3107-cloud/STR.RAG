@@ -152,7 +152,7 @@ def _scan_quote(doc, was: str, *, max_miss: float = 0.10, pages: list[int] | Non
     return exact, best
 
 
-_LOC_PAGE_RX = re.compile(r"стр\.?\s*(\d{1,4})", re.I)
+_LOC_PAGE_RX = re.compile(r"(?:стр\.?|(?<![А-Яа-яЁёA-Za-z])с\.)\s*(\d{1,4})", re.I)   # v0.62 (A-11): и «с. 29»
 _LOC_TABLE_RX = re.compile(r"табл(?:ица|ицу|ице|ицы|\.)?\s*№?\s*(\d+(?:\.\d+)+|\d+)", re.I)
 _LOC_ITEM_RX = re.compile(r"(?:п\.|пункт[а-я]*|раздел[а-я]*|подраздел[а-я]*)\s*(\d+(?:\.\d+){0,4})", re.I)
 
@@ -174,6 +174,35 @@ def page_lines(doc) -> list[list[tuple[str, tuple[float, float, float, float]]]]
                                      max(w[2] for w in ws), max(w[3] for w in ws))))
         out.append(lines)
     return out
+
+
+_LOC_APP_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])приложени[а-яё]{0,3}\s*№?\s*(\d+(?:\.\d+)*|[АБВГДЕЖИКЛМНПРСТУФХЦШЩЭЮЯ](?:\.\d+)*)"
+                         r"(?![А-Яа-яЁёA-Za-z0-9])", re.I)
+
+
+def _table_in_item(loc: str, label: str, hs: list, lines: list, toc_pages: set) -> tuple[tuple, str]:
+    """v0.62 (A-08): из нескольких таблиц с одним номером — та, что стоит в пункте, названном в «где править» последним
+    перед таблицей («п. 5.1, п. 5.2, п. 5.3, Таблица 5.11» → в п. 5.3): первая таблица не раньше заголовка пункта и до
+    следующего заголовка того же уровня. → (место, пояснение)."""
+    num_t = label.split(" ", 1)[1]
+    i_t = loc.lower().find("табл")
+    items = [m.group(1).rstrip(".") for m in _LOC_ITEM_RX.finditer(loc[:i_t] if i_t >= 0 else loc) if "." in m.group(1)]
+    if items:
+        it = items[-1]
+        rx_i = re.compile(r"^\s*" + re.escape(it) + r"\.?\s+[А-ЯЁA-Z«\"]")
+        start = next((pno for pno, pl in enumerate(lines) if pno not in toc_pages
+                      for text, _b in pl if rx_i.search(text) and len(text) >= 12
+                      and not re.search(r"(\.{3,}|…)\s*\d*\s*$", text)), None)
+        if start is not None:
+            lvl = it.count(".")
+            nxt_rx = re.compile(r"^\s*(\d+(?:\.\d+){%d})\.?\s+[А-ЯЁA-Z«\"]" % lvl)   # следующий пункт того же уровня
+            end = next((pno for pno in range(start + 1, len(lines)) if pno not in toc_pages
+                        for text, _b in lines[pno] if (mm := nxt_rx.match(text)) and mm.group(1) != it
+                        and len(text) >= 12 and not re.search(r"(\.{3,}|…)\s*\d*\s*$", text)), len(lines))
+            inside = [h for h in hs if start <= h[0] <= end]
+            if inside:
+                return inside[0], f"выбрана в п. {it}"
+    return hs[0], f"выбрана первая (стр. {hs[0][0] + 1}), проверьте"
 
 
 def find_location(doc, location: str, lines: list | None = None):
@@ -206,7 +235,13 @@ def find_location(doc, location: str, lines: list | None = None):
         if re.search(r"охран\w*\s+окружающ|\bп?мо+с\b|\bоос\b", qn, re.I):
             continue                      # название самого раздела — есть на каждой странице
         targets.append((f"«{qn[:30]}»", re.compile(r"^\s*" + re.escape(qn.strip()) + r"(?![а-яё])", re.I)))
-    for label, rx in targets:
+    # v0.62 (A-09): «Приложение 4.2» — заголовок приложения (после пунктов и таблиц: они точнее)
+    for m in _LOC_APP_RX.finditer(loc):
+        targets.append((f"приложение {m.group(1)}",
+                        re.compile(r"^\s*приложение\s*№?\s*" + re.escape(m.group(1)) + r"\.?(?![\d]|\.\d)", re.I)))
+
+    def _hits(label: str, rx) -> list[tuple[int, tuple]]:
+        out_h: list[tuple[int, tuple]] = []
         for pno, pl in enumerate(lines):
             if pno in toc_pages:
                 continue
@@ -217,7 +252,21 @@ def find_location(doc, location: str, lines: list | None = None):
                     continue              # «5.1 Итого» — ячейка таблицы, а не заголовок пункта
                 if re.search(r"(\.{3,}|…)\s*\d*\s*$", text) or re.search(r"\s\d{1,3}\s*$", text):
                     continue              # строка оглавления
-                return pno, bbox, label
+                out_h.append((pno, bbox))
+                if not label.startswith("таблица "):
+                    return out_h          # не таблица — первое место, как раньше
+        return out_h
+    for label, rx in targets:
+        hs = _hits(label, rx)
+        if not hs:
+            continue
+        if len(hs) > 1:
+            # v0.62 (A-08): номер таблицы в томе повторяется (6.2: две «Таблицы 5.11» — стр. 78 и 82) — та, что в пункте,
+            # названном в «где править» перед таблицей; не определить — первая, но с оговоркой
+            pick, why = _table_in_item(loc, label, hs, lines, toc_pages)
+            pno, bbox = pick
+            return pno, bbox, f"{label} (в томе их {len(hs)} — {why})"
+        return hs[0][0], hs[0][1], label
     m = _LOC_PAGE_RX.search(loc)
     if m:
         pno = int(m.group(1)) - 1
@@ -462,7 +511,8 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                     toc.append([1, f"☆ ПРАВКА №{num} (у {label}) — стр. {pno + 1}", pno + 1])
                     at_heading += 1
                     report.append({"number": num, "status": "выноска у пункта", "page": pno + 1,
-                                   "note": f"{why}; выноска у «{label}», стр. {pno + 1}"})
+                                   "note": f"{why}; выноска у «{label}», стр. {pno + 1}",
+                                   "label": label})              # v0.62 (A-08): у чего именно выноска
                 else:
                     loose.append((num, it.get("edit_location") or "—", was, shall_show,
                                   why + (f"; ⚠ {_clip_phrases(warn, 1000)}" if warn else "") + (f"; {fx.strip()}" if fx else ""),
