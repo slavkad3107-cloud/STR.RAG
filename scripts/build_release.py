@@ -37,6 +37,10 @@ def _keep(p: Path) -> bool:
         return False
     if p.suffix.lower() in SKIP_EXT or p.name in SKIP_NAMES:
         return False
+    # любые копии файла ключей (.env.bak, .env.backup-2026-…, .env.local) — тоже ключи;
+    # в выпуск идёт только образец .env.example
+    if p.name.lower().startswith(".env") and p.name != ".env.example":
+        return False
     return True
 
 
@@ -90,6 +94,20 @@ def build() -> Path:
                 _t.sleep(0.4)          # файл занят синхронизацией — подождём
         else:
             failed.append(str(rel))
+
+    # 2а) описание ЭТОЙ версии (РЕЗЮМЕ_vX.Y.Z.md лежит в витрине) — в папку выпуска:
+    #     старые резюме из репозитория убраны (v0.62), а «что нового» должно лежать
+    #     рядом с пускачом. Нет файла — выпуск собирается без него (не ошибка).
+    summary = (showcase / f"РЕЗЮМЕ_v{__version__}.md") if showcase else None
+    if summary is not None and summary.is_file():
+        try:
+            shutil.copy2(summary, folder / summary.name)
+            expected.add(Path(summary.name))
+        except OSError as e:
+            print(f"  [!] описание версии не скопировано: {e}")
+            summary = None
+    else:
+        summary = None
     if folder.exists():                 # снести устаревшее из прошлой сборки
         for old in sorted(folder.rglob("*"), reverse=True):
             try:
@@ -118,6 +136,8 @@ def build() -> Path:
     with zipfile.ZipFile(zip_out, "w", zipfile.ZIP_DEFLATED) as z:
         for p in files:
             z.write(p, f"{top}/{p.relative_to(APP).as_posix()}")
+        if summary is not None:
+            z.write(summary, f"{top}/{summary.name}")
 
     size_mb = zip_out.stat().st_size / 2**20
     print(f"Собран релиз v{__version__} «{__codename__}» ({len(files)} файлов):")
