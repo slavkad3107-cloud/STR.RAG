@@ -1789,6 +1789,14 @@ def _fill_place(a: dict, ed: dict | None, files: list[str],
                 if sp and len(sp) == 1 and abs(sp[0] - int(pm.group(1))) == 1:
                     return f, sp[0], True
             return f, int(pm.group(1)), True
+    if len(files) == 1 and loc:
+        # доработка по проверке (R-A-08): «где» — для тома правки (docx_writer.loc_for_volume, как «Куда» в документах):
+        # «(«было»: том 6.1, стр. 70)» не даёт стр. 70 томам 6.2 и 6.3 (№73, №1 на Опочке)
+        try:
+            from ..output.docx_writer import loc_for_volume
+            loc = loc_for_volume(loc, volume_token(files[0])) or ""
+        except Exception as e:  # noqa: BLE001
+            print(f"[перепроверка] «где» для тома {files[0]}: {e}", flush=True)
     pm = _FILL_PAGE_RX.search(loc)
     if pm and len(files) == 1:
         return files[0], int(pm.group(1)), False
@@ -3074,8 +3082,8 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                 changed += 1
             if _was_src_normalize(project, a):        # v0.62 (A-13): «том 6.1» без страницы → файл тома и страница
                 changed += 1
-        except Exception:  # noqa: BLE001 — проверка вторична
-            pass
+        except Exception as e:  # noqa: BLE001 — проверка вторична
+            print(f"[перепроверка] №{a.get('number')}: страница «было» не сверена: {e}", flush=True)
         # МЕСТО ПРАВКИ ПРОТИВ АДРЕСА ЗАМЕЧАНИЯ (v0.58) — заново на каждой перепроверке: чужой том (location_mismatch) и
         # пункт/таблица/приложение/страница вне адреса замечания (location_item_mismatch) с причиной; эксперт поправил
         # «где править» — флаг и причина уходят
@@ -3113,27 +3121,30 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             if st and a.get("confidence") == "high":
                 a["confidence"] = "medium"
                 changed += 1
-        except Exception:  # noqa: BLE001 — проверка вторична
-            pass
-        # v0.62 (A-03): ссылка на ДРУГОЙ том ООС в текстах ответа (не том-адресат и не том из замечания)
+        except Exception as e:  # noqa: BLE001 — проверка вторична
+            print(f"[перепроверка] №{a.get('number')}: адрес правки не сверен с томом: {e}", flush=True)
+        # v0.62 (A-03): ссылка на ДРУГОЙ том ООС в текстах ответа (не том-адресат и не том из замечания); доработка по
+        # проверке (R-A-07): том другого ПК — пометка и правка вручную; ПК томов по титулам не известен — мягкая пометка
+        # (foreign_volume_soft), правка не переводится в ручные; том того же ПК (книга того же ПК) — не пометка
         try:
             if oos_toks is None:
                 try:
                     oos_toks = set(texts) | set(oos_volumes(project, "OOS"))
                 except Exception:  # noqa: BLE001
                     oos_toks = set(texts)
-            fv = foreign_volume_refs(a, oos_toks)
-            if fv != (a.get("foreign_volume_refs") or []):
-                if fv:
-                    a["foreign_volume_refs"] = fv
-                else:
-                    a.pop("foreign_volume_refs", None)
-                changed += 1
+            fv, fsoft = foreign_volume_split(a, oos_toks, project)
+            for key, val in (("foreign_volume_refs", fv), ("foreign_volume_soft", fsoft)):
+                if val != (a.get(key) or []):
+                    if val:
+                        a[key] = val
+                    else:
+                        a.pop(key, None)
+                    changed += 1
             if fv and a.get("confidence") == "high":
                 a["confidence"] = "medium"
                 changed += 1
-        except Exception:  # noqa: BLE001 — проверка вторична
-            pass
+        except Exception as e:  # noqa: BLE001 — проверка вторична
+            print(f"[перепроверка] №{a.get('number')}: ссылки на другие тома не проверены: {e}", flush=True)
         # v0.58b (приёмка Т13) — заново на каждой перепроверке, до «ПРАВКА НЕ ЗАВЕРШЕНА» (её причина их называет):
         # заглушка «стало» вместо значения «было» (п. 2), данные для заглушки в источниках ответа и «не хватает данных»
         # против них (п. 3), замена реквизита «было» неподтверждённым, параметр ИЗА в ответе против строки ИЗА тома,
@@ -4537,11 +4548,21 @@ def location_struct_text(a: dict, tok: str = "") -> str:
         return ""
     if tok:
         return str(st.get(str(tok)) or "")
-    vals = list(dict.fromkeys(str(v) for _k, v in sorted(st.items()) if v))
+    vals = list(dict.fromkeys(str(v) for _k, v in sorted(st.items(), key=lambda kv: _addr_key(str(kv[0]))) if v))
     if len(vals) <= 1:
         return vals[0] if vals else ""
+    # доработка по проверке (R-A-12): одна причина на ответ — «в томах 6.1, 6.2, 6.3 нет таблицы 2.3», без повторов
     pref = "адрес правки не сходится с томом: "
-    return pref + "; ".join(v[len(pref):] if v.startswith(pref) else v for v in vals)
+    parts: dict[str, list[str]] = {}
+    for v in vals:
+        for p in (v[len(pref):] if v.startswith(pref) else v).split("; "):
+            m = re.match(r"в томе (\d+(?:\.\d+)*) (.+)$", p)
+            key, tk = ((m.group(2), m.group(1)) if m else (p, ""))
+            cur = parts.setdefault(key, [])
+            if tk and tk not in cur:
+                cur.append(tk)
+    out = [(f"в томах {', '.join(t)} {k}" if len(t) > 1 else f"в томе {t[0]} {k}") if t else k for k, t in parts.items()]
+    return pref + "; ".join(out)
 
 
 # ───────────── v0.62 (A-03): ссылка на ДРУГОЙ том ООС в тексте ответа, «стало», задании расчётчику ─────────────
@@ -4573,20 +4594,37 @@ def _fvol_texts(a: dict) -> list[tuple[str, str]]:
     return out
 
 
-def foreign_volume_refs(a: dict, oos_toks) -> list[str]:
-    """Тома ООС проекта (oos_toks), названные в текстах ответа, — не тома-адресаты и не тома из замечания; по порядку
-    номеров. Нет томов-адресатов или томов ООС — []."""
+def foreign_volume_refs(a: dict, oos_toks, project: str | None = None) -> list[str]:
+    """Тома ООС проекта (oos_toks), названные в текстах ответа, — не тома-адресаты и не тома из замечания, ДРУГОГО
+    пускового комплекса (доработка R-A-07; см. foreign_volume_split); по порядку номеров. Нет томов-адресатов или томов
+    ООС — []."""
+    return foreign_volume_split(a, oos_toks, project)[0]
+
+
+def foreign_volume_split(a: dict, oos_toks, project: str | None = None) -> tuple[list[str], list[str]]:
+    """(тома другого ПК, тома с неизвестным ПК) среди томов ООС, названных в текстах ответа (не адресаты и не из
+    замечания). ПК — по титулам (pk_of): ПК тома и всех томов-адресатов известны и разные — «другой том ООС» (правка
+    вручную); тот же ПК (книги одного ПК) — не пометка; ПК хоть одного не известен — мягкая пометка без перевода в ручные."""
     oos = {str(t) for t in (oos_toks or ())}
     tv = {str(t) for t in (a.get("target_volumes") or [])}
     if not oos or not tv:
-        return []
+        return [], []
     allowed = tv | _vol_tokens_of(a.get("remark") or "")
     found: set[str] = set()
     for f, t in _fvol_texts(a):
         if _expert_field(a, f):
             continue
         found |= (_vol_tokens_of(t) & oos) - allowed
-    return sorted(found, key=lambda x: tuple(int(p) for p in x.split(".") if p.isdigit()))
+    tpk = {pk_of(t, project) for t in tv}
+    hard, soft = [], []
+    for x in sorted(found, key=lambda x: tuple(int(p) for p in x.split(".") if p.isdigit())):
+        xp = pk_of(x, project)
+        if xp and None not in tpk:
+            if xp not in tpk:
+                hard.append(x)
+        else:
+            soft.append(x)
+    return hard, soft
 
 
 def foreign_volume_in_shall(a: dict, shall: str, tok: str = "") -> list[str]:
