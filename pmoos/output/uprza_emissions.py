@@ -422,6 +422,7 @@ def _parse_row(lines: list[tuple], i: int, m, total_block: bool,
     j = i + 1
     known = known if known is not None else _known_codes()
     crit, crit_val, klass = "", None, ""
+    crit_txt = ""                        # v0.62 (аудит, C-08): значение критерия текстом, как в томе («0,20000»)
     # продолжение наименования (до 3 строк без чисел/критерия/класса); строка «хвост названия +
     # критерий» («(в пересчете на углерод) ПДК м/р 5,00000») входит в название целиком
     while j < n and j <= i + 3:
@@ -441,6 +442,7 @@ def _parse_row(lines: list[tuple], i: int, m, total_block: bool,
     if mc0:      # критерий в строке названия («… ПДК м/р 1,00»)
         crit = _crit_name(mc0.group(1))
         crit_val = _num(mc0.group(2)) if mc0.group(2) else None
+        crit_txt = _num_text(mc0.group(2)) if mc0.group(2) else ""
         name = (name[:mc0.start()] + " " + name[mc0.end():]).strip()
     vals: list[str | None] = []
     k = j
@@ -452,10 +454,12 @@ def _parse_row(lines: list[tuple], i: int, m, total_block: bool,
         if mc and not crit and not vals and mc.start() == 0:
             crit = _crit_name(mc.group(1))
             crit_val = _num(mc.group(2)) if mc.group(2) else None
+            crit_txt = _num_text(mc.group(2)) if mc.group(2) else ""
             k += 1
             continue
         if crit and crit_val is None and not vals and _INT_RX.match(s):
             crit_val = float(s)          # «ОБУВ» + «50» на следующей строке
+            crit_txt = s.strip()
             k += 1
             continue
         if _CLASS_RX.match(s) and not klass and not vals:
@@ -471,6 +475,7 @@ def _parse_row(lines: list[tuple], i: int, m, total_block: bool,
                     vals.append(None)
                 elif crit and crit_val is None and not vals and len(toks) == 1:
                     crit_val = _num(tok)  # значение критерия (ПДК м/р ⏎ 0,20000) — не выброс
+                    crit_txt = _num_text(tok)
                 else:
                     vals.append(tok)
                 if len(vals) >= 2:
@@ -492,7 +497,7 @@ def _parse_row(lines: list[tuple], i: int, m, total_block: bool,
     if ty_t is None:
         return None, i + 1
     row = {"code": code, "name": re.sub(r"\s+", " ", name).strip(" ;,"), "_comma": name.rstrip().endswith(","),
-           "criterion": crit, "criterion_value": crit_val, "class": klass,
+           "criterion": crit, "criterion_value": crit_val, "criterion_value_text": crit_txt, "class": klass,
            "g_s": _num(gs_t) if gs_t is not None else None, "t_year": _num(ty_t),
            "g_s_text": _num_text(gs_t) if gs_t is not None else "", "t_year_text": _num_text(ty_t)}
     return row, k

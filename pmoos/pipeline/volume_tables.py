@@ -911,22 +911,38 @@ def caption(t: dict, num: str) -> str:
 
 
 def emission_md(t: dict, num: str) -> str:
-    """Таблица выбросов тома в markdown: значения — текстом, как в томе (без округления и пересчёта)."""
+    """Таблица выбросов тома в markdown: значения — текстом, как в томе (без округления и пересчёта).
+    v0.62 (аудит, C-08): и графы тома «Использ. критерий» и «Значение критерия, мг/м³» (раньше программа их читала, но в
+    таблицу не выводила); критерий или его значение в томе не прочитаны — прочерк."""
     out = [caption(t, num), "",
-           "| Код | Наименование вещества | Класс опасности | Выброс, г/с | Выброс, т/год |",
-           "| --- | --- | --- | --- | --- |"]
+           "| Код | Наименование вещества | Использ. критерий | Значение критерия, мг/м³ | Класс опасности | Выброс, г/с | "
+           "Выброс, т/год |",
+           "| --- | --- | --- | --- | --- | --- | --- |"]
     multi = len(t["blocks"]) > 1 or any(b["kind"] == ue.KIND_TOTAL for b in t["blocks"])
     for b in t["blocks"]:
         if multi and b["head"] and not (t.get("year") and b["head"].startswith(t["year"])):
-            out.append(f"|  | {_cell(b['head'])} |  |  |  |")
+            out.append(f"|  | {_cell(b['head'])} |  |  |  |  |  |")
         for r in b["rows"]:
-            out.append(f"| {r['code']} | {_cell(r['name'])} | {_cell(r.get('class') or '')} | "
+            out.append(f"| {r['code']} | {_cell(r['name'])} | {_cell(r.get('criterion') or '-')} | "
+                       f"{_cell(_crit_value_text(r))} | {_cell(r.get('class') or '')} | "
                        f"{_cell(r.get('g_s_text') or '-')} | {_cell(r.get('t_year_text') or '')} |")
         tot = b.get("total")
         if tot:
-            out.append(f"|  | Всего веществ: {tot.get('n')} |  | {_cell(tot.get('g_s') or '-')} | "
+            out.append(f"|  | Всего веществ: {tot.get('n')} |  |  |  | {_cell(tot.get('g_s') or '-')} | "
                        f"{_cell(tot.get('t_year') or '')} |")
     return "\n".join(out)
+
+
+def _crit_value_text(r: dict) -> str:
+    """v0.62 (аудит, C-08): значение критерия — текстом, как в томе («0,20000», «50»); разбор прежней версии (без текста)
+    — из числа; не прочитано — прочерк."""
+    t = str(r.get("criterion_value_text") or "").strip()
+    if t:
+        return t
+    v = r.get("criterion_value")
+    if isinstance(v, (int, float)):
+        return ue._num_text(format(v, "f").rstrip("0").rstrip(".") or "0") if v == v else "-"
+    return "-"
 
 
 def waste_md(t: dict, num: str) -> str:
