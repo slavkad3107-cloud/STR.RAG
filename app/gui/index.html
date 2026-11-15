@@ -1388,9 +1388,11 @@ async function pollGen() {
   if ($("genStop")) $("genStop").disabled = !running;
   if (!s.status || s.status === "idle") { box.textContent = ""; return; }
   const prog = s.total ? ` ${s.done || 0}/${s.total} глав` : "";
-  const ru = {running: "⏳ идёт", done: "✅ готово", stopped: "⏹ остановлено", error: "⚠ ошибка"}[s.status] || s.status;
+  // D-15: «partial» — часть подразделов не сформирована из-за сбоя ИИ/поиска; «paused» — остановлено «Стоп»
+  const ru = {running: "⏳ идёт", done: "✅ готово", stopped: "⏹ остановлено", error: "⚠ ошибка",
+              partial: "⚠ сформировано не полностью", paused: "⏹ остановлено"}[s.status] || s.status;
   box.innerHTML = `${ru}${prog}: ${esc(s.message || "")}` +
-    (s.output && s.status === "done"
+    (s.output && ["done", "partial", "paused"].includes(s.status)
       ? ` <button class="sec" id="genOpen">Открыть документ</button>` : "");
   if ($("genOpen")) $("genOpen").onclick = () => openPath(s.output);
 }

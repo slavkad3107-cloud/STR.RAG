@@ -406,6 +406,18 @@ def placeholder_text(unit: dict, extra_need: str = "", hits: int = 0,
     return "\n".join(lines)
 
 
+
+def failure_placeholder(unit: dict, kind: str, error: str, *, hits: int = 0, sources: list[str] | None = None) -> str:
+    """D-15: заглушка подраздела, НЕ сформированного из-за сбоя ИИ или поиска (а не из-за нехватки данных):
+    честная причина и что делать — повторить генерацию (повтор сделает только такие подразделы)."""
+    what = ("сбой поиска по базе проекта" if kind == "search" else "сбой ИИ — модель недоступна или не ответила")
+    lines = [f"◈ ПОДРАЗДЕЛ НЕ СФОРМИРОВАН: {what} ({_clip(error, 160)}). Это не нехватка данных — повторите "
+             "генерацию: повторный запуск сделает только такие подразделы."]
+    found = _pages_by_file(sources)
+    if hits and found:
+        lines.append(f"Найденные страницы базы (ИИ их не обработал): {found}.")
+    return "\n".join(lines)
+
 # ───────────────────── состояние фонового процесса ─────────────────────
 def _state_path(project: str) -> Path:
     return project_paths(project)["root"] / "section_gen_state.json"
@@ -1075,12 +1087,14 @@ def default_retriever(cfg, project: str, object_type: str, target: str) -> Calla
     exclude = [target] if target else None
 
     def run(query: str) -> list[dict]:
+        run.last_error = ""  # type: ignore[attr-defined]
         try:
             return retr.batch_search(project, [query], sections=None,
                                      exclude_sections=exclude,
                                      top=int(cfg.get("gen.top_k", 12)))[0]
         except Exception as e:  # noqa: BLE001
             print(f"[gen] поиск: {e}", flush=True)
+            run.last_error = str(e)[:200] or type(e).__name__  # type: ignore[attr-defined]  # D-15: сбой ≠ «данных нет»
             return []
     def run_target(query: str) -> list[dict]:
         """Фрагменты САМОГО раздела (существующие тома ООС в базе) — для второго захода."""
@@ -7722,6 +7736,70 @@ def _substantial(text: str) -> bool:
     return letters >= 200 or (letters >= 60 and bool(_REF_STRIP_RX.search(body)))
 
 
+
+# ───────────── D-15 (v0.62): несвязный ответ ИИ и подраздел без единой ссылки ─────────────
+_GARBAGE_HEAD_RX = re.compile(
+    r"(?:<!doctype|<html|<\?xml|\{\s*[\"'](?:error|detail|message|code)[\"']|traceback \(most recent call last\)"
+    r"|error code\s*:|(?:null|none|undefined)\s*$)", re.I)
+_REFUSAL_RX = re.compile(
+    r"(?:извините|к сожалению|прошу прощения)[^\n]{0,60}?(?:не могу|не в состоянии|не имею возможности)"
+    r"|\bI(?:'m| am) (?:sorry|unable)\b|\bas an AI\b|\bI can(?:not|'t)\b"
+    r"|надеюсь,? (?:это|мой ответ) поможет|дайте (?:мне )?знать|с радостью помогу|вот подраздел,? который", re.I)
+NO_REFS_MARK = "◈ ПРОВЕРИТЬ: в подразделе нет ни одной ссылки на исходные данные — сверьте каждое утверждение с документами проекта."
+
+
+def _repeats(lines: list[str]) -> str:
+    """Одна и та же фраза (≥ 25 знаков) ≥ 5 раз и не меньше половины всех фраз — сбойный ответ «по кругу»."""
+    from collections import Counter
+    sents: list[str] = []
+    for ln in lines:
+        if ln.count("|") >= 2:
+            continue                          # одинаковые строки таблиц бывают законно
+        for s in re.split(r"(?<=[.!?…])\s+", ln):
+            k = re.sub(r"\W+", " ", s.lower()).strip()
+            if len(k) >= 25:
+                sents.append(k)
+    if len(sents) < 6:
+        return ""
+    _top, c = Counter(sents).most_common(1)[0]
+    return f"одна и та же фраза повторена {c} раз" if c >= 5 and c * 2 >= len(sents) else ""
+
+
+def _incoherent(text: str, strict: bool = False) -> str:
+    """Причина, по которой ответ ИИ — не текст подраздела, или «» (D-15): страница/код ошибки, «null», ответ не на
+    русском, отказ или рассуждения ИИ без единой ссылки, повторы. strict — ответ без строки «СТАТУС»: нужен ещё и
+    содержательный текст (_substantial). Один заголовок без текста — тоже не текст; пустой ответ и ответ из одних
+    «◈»-строк — прежние правила (_empty_reason / честные пометки). Линейное время на длинном сбойном ответе."""
+    lines = [ln for ln in (text or "").splitlines() if ln.strip() and "◈" not in ln]
+    content = [ln for ln in lines if _heading_of(ln) is None and not re.match(r"\s*#", ln)]
+    if not content:                           # только заголовок(и) — не текст; только «◈»-строки — честные пометки
+        return "в ответе только заголовок, без текста" if lines else ""
+    body = "\n".join(content)
+    if _GARBAGE_HEAD_RX.match(body.lstrip()):
+        return "вместо текста служебный ответ (страница или код ошибки)"
+    tables = sum(1 for ln in content if ln.count("|") >= 2)
+    has_ref = bool(_REF_RX.search(body))
+    cyr = len(re.findall(r"[А-Яа-яЁё]", body))
+    if not tables and not has_ref and cyr < 40:
+        return ("в ответе нет текста на русском языке" if len(re.findall(r"[A-Za-z]", body)) > cyr
+                else "слишком короткий ответ без ссылок на источники")
+    if not has_ref and _REFUSAL_RX.search(body):
+        return "вместо текста отказ или рассуждения ИИ"
+    rep = _repeats(content)
+    if rep:
+        return rep
+    if strict and not tables and not _substantial(body):
+        return "нет строки «СТАТУС» и содержательного текста"
+    return ""
+
+
+def mark_no_refs(text: str) -> str:
+    """D-15: в тексте подраздела (кроме строк «◈») нет ни одной ссылки [источник] — пометка первой строкой."""
+    body = [ln for ln in (text or "").splitlines() if ln.strip() and "◈" not in ln]
+    if not body or any(_REF_RX.search(ln) for ln in body):
+        return text
+    return NO_REFS_MARK + "\n" + text
+
 # ───────────── обрыв ответа ИИ (Т8, Н8: таблица 5.4.2 кончалась строкой «| ПК 3 | У |» при max_tokens = 3 500) ─────────────
 _GEN_TOKENS = 3500               # длина ответа ИИ на подраздел (как было)
 _GEN_TOKENS_RETRY = 6000         # повтор оборванного ответа — с запасом (свежие бесплатные модели дают 8k+ на ответ)
@@ -8194,6 +8272,17 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                    "chapter_title": u.get("chapter", ""), "chapter_n": u.get("chapter_n", ""),
                    "sources": srcs[:12], "hits": len(hits), "placeholder": False,
                    "needs": needs}
+            serr = str(getattr(retrieve, "last_error", "") or "")
+            if not hits and serr:
+                # D-15: СБОЙ ПОИСКА (база занята и т. п.) — не «в базе нет данных»; не запоминаем: повторный запуск
+                # сделает подраздел заново
+                res.update(text=failure_placeholder(u, "search", serr), placeholder=True, failed="search",
+                           fail_reason=f"сбой поиска по базе проекта ({_clip(serr, 160)})")
+                results.append(res)
+                _progress(project, total, k, f"Подраздел {n}: сбой поиска по базе — не сформирован.")
+                print(f"[gen] подраздел {n}: сбой поиска по базе ({_clip(serr, 160)}) — не сформирован, "
+                      f"повторный запуск сделает его заново", flush=True)
+                continue
             if not hits:
                 # ДАННЫХ НЕТ — ИИ не зовём, подраздел остаётся пустым с перечнем,
                 # что добавить (ТЗ 08.09: «где информации не хватает — раздел
@@ -8212,14 +8301,20 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             user1 = _USER.format(target=tname, n=n, chapter=chapter, needs=needs,
                                  indicators=indicators, fragments=frag1)
             ai_failed = False
+            ai_err = ""
             trunc = ""
             try:
                 raw, trunc = ask_full([sys_msg, {"role": "user", "content": user1}], str(n))
             except Exception as e:  # noqa: BLE001
                 ai_failed = True
+                ai_err = str(e)[:160] or type(e).__name__     # D-15: сбой ИИ — отдельный признак
                 raw = (f"СТАТУС: НЕДОСТАТОЧНО — нужно: повторить генерацию, ИИ недоступен "
                        f"({str(e)[:160]})")
             ok, need, text = _parse_status(raw)
+            no_status = not ai_failed and bool((raw or "").strip()) and _status_search(raw or "") is None
+            if no_status:                     # D-15: раньше такой ответ молча считался «достаточным»
+                print(f"[gen] подраздел {n}: в ответе ИИ нет строки «СТАТУС» — текст принимается, только если он "
+                      f"связный и содержательный", flush=True)
             last = {"raw": raw if not ai_failed else "", "trunc": trunc}   # ответ последнего прохода (Т10: заглушка)
             ctx = frag1 + "\n" + indicators
             frag_used, mode = frag1, "main"
@@ -8319,6 +8414,13 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                         alt_on["provider"] = ""
             if alt_used:
                 res["alt_model"] = alt_used
+            incoh = ""
+            if ok and text.strip() and not ai_failed:
+                # D-15: страница ошибки, «null», отказ, «Надеюсь, это поможет», повторы — заглушка, а не текст
+                incoh = _incoherent(text, strict=no_status and mode == "main")
+                if incoh:
+                    print(f"[gen] подраздел {n}: в ответе ИИ нет связного текста ({incoh}) — заглушка", flush=True)
+                    ok = False
             net_failed = ai_failed or bool(pass2_error or retry_error)
             res["ctx_fragments"], res["ctx_mode"] = frag_used, mode
             if not ok or not text.strip():
@@ -8326,17 +8428,34 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                 # Т10 (Т10-Н9): сырой ответ ИИ последнего прохода — и для заглушки (причину пустого «Введения» прогона 8
                 # по данным проверить было нельзя); причина — по ответу: оборван / один заголовок / «недостаточно»
                 why = _empty_reason(last["raw"], last["trunc"]) if not net_failed else ""
+                if incoh:
+                    why = f"в ответе ИИ нет связного текста — {incoh}"
+                elif not net_failed and not (last["raw"] or "").strip():
+                    why = "ИИ вернул пустой ответ"        # D-15: не «ИИ счёл данные недостаточными»
+                if incoh or (not net_failed and why == "ИИ вернул пустой ответ"):
+                    res["failed"] = "ai"
+                    res["fail_reason"] = why
                 if last["raw"]:
                     res["raw_text"] = last["raw"]
+                elif incoh:
+                    res["raw_text"] = text
                 res.update(text=placeholder_text(u, need_c, hits=len(hits), sources=srcs, target_sources=tsrcs,
                                                  retried=bool(res.get("retried")), retry_error=retry_error,
                                                  pass2_error=pass2_error, ai_reason=why),
                            placeholder=True, ai_need=need_c, target_sources=tsrcs[:12], empty_reason=why)
+                if ai_failed:                 # D-15: ИИ недоступен — не «ИИ счёл фрагменты недостаточными»
+                    res.update(text=failure_placeholder(u, "ai", ai_err, hits=len(hits), sources=srcs),
+                               ai_need="", failed="ai", fail_reason=f"сбой ИИ ({_clip(ai_err, 160)})")
+                elif pass2_error or retry_error:
+                    res.update(failed="ai", fail_reason=f"сбой ИИ на повторном запросе ({_clip(pass2_error or retry_error, 160)})")
             else:
                 res["raw_text"] = text        # ответ ИИ до сторожей — в section_gen_context.json (Т9: перепроверка)
                 vti: dict = {}
                 text = finalize_unit_text(text, str(n), chapter, context=ctx, pk_vals=pk_vals, files=files,
                                           meanings=meanings, pages=pages, valid_pks=valid, vtables=vtab, vt_info=vti)
+                text = mark_no_refs(text)     # D-15: ни одной ссылки на исходные данные — «◈ ПРОВЕРИТЬ»
+                if net_failed:                # текст есть, но часть заходов сорвалась — подраздел сделается заново
+                    res.update(failed="ai", fail_reason=f"сбой ИИ на одном из заходов ({_clip(pass2_error or retry_error, 160)})")
                 if vti.get("tables"):
                     res["vtables"] = vti["tables"]
                     print(f"[gen] подраздел {n}: таблиц из томов ООС {len(vti['tables'])} ("
@@ -8375,7 +8494,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             results.append(res)
             # ЖУРНАЛ ПОДРАЗДЕЛА (Т9): кто писал, сколько обращений, повтор при обрыве, пометки по видам, время
             st_m = _mark_stats(res.get("text", ""))
-            print(f"[gen] подраздел {n} готов: " + (f"пустой ({res.get('empty_reason') or 'ИИ счёл данные недостаточными'})"
+            print(f"[gen] подраздел {n} готов: " + (f"пустой ({res.get('fail_reason') or res.get('empty_reason') or 'ИИ счёл данные недостаточными'})"
                                                if res.get("placeholder") else
                                                {"main": "по разделам-источникам", "target": "по существующему тому",
                                                 "partial": "частично"}.get(mode, mode))
@@ -8386,7 +8505,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                   + (f", сбой ИИ: {pass2_error or retry_error}" if (pass2_error or retry_error) else "")
                   + "; ◈ " + (", ".join(f"{a} {b}" for a, b in st_m.items()) or "нет")
                   + f"; {time.time() - t_u:.0f} с", flush=True)
-            if not net_failed:                # отказ/сбой ИИ (в т. ч. во 2-м заходе и повторе) не запоминаем —
+            if not net_failed and not res.get("failed"):   # отказ/сбой ИИ (в т. ч. во 2-м заходе и повторе) не запоминаем —
                 cached[str(n)] = res          # подраздел сформируется заново при перезапуске (ревью)
                 _save_partial(project, sig, cached)
             _progress(project, total, k, f"Подраздел {n} ({k}/{total}) готов"
@@ -8416,25 +8535,49 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                   + f"); {time.time() - t_v:.1f} с", flush=True)
         except Exception as e:  # noqa: BLE001 — поиск вторичен: пометки остаются как есть
             print(f"[gen] поиск перед «◈ ВНЕСТИ» не выполнен ({str(e)[:160]})", flush=True)
-    out = _write_docx(project, target, tname, results, indicators, appendix=appendix, lit_hint=lit_hint)
+    # D-15: остановленный или со сбойными подразделами документ — в отдельный файл «…_НЕПОЛНЫЙ_<N>-из-<всего>.docx»;
+    # прежний полный документ не затирается огрызком
+    failed_n = [str(r.get("n")) for r in results if r.get("failed")]
+    formed = sum(1 for r in results if not r.get("placeholder"))
+    n_ok = len(results) - len(failed_n)
+    inc_path, inc_note = None, ""
+    if len(results) < total or failed_n:
+        inc_path = (project_paths(project)["out"]
+                    / f"ГЕНЕРАЦИЯ_{target}_{project}_НЕПОЛНЫЙ_{n_ok}-из-{total}.docx".replace("/", "_"))
+        inc_note = ("◈ ДОКУМЕНТ НЕПОЛНЫЙ: "
+                    + (f"генерация остановлена — обработано {len(results)} из {total} подразделов. " if len(results) < total
+                       else f"сформировано {formed} из {total} подразделов. ")
+                    + (f"Не сформированы из-за сбоя ИИ или поиска: {', '.join(failed_n)} — повторный запуск генерации "
+                       f"сделает только их. " if failed_n else "")
+                    + "Полный документ прошлого запуска (если был) не изменён.")
+    out = _write_docx(project, target, tname, results, indicators, appendix=appendix, lit_hint=lit_hint,
+                      out_path=inc_path, incomplete_note=inc_note)
     _save_context(project, results, indicators, indicators_t)
     done_all = len(results) == total
     tot_m: dict[str, int] = {}
     for r in results:
         for a, b in _mark_stats(r.get("text", "")).items():
             tot_m[a] = tot_m.get(a, 0) + b
-    print(f"[gen] {'завершено' if done_all else 'остановлено'}: {len(results)} из {total} подразделов → {out.name}; ◈ "
+    print(f"[gen] {'завершено' if done_all else 'остановлено'}: {len(results)} из {total} подразделов"
+          + f" (с текстом {formed}, пустых {len(results) - formed}"
+          + (f", сбой ИИ/поиска {len(failed_n)}: {', '.join(failed_n)}" if failed_n else "") + ")"
+          + f" → {out.name}; ◈ "
           + (", ".join(f"{a} {b}" for a, b in tot_m.items()) or "нет")
           + (f"; {(time.time() - t_all) / 60:.1f} мин" if 't_all' in locals() else ""), flush=True)
-    if done_all:
+    if done_all and not failed_n:     # D-15: пока есть сбойные подразделы — готовые хранятся для повтора
         try:
             _partial_path(project).unlink()
         except OSError:
             pass
+    fail_msg = (f"; {len(failed_n)} — сбой ИИ/поиска ({', '.join(failed_n[:8])}{'…' if len(failed_n) > 8 else ''}), "
+                f"повторный запуск сделает только их" if failed_n else "")
     _progress(project, total, len(results),
-              (f"Готово: {len(results)} глав → {out.name}" if done_all
-               else f"Остановлено: {len(results)}/{total} глав сохранено → {out.name}"),
-              status="done" if done_all else "paused", output=str(out))
+              (f"Готово: {len(results)} глав → {out.name}" if done_all and not failed_n
+               else f"Сформировано {formed} из {total}{fail_msg} → {out.name}" if done_all
+               else f"Остановлено: {len(results)}/{total} глав сохранено{fail_msg} → {out.name} "
+                    f"(прежний полный документ не изменён)"),
+              status="done" if done_all and not failed_n else "partial" if done_all else "paused",
+              output=str(out), failed=len(failed_n))
     return out
 
 
@@ -8725,7 +8868,8 @@ def _checks_of(r: dict) -> list[str]:
 
 
 def _write_docx(project: str, target: str, tname: str, results: list[dict],
-                indicators: str, *, out_path=None, appendix: list[str] | None = None, lit_hint: str = "") -> Path:
+                indicators: str, *, out_path=None, appendix: list[str] | None = None, lit_hint: str = "",
+                incomplete_note: str = "") -> Path:
     from docx import Document
     from docx.enum.text import WD_COLOR_INDEX
     from docx.shared import Pt, RGBColor
@@ -8742,6 +8886,11 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
         "тому), — «◈ ПРОВЕРИТЬ». Документ требует проверки инженером и нормоконтроля.")
     p.runs[0].font.size = Pt(9)
     p.runs[0].font.color.rgb = RGBColor(0x66, 0x66, 0x66)
+    if incomplete_note:                       # D-15: документ остановленного запуска / со сбойными подразделами
+        rn = doc.add_paragraph().add_run(incomplete_note)
+        rn.bold = True
+        rn.font.highlight_color = WD_COLOR_INDEX.YELLOW
+        rn.font.color.rgb = RGBColor(0xB0, 0x30, 0x00)
     _add_toc(doc)
     gaps: list[str] = []
     checks: list[str] = []
@@ -8811,8 +8960,12 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
         for r in empty:
             c = tbl.add_row().cells
             c[0].text = f"{r['n']}. {r['chapter']}"
-            c[1].text = _join_need(r.get("ai_need") or "",
-                                   ("По форме раздела: " + _tidy(r.get("needs", ""))) if r.get("needs") else "")
+            if r.get("failed"):               # D-15: сбой ИИ/поиска — не «чего не хватает в базе»
+                c[1].text = (f"Повторите генерацию: {_tidy(r.get('fail_reason') or 'сбой ИИ или поиска')}."
+                             + (f" {_join_need(r.get('ai_need') or '')}" if r.get("ai_need") else ""))
+            else:
+                c[1].text = _join_need(r.get("ai_need") or "",
+                                       ("По форме раздела: " + _tidy(r.get("needs", ""))) if r.get("needs") else "")
     if gaps:
         _heading(doc, "Ведомость недостающих данных внутри текста (◈ ВНЕСТИ)", 1)
         for g in dict.fromkeys(gaps):         # v0.58: одинаковые строки — один раз
@@ -8828,7 +8981,25 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
     else:
         out = project_paths(project)["out"] / f"ГЕНЕРАЦИЯ_{target}_{project}.docx".replace("/", "_")
     out.parent.mkdir(parents=True, exist_ok=True)
-    doc.save(str(out))
+    # D-15: запись через временный файл + os.replace — сбой посреди записи не портит прежний документ
+    # (сборка пакета — в памяти: python-docx при сбое не закрывает свой zip, и файл-заготовка оставался бы занят)
+    import io as _io
+    buf = _io.BytesIO()
+    doc.save(buf)
+    tmp = out.with_name(out.stem + f".{os.getpid()}.tmp.docx")
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(buf.getvalue())
+        os.replace(str(tmp), str(out))
+    except PermissionError as e:
+        raise PermissionError(e.errno, f"файл «{out.name}» открыт в другой программе (Word?) — закройте его и "
+                                       f"запустите генерацию снова: готовые подразделы сохранены, повтор возьмёт их",
+                              str(out)) from e
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
     return out
 
 
