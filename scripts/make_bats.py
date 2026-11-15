@@ -35,9 +35,14 @@ def build() -> str:
         f'set "PYC={_p(".venv", "Scripts", "python.exe")}"',
         f'if exist "%PYC%" goto RUN',
         "echo [ERROR] Environment not found. Run install.bat first.",
+        ":FAIL",
         "pause",
         "exit /b 1",
         ":RUN",
+        # D-11: питон окружения должен запускаться (битый venv после удаления/обновления
+        # Python раньше давал мгновенно закрывшееся окно сервера без единого слова)
+        '"%PYC%" -c "import sys" >nul',
+        "if errorlevel 1 goto BROKEN",
         "rem -- napominanie pro install (BEZ pause: ne blokiruet zapusk) --",
         'set "REQHASH="',
         "for /f \"skip=1 tokens=1\" %%h in ('certutil -hashfile requirements.txt SHA256 2^>nul') do if not defined REQHASH set \"REQHASH=%%h\"",
@@ -47,6 +52,14 @@ def build() -> str:
         "rem -- server v OTDELNOM svyornutom okne; on SAM otkroet brauzer kogda",
         "rem -- budet gotov. Eto okno bat srazu zakryvaetsya.",
         f'start "STROY.RAG" /min "%PYC%" {srv}',
+        "exit /b 0",
+        ":BROKEN",
+        "echo.",
+        "echo [ОШИБКА] Python окружения программы не запускается:",
+        "echo     %PYC%",
+        "echo Обычно так бывает после удаления или обновления Python.",
+        "echo Удалите папку venv (она в пути выше) и запустите install.bat.",
+        "goto FAIL",
         "",
     ]
     text = "\r\n".join(lines)

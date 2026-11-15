@@ -23,25 +23,31 @@ echo     New app versions REUSE this - nothing is downloaded twice.
 if exist "%VENV%\Scripts\activate.bat" goto VENVOK
 python -m venv "%VENV%"
 :VENVOK
+set "VPY=%VENV%\Scripts\python.exe"
+if not exist "%VPY%" goto VENVFAIL
+"%VPY%" -c "import sys" >nul
+if errorlevel 1 goto VENVFAIL
+REM D-11: stamp is written again ONLY after a successful import check
+if exist "%VENV%\requirements.sha256" del "%VENV%\requirements.sha256" >nul 2>nul
 call "%VENV%\Scripts\activate.bat"
 
 echo.
 echo [2/5] Upgrading pip ...
-python -m pip install --upgrade pip --timeout 30 --retries 2
+"%VPY%" -m pip install --upgrade pip --timeout 30 --retries 2
 
 echo.
 echo [3/5] Installing PyTorch (CPU build - works on any computer) ...
 echo     Small download, no NVIDIA drivers needed. GPU users: see README, section GPU.
-pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu --timeout 180 --retries 10
+"%VPY%" -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu --timeout 180 --retries 10
 if not errorlevel 1 goto TORCHOK
 echo WARNING: CPU torch index failed. Trying default PyPI ...
-pip install torch==2.6.0 --timeout 180 --retries 10
+"%VPY%" -m pip install torch==2.6.0 --timeout 180 --retries 10
 :TORCHOK
 
 echo.
 echo [4/5] Installing dependencies (NumPy + the rest) ...
 echo     Attempt 1: default index, fail-fast ...
-pip install --prefer-binary --timeout 60 --retries 2 -r requirements.txt
+"%VPY%" -m pip install --prefer-binary --timeout 60 --retries 2 -r requirements.txt
 if not errorlevel 1 goto DEPSOK
 
 echo.
@@ -51,16 +57,20 @@ set PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 set PIP_TRUSTED_HOST=pypi.tuna.tsinghua.edu.cn
 
 echo     Attempt 2: same packages from the mirror ...
-pip install --prefer-binary --timeout 120 --retries 10 -r requirements.txt
+"%VPY%" -m pip install --prefer-binary --timeout 120 --retries 10 -r requirements.txt
 if not errorlevel 1 goto DEPSOK
 
 echo.
 echo     Attempt 3: installing packages ONE BY ONE from the mirror (kept on success) ...
 for /f "usebackq eol=# tokens=1 delims= " %%P in ("requirements.txt") do (
   echo        package: %%P
-  pip install --prefer-binary --timeout 120 --retries 10 "%%P"
+  "%VPY%" -m pip install --prefer-binary --timeout 120 --retries 10 "%%P"
 )
 :DEPSOK
+echo.
+echo Checking that the key packages import ...
+"%VPY%" -c "import torch, qdrant_client, fitz, docx, yaml, sentence_transformers, rank_bm25, openpyxl"
+if errorlevel 1 goto DEPSFAIL
 REM ╨и╤В╨░╨╝╨┐ ╨╖╨░╨▓╨╕╤Б╨╕╨╝╨╛╤Б╤В╨╡╨╣: STROYRAG.bat (the Cyrillic-named launcher in this folder) ╤Б╤А╨░╨▓╨╜╨╕╨▓╨░╨╡╤В ╤Е╤Н╤И requirements.txt ╤Б ╤Н╤В╨╕╨╝ ╤Д╨░╨╣╨╗╨╛╨╝
 REM ╨╕ ╨┐╤А╨╕ ╤А╨░╤Б╤Е╨╛╨╢╨┤╨╡╨╜╨╕╨╕ ╨┐╤А╨╡╨┤╤Г╨┐╤А╨╡╨╢╨┤╨░╨╡╤В, ╤З╤В╨╛ ╨╜╤Г╨╢╨╡╨╜ ╨┐╨╛╨▓╤В╨╛╤А╨╜╤Л╨╣ install.bat.
 set "REQHASH="
@@ -71,7 +81,7 @@ echo.
 echo [5/5] Downloading AI models (bge-m3 + reranker, ~3.4 GB) and SELF-TEST ...
 echo     First install may take 10-30 minutes depending on the network.
 echo     Re-run resumes the download; progress bars are shown below.
-python setup_models.py
+"%VPY%" setup_models.py
 if errorlevel 1 (
   echo.
   echo [WARNING] Model download or self-test failed. The app will still start.
@@ -81,8 +91,8 @@ if errorlevel 1 (
 
 echo.
 echo Verifying NumPy + GPU ...
-python -c "import numpy; print('NumPy:', numpy.__version__)"
-python -c "import torch; print('CUDA available:', torch.cuda.is_available())"
+"%VPY%" -c "import numpy; print('NumPy:', numpy.__version__)"
+"%VPY%" -c "import torch; print('CUDA available:', torch.cuda.is_available())"
 
 echo.
 echo.
@@ -108,8 +118,34 @@ echo ------------------------------------------------------------
 echo   API keys file: %PMOOS_DATA%\.env  (or set keys in the app sidebar)
 echo   Old ".venv" folders inside previous app copies can be deleted.
 echo ============================================================
+chcp 866 >nul
+echo   Установка завершена - готово. Запуск программы: СТРОЙРАГ.bat
 pause
 goto END
+
+:VENVFAIL
+chcp 866 >nul
+echo.
+echo [ОШИБКА] Окружение Python программы не создано или не запускается:
+echo     %VENV%
+echo Установка НЕ выполнена. Что сделать:
+echo   1) установите Python 3.10-3.12 с сайта python.org (галочка Add Python to PATH);
+echo   2) удалите папку venv по пути выше, если она есть, и запустите install.bat ещё раз.
+pause
+exit /b 1
+
+:DEPSFAIL
+chcp 866 >nul
+echo.
+echo ============================================================
+echo [ОШИБКА] Установка НЕ завершена: нужные пакеты не установились.
+echo Строкой выше Python назвал пакет, которого нет (No module named ...).
+echo Программа в таком виде работать не будет.
+echo Проверьте интернет (VPN, прокси) и запустите install.bat ещё раз -
+echo уже скачанное повторно не загружается.
+echo ============================================================
+pause
+exit /b 1
 
 :NOPY
 echo [ERROR] Python not found.

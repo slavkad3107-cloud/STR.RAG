@@ -1523,15 +1523,84 @@ def api_ai_state(q, body):
 ROUTES_JSON["ai_state"] = api_ai_state
 
 
+def _no_proxy_opener():
+    """D-10: запросы к СВОЕМУ 127.0.0.1 — мимо системного прокси. У пользователя включается
+    NekoBox (ProxyServer=127.0.0.1:12338): через него самопроверка «не отвечала» никогда,
+    и повторный запуск убивал живой сервер."""
+    import urllib.request
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _probe_port(port: int, attempts: int = 3, timeout: float = 5.0) -> str:
+    """D-10: кто на порту. 'ours' — ответил НАШ сервер (заголовок Server: STRRAG… у любого
+    ответа, в т. ч. ошибки; у старых версий — ещё и «STR.RAG» в version), 'foreign' — ответила
+    чужая программа, 'silent' — никто не ответил за attempts попыток по timeout с."""
+    import time
+    import urllib.error
+    op = _no_proxy_opener()
+    for i in range(attempts):
+        try:
+            with op.open(f"http://{HOST}:{port}/api/meta", timeout=timeout) as r:
+                if "STRRAG" in (r.headers.get("Server") or ""):
+                    return "ours"
+                try:
+                    ver = str(json.loads(r.read()).get("version", ""))
+                except Exception:  # noqa: BLE001
+                    ver = ""
+                return "ours" if "STR.RAG" in ver else "foreign"
+        except urllib.error.HTTPError as e:   # ответ с кодом ошибки — тоже ответ
+            return "ours" if "STRRAG" in (e.headers.get("Server") or "") else "foreign"
+        except Exception:  # noqa: BLE001 — нет ответа: занят, завис или ещё не слушает
+            if i + 1 < attempts:
+                time.sleep(0.5)
+    return "silent"
+
+
 def _ours_on(port: int) -> bool:
     """На порту действительно СТРОЙ.RAG? (ревью: чужой сервис на 8747 давал
     ложное «уже работает», и приложение молча не стартовало)."""
-    import urllib.request
+    return _probe_port(port) == "ours"
+
+
+def _owner_is_ours(pid: int) -> bool:
+    """D-10: владелец порта — НАШ сервер (по командной строке, а не по слову «python»)."""
     try:
-        with urllib.request.urlopen(f"http://{HOST}:{port}/api/meta", timeout=2) as r:
-            return "STR.RAG" in json.loads(r.read()).get("version", "")
+        from pmoos.core.session_guard import _cmdline, _looks_like_ours
+        return _looks_like_ours(_cmdline(pid))
     except Exception:  # noqa: BLE001
         return False
+
+
+def _prev_instance_port(me: int) -> int | None:
+    """D-10: прошлый экземпляр на ТОМ ЖЕ каталоге данных (session.pid) жив и слушает порт —
+    его порт. Второй сервер не нужен (встроенная база однопроцессная), а его
+    close_stale_sessions закрыл бы первый посреди работы."""
+    try:
+        from pmoos.core.session_guard import _listening_ports
+        from pmoos.paths import data_root
+        prev = int((data_root() / "session.pid").read_text(encoding="ascii").strip() or 0)
+    except Exception:  # noqa: BLE001
+        return None
+    if not prev or prev == me:
+        return None
+    ports = _listening_ports(prev)
+    return ports[0] if ports and _owner_is_ours(prev) else None
+
+
+def _open_url(url: str) -> None:
+    """Открыть страницу (как в _open_when_ready: os.startfile надёжнее webbrowser
+    под свёрнутым процессом)."""
+    import os
+    import webbrowser
+    try:
+        os.startfile(url)  # type: ignore[attr-defined]
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        webbrowser.open(url)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _pid_on_port(port: int) -> int | None:
@@ -1588,43 +1657,61 @@ def _parse_port(argv: list[str]) -> int | None:
     return None
 
 
+# D-11: сообщение пользователю, если main() вышел, не запустив сервер (текст, значок окна)
+_START_MSG: tuple[str, int] | None = None
+
+
 def main(open_browser: bool = True):
-    global PORT
+    global PORT, _START_MSG
     import os
     import socket
     import time
     import webbrowser
     me = os.getpid()
     PORT = _parse_port(sys.argv) or PORT
-    for port in range(PORT, PORT + 10):
+    # D-10: сперва порт прошлого экземпляра на том же каталоге данных (он мог занять не первый порт)
+    prev_port = _prev_instance_port(me)
+    order = ([prev_port] if prev_port else []) + [p for p in range(PORT, PORT + 10) if p != prev_port]
+    for port in order:
         probe = socket.socket()
         probe.settimeout(0.4)
         busy = probe.connect_ex((HOST, port)) == 0
         probe.close()
         if busy:
-            if _ours_on(port):
+            who = _probe_port(port)     # без прокси, 3 попытки по 5 с, по признаку STRRAG
+            if who == "ours":
                 # наш сервер уже РАБОТАЕТ и отвечает — второй не нужен
                 # (embedded-Qdrant однопроцессный), просто открываем браузер
                 if open_browser:
-                    webbrowser.open(f"http://{HOST}:{port}/")
+                    _open_url(f"http://{HOST}:{port}/")
                 _log(f"сервер уже работает: http://{HOST}:{port}/")
                 return
-            # порт занят, но /api/meta не ответил: либо наш ЗАЛИПШИЙ экземпляр
-            # (его добиваем — из-за него и был «зависший запуск»), либо чужой
-            # сервис (не трогаем — уходим на следующий порт). Принадлежность —
-            # по exe владельца порта (python), pid точный из netstat -ano.
-            owner = _pid_on_port(port)
-            if owner and owner != me and _is_python_pid(owner):
-                _log(f"добиваю залипший сервер (pid {owner}) на порту {port}")
-                _kill_pid(owner)
-                time.sleep(1.2)
-                PORT = port
-                break
+            if who == "silent":
+                # D-10: молчит 15 с. Если по командной строке это НАШ сервер — он занят долгой
+                # операцией (запись томов, сдаточные…) или завис; снаружи не различить, поэтому
+                # НИКОГДА не убиваем (раньше taskkill /F обрывал работу на полуслове):
+                # открываем браузер и выходим. Чужую программу тоже не трогаем.
+                owner = _pid_on_port(port)
+                if owner and owner != me and _owner_is_ours(owner):
+                    if open_browser:
+                        _open_url(f"http://{HOST}:{port}/")
+                    _log(f"сервер уже работает, но не ответил за 15 с (pid {owner}, порт {port}) — "
+                         "не трогаю" + (", открыт браузер" if open_browser else ""))
+                    _START_MSG = (
+                        "СТРОЙ.RAG уже запущен, но сейчас занят (не ответил за 15 секунд) — "
+                        "например, записывает тома или сдаточные файлы.\n\n"
+                        "Ничего не прервано. Страница в браузере откроется, когда он освободится.\n\n"
+                        "Если долго не отвечает — закройте свёрнутое окно «STROY.RAG» на панели "
+                        "задач и снова запустите СТРОЙРАГ.bat.", 0x40)
+                    return
             continue                       # чужой сервис — пробуем следующий порт
         PORT = port
         break
     else:
         _log("нет свободного порта 8747-8756")
+        _START_MSG = (f"СТРОЙ.RAG не запустился: порты {PORT}–{PORT + 9} заняты другими программами.\n\n"
+                      "Закройте лишние программы (или перезагрузите компьютер) и запустите "
+                      "СТРОЙРАГ.bat снова.", 0x10)
         return
     threading.Thread(target=startup_background, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
@@ -1635,8 +1722,8 @@ def main(open_browser: bool = True):
             import urllib.request
             for _ in range(40):
                 try:
-                    with urllib.request.urlopen(f"http://{HOST}:{PORT}/api/meta",
-                                                timeout=1):
+                    with _no_proxy_opener().open(f"http://{HOST}:{PORT}/api/meta",   # D-10
+                                                 timeout=1):
                         break
                 except Exception:  # noqa: BLE001
                     time.sleep(0.4)
@@ -1678,6 +1765,34 @@ def main(open_browser: bool = True):
         _log(f'СБОЙ serve_forever: {e!r}')
 
 
+def _start_box(text: str, icon: int = 0x10) -> None:
+    """D-11: сервер не поднялся (до открытия браузера) — окно с причиной. Окно сервера
+    свёрнуто и закрывается вместе с процессом, иначе пользователь не видит НИЧЕГО.
+    STRRAG_NO_MSGBOX=1 (проверки) — только журнал и stderr, без окна."""
+    import os
+    _log("ОКНО ПОЛЬЗОВАТЕЛЮ: " + text.replace("\n", " | "))
+    if os.environ.get("STRRAG_NO_MSGBOX"):
+        try:
+            print(text, file=sys.stderr, flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    try:
+        import ctypes
+        # MB_OK | значок | MB_SETFOREGROUND | MB_TOPMOST — поверх браузера и свёрнутых окон
+        ctypes.windll.user32.MessageBoxW(None, text, "СТРОЙ.RAG — запуск", icon | 0x10000 | 0x40000)
+    except Exception:  # noqa: BLE001 — не Windows / нет рабочего стола
+        pass
+
+
+def _log_file() -> str:
+    try:
+        from pmoos.paths import data_root
+        return str(data_root() / "gui_server.log")
+    except Exception:  # noqa: BLE001
+        return "gui_server.log"
+
+
 if __name__ == "__main__":
     _log(f"старт процесса pid={__import__('os').getpid()} argv={sys.argv}")
     try:
@@ -1685,4 +1800,9 @@ if __name__ == "__main__":
     except Exception as e:  # noqa: BLE001 — под pythonw иначе «тихо падает»
         import traceback
         _log("КРИТИЧЕСКИЙ СБОЙ ЗАПУСКА: " + traceback.format_exc())
+        _start_box(f"СТРОЙ.RAG не запустился.\n\nПричина: {type(e).__name__}: {str(e)[:300]}\n\n"
+                   f"Подробности — в журнале:\n{_log_file()}\n\n"
+                   "Если ошибка повторяется — запустите install.bat.")
         raise
+    if _START_MSG:
+        _start_box(*_START_MSG)
