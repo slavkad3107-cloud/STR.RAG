@@ -156,7 +156,14 @@ def api_upload(q, body_bytes):
         # дозагрузка по замечанию: префикс «ЗАМ№N_» — видно, к чему документ
         name = f"ЗАМ№{re.sub(_BAD_RX, '_', remark)[:12]}_{Path(name).name}"
     saved = save_bytes(q["project"], name, body_bytes)
-    return {"saved": saved}
+    return _saved_out(saved)
+
+
+def _saved_out(saved) -> dict:
+    """D-06: сохранённые + НЕ добавленные с причиной (+ что переведено в .docx)."""
+    return {"saved": list(saved),
+            "skipped": [{"name": n, "reason": r} for n, r in getattr(saved, "skipped", [])],
+            "notes": list(getattr(saved, "notes", []))}
 
 
 def api_fetch_url(q, body):
@@ -167,8 +174,9 @@ def api_fetch_url(q, body):
         from pmoos.ingest.uploads import unpack_zip_path
         saved = unpack_zip_path(body["project"], p)  # с диска, без RAM×2 (ревью)
         p.unlink(missing_ok=True)
-        return {"saved": saved}
-    return {"saved": [p.name]}
+        return _saved_out(saved)
+    from pmoos.ingest.uploads import adopt_file     # D-06: .doc → .docx, неподдерживаемое — с причиной
+    return _saved_out(adopt_file(body["project"], p))
 
 
 def api_copy_folder(q, body):
