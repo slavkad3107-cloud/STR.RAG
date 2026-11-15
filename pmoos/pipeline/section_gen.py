@@ -1098,10 +1098,12 @@ def default_retriever(cfg, project: str, object_type: str, target: str) -> Calla
             return []
     def run_target(query: str) -> list[dict]:
         """Фрагменты САМОГО раздела (существующие тома ООС в базе) — для второго захода."""
+        run_target.last_error = ""  # type: ignore[attr-defined]
         try:
             return retr.batch_search(project, [query], sections=[target], top=int(cfg.get("gen.top_k", 12)))[0]
         except Exception as e:  # noqa: BLE001
             print(f"[gen] поиск по томам раздела: {e}", flush=True)
+            run_target.last_error = str(e)[:200] or type(e).__name__  # type: ignore[attr-defined]  # D-15: сбой поиска
             return []
 
     def corpus():
@@ -7749,20 +7751,53 @@ NO_REFS_MARK = "◈ ПРОВЕРИТЬ: в подразделе нет ни од
 
 
 def _repeats(lines: list[str]) -> str:
-    """Одна и та же фраза (≥ 25 знаков) ≥ 5 раз и не меньше половины всех фраз — сбойный ответ «по кругу»."""
+    """Сбойный ответ «по кругу»: одна фраза (≥ 25 знаков, ссылки не в счёт) занимает ≥ 80 % текста (доработка по
+    проверке: порог — доля текста, а не число повторов; законный перечень «Почвы. Воздействие допустимо [ПЗ, с. 5].» в
+    шести пунктах — не сбой)."""
     from collections import Counter
     sents: list[str] = []
+    whole: list[str] = []
     for ln in lines:
         if ln.count("|") >= 2:
             continue                          # одинаковые строки таблиц бывают законно
-        for s in re.split(r"(?<=[.!?…])\s+", ln):
+        whole.append(ln)
+        for s in re.split(r"(?<=[.!?…])\s+", _REF_STRIP_RX.sub(" ", ln)):
             k = re.sub(r"\W+", " ", s.lower()).strip()
             if len(k) >= 25:
                 sents.append(k)
-    if len(sents) < 6:
+    if len(sents) < 3:
         return ""
-    _top, c = Counter(sents).most_common(1)[0]
-    return f"одна и та же фраза повторена {c} раз" if c >= 5 and c * 2 >= len(sents) else ""
+    top, c = Counter(sents).most_common(1)[0]
+    total = len(re.sub(r"\W+", " ", " ".join(whole).lower()).strip()) or 1
+    return f"одна и та же фраза повторена {c} раз" if c >= 3 and c * len(top) >= 0.8 * total else ""
+
+
+def _unmark(line: str) -> str:
+    """Строка без пометок «◈ …» (доработка по проверке): пометка в начале строки — вся строка; пометка ВНУТРИ строки
+    («Уровни шума ◈ ВНЕСТИ: …; по ПК 1 — 65 дБА [Шум.pdf, с. 2].») — только её фрагмент: до «;» или конца
+    предложения (точки внутри ссылок [ … ] не в счёт). Линейно."""
+    if "◈" not in line:
+        return line
+    if line.lstrip(" \t*_#>-•").startswith("◈"):
+        return ""
+    masked = _REF_STRIP_RX.sub(lambda m: "x" * len(m.group(0)), line)
+    out: list[str] = []
+    pos = 0
+    while True:
+        i = line.find("◈", pos)
+        if i < 0:
+            out.append(line[pos:])
+            break
+        out.append(line[pos:i])
+        j = len(line)
+        k = masked.find(";", i)
+        if k >= 0:
+            j = k + 1
+        m = re.compile(r"[.!?…](?=\s|$)").search(masked, i)
+        if m and m.end() < j:
+            j = m.end()
+        pos = j
+    return "".join(out)
 
 
 def _incoherent(text: str, strict: bool = False) -> str:
@@ -7770,7 +7805,7 @@ def _incoherent(text: str, strict: bool = False) -> str:
     русском, отказ или рассуждения ИИ без единой ссылки, повторы. strict — ответ без строки «СТАТУС»: нужен ещё и
     содержательный текст (_substantial). Один заголовок без текста — тоже не текст; пустой ответ и ответ из одних
     «◈»-строк — прежние правила (_empty_reason / честные пометки). Линейное время на длинном сбойном ответе."""
-    lines = [ln for ln in (text or "").splitlines() if ln.strip() and "◈" not in ln]
+    lines = [u for u in (_unmark(ln) for ln in (text or "").splitlines()) if u.strip()]
     content = [ln for ln in lines if _heading_of(ln) is None and not re.match(r"\s*#", ln)]
     if not content:                           # только заголовок(и) — не текст; только «◈»-строки — честные пометки
         return "в ответе только заголовок, без текста" if lines else ""
@@ -7793,9 +7828,11 @@ def _incoherent(text: str, strict: bool = False) -> str:
     return ""
 
 
-def mark_no_refs(text: str) -> str:
-    """D-15: в тексте подраздела (кроме строк «◈») нет ни одной ссылки [источник] — пометка первой строкой."""
-    body = [ln for ln in (text or "").splitlines() if ln.strip() and "◈" not in ln]
+def mark_no_refs(text: str, ai_text: str | None = None) -> str:
+    """D-15: в тексте ИИ (ai_text — ответ до постобработки: подписи таблиц, которые вставляет программа, ссылками ИИ
+    не считаются; без него — сам text) кроме пометок «◈» нет ни одной ссылки [источник] — пометка первой строкой."""
+    src = text if ai_text is None else ai_text
+    body = [u for u in (_unmark(ln) for ln in (src or "").splitlines()) if u.strip()]
     if not body or any(_REF_RX.search(ln) for ln in body):
         return text
     return NO_REFS_MARK + "\n" + text
@@ -8321,11 +8358,16 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             hits2: list[dict] = []
             tsrcs: list[str] = []
             pass2_error = retry_error = ""
+            target_err = ""                   # D-15 (доработка): сбой поиска по томам раздела во втором заходе
             if (not ok or not text.strip()) and not ai_failed and hasattr(retrieve, "target"):
                 # ВТОРОЙ ЗАХОД ПО СУЩЕСТВУЮЩИМ ТОМАМ РАЗДЕЛА (приёмка, рек. 13: расчётные главы
                 # 5.x, 8.x, 9.x, 10.x оставались пустыми — расчёты лежат только в томах ООС);
                 # показатели из томов раздела — только здесь и со смыслом из источника
                 hits2 = retrieve.target(query) or []  # type: ignore[attr-defined]
+                target_err = "" if hits2 else str(getattr(retrieve.target, "last_error", "") or "")  # type: ignore[attr-defined]
+                if target_err:
+                    print(f"[gen] подраздел {n}: сбой поиска по томам раздела ({_clip(target_err, 160)}) — второй заход "
+                          f"не выполнен", flush=True)
                 if hits2:
                     tsrcs = _sources_of(hits2, fs)
                     _progress(project, total, k - 1, f"Подраздел {n} ({k}/{total}): второй заход — по томам раздела")
@@ -8421,7 +8463,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                 if incoh:
                     print(f"[gen] подраздел {n}: в ответе ИИ нет связного текста ({incoh}) — заглушка", flush=True)
                     ok = False
-            net_failed = ai_failed or bool(pass2_error or retry_error)
+            net_failed = ai_failed or bool(pass2_error or retry_error or target_err)
             res["ctx_fragments"], res["ctx_mode"] = frag_used, mode
             if not ok or not text.strip():
                 need_c = _clean_need(need)
@@ -8446,6 +8488,11 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                 if ai_failed:                 # D-15: ИИ недоступен — не «ИИ счёл фрагменты недостаточными»
                     res.update(text=failure_placeholder(u, "ai", ai_err, hits=len(hits), sources=srcs),
                                ai_need="", failed="ai", fail_reason=f"сбой ИИ ({_clip(ai_err, 160)})")
+                elif target_err:              # второй заход (тома раздела — главный источник 5.x–10.x) не выполнен
+                    res.update(text=failure_placeholder(u, "search", "поиск по томам раздела: " + target_err,
+                                                        hits=len(hits), sources=srcs),
+                               ai_need="", failed="search",
+                               fail_reason=f"сбой поиска по томам раздела ({_clip(target_err, 160)})")
                 elif pass2_error or retry_error:
                     res.update(failed="ai", fail_reason=f"сбой ИИ на повторном запросе ({_clip(pass2_error or retry_error, 160)})")
             else:
@@ -8453,9 +8500,14 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                 vti: dict = {}
                 text = finalize_unit_text(text, str(n), chapter, context=ctx, pk_vals=pk_vals, files=files,
                                           meanings=meanings, pages=pages, valid_pks=valid, vtables=vtab, vt_info=vti)
-                text = mark_no_refs(text)     # D-15: ни одной ссылки на исходные данные — «◈ ПРОВЕРИТЬ»
-                if net_failed:                # текст есть, но часть заходов сорвалась — подраздел сделается заново
-                    res.update(failed="ai", fail_reason=f"сбой ИИ на одном из заходов ({_clip(pass2_error or retry_error, 160)})")
+                # D-15: ни одной ссылки — решается по тексту ИИ (подписи таблиц, которые вставила программа, не в счёт)
+                text = mark_no_refs(text, ai_text=res["raw_text"])
+                if net_failed:                # текст есть, но один из заходов сорвался: подраздел СФОРМИРОВАН, помечен
+                    why_r = (f"сбой поиска по томам раздела ({_clip(target_err, 120)})" if target_err   # «повторить»
+                             else f"сбой ИИ на одном из запросов ({_clip(pass2_error or retry_error, 120)})")
+                    res["redo"] = why_r
+                    text = (f"◈ ПРОВЕРИТЬ: при формировании подраздела {why_r} — текст получен по остальным запросам; "
+                            f"повторный запуск генерации переспросит подраздел.\n" + text)
                 if vti.get("tables"):
                     res["vtables"] = vti["tables"]
                     print(f"[gen] подраздел {n}: таблиц из томов ООС {len(vti['tables'])} ("
@@ -8537,19 +8589,24 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             print(f"[gen] поиск перед «◈ ВНЕСТИ» не выполнен ({str(e)[:160]})", flush=True)
     # D-15: остановленный или со сбойными подразделами документ — в отдельный файл «…_НЕПОЛНЫЙ_<N>-из-<всего>.docx»;
     # прежний полный документ не затирается огрызком
+    # ОДИН СЧЁТ (доработка по проверке): «сформировано N» = обработано без сбоя (текст или «данных нет»); заглушки
+    # из-за сбоя ИИ/поиска — «не сформированы»; текст есть, но один заход сорвался — сформирован, «повторить»
     failed_n = [str(r.get("n")) for r in results if r.get("failed")]
+    redo_n = [str(r.get("n")) for r in results if r.get("redo")]
     formed = sum(1 for r in results if not r.get("placeholder"))
     n_ok = len(results) - len(failed_n)
+    stopped = len(results) < total
+    redo_txt = (f"Сформированы, но часть запросов сорвалась (пометка «◈ ПРОВЕРИТЬ» в подразделе): {', '.join(redo_n)} — "
+                f"повторный запуск переспросит и их. " if redo_n else "")
     inc_path, inc_note = None, ""
-    if len(results) < total or failed_n:
+    if stopped or failed_n:
         inc_path = (project_paths(project)["out"]
                     / f"ГЕНЕРАЦИЯ_{target}_{project}_НЕПОЛНЫЙ_{n_ok}-из-{total}.docx".replace("/", "_"))
-        inc_note = ("◈ ДОКУМЕНТ НЕПОЛНЫЙ: "
-                    + (f"генерация остановлена — обработано {len(results)} из {total} подразделов. " if len(results) < total
-                       else f"сформировано {formed} из {total} подразделов. ")
+        inc_note = ("◈ ДОКУМЕНТ НЕПОЛНЫЙ: " + ("генерация остановлена — " if stopped else "")
+                    + f"сформировано {n_ok} из {total} подразделов. "
                     + (f"Не сформированы из-за сбоя ИИ или поиска: {', '.join(failed_n)} — повторный запуск генерации "
-                       f"сделает только их. " if failed_n else "")
-                    + "Полный документ прошлого запуска (если был) не изменён.")
+                       f"сделает их. " if failed_n else "")
+                    + redo_txt + "Полный документ прошлого запуска (если был) не изменён.")
     out = _write_docx(project, target, tname, results, indicators, appendix=appendix, lit_hint=lit_hint,
                       out_path=inc_path, incomplete_note=inc_note)
     _save_context(project, results, indicators, indicators_t)
@@ -8558,23 +8615,29 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
     for r in results:
         for a, b in _mark_stats(r.get("text", "")).items():
             tot_m[a] = tot_m.get(a, 0) + b
-    print(f"[gen] {'завершено' if done_all else 'остановлено'}: {len(results)} из {total} подразделов"
-          + f" (с текстом {formed}, пустых {len(results) - formed}"
-          + (f", сбой ИИ/поиска {len(failed_n)}: {', '.join(failed_n)}" if failed_n else "") + ")"
+    print(f"[gen] {'завершено' if done_all else 'остановлено'}: сформировано {n_ok} из {total} подразделов"
+          + f" (с текстом {formed}, пустых по данным {n_ok - formed}"
+          + (f"; сбой ИИ/поиска {len(failed_n)}: {', '.join(failed_n)}" if failed_n else "")
+          + (f"; повторить {len(redo_n)}: {', '.join(redo_n)}" if redo_n else "") + ")"
           + f" → {out.name}; ◈ "
           + (", ".join(f"{a} {b}" for a, b in tot_m.items()) or "нет")
           + (f"; {(time.time() - t_all) / 60:.1f} мин" if 't_all' in locals() else ""), flush=True)
-    if done_all and not failed_n:     # D-15: пока есть сбойные подразделы — готовые хранятся для повтора
+    if done_all and not failed_n and not redo_n:   # D-15: пока есть сбойные подразделы — готовые хранятся для повтора
         try:
             _partial_path(project).unlink()
         except OSError:
             pass
-    fail_msg = (f"; {len(failed_n)} — сбой ИИ/поиска ({', '.join(failed_n[:8])}{'…' if len(failed_n) > 8 else ''}), "
-                f"повторный запуск сделает только их" if failed_n else "")
+
+    def _lst(xs: list[str]) -> str:
+        return ", ".join(xs[:8]) + ("…" if len(xs) > 8 else "")
+    fail_msg = ((f"; {len(failed_n)} — сбой ИИ/поиска ({_lst(failed_n)})" if failed_n else "")
+                + (f"; {len(redo_n)} — с текстом, но часть запросов сорвалась ({_lst(redo_n)})" if redo_n else "")
+                + ("; повторный запуск сделает только их" if failed_n or redo_n else ""))
     _progress(project, total, len(results),
-              (f"Готово: {len(results)} глав → {out.name}" if done_all and not failed_n
-               else f"Сформировано {formed} из {total}{fail_msg} → {out.name}" if done_all
-               else f"Остановлено: {len(results)}/{total} глав сохранено{fail_msg} → {out.name} "
+              (f"Готово: {len(results)} глав → {out.name}" if done_all and not failed_n and not redo_n
+               else f"Готово: {len(results)} глав{fail_msg} → {out.name}" if done_all and not failed_n
+               else f"Сформировано {n_ok} из {total}{fail_msg} → {out.name}" if done_all
+               else f"Остановлено: сформировано {n_ok} из {total}{fail_msg} → {out.name} "
                     f"(прежний полный документ не изменён)"),
               status="done" if done_all and not failed_n else "partial" if done_all else "paused",
               output=str(out), failed=len(failed_n))
