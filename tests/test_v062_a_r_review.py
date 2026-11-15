@@ -99,7 +99,7 @@ def test_r_a07_book_of_same_object_without_pk_is_soft(monkeypatch):
     assert DW._fvol_reason(a, a["edit_shall"], "8.1") == ""                         # не в ручные
     assert f"(том 8.2 {AT.MARK_FVOL_SOFT})" in AT.mark_text(a["answer"], a)          # пометка — мягкая
     assert AT.MARK_FVOL not in AT.mark_text(a["answer"], a)
-    assert "проверить ссылку на другой том: том 8.2" in AT.review_flags(a)
+    assert AT.review_flags(a) == []          # подсказка, а не пометка проверки (перепроверка R_A)
 
 
 def test_r_a07_other_pk_is_hard_same_pk_is_not_marked(monkeypatch):

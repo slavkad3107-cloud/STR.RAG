@@ -1137,8 +1137,9 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
         out.append("адрес правки не сходится с томом")   # v0.62 (A-04): пункта/таблицы нет, таблица/«было» вне пункта
     if a.get("foreign_volume_refs"):
         out.append("ссылка на другой том ООС: " + ", ".join(f"том {x}" for x in a["foreign_volume_refs"]))   # A-03
-    if a.get("foreign_volume_soft"):             # R-A-07: ПК томов по титулам не известен — проверить ссылку
-        out.append("проверить ссылку на другой том: " + ", ".join(f"том {x}" for x in a["foreign_volume_soft"]))
+    # R-A-07: ссылка на том с неизвестным ПК (foreign_volume_soft) — подсказка у ссылки в тексте («[? другой том —
+    # проверить ссылку]») и в карточке, а НЕ пометка проверки: правка вносится обычным порядком, «Принять все» ответ
+    # принимает (перепроверка R_A)
     miss = missing_volumes(a)
     if miss:                                     # v0.62 (A-07): «где править» называет не все тома замечания
         out.append("в «где править» нет " + ("тома " if len(miss) == 1 else "томов ") + ", ".join(miss))
