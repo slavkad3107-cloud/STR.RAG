@@ -306,8 +306,8 @@ def _cleanup_sources(files: list, state: dict, cfg) -> str:
     try:
         if cfg.get("storage.keep_sources", False):
             return ""
-        if any(i.get("status") == "error" for i in state.get("files", {}).values()):
-            return ""
+        if any(i.get("status") in ("error", "empty") for i in state.get("files", {}).values()):
+            return ""                           # v0.62, D-07: и при пустых (не распознанных) — нужен для повтора
         n = freed = 0
         for f in files:
             try:
@@ -636,6 +636,9 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
                 state["files"][rel] = {"status": "done", "chunks": len(chunks),
                                        "section": section, "version": ver,
                                        "raw_sha": raw_sha}
+                if not chunks:
+                    # v0.62, D-07: текст не извлечён (скан не распознан, пустой файл) — не «готово», а «пусто»
+                    state["files"][rel].update(status="empty", reason=EMPTY_REASON)
                 state["done_chunks"] = state.get("done_chunks", 0) + len(chunks)
                 state["total_chunks"] = state.get("total_chunks", 0) + len(chunks)
                 state["done_files"] += 1
@@ -654,6 +657,7 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
         state["current_file"] = ""
         state["message"] = (f"Индексация завершена: файлов {state.get('done_files', 0)}/"
                             f"{state.get('total_files', 0)}, чанков {state.get('total_chunks', 0)}.")
+        state["message"] += problems_note(state)    # v0.62, D-07: ошибки и пустые файлы — числом и именами
         # АВТО-СБОР ПОКАЗАТЕЛЕЙ (ТЗ: «в процессе загрузки должны появляться
         # найденные данные») — сразу по завершении индексации, пока store наш;
         # результат виден в БАЗЕ и ДАННЫХ без отдельной кнопки.
@@ -924,6 +928,37 @@ def _main() -> int:
         write_state(a.project, st)
         return 1
     return 0
+
+
+# ─────────── v0.62, D-07: проблемные файлы индексации ───────────
+EMPTY_REASON = ("текст не извлечён (скан не распознан — проверьте, что установлен Tesseract с русским языком, "
+                "или файл пустой) — в поиске его нет")
+
+
+def problem_files(state: dict) -> list[dict]:
+    """Файлы с ошибкой или без текста: [{"file", "status", "error"}] — для вкладки БАЗА."""
+    out = []
+    for rel, fi in (state.get("files") or {}).items():
+        if isinstance(fi, dict) and fi.get("status") in ("error", "empty"):
+            out.append({"file": rel, "status": fi["status"],
+                        "error": str(fi.get("error") or fi.get("reason") or "")[:300]})
+    return out
+
+
+def problems_note(state: dict) -> str:
+    """« Проиндексировано N; с ошибкой K: …; без текста M: … — исходники сохранены.» или «»."""
+    pr = problem_files(state)
+    if not pr:
+        return ""
+    err = [p["file"] for p in pr if p["status"] == "error"]
+    emp = [p["file"] for p in pr if p["status"] == "empty"]
+    ok = sum(1 for fi in (state.get("files") or {}).values() if isinstance(fi, dict) and fi.get("status") == "done")
+    s = f" ⚠ Проиндексировано {ok}"
+    if err:
+        s += f"; с ошибкой {len(err)}: " + ", ".join(err[:5]) + (" …" if len(err) > 5 else "")
+    if emp:
+        s += f"; без текста {len(emp)}: " + ", ".join(emp[:5]) + (" …" if len(emp) > 5 else "")
+    return s + ". Исходники сохранены — исправьте и нажмите «▶ Индексировать» ещё раз."
 
 
 if __name__ == "__main__":

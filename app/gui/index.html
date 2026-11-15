@@ -1537,6 +1537,12 @@ async function pollStates() {
       const dups = s.duplicates || [];
       let dbox = $("idxDups");
       if (!dbox && $("idxMsg")) { dbox = document.createElement("div"); dbox.id = "idxDups"; $("idxMsg").after(dbox); }
+      // v0.62, D-07: файлы с ошибкой и без распознанного текста — списком (раньше «файлов 4/4» скрывало их)
+      const prb = s.problems || [];
+      let pbox = $("idxProblems");
+      if (!pbox && $("idxMsg")) { pbox = document.createElement("div"); pbox.id = "idxProblems"; $("idxMsg").after(pbox); }
+      if (pbox) pbox.innerHTML = prb.length ? `<div class="warn">⚠ Не попали в базу: ` + prb.map(p =>
+        `${esc(p.file)} — ${p.status === "empty" ? "без текста" : "ошибка"}: ${esc(p.error)}`).join("<br>") + `</div>` : "";
       if (dbox) dbox.innerHTML = dups.length ? `<div class="warn">⚠ Возможные дубли томов в базе (числа удваиваются в подборке): ` +
         dups.map(d => `том ${esc(d.token)} (${esc(d.section)}): ${d.files.map(f => esc(f.name) + " — " + f.chunks + " фрагм.").join("; ")}`).join("<br>") +
         `<br>Оставьте один файл: удалите лишний во вкладке ЗАГРУЗКА и нажмите «♻ Переиндексировать заново».</div>` : "";

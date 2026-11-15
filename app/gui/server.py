@@ -208,6 +208,11 @@ def api_index_state(q, body):
     st = _stale_fix(read_state(p), lambda s: write_state(p, s), "Индексация")
     out = {k: st.get(k) for k in ("status", "message", "total_files", "done_files",
                                   "total_chunks", "object_type", "current_file")}
+    try:                                        # v0.62, D-07: файлы с ошибкой и без текста — на вкладку БАЗА
+        from pmoos.index.indexer import problem_files
+        out["problems"] = problem_files(st)
+    except Exception:  # noqa: BLE001
+        out["problems"] = []
     try:
         from pmoos.pipeline.volumes import duplicate_volumes
         out["duplicates"] = duplicate_volumes(p)
