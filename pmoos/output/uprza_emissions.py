@@ -268,8 +268,11 @@ def stitch_chunks(chunks: list[dict]) -> dict[str, list[tuple[int | None, str, b
         pieces = [str(c.get("text") or "") for c in cs]
         if is_t and len(pieces) > 1:   # к продолжению таблицы приклеена шапка — снимаем перед склейкой
             head = next((ln.strip() for ln in pieces[0].splitlines() if ln.strip()), "")
-            mark = f"{head}\n(продолжение таблицы)\n"
-            pieces = [pieces[0]] + [p[len(mark):] if head and p.startswith(mark) else p for p in pieces[1:]]
+            # v0.62 (аудит, C-06): индекс новой версии приклеивает шапку таблицы (chunking.table_header), прежний — первую
+            # строку; снимается любая из двух
+            from ..ingest.chunking import table_header
+            marks = [f"{h}\n(продолжение таблицы)\n" for h in dict.fromkeys((head, table_header(pieces[0]))) if h]
+            pieces = [pieces[0]] + [next((p[len(m):] for m in marks if p.startswith(m)), p) for p in pieces[1:]]
         uniq: list[str] = []
         for p in pieces:
             if not uniq or p != uniq[-1]:
