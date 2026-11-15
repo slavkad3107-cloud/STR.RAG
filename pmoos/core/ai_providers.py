@@ -25,6 +25,7 @@ from typing import Any, Callable, Iterable
 
 from ..config import Config, ENV_KEYS
 from ..paths import data_root
+from . import freellm
 from .json_utils import extract_json
 
 Message = dict[str, str]
@@ -84,6 +85,48 @@ def _cache_put(key: str, value: str) -> None:
 
 class LLMError(RuntimeError):
     pass
+
+
+def _ovh(base_url: str, model: str, messages: list[Message], temperature: float,
+         max_tokens: int) -> str:
+    """OVHcloud AI Endpoints (v0.60): БЕЗ ключа и БЕЗ заголовка Authorization —
+    даже фиктивный токен даёт 401/403, поэтому не через openai SDK. Лимит —
+    2 запроса в минуту на модель (окно общее с проверкой: freellm.ovh_gate).
+    Рассуждающим моделям нужен запас токенов, иначе ответ целиком уходит в
+    «мысли» и приходит пустым."""
+    import time
+    import urllib.error
+    import urllib.request
+    from .health import USER_AGENT
+    body = {"model": model, "messages": messages, "temperature": temperature,
+            "max_tokens": max(int(max_tokens or 0), freellm.OVH_MIN_MAX_TOKENS),
+            **freellm.ovh_payload_extra(model)}
+    timeout = float(os.environ.get("PMOOS_LLM_TIMEOUT", "180"))
+    data = None
+    for attempt in (1, 2):
+        if not freellm.ovh_gate(model, max_wait=timeout / 2):
+            raise LLMError("OVH: лимит 2 запроса в минуту на модель — очередь слишком длинная")
+        req = urllib.request.Request(
+            base_url.rstrip("/") + "/chat/completions",
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.load(r)
+            break
+        except urllib.error.HTTPError as e:
+            raw = e.read()[:400].decode("utf-8", "replace")
+            if e.code == 429 and attempt == 1:
+                time.sleep(max(freellm.retry_after(e.headers, 5.0), 1.0))
+                continue
+            raise LLMError("OVH: " + (freellm.diagnose(e.code, raw, e.headers, "ovh")
+                                      or f"HTTP {e.code}")) from e
+        except Exception as e:  # noqa: BLE001
+            raise LLMError(f"OVH: нет связи ({type(e).__name__})") from e
+    text = ((data or {}).get("choices") or [{}])[0].get("message", {}).get("content") or ""
+    if not text.strip():
+        raise LLMError("OVH: пустой ответ (модель ушла в рассуждения — нужен больший max_tokens)")
+    return text
 
 
 # --- вызовы провайдеров -----------------------------------------------------
@@ -227,6 +270,7 @@ def _chat_once(cfg: Config, messages: list[Message], *, provider: str, role: str
         print(f"[ai] DeepSeek переименовал модели: {model} → {new_model} "
               f"(обновите выбор в настройках ИИ)", flush=True)
         model = new_model
+    want_json = json_mode       # просили JSON, даже если провайдер без json-режима
     json_mode = json_mode and cfg.supports_json_mode(provider)
     if not model:
         raise LLMError(f"Не задана модель для провайдера '{provider}' (роль '{role}')")
@@ -273,9 +317,14 @@ def _chat_once(cfg: Config, messages: list[Message], *, provider: str, role: str
         out = _ollama(base, model, messages, temperature, max_tokens, json_mode)
     elif provider == "ollama_cloud":
         out = _ollama_cloud(base, model, messages, temperature, max_tokens, json_mode)
+    elif provider == "ovh":
+        out = _ovh(base or freellm.OVH_BASE, model, messages, temperature, max_tokens)
     else:
         raise LLMError(f"Неизвестный провайдер: {provider}")
 
+    if want_json and out:
+        # Llama/Mistral/Gemini любят оборачивать JSON в ```json … ``` — снимаем
+        out = freellm.strip_json_fence(out)
     if use_cache and out:
         _cache_put(key, out)
     return out
@@ -422,7 +471,8 @@ def batch_chat(cfg: Config, jobs: Iterable[list[Message]], *, processor: Callabl
     jobs = list(jobs)
     workers = max(1, int(cfg.get("ai.concurrency", 4)))
     # бесплатный ollama.com пускает 1 запрос одновременно — облако по очереди
-    if (kw.get("provider") or cfg.resolve_provider(kw.get("module"))) == "ollama_cloud":
+    # OVH — 2 запроса/мин на модель (очередь держит freellm.ovh_gate)
+    if (kw.get("provider") or cfg.resolve_provider(kw.get("module"))) in ("ollama_cloud", "ovh"):
         workers = 1
     results: list[Any] = [None] * len(jobs)
 

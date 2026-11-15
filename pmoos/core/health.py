@@ -31,6 +31,7 @@ from typing import Any
 
 from .. import __version__
 from ..paths import data_root
+from . import freellm   # общий с ЭКО.DOC справочник бесплатных ИИ (v0.60)
 
 # Groq и Cerebras стоят за Cloudflare, который отбивает подпись urllib по
 # умолчанию («Python-urllib/3.x») ошибкой 403 «error code: 1010» — это бан по
@@ -48,6 +49,8 @@ TIERS: dict[str, int] = {
     # v0.54: облако ollama.com через локальную Ollama, Z.ai GLM, Cloudflare
     # Workers AI — тоже бесплатные облачные
     "ollama_cloud": 0, "zai": 0, "cloudflare": 0,
+    # v0.60: OVHcloud — без ключа, 2 запроса/мин на модель (freellm)
+    "ovh": 0,
     "ollama": 1,
     "deepseek": 2,
     "openai": 3, "anthropic": 3, "kimi": 3,
@@ -77,7 +80,7 @@ QUALITY: dict[str, int] = {
     "cohere": 0,
     "mistral": 1, "ollama_cloud": 1,
     "groq": 2, "cerebras": 2,
-    "zai": 3, "openrouter": 3,
+    "zai": 3, "openrouter": 3, "ovh": 3,
     "cloudflare": 4,
     "gemini": 5,
     "deepseek": 0, "anthropic": 0, "openai": 1, "kimi": 2, "ollama": 0,
@@ -105,14 +108,14 @@ PREFERRED: dict[str, list[str]] = {
     # llama-3.3-70b сняты (404)
     "groq":       [r"gpt-oss-120b", r"gpt-oss-20b", r"qwen", r"."],
     # у OpenRouter мелкие бесплатные модели молчат — сначала крупные
-    "openrouter": [r"nemotron-3-super.*:free", r"gemma-4-31b.*:free",
+    "openrouter": [r"nemotron-3-ultra.*:free", r"nemotron-3\.5-super.*:free",
+                   r"gemma-4-31b.*:free", r"ling-3.*:free",
                    r"deepseek.*(v3|chat).*:free", r"qwen.*235b.*:free",
                    r"llama-3\.3-70b.*:free", r"qwen.*(32|30)b.*:free",
                    r"nemotron.*:free", r"mistral.*:free", r":free", r"."],
-    # ВАЖНО: «gemini-2.5-flash» новым ключам отдаёт 404, поэтому первым идёт
-    # проверенный алиас gemini-flash-latest (v0.34)
-    "gemini":     [r"gemini-flash-latest", r"gemini-pro-latest", r"gemini-2\.0-flash",
-                   r"flash", r"."],
+    # 15.11.2026: gemini-flash-latest ЗАВИСАЕТ (>30 с), gemini-2.5-flash — 404,
+    # pro — платно, gemma — 500; рабочие и быстрые — flash-lite (список — freellm)
+    "gemini":     [r"gemini-3\.5-flash-lite", r"flash-lite", r"gemini-3\.\d-flash"],
     "cohere":     [r"command-a", r"command-r-plus", r"command-r", r"."],
     # бесплатный тариф Mistral (10.09.2026, по заголовкам лимитов): только
     # ministral-14b/8b/3b и codestral; large/medium/small — 0 запросов/мин
@@ -126,6 +129,7 @@ PREFERRED: dict[str, list[str]] = {
                      r"."],
     "zai":        [r"glm-4\.7-flash$", r"glm-4\.5-flash$", r"flash$", r"."],
     "cloudflare": [r"gpt-oss-120b", r"llama-3\.3-70b", r"."],
+    "ovh":        [r"gpt-oss-120b", r"qwen3\.8", r"llama", r"mistral", r"."],
 }
 
 # OpenAI-совместимые: (базовый URL, путь списка моделей)
@@ -140,6 +144,7 @@ _OPENAI_LIKE = {
     "openrouter": "https://openrouter.ai/api/v1",
     "cohere":     "https://api.cohere.ai/compatibility/v1",
     "zai":        "https://api.z.ai/api/paas/v4",
+    "ovh":        freellm.OVH_BASE,
 }
 
 # бесплатные облачные модели ollama.com тарифа пользователя (10.09.2026)
@@ -166,41 +171,14 @@ def cloudflare_base(api_key: str) -> tuple[str, str]:
     return f"https://api.cloudflare.com/client/v4/accounts/{acc}/ai/v1", token
 
 
-def explain_http(code: int, body: str, headers: Any = None) -> str:
-    """Человеческая причина отказа провайдера — по коду, телу и заголовкам.
+def explain_http(code: int, body: str, headers: Any = None, provider: str = "") -> str:
+    """Человеческая причина отказа провайдера — общий с ЭКО.DOC разбор
+    freellm.diagnose: регион, подпись клиента (1010), срок ключа, оплата, лимит 0,
+    СУТОЧНЫЙ лимит со временем сброса, снятая модель, перегрузка.
 
     Разбор 10.09.2026: «403 — недоступно из вашей страны» писалось на всё
-    подряд, а это разные вещи с разным лечением."""
-    low = (body or "").lower()
-    try:
-        zero = str((headers or {}).get("x-ratelimit-limit-req-minute", "")) == "0"
-    except Exception:  # noqa: BLE001
-        zero = False
-    if code == 429 and zero:
-        # Mistral: модель вне бесплатного тарифа отвечает обычным 429
-        return "модель не входит в бесплатный тариф (лимит 0 запросов/мин)"
-    if "error code: 1010" in low:
-        return "Cloudflare отклонил подпись клиента (1010) — это не блок по стране"
-    if ("location is not supported" in low or "unsupported_country" in low
-            or "security policy" in low or "error code: 1009" in low
-            or (code == 403 and '"forbidden"' in low)):
-        return "недоступно из вашей страны (нужен VPN)"
-    if "expired" in low:
-        return "срок ключа истёк"
-    if code == 402 or "payment required" in low:
-        return "нужна оплата (бесплатный доступ закрыт)"
-    if "tier_not_allowed" in low or "not available in your subscription" in low:
-        return "модель недоступна на вашем тарифе"
-    if "credit balance" in low or "insufficient" in low or "billing" in low:
-        return "нет средств на балансе провайдера"
-    if "overloaded" in low:
-        return "сервис перегружен (бесплатный тариф) — позже заработает"
-    if "quota" in low or "rate limit" in low or "resource_exhausted" in low:
-        return "исчерпан лимит запросов"
-    return {401: "ключ недействителен",
-            403: "403: доступ запрещён (ключ отозван или нет прав)",
-            404: "модель недоступна этому ключу",
-            429: "исчерпан лимит запросов"}.get(code, f"HTTP {code}")
+    подряд, а 15.11.2026 снятая модель называлась «нет средств»."""
+    return freellm.diagnose(code, body, headers, provider) or f"HTTP {code}"
 
 
 def _get_json(url: str, headers: dict[str, str], timeout: float = 12.0) -> Any:
@@ -231,6 +209,16 @@ def _try_generate(provider: str, base: str, api_key: str, model: str,
                 "https://api.anthropic.com/v1/messages", data=body,
                 headers={"x-api-key": api_key, "anthropic-version": "2023-06-01",
                          "Content-Type": "application/json"})
+        elif provider == "ovh":
+            # БЕЗ ключа и БЕЗ заголовка Authorization (иначе 401/403); 2 запроса/мин
+            # на модель — ждём место в окне, но недолго
+            if not freellm.ovh_gate(model, max_wait=20):
+                return False, "лимит или квота исчерпана (OVH: 2 запроса в минуту на модель)"
+            body = json.dumps({"model": model, "max_tokens": 5,
+                               "messages": [{"role": "user", "content": "ок"}]}).encode()
+            req = urllib.request.Request(
+                f"{base.rstrip('/')}/chat/completions", data=body,
+                headers={"Content-Type": "application/json"})
         else:
             body = json.dumps({"model": model, "max_tokens": 5,
                                "messages": [{"role": "user", "content": "ок"}]}).encode()
@@ -262,7 +250,16 @@ def _try_generate(provider: str, base: str, api_key: str, model: str,
             return _try_generate(provider, base, api_key, model, timeout, _retry=False)
         if provider == "ollama_cloud" and e.code in (401, 403):
             return False, "Ollama не вошла в аккаунт ollama.com (ollama signin)"
-        return False, explain_http(e.code, body, e.headers)
+        why = explain_http(e.code, body, e.headers, provider)
+        if e.code == 429 and _retry and "не входит" not in why and "суточный" not in why:
+            # короткий лимит «N запросов в секунду/минуту» (Mistral пускает ~2 подряд и
+            # отвечает 429 на третий) — это пауза, а не поломка: 15.11.2026 из-за двух
+            # запросов подряд рабочий Mistral считался «исчерпавшим лимит»
+            ra = freellm.retry_after(e.headers, default=1.5 if provider == "mistral" else 0.0)
+            if 0 < ra <= 6:
+                time.sleep(ra + 0.2)
+                return _try_generate(provider, base, api_key, model, timeout, _retry=False)
+        return False, why
     except Exception as e:  # noqa: BLE001
         # таймаут — это «медлит/перегружен», а не «нет связи» (Z.ai на бесплатном
         # тарифе 10.09.2026 не укладывался в 12 с при живом соединении)
@@ -294,22 +291,11 @@ _NOT_CHAT = re.compile(
 
 
 def rank_models(provider: str, models: list[str], top: int = 4) -> list[str]:
-    """Кандидаты по убыванию предпочтения (для проверки живой генерацией)."""
-    models = [m for m in (models or []) if not _NOT_CHAT.search(m)]
-    out: list[str] = []
-    for pat in PREFERRED.get(provider, [r"."]):
-        rx = re.compile(pat, re.I)
-        for m in sorted([x for x in models if rx.search(x)], key=len):
-            if m not in out:
-                out.append(m)
-            if len(out) >= top:
-                return out
-    for m in models:                      # добор, если предпочтения не сошлись
-        if m not in out:
-            out.append(m)
-        if len(out) >= top:
-            break
-    return out
+    """Кандидаты по убыванию предпочтения (для проверки живой генерацией).
+
+    Порядок — общий с ЭКО.DOC (freellm.rank): точный список бесплатных моделей
+    → регэкспы PREFERRED → остальное; платные/зависающие/снятые не берём."""
+    return freellm.rank(provider, models, top, PREFERRED.get(provider, [r"."]))
 
 
 def pick_model(provider: str, models: list[str]) -> str:
@@ -324,20 +310,32 @@ def probe_ollama(hosts: list[str], cloud: bool = False) -> dict:
     cloud=False — только локальные модели, cloud=True — только облачные ярлыки
     ollama.com (…-cloud): это разные провайдеры, данные облачных уходят в сеть."""
     from .ollama_utils import is_ollama_cloud
-    for host in hosts:
-        host = host.strip().rstrip("/")
-        if not host:
-            continue
-        t0 = time.time()
-        try:
-            data = _get_json(f"{host}/api/tags", {}, timeout=4.0)
-            models = [m for m in _models_from(data) if is_ollama_cloud(m) == cloud]
-            if models or cloud:
-                return {"ok": bool(models), "models": models, "host": host,
-                        "ms": int((time.time() - t0) * 1000)}
-        except Exception:  # noqa: BLE001 — просто следующий адрес
-            continue
-    return {"ok": False, "error": "Ollama не отвечает (запустите `ollama serve`)"}
+
+    def scan():
+        for host in hosts:
+            host = host.strip().rstrip("/")
+            if not host:
+                continue
+            t0 = time.time()
+            try:
+                data = _get_json(f"{host}/api/tags", {}, timeout=4.0)
+                models = [m for m in _models_from(data) if is_ollama_cloud(m) == cloud]
+                if models or cloud:
+                    return {"ok": bool(models), "models": models, "host": host,
+                            "ms": int((time.time() - t0) * 1000)}
+            except Exception:  # noqa: BLE001 — просто следующий адрес
+                continue
+        return None
+
+    res = scan()
+    if res is None:
+        # Ollama установлена, но не запущена (15.11.2026 из-за этого «не отвечали» и
+        # локальная, и облачная) — поднимаем `ollama serve` без окна и смотрим снова
+        for host in hosts:
+            if host.strip() and freellm.ensure_ollama(host.strip().rstrip("/")):
+                res = scan()
+                break
+    return res or {"ok": False, "error": "Ollama не отвечает (запустите `ollama serve`)"}
 
 
 def probe_provider(provider: str, api_key: str, base_url: str = "",
@@ -353,6 +351,20 @@ def probe_provider(provider: str, api_key: str, base_url: str = "",
         if res.get("host") and not res.get("models"):
             res.update(ok=True, models=list(OLLAMA_CLOUD_FREE), error="")
         return res
+    if provider == "ovh":
+        # анонимный режим: ни ключа, ни Authorization; список моделей — публичный
+        t0 = time.time()
+        try:
+            live = _models_from(_get_json(f"{freellm.OVH_BASE}/models", {}))
+        except urllib.error.HTTPError as e:
+            return {"ok": False, "http": e.code,
+                    "error": explain_http(e.code, "", e.headers, provider)}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"нет связи ({type(e).__name__})"}
+        models = [m for m in freellm.OVH_MODELS if m in live]
+        return {"ok": bool(models), "models": models,
+                "ms": int((time.time() - t0) * 1000),
+                "error": "" if models else "OVH не отдал ни одной из нужных моделей"}
     if not api_key:
         return {"ok": False, "error": "нет ключа"}
     if provider == "cloudflare":
@@ -387,7 +399,7 @@ def probe_provider(provider: str, api_key: str, base_url: str = "",
             body = e.read()[:400].decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             body = ""
-        msg = explain_http(code, body, e.headers)
+        msg = explain_http(code, body, e.headers, provider)
         return {"ok": False, "error": msg, "http": code,
                 "limited": code == 429 and "бесплатный тариф" not in msg}
     except Exception as e:  # noqa: BLE001
@@ -469,12 +481,22 @@ def probe_all(cfg, providers: list[str] | None = None) -> dict:
         res["best_model"] = ""
         if res.get("ok") and p == "ollama":
             # Ollama НЕ проверяем генерацией: холодная модель грузится в память
-            # десятки секунд (таймаут ≠ поломка), а раз модель есть в списке —
-            # она рабочая. Первый ответ будет медленным, дальше быстро.
-            res["best_model"] = pick_model(p, res.get("models") or [])
+            # десятки секунд (таймаут ≠ поломка). Но «есть в списке» ≠ «рабочая»:
+            # 15.11.2026 файлы весов были удалены, а названия остались (738 КБ в
+            # blobs) — поэтому проверяем наличие весов через /api/show (метаданные
+            # GGUF, модель в память не грузится). Первый ответ будет медленным.
+            host = res.get("host") or "http://localhost:11434"
+            cands = rank_models(p, res.get("models") or [], top=4)
+            bad = ""
+            for cand in cands:
+                ok_m, why = freellm.ollama_model_ok(host, cand)
+                if ok_m:
+                    res["best_model"] = cand
+                    break
+                bad = bad or why
             if not res["best_model"]:
                 res["ok"] = False
-                res["error"] = "в Ollama нет чат-моделей (есть только эмбеддер)"
+                res["error"] = bad or "в Ollama нет чат-моделей (есть только эмбеддер)"
         elif res.get("ok"):
             # ЖИВАЯ ПРОВЕРКА: перебираем кандидатов, пока какой-то реально не
             # ответит (список моделей врёт — см. _try_generate)
@@ -482,11 +504,14 @@ def probe_all(cfg, providers: list[str] | None = None) -> dict:
             gen_key = key
             if p == "ollama_cloud":
                 gen_base = res.get("host") or gen_base or "http://localhost:11434"
+            elif p == "ovh":
+                gen_base, gen_key = freellm.OVH_BASE, ""
             elif p == "cloudflare":
                 gen_base, gen_key = cloudflare_base(key)
             last = ""
             # top=2: каждый лишний кандидат — ещё один таймаут в бюджете старта
-            for cand in rank_models(p, res.get("models") or [], top=2):
+            for cand in rank_models(p, res.get("models") or [],
+                                    top=3 if p in ("gemini", "openrouter") else 2):
                 ok_gen, err = _try_generate(p, gen_base or "", gen_key, cand)
                 if ok_gen:
                     res["best_model"] = cand
@@ -496,6 +521,7 @@ def probe_all(cfg, providers: list[str] | None = None) -> dict:
                 res["ok"] = False
                 res["error"] = last or "модели не отвечают"
                 res["limited"] = "лимит" in (last or "")
+                res["quota_daily"] = "суточный" in (last or "")
         return p, res
 
     out: dict[str, dict] = {}

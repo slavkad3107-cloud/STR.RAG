@@ -84,6 +84,7 @@ ENV_KEYS: dict[str, tuple[str, ...]] = {
     "ollama": (),  # локально, ключ не нужен
     # облако ollama.com через локальную Ollama: в аккаунт входит сама Ollama
     "ollama_cloud": (),
+    "ovh": (),          # v0.60: OVHcloud — без ключа
 }
 
 # ВАЖНО: имена моделей — это значения по умолчанию, их можно (нужно) править
@@ -111,13 +112,14 @@ DEFAULT_AI: dict[str, Any] = {
         },
         "gemini": {
             # OpenAI-совместимый эндпоинт Google (SDK google-generativeai снят
-            # с поддержки). Имена «gemini-2.5-flash» и т.п. новым ключам уже
-            # недоступны (404) — рабочее имя-алиас: gemini-flash-latest.
+            # с поддержки). 15.11.2026: gemini-2.5-flash — 404 новым ключам,
+            # gemini-flash-latest зависает >30 с; быстрая и стабильная —
+            # gemini-3.5-flash-lite (JSON целиком за 2 с)
             "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-            "answer": "gemini-flash-latest",
-            "review": "gemini-flash-latest",
-            "extract": "gemini-flash-latest",
-            "expand": "gemini-flash-latest",
+            "answer": "gemini-3.5-flash-lite",
+            "review": "gemini-3.5-flash-lite",
+            "extract": "gemini-3.5-flash-lite",
+            "expand": "gemini-3.5-flash-lite",
             "supports_json_mode": True,
         },
         "anthropic": {
@@ -173,11 +175,13 @@ DEFAULT_AI: dict[str, Any] = {
         "openrouter": {
             # витрина десятков моделей, есть бесплатные (суффикс «:free»)
             "base_url": "https://openrouter.ai/api/v1",
-            # бесплатные модели меняются; 10.09.2026 работает nemotron-3-super
-            "answer": "nvidia/nemotron-3-super-120b-a12b:free",
-            "review": "nvidia/nemotron-3-super-120b-a12b:free",
-            "extract": "nvidia/nemotron-3-super-120b-a12b:free",
-            "expand": "nvidia/nemotron-3-super-120b-a12b:free",
+            # бесплатные модели меняются каждую неделю: nemotron-3-super:free снят
+            # (15.11.2026 — 404), сейчас живёт nemotron-3-ultra; автовыбор берёт
+            # живой список из /models. Лимит: 50 запросов/сутки на все :free
+            "answer": "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "review": "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "extract": "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "expand": "nvidia/nemotron-3-ultra-550b-a55b:free",
             "supports_json_mode": True,
         },
         "cohere": {
@@ -212,6 +216,15 @@ DEFAULT_AI: dict[str, Any] = {
             "answer": "gpt-oss:120b-cloud", "review": "gpt-oss:120b-cloud",
             "extract": "gemma4:31b-cloud", "expand": "gemma4:31b-cloud",
             "supports_json_mode": True,
+        },
+        "ovh": {
+            # OVHcloud AI Endpoints: БЕЗ ключа, облако ЕС; 2 запроса в минуту на
+            # модель. JSON-режим не включаем — JSON просим в промпте, обёртку ```
+            # снимает strip_json_fence
+            "base_url": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+            "answer": "gpt-oss-120b", "review": "gpt-oss-120b",
+            "extract": "gpt-oss-120b", "expand": "gpt-oss-120b",
+            "supports_json_mode": False,
         },
         "ollama": {
             "base_url": "http://localhost:11434",
@@ -389,7 +402,7 @@ class Config:
         return ""
 
     def has_key(self, provider: str) -> bool:
-        return provider in ("ollama", "ollama_cloud") or bool(self.api_key(provider))
+        return provider in ("ollama", "ollama_cloud", "ovh") or bool(self.api_key(provider))
 
     def save(self, path: Path | None = None) -> None:
         path = path or (data_root() / "config.yaml")

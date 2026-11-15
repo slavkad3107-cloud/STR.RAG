@@ -41,9 +41,9 @@ def test_health_requests_carry_own_user_agent(monkeypatch):
 
 @pytest.mark.parametrize("code, body, headers, expect", [
     (403, "error code: 1010", {}, "подпись"),
-    (403, '{"error":{"message":"Forbidden"}}', {}, "стран"),
-    (403, '{"success": false, "error": "Access denied by security policy."}', {}, "стран"),
-    (400, '{"message": "User location is not supported for the API use."}', {}, "стран"),
+    (403, '{"error":{"message":"Forbidden"}}', {}, "региону"),
+    (403, '{"success": false, "error": "Access denied by security policy."}', {}, "региону"),
+    (400, '{"message": "User location is not supported for the API use."}', {}, "региону"),
     (401, '{"detail":"Your API key expired on 2026-09-08."}', {}, "срок ключа"),
     (402, '{"message":"Payment required to access this resource."}', {}, "оплата"),
     (429, '{"message":"Rate limit exceeded"}', {"x-ratelimit-limit-req-minute": "0"},
@@ -52,7 +52,7 @@ def test_health_requests_carry_own_user_agent(monkeypatch):
     (403, '{"message":"tier_not_allowed"}', {}, "тарифе"),
     (429, '{"error":{"code":"1305","message":"The service may be temporarily overloaded"}}',
      {}, "перегружен"),
-    (401, '{"error":"invalid key"}', {}, "ключ недействителен"),
+    (401, '{"error":"invalid key"}', {}, "ключ не действует"),
 ])
 def test_explain_http_names_real_cause(code, body, headers, expect):
     from pmoos.core.health import explain_http
