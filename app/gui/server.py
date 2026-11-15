@@ -478,6 +478,8 @@ def api_answers(q, body):
                "unsupported_entities": a.get("unsupported_entities") or [],
                # интерфейс их показывает (карточка ответа), но сервер не отдавал — предупреждения молчали
                "unsupported_entities_att": a.get("unsupported_entities_att") or [],
+               # v0.62, R_B (R-03): нормативы, которые справочник программы числит заменёнными/отменёнными (мягко)
+               "stale_notes": _stale_notes(a),
                "unsupported_numbers_side": a.get("unsupported_numbers_side") or {},
                # пометки проверки — те же, что в сдаточных документах (Т8, C3): бейджи и «Принять все» от них.
                # У отклонённого — тоже (any_status): бейдж их не показывает, но «✅ Принять» отклонённого ответа
@@ -579,6 +581,15 @@ def api_reask(q, body):
             _save(p, data)
     return {"ok": True, "marked": n}
 
+
+
+def _stale_notes(a: dict) -> list[str]:
+    """v0.62, R_B (R-03): строки «⚠ ПО СПРАВОЧНИКУ ПРОГРАММЫ: …» для карточки (те же, что в «Ответах»)."""
+    try:
+        from pmoos.output.answers_table import stale_notes
+        return stale_notes(a)
+    except Exception:  # noqa: BLE001 — пометка вторична, карточка важнее
+        return []
 
 def api_corr_accept(q, body):
     """УЗЕЛ 1: «Принять место» — найденный программой абзац тома становится «было»."""
