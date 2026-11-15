@@ -344,13 +344,21 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
             # Т8, Б-Т8-5: в тексте выноски «стало» — с пометками у неподтверждённых значений («[⚠ нет в источниках]»,
             # «[⚠ число не подтверждено]»); место ищется по чистому «стало»
             shall_show = (it.get("edit_shall_marked") or "").strip() or shall
+            # v0.59, п.2/п.3: правка внесена по решению эксперта («Проверено — внести») — в шапке выноски
+            # «⚠ ПРОВЕРИТЬ»; значения, подставленные программой вместо заглушек ИИ, — отдельной строкой «◈»
+            forced_ = bool(it.get("forced"))
+            fhead = " — ВНЕСЕНА ПО РЕШЕНИЮ ЭКСПЕРТА, ⚠ ПРОВЕРИТЬ" if forced_ else ""
+            # проверка R-apply: правка по решению эксперта УЖЕ внесена в рабочую копию — «перед внесением» ей не подходит
+            wpref = "⚠ ПРОВЕРИТЬ ВНЕСЁННОЕ: " if forced_ else "⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: "
+            fx = (f"◈ ПОДСТАВЛЕНО ПРОГРАММОЙ (проверить): {_clip_phrases(str(it.get('filled_note')), 600)}\n"
+                  if str(it.get("filled_note") or "").strip() else "")
             if it.get("place_unreliable"):
                 # Т8, A12: программа сама сочла место не по теме замечания — выноска не к случайному совпадению
                 # (6.x №71: у «Списка сокращений» на стр. 13), а в сводку на первой странице. Своя причина (place_why) —
                 # у «стало» со штампом листа: там место не «не по теме», а текст правки надо очистить (проверка R3)
                 why = str(it.get("place_why") or "") or "место правки в томе не подтверждено (не по теме замечания)"
                 loose.append((num, it.get("edit_location") or "—", was, shall_show,
-                              why + (f"; ⚠ {_clip_phrases(warn, 1000)}" if warn else "")))
+                              why + (f"; ⚠ {_clip_phrases(warn, 1000)}" if warn else "") + (f"; {fx.strip()}" if fx else ""), forced_))
                 report.append({"number": num, "status": "сводка на стр. 1", "page": 1,
                                "note": f"{why} — см. сводку на первой странице"})
                 continue
@@ -399,8 +407,8 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                             f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — У ПОХОЖЕГО ТЕКСТА ТОМА (начало «стало» дословно совпадает "
                             + ("с этим местом; в рабочую копию docx правка внесена, место в PDF найдено по похожему "
                                "тексту)" if applied else "с этим местом; место не подтверждено программой)")
-                            + f"{alt}\n"
-                            + (f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {warn}\n" if warn else "")
+                            + f"{alt}{fhead}\n"
+                            + (f"{wpref}{warn}\n" if warn else "") + fx
                             + f"ГДЕ: {it.get('edit_location') or '—'}\n"
                             + (f"БЫЛО ({nf_}): {was[:400]}\n" if was else "")
                             + f"СТАЛО / ДОБАВИТЬ: {shall_show[:1300]}", icon="Insert")
@@ -421,13 +429,13 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                 if where:
                     pno, bbox, label = where
                     r0 = fitz.Rect(*bbox)
-                    head_ = (f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — ВНЕСЕНА В РАБОЧУЮ КОПИЮ (docx), МЕСТО В PDF — У ПУНКТА\n"
+                    head_ = (f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — ВНЕСЕНА В РАБОЧУЮ КОПИЮ (docx), МЕСТО В PDF — У ПУНКТА{fhead}\n"
                              if applied else
                              f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — НЕ ПОДТВЕРЖДЕНА ПРОГРАММОЙ\n" if warn
                              else f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — РАЗМЕСТИТЬ В ЭТОМ ПУНКТЕ\n")
                     note = doc[pno].add_text_annot(
                         fitz.Point(max(r0.x0 - 18, 5), r0.y0),
-                        head_ + (f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {warn}\n" if warn else "")
+                        head_ + (f"{wpref}{warn}\n" if warn else "") + fx
                         +
                         f"ГДЕ: {it.get('edit_location') or '—'}\n"
                         + (f"БЫЛО ({nf_}): {was[:400]}\n" if was else "")
@@ -440,7 +448,7 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                                    "note": f"{why}; выноска у «{label}», стр. {pno + 1}"})
                 else:
                     loose.append((num, it.get("edit_location") or "—", was, shall_show,
-                                  why + (f"; ⚠ {_clip_phrases(warn, 1000)}" if warn else "")))
+                                  why + (f"; ⚠ {_clip_phrases(warn, 1000)}" if warn else "") + (f"; {fx.strip()}" if fx else ""), forced_))
                     report.append({"number": num, "status": "сводка на стр. 1", "page": 1,
                                    "note": f"{why}; место в PDF не определено — см. сводку на первой странице"})
                 continue
@@ -465,8 +473,8 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                 lab = labs[h_no] if h_no < len(labs) else ""
                 r0 = fitz.Rect(*rects[0])
                 note = page.add_text_annot(fitz.Point(max(r0.x0 - 18, 5), r0.y0),
-                                           f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num}{multi}\n"
-                                           + (f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {warn}\n" if warn else "")
+                                           f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num}{multi}{fhead}\n"
+                                           + (f"{wpref}{warn}\n" if warn else "") + fx
                                            +
                                            f"ГДЕ: {it.get('edit_location') or '—'}\n"
                                            + (f"ЭТО МЕСТО: {lab}, стр. {pno + 1} (место {h_no + 1} из {len(hits)})\n"
@@ -493,14 +501,17 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                     row["note"] += f"; в PDF найдено мест: {len(pages_)} из {n_occ}"
             report.append(row)
         # сводка правок без определённого места — выноски столбиком на 1-й странице
-        for k, (num, loc, was, shall, why_l) in enumerate(loose):
+        for k, (num, loc, was, shall, why_l, forced_l) in enumerate(loose):
             # Т9 (приёмка: у 6 сводных выносок не было «⚠ ПРОВЕРИТЬ», у №71 — даже значка «⚠»): место в PDF не найдено —
             # правку эксперт проверяет всегда; причина — после литерала, без второго «⚠»
             why_s = re.sub(r"^\s*⚠\s*", "", why_l)
             note = doc[0].add_text_annot(
                 fitz.Point(8, 30 + 22 * (k % 34)),
-                f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — МЕСТО ОПРЕДЕЛИТЬ ВРУЧНУЮ\n"
-                f"⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: {_clip_phrases(_dedup_reasons(why_s), 1200)}\n"
+                f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — МЕСТО ОПРЕДЕЛИТЬ ВРУЧНУЮ"
+                # проверка R-apply: правка по решению эксперта уже в рабочей копии — в PDF лишь не нашлось места
+                + (" (В РАБОЧУЮ КОПИЮ ВНЕСЕНА ПО РЕШЕНИЮ ЭКСПЕРТА)" if forced_l else "") + "\n"
+                + ("⚠ ПРОВЕРИТЬ ВНЕСЁННОЕ: " if forced_l else "⚠ ПРОВЕРИТЬ ПЕРЕД ВНЕСЕНИЕМ: ")
+                + f"{_clip_phrases(_dedup_reasons(why_s), 1200)}\n"
                 f"ГДЕ: {loc}\n"
                 + (f"БЫЛО: {was[:400]}\n" if was else "") + f"СТАЛО / ДОБАВИТЬ: {shall[:1300]}",
                 icon="Help")

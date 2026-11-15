@@ -719,7 +719,20 @@ def _wipes_note(a: dict) -> str:
         # а не для объёмов «<значение по ведомостям объемов работ>», названных первыми)
         from .volumes import data_hints_text
         parts.append("данные есть в источниках ответа: " + data_hints_text(a, d, 2))
+    fn = _filled_note(a)
+    if fn:
+        parts.append(fn)                                   # v0.59 (fill): рядом с оставшимися заглушками
     return ("; " + "; ".join(parts)) if parts else ""
+
+
+def _filled_note(a: dict, lead: str = "значения подставлены программой вместо заглушек ИИ — проверить: ") -> str:
+    """v0.59 (fill): «значения подставлены программой вместо заглушек — проверить: «<…>» → «…» (из «было», том 6.1,
+    стр. 29)…» для записей, которых эксперт ещё не проверил (volumes.filled_unreviewed); «» — нечего."""
+    from .volumes import filled_unreviewed, filled_text
+    recs = filled_unreviewed(a)
+    if not recs:
+        return ""
+    return lead + filled_text(recs, 3)
 
 
 def overclaim_reason(a: dict) -> str:
@@ -772,14 +785,21 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
     said, shall, service = _parts or _said_shall(a)
     expert_shall = _expert_shall(a)
     if a.get("no_change") or a.get("already_in_volume"):
+        # v0.59 (fill): после возврата значений «было» «стало» может совпасть с томом (№36: ИИ стёр только «2 м») —
+        # сказать и о подстановке, иначе эксперт не узнает, что программа трогала текст
+        fn = _filled_note(a)
         return ("составить изменение — «стало» совпадает с текстом тома (правку подготовить вручную или "
-                "обосновать, что она не требуется)")
+                "обосновать, что она не требуется)") + (f"; {fn}" if fn else "")
     if not shall:
         return "составить текст правки — «стало» пустое"
     ph = _PLACEHOLDER_RX.search(shall)
     if ph:
         # v0.58b (Т13, п. 2–3): заглушка на месте значения тома и данные для неё в источниках — в самой причине
         return f"заполнить поля в «стало» («{ph.group(0)[:40]}»)" + _wipes_note(a)
+    # v0.59 (fill): заглушек не осталось, но значения подставила программа — эксперт их не видел
+    fn = _filled_note(a, lead="проверить значения, подставленные программой вместо заглушек ИИ: ")
+    if fn:
+        return fn
     if service:
         return f"заменить в «стало» {service} текстом для тома" + _wipes_note(a)
     if a.get("shall_unverified"):
@@ -893,7 +913,9 @@ def ready_state(a: dict) -> dict:
     # v0.58b (Т13, п. 1, 4): реквизит тома заменён неподтверждённым, вывод без опоры — правка не готова и без заявления
     # «внесено» в ответе (их причину называет not_ready_reason; «стало» эксперта — его решение)
     t13 = bool(a.get("requisite_swaps") or a.get("shall_unsourced_conclusions")) and not _expert_shall(a)
-    if not (calc or t13 or (edit and (a.get("shall_unverified") or ph))):
+    # v0.59 (fill): программа подставила значения вместо заглушек, эксперт «стало» ещё не правил — правка не завершена
+    filled = bool(_filled_note(a))
+    if not (calc or t13 or filled or (edit and (a.get("shall_unverified") or ph))):
         return {"incomplete": False, "reason": "", "prefix": False}
     reason = not_ready_reason(a)
     if not reason and ph:

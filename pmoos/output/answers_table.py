@@ -592,8 +592,108 @@ def mark_text(text: str, a: dict, *, numbers: bool = True) -> str:
     """Пометки сдаточного текста: выдумки (C1) и неподтверждённые/расчётные числа (C2). Т9: код ФККО после
     «№» — не номер документа (fkko_not_number). v0.58b (Т13): реквизит тома, заменённый неподтверждённым, и значение
     параметра ИЗА, которого нет в строке ИЗА тома, — своими пометками (_mark_t13)."""
-    t = _mark_t13(_mark_unconfirmed(fkko_not_number(text), a), a)
+    t = _mark_filled(_mark_t13(_mark_unconfirmed(fkko_not_number(text), a), a), a)
     return _mark_numbers(t, a) if numbers else t
+
+
+# ─────────────── v0.59 (fill): значение, подставленное программой вместо заглушки ИИ ───────────────
+MARK_FILL = "[◈ подставлено из {src} — проверить]"
+
+
+def _fill_mark(r: dict) -> str:
+    src = str(r.get("source") or "").strip() or ("«было» тома" if "было" in str(r.get("how") or "") else "источника")
+    pg = str(r.get("page") or "").strip()
+    how = "«было»" if "было" in str(r.get("how") or "") else "источника ответа"
+    return MARK_FILL.format(src=f"{how}: {src}" + (f", стр. {pg}" if pg else ""))
+
+
+def filled_positions(ai: str, filled: str) -> list[tuple[int, int, str]]:
+    """Где в заполненном «стало» стоят значения, подставленные вместо заглушек исходного «стало» ИИ: [(начало, конец,
+    заглушка)]. Тексты совпадают всюду, кроме мест заглушек (fill_placeholders меняет только их); разошлись — []."""
+    from ..pipeline.volumes import _ph_rx
+    rx = _ph_rx()
+    ms = list(rx.finditer(ai or ""))
+    out: list[tuple[int, int, str]] = []
+    pa = pf = 0
+    for n, m in enumerate(ms):
+        seg = ai[pa: m.start()]
+        if filled[pf: pf + len(seg)] != seg:
+            return []
+        pf += len(seg)
+        pa = m.end()
+        if filled.startswith(m.group(0), pf):
+            pf += len(m.group(0))                         # заглушка осталась
+            continue
+        nxt = ai[m.end(): ms[n + 1].start()] if n + 1 < len(ms) else ai[m.end():]
+        idx = filled.find(nxt, pf) if nxt else len(filled)
+        if idx < 0:
+            return []
+        out.append((pf, idx, m.group(0)))
+        pf = idx
+    return out
+
+
+_WORD_RX = re.compile(r"[А-Яа-яЁёA-Za-z0-9]+")
+_JOIN = r"[^А-Яа-яЁёA-Za-z0-9]*"
+
+
+def _mark_filled(t: str, a: dict) -> str:
+    """Пометка «[◈ подставлено из … — проверить]» после значения, которое программа подставила вместо заглушки ИИ
+    (volumes.fill_placeholders; записи filled_values / filled_values_volume, исходное «стало» — edit_shall_ai). Место —
+    по трём словам перед значением в заполненном «стало» (значение «2» встречается в тексте много раз; слова берутся из
+    заполненного текста — перед «№ 206» стоит уже «28.02.2019», а не «<дата>»); не нашлось — первое вхождение характерного
+    значения (с буквами или от 4 цифр), но только в тексте, который и есть это «стало» (начало совпадает): доработка
+    после проверки — mark_text зовут и для задания расчётчику / приложений, а там «0,213467» — число самого ИИ (№12).
+    В сам «стало» пометка не пишется — только в печать."""
+    if not t:
+        return t
+    from ..pipeline.volumes import filled_records
+    recs = filled_records(a)
+    if not recs:
+        return t
+
+    def _same_text(filled: str) -> bool:
+        """t — тот же текст, что заполненное «стало» (первые слова совпадают), а не другое поле ответа."""
+        head = _WORD_RX.findall(filled)[:6]
+        if len(head) < 3:
+            return True
+        return re.search(_JOIN.join(re.escape(x) for x in head), t, re.I) is not None
+    pairs = [(str(a.get("edit_shall_ai") or ""), str(a.get("edit_shall") or ""))] + \
+        [(str(e.get("edit_shall_ai") or ""), str(e.get("edit_shall") or ""))
+         for e in (a.get("volume_edits") or {}).values() if isinstance(e, dict)]
+    by_key = {(str(r.get("placeholder") or ""), re.sub(r"\s+", " ", str(r.get("value") or "")).strip()): r for r in recs}
+    ins: list[tuple[int, str]] = []
+    done: set = set()
+    for ai, filled in pairs:
+        if not ai or not filled or ai == filled:
+            continue
+        for s, e, ph in filled_positions(ai, filled):
+            val = re.sub(r"\s+", " ", filled[s:e]).strip()
+            r = by_key.get((ph, val))
+            if r is None or not val:
+                continue
+            v_rx = r"\s*".join(re.escape(x) for x in val.split(" ")).replace(r"\,", "[.,]").replace(r"\.", "[.,]")
+            found: list[int] = []
+            pre = _WORD_RX.findall(filled[max(0, s - 80): s])
+            for k in (3, 2, 1):
+                if len(pre) < k:
+                    continue
+                rx = re.compile(_JOIN.join(re.escape(x) for x in pre[-k:]) + _JOIN + "(" + v_rx + ")(?![\\w])", re.I)
+                found = [mm.end(1) for mm in rx.finditer(t)]
+                if found:
+                    break
+            if not found and (re.search(r"[А-Яа-яЁёA-Za-z]", val) or len(re.sub(r"\D", "", val)) >= 4) and \
+                    _same_text(filled):
+                mm = re.search(r"(?<![\w.,])(" + v_rx + r")(?![\w])", t)
+                if mm:
+                    found = [mm.end(1)]
+            key = (ph, val)
+            ins += [(p, _fill_mark(r)) for p in found if (p, key) not in done]
+            done.update((p, key) for p in found)
+    for pos, mark in sorted(set(ins), reverse=True):
+        if t[pos: pos + 3] != " [◈":
+            t = t[:pos] + " " + mark + t[pos:]
+    return t
 
 
 # ─────────────── v0.58b (приёмка Т13): заглушки, данные в источниках, реквизиты, параметры ИЗА ───────────────
@@ -656,6 +756,16 @@ def t13_notes(a: dict) -> list[str]:
     cc = [str(x) for x in (a.get("shall_unsourced_conclusions") or [])]
     if cc:
         out.append("⚠ ВЫВОД БЕЗ ИСТОЧНИКА: " + "; ".join(f"«{x}»" for x in cc[:2]))
+    # v0.59 (fill): что программа подставила вместо заглушек ИИ и откуда; «— проверить», пока эксперт «стало» не правил
+    try:
+        from ..pipeline.volumes import filled_records, filled_unreviewed, filled_text
+        fr = filled_records(a)
+        if fr:
+            out.append("◈ ПОДСТАВЛЕНО ПРОГРАММОЙ ВМЕСТО ЗАГЛУШЕК ИИ: " + filled_text(fr, 6) +
+                       (" — проверить (исходное «стало» ИИ сохранено)" if filled_unreviewed(a) else
+                        " (проверено экспертом)"))
+    except Exception:  # noqa: BLE001 — строка вторична
+        pass
     return out
 
 
@@ -937,6 +1047,13 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
                    ("shall_unsourced_conclusions", "вывод без источника")):
         if a.get(k) and lab not in out:
             out.append(lab)
+    # v0.59 (fill): значения подставлены программой вместо заглушек — пока эксперт их не проверил
+    try:
+        from ..pipeline.volumes import filled_unreviewed
+        if filled_unreviewed(a) and "значения подставлены программой" not in out:
+            out.append("значения подставлены программой")
+    except Exception:  # noqa: BLE001
+        pass
     # v0.58, Т13в, п.2: связи с другими правками тома из перечня корректировки (только в сдаточных — _with_corr)
     for x in a.get("_corr_notes") or []:
         lab = f"⚠ {x}"
@@ -1094,7 +1211,9 @@ LEGEND = ("Пометки: «⚠НЕ ПРОВЕРЕН» — ответ не пр
           f"«{MARK_CALC}» — значение до выполнения расчёта; «{MARK_SWAP}» — реквизит тома заменён другим, "
           f"которого нет в источниках; «{MARK_IZA}» — значение параметра источника выбросов расходится с томом; "
           "«⚠ ЗАГЛУШКА ВМЕСТО ЗНАЧЕНИЯ ИЗ ТОМА» / «⚠ ДАННЫЕ ЕСТЬ В ИСТОЧНИКАХ ОТВЕТА» — «стало» затирает значение тома / "
-          "значение для заглушки найдено; «⚠ том N: противоречит правке №M» / «⚠ том N: та же тема в правке №M» — по "
+          "значение для заглушки найдено; «[◈ подставлено из … — проверить]» / «◈ ПОДСТАВЛЕНО ПРОГРАММОЙ» — значение "
+          "вместо заглушки ИИ подставила программа (из «было» тома или страницы-источника) — сверить; "
+          "«⚠ том N: противоречит правке №M» / «⚠ том N: та же тема в правке №M» — по "
           "перечню корректировки томов правки одного тома говорят об одном по-разному (или правят один абзац) — "
           "согласовать. Перед сдачей пометки снять, данные уточнить.")
 

@@ -3495,7 +3495,7 @@ def _claim_score(nums: set[str], stems: set[str], src: "_Src", f: str, p: int) -
     return hit / tot if tot else 0.0
 
 
-def _ref_replace_page(inner: str, fname: str, p: int, q: int) -> str:
+def _ref_replace_page(inner: str, fname: str, p: int, q: "int | str") -> str:
     """В ссылке «A.pdf, стр. 10; B.pdf, стр. 10» номер p у файла fname → q (только отдельное число, не диапазон)."""
     i = inner.find(fname)
     if i < 0:
@@ -3533,6 +3533,24 @@ def fix_ref_pages(text: str, src: "_Src | None", log: list | None = None) -> str
                         f = src.resolve(f0)
                         if not f or not pgs or len(pgs) > 4:
                             continue
+                        # v0.59 (Т13б): номера источников выбросов — часть на стр. N, часть на соседней (5510, 6509 на
+                        # стр. 28, 6510 на стр. 29 тома 6.2) → ссылка на обе страницы «стр. 28–29»
+                        iza = _iza_numbers(claim)
+                        if iza and len(pgs) == 1:
+                            p = pgs[0]
+                            miss = [x for x in iza if not _num_on_page(src, f, p, x)]
+                            if miss and len(miss) < len(iza):
+                                for q in (p - 1, p + 1):
+                                    if q > 0 and all(_num_on_page(src, f, q, x) for x in miss):
+                                        new = _ref_replace_page(inner, f0, p, f"{min(p, q)}–{max(p, q)}")
+                                        if new != inner:
+                                            inner = new
+                                            if log is not None:
+                                                log.append(f"страница ссылки дополнена: {src.label(f)}, стр. {p} → "
+                                                           f"{min(p, q)}–{max(p, q)} (источники {', '.join(miss)} — "
+                                                           f"на стр. {q})")
+                                        break
+                                continue
                         sc = {p: _claim_score(nums, stems, src, f, p) for p in pgs}
                         if max(sc.values()) >= 0.6:
                             continue          # хоть одна страница ссылки утверждение подтверждает
@@ -3557,6 +3575,176 @@ def fix_ref_pages(text: str, src: "_Src | None", log: list | None = None) -> str
                 pos = m.end()
             pieces.append(core[pos:])
             new_sents.append("".join(pieces) + tail)
+        out_lines.append(" ".join(new_sents) if changed else line)
+    return "\n".join(out_lines)
+
+
+_IZA_NUM_RX = re.compile(r"(?<![\d.,])(?:0\d{3}|[56]\d{3})(?![\d.,])")
+
+
+def _iza_numbers(claim: str) -> list[str]:
+    """Номера источников выбросов в утверждении («организованный источник выбросов 5501-5510», «6509»): 0001–0999 —
+    организованные, 5501–5999 / 6001–6999 — неорганизованные; без слова «источник» рядом — не ИЗА."""
+    if not re.search(r"источник", claim or "", re.I):
+        return []
+    return list(dict.fromkeys(_IZA_NUM_RX.findall(_norm_chars(claim))))
+
+
+def _num_on_page(src: "_Src", f: str, p: int, num: str) -> bool:
+    return bool(re.search(r"(?<![\d.,])" + re.escape(num) + r"(?![\d.,])", _claim_page_text(src, f, p)))
+
+
+# ───────────── v0.59 (Т13б, п. 2): ссылка на страницу оглавления ─────────────
+# Т13б: 11.1.12 «Проведено обоснование потребности строительства в рабочих кадрах [ПОС 5.1.2, стр. 10]» и 11.1.13
+# «Определена потребность в ресурсах…» ссылались на стр. 10 — оглавление (строки «текст …… число»), а разделы стоят на
+# стр. 86 и 80 (фрагмент оглавления попал в контекст ИИ как страница с нужными словами). Страница ссылки — оглавление
+# (≥ 4 строк «…… N» или «Содержание» в начале) → строка оглавления, ближе всего к утверждению → заголовок ищется в
+# теле тома по тексту (номера страниц в оглавлении устаревают: «кадры … 78», а раздел на стр. 86); заголовка нет —
+# страница тома, где утверждение подтверждается лучше всего (≥ 75 %, единственная). Нашлось — номер меняется сам
+# (журнал), нет — «◈ ПРОВЕРИТЬ: ссылка на оглавление».
+_TOC_ENTRY_RX = re.compile(r"([^…|]{4,220}?)\s*\.?\s*(?:\.{3,}|…{2,}|(?:\.\s){3,})\s*(\d{1,3})(?!\d)")
+_TOC_LEAD_RX = re.compile(r"^\s*(?:\d+\s*\(продолжение\s+таблицы\)\s*)?(?:\d+(?:\.\d+)*[.)]?\s+)?")
+_TOC_HYPH_RX = re.compile(r"(?<=[а-яёa-z])[-‑]\s*(?=[а-яёa-z])")
+_TOC_ABOUT_DOC_RX = re.compile(r"(?<![а-яё])том\w*\s+\d|(?<![а-яё])отч[её]т\w*\s+(?:по|об?)\s|состав\w*\s+(?:проект|тома|"
+                               r"документац)|(?<![а-яё])раздел\w*\s+(?:ПД|проектн)", re.I)
+# v0.59 (проверка gen, Р-1): слово «Содержание» в начале страницы — оглавление только как ЗАГОЛОВОК: дальше «тома»,
+# «отчётной документации», штамп («Стадия Лист Листов»), номер («Содержание 8»), черта таблицы, строка оглавления с
+# большой буквы («Содержание Общая характеристика …», «Оглавление Светотехнический расчет») или конец текста.
+# «Содержание химических веществ в почве превышает фоновое» (том 6.1, стр. 21), «Содержание загрязняющих веществ в
+# воздухе …» (ГОСТ, том 6.2, стр. 14), «Содержание гумуса» (ИЭИ) — данные: после слова идёт слово с маленькой буквы, это
+# не оглавление; раньше такие страницы считались оглавлением, и верная ссылка на них менялась на соседнюю страницу или
+# получала ложную пометку «◈ ПРОВЕРИТЬ: ссылка на оглавление».
+_TOC_WORD_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:СОДЕРЖАНИЕ|ОГЛАВЛЕНИЕ|Содержание|Оглавление)(?![а-яёА-ЯЁ])\s*"
+                          r"(?:тома\b|ТОМА\b|отч[её]тной\s+документаци|\||\d|[A-ZА-ЯЁ](?:[a-zа-яё.]|\s)|$)")
+
+
+def _toc_page(src: "_Src", f: str, p: int) -> bool:
+    key = ("toc", f, p)
+    if key not in src._ptxt:
+        t = src.page_text(f, p)
+        src._ptxt[key] = bool(t) and (len(_VN_TOC_RX.findall(t)) >= 4 or bool(_TOC_WORD_RX.search(t[:400])))
+    return src._ptxt[key]
+
+
+def _toc_entries(src: "_Src", f: str, p: int) -> list[tuple[str, int]]:
+    """Строки оглавления страницы: [(заголовок без номера раздела, страница по оглавлению)]."""
+    out: list[tuple[str, int]] = []
+    seen: set[str] = set()
+    for m in _TOC_ENTRY_RX.finditer(src.page_text(f, p)):
+        title = _TOC_LEAD_RX.sub("", m.group(1)).strip(" .")
+        if len(re.findall(r"[А-Яа-яЁёA-Za-z]{3,}", title)) < 2:
+            continue
+        key = title.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((title, int(m.group(2))))
+    return out
+
+
+def _file_pages(src: "_Src", f: str) -> list[int]:
+    key = ("pgs", f)
+    if key not in src._ptxt:
+        src._ptxt[key] = sorted({int(pg) for ff, pg in src.pages if ff == f and str(pg).isdigit()})
+    return src._ptxt[key]
+
+
+def _toc_target(src: "_Src", f: str, p: int, claim: str) -> tuple[int | None, str]:
+    """Страница тома с разделом, на который ссылается утверждение через оглавление → (страница, заголовок) или
+    (None, «») — не нашлось."""
+    nums, stems = _claim_tokens(claim)
+    if len(stems) < 2:
+        return None, ""
+    body = [q for q in _file_pages(src, f) if q != p and not _toc_page(src, f, q)]
+    if not body:
+        return None, ""
+    best: tuple[float, str, int] | None = None
+    for title, tp in _toc_entries(src, f, p):
+        _tn, ts = _claim_tokens(title)
+        if not ts:
+            continue
+        common = len(ts & stems)
+        if common < min(2, len(ts)) or common / len(ts) < 0.6:
+            continue
+        sc = common / len(ts) + common / len(stems)
+        if best is None or sc > best[0]:
+            best = (sc, title, tp)
+    if best is not None:
+        _sc, title, tp = best
+        # дефисы внутри слов — долой с обеих сторон («инженерно-геологических» в томе, «инженерногеологических» в
+        # оглавлении)
+        key = _TOC_HYPH_RX.sub("", re.sub(r"\s+", " ", title.lower().replace("ё", "е")).strip())
+        cands: list[tuple[int, int, int]] = []
+        for q in body:
+            t = _TOC_HYPH_RX.sub("", _claim_page_text(src, f, q))
+            i = t.find(key)
+            if i < 0:
+                continue
+            numbered = bool(re.search(r"\d{1,2}\s*[.)]\s*$", t[max(0, i - 8):i]))
+            cands.append((0 if numbered else 1, abs(q - tp), q))
+        if cands:
+            cands.sort()
+            return cands[0][2], title
+    sc = {q: _claim_score(nums, stems, src, f, q) for q in body}
+    top = sorted(sc.items(), key=lambda x: -x[1])
+    if top and top[0][1] >= _CL_NEAR_MIN and (len(top) == 1 or top[1][1] <= top[0][1] - 0.15
+                                                 or abs(top[1][0] - top[0][0]) == 1):
+        return top[0][0], ""
+    return None, ""
+
+
+def fix_toc_refs(text: str, src: "_Src | None", log: list | None = None) -> str:
+    """Ссылки «[файл, стр. N]» текста ИИ, где стр. N — оглавление тома: номер меняется на страницу раздела (по строке
+    оглавления и тексту заголовка в теле тома; журнал); не нашлось — «◈ ПРОВЕРИТЬ: ссылка на оглавление»."""
+    if src is None or not src.pages or "[" not in (text or ""):
+        return text
+    out_lines = []
+    for line in text.split("\n"):
+        st = line.strip()
+        if not st or line.count("|") >= 2 or st.startswith("◈") or not _REF_RX.search(line):
+            out_lines.append(line)
+            continue
+        new_sents = []
+        changed = False
+        for sent in _split_sentences(line):
+            core, tail = (sent.split("◈", 1) + [""])[:2]
+            tail = ("◈" + tail) if "◈" in sent else ""
+            pos, pieces, marks = 0, [], []
+            for m in _REF_RX.finditer(core):
+                claim = re.sub(r"^\s*(?:[—–\-•*]|\d{1,2}[.)])\s*", "", _REF_RX.sub(" ", core[pos:m.start()]))
+                inner = inner0 = _norm_chars(m.group(1))
+                # утверждение о самом томе («Том 3.8.1 (ТСОДД) – данные о …», «состав проекта») — его содержание и
+                # есть источник, ссылка на «Содержание тома» верна
+                about_doc = bool(_TOC_ABOUT_DOC_RX.search(claim))
+                for f0, pgs in _parse_refs(inner):
+                    f = src.resolve(f0)
+                    if not f or not pgs or len(pgs) > 4 or about_doc:
+                        continue
+                    for p in pgs:
+                        if not _toc_page(src, f, p):
+                            continue
+                        q, title = _toc_target(src, f, p, claim)
+                        if q is not None and q != p:
+                            new = _ref_replace_page(inner, f0, p, q)
+                            if new != inner:
+                                inner = new
+                                if log is not None:
+                                    log.append(f"ссылка на оглавление: {src.label(f)}, стр. {p} → {q}"
+                                               + (f" («{_clip(title, 70)}»)" if title else
+                                                  f" («{_clip(claim.strip(), 70)}» подтверждается там)"))
+                                continue
+                        marks.append(f"ссылка на оглавление ({src.label(f)}, стр. {p}) — страница раздела не найдена")
+                if inner != inner0:
+                    changed = True
+                pieces.append(core[pos:m.start()] + "[" + (inner if inner != inner0 else m.group(1)) + "]")
+                pos = m.end()
+            pieces.append(core[pos:])
+            body = "".join(pieces)
+            if marks:
+                changed = True
+                body = body.rstrip() + " ◈ ПРОВЕРИТЬ: " + "; ".join(dict.fromkeys(marks)) + "."
+                body += " " if tail else ""
+            new_sents.append(body + tail)
         out_lines.append(" ".join(new_sents) if changed else line)
     return "\n".join(out_lines)
 
@@ -5723,7 +5911,9 @@ _VN_VALUE_RX = re.compile(_VN_NUM + r"(?:м\b|м²|м2|м³|м3|км|га|%|че
                           r"шт|ед|л/|м/с)", re.I)
 # единица — по тому, о какой величине просят («площадь» — м² или га, а не «46 шт»)
 _VN_UNIT_FAM = ((re.compile(r"площад", re.I), re.compile(_VN_NUM + r"(?:м²|м2|кв\.?\s*м|га\b)", re.I)),
-                (re.compile(r"глубин|расстояни|ширин|высот|протяж", re.I), re.compile(_VN_NUM + r"(?:м\b|км|см|мм)", re.I)),
+                # v0.59 (Т13б): «в 2х м от … жилой застройки» — величина расстояния и с «х» после числа
+                (re.compile(r"глубин|расстояни|ширин|высот|протяж", re.I),
+                 re.compile(_VN_NUM + r"(?:х\s*)?(?:м\b|км|см|мм)", re.I)),
                 (re.compile(r"численност", re.I), re.compile(_VN_NUM + r"чел", re.I)),
                 (re.compile(r"продолжительн", re.I), re.compile(_VN_NUM + r"(?:мес|дн|лет|год|сут)", re.I)),
                 (re.compile(r"шум|дба|уровн\w*\s+звук", re.I),      # число рядом с «шум» — не год (ревью v0.57, р. 2)
@@ -5839,7 +6029,13 @@ _VN_KEY_SYN = {"атмосферн": (("атмосфер",), r"(?<![а-яa-z])а
                "стройплощадк": (("стройплощад", "строительн", "реконструкц"),
                                 r"стройплощадк|строительн\w*\s+площадк|(?:период\w*|при)\s+(?:строительств|реконструкц)"),
                "загрязняющ": (("загрязняющ", "зв"), r"(?<![а-яa-z])загрязняющ|(?<![а-яa-z])зв(?![а-яa-z])"),
-               "веществ": (("веществ", "зв"), r"(?<![а-яa-z])веществ|(?<![а-яa-z])зв(?![а-яa-z])")}
+               "веществ": (("веществ", "зв"), r"(?<![а-яa-z])веществ|(?<![а-яa-z])зв(?![а-яa-z])"),
+               # v0.59 (Т13б, 8.1 «расстояния до жилой застройки»): в томах — «жилая зона д. Дубровка … на расстоянии
+               # 19 м» (том 6.1, стр. 17), «в 2х м от ограждающих конструкций … жилой застройки д. Кузнецовка» (том 6.3,
+               # стр. 40): застройка = жилая зона / жилой дом, расстояние = «в N м от», «удалён»
+               "застройк": (("застройк", "жил"), r"(?<![а-яa-z])застройк|(?<![а-яa-z])жил\w*\s+(?:зон|дом|помещен)"),
+               "расстоян": (("расстоян", "удален", " м "),
+                             r"(?<![а-яa-z])расстояни|(?<![а-яa-z])удален|(?<!\d)\d+(?:[.,]\d+)?\s*(?:х\s*)?м\s+(?:от|до)(?![а-яa-z])")}
 
 
 def _vn_pair(keys: list) -> tuple[int, int] | None:
@@ -5858,9 +6054,14 @@ def _vn_near(win: str, a, b, dist: int = 100, orig: str | None = None) -> bool:
     for x in pa:
         for y in pb:
             lo, hi = min(x, y), max(x, y)
-            if hi - lo <= dist and not re.search(r"[.;!?]\s+(?:\d+\.\s*)?[А-ЯЁA-Z]", (orig or win)[lo:hi]):
+            # v0.59 (Т13б): «жилая зона д. Дубровка - расположена на расстоянии 19 м» — точка сокращения из одной
+            # буквы («д.», «г.», «п.») границей предложения не считается
+            if hi - lo <= dist and not _VN_SENT_BREAK_RX.search((orig or win)[lo:hi]):
                 return True
     return False
+
+
+_VN_SENT_BREAK_RX = re.compile(r"(?<![^а-яёА-ЯЁ][а-яё])[.;!?]\s+(?:\d+\.\s*)?[А-ЯЁA-Z]")
 
 
 def _vn_clean(text: str) -> str:
@@ -5869,13 +6070,17 @@ def _vn_clean(text: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
+_VN_CONTENTS_RX = re.compile(r"Содержание тома|СОДЕРЖАНИЕ ТОМА|Обозначение\s*\|?\s*Наименование\s+документа")
+
+
 class _VnIndex:
     """Страницы корпуса базы для поиска перед «◈ ВНЕСТИ»: (файл, стр.) → текст (чистый и в нижнем регистре); страницы
-    оглавления («…… 40») не берутся — совпадение слов там есть, данных нет."""
+    оглавления («…… 40») и «Содержание тома» не берутся — совпадение слов там есть, данных нет."""
 
     def __init__(self, pages: dict | None):
         self.pages: list[tuple[str, str, str, str]] = []
         self.fpk: dict[str, str | None] = {}
+        self.ftok: dict[str, str] = {}
         for (f, pg), texts in (pages or {}).items():
             if _ORS_FILE_RX.search(_norm_chars(f or "")):
                 continue                      # оценка рыночной стоимости — не исходные данные раздела (Т8, Н18)
@@ -5883,16 +6088,34 @@ class _VnIndex:
             clean = _vn_clean("\n".join(uniq))
             if not clean or len(_VN_TOC_RX.findall(clean)) >= 4 or re.search(r"СОДЕРЖАНИЕ|ОГЛАВЛЕНИЕ", clean[:300]):
                 continue
+            if _VN_CONTENTS_RX.search(clean):
+                continue                      # v0.59: «Содержание тома» (перечень документов и чертежей) — не данные
             self.pages.append((f, str(pg), clean, clean.lower().replace("ё", "е")))
             if f not in self.fpk:
                 try:
                     from .volumes import volume_token
-                    self.fpk[f] = _pk_from_token(volume_token(f))
+                    self.ftok[f] = volume_token(f) or ""
+                    self.fpk[f] = _pk_from_token(self.ftok[f])
                 except Exception:  # noqa: BLE001
                     self.fpk[f] = None
+                    self.ftok[f] = ""
+
+    def siblings(self, f: str, pk: str) -> set[str]:
+        """Тома той же серии, что f, но пускового комплекса pk («5.1.2» → «5.1.1.1»; «6.2» → «6.1», «6.3») — v0.59."""
+        tok = [c for c in (self.ftok.get(f) or "").split(".") if c]
+        if len(tok) < 2:
+            return set()
+        head = tok[:2] if len(tok) >= 3 else tok[:1]
+        out = set()
+        for ff, t in self.ftok.items():
+            cc = [c for c in t.split(".") if c]
+            if ff != f and self.fpk.get(ff) == pk and cc[:len(head)] == head:
+                out.add(ff)
+        return out
 
     def find(self, keys: list, numeric, topic: list[str], hint_files: set[str], only_files: set[str] | None = None,
-             pks: set[str] | None = None, aspect: set[str] | None = None, period: str = "") -> dict | None:
+             pks: set[str] | None = None, aspect: set[str] | None = None, period: str = "",
+             pk_only: bool = False) -> dict | None:
         """Лучшее место корпуса, где рядом (окно ~300 знаков) стоят все ключи (при 5 и более — все, кроме одного; самый
         редкий — обязательно); numeric — регэксп величины, которая должна стоять в окне (True — любое число с единицей).
         Один ключ — только сокращение / год или слово, которое есть не больше чем на 40 страницах. Окно с выводом
@@ -5908,6 +6131,8 @@ class _VnIndex:
                 continue
             if pks and self.fpk.get(f) and self.fpk[f] not in pks:
                 continue                      # «… для ПК 1» — тома ПК 2 и ПК 3 не в счёт
+            if pk_only and not self.fpk.get(f):
+                continue                      # v0.59: просят данные по ПК — только тома пусковых комплексов
             hit = [i for i, k in enumerate(keys) if any(lit in low for lit in k[0]) and k[1].search(low)]
             if len(hit) >= need:
                 cands.append((f, pg, clean, low, hit))
@@ -6040,11 +6265,17 @@ def _vn_loc(f: str, pg: str) -> str:
     return f"{f}, стр. {pg}" if re.search(r"\.pdf$", f, re.I) else f"{f}, место {pg}"
 
 
+def _vn_marks(line: str) -> list:
+    """Пометки «◈ ВНЕСТИ» строки — кроме упоминаний в кавычках («…недостающее помечено «◈ ВНЕСТИ».» — служебная строка
+    частичного подраздела; Т13б: из неё в ведомость попадала запись «◈ ВНЕСТИ».»)."""
+    return [m for m in _VN_MARK_RX.finditer(line or "") if line[max(0, m.start() - 1):m.start()] not in ("«", "\"")]
+
+
 def _vn_segments(line: str) -> list[tuple[int, int, str]]:
     """«◈ ВНЕСТИ: …» строки → [(начало, конец, что просят)]; до следующего «◈» или конца строки; двойная пометка ИИ
     «◈ ВНЕСТИ: … [◈ ВНЕСТИ: …]» — одна."""
     out: list[tuple[int, int, str]] = []
-    ms = list(_VN_MARK_RX.finditer(line))
+    ms = _vn_marks(line)
     skip = -1
     for i, m in enumerate(ms):
         if i <= skip:
@@ -6134,6 +6365,110 @@ def _vn_doc_title(keys: list, results: list[dict], unit_n: str) -> dict | None:
     return None
 
 
+# v0.59 (Т13б): «Введение» просило внести «результаты оценки воздействия на почвы» и «меры по предотвращению эрозии»,
+# а это есть в самом документе — 2.4 «Характеристика почвенного покрова», 4.2 п. «Охрана плодородного слоя почвы»,
+# «Защита от загрязнения и эрозии». _vn_doc_title требует всех слов просьбы в названии подраздела; здесь предмет просьбы
+# («почв», «эрози») ищется в заголовках подразделов и их внутренних заголовках, а слова о действии («оценка»,
+# «воздействие», «меры», «предотвращение») — в заголовке или тексте того же подраздела. Последняя ступень поиска —
+# после корпуса базы, прежние подсказки не меняет.
+_VN_SOFT = ("оценк", "воздейств", "мер", "мероприят", "предотвращ", "снижен", "охран", "защит", "сохран", "минимиз",
+            "результат", "последств")
+
+
+def _vn_soft(stem: str) -> bool:
+    return stem in _VN_SOFT or any(stem.startswith(s) for s in _VN_SOFT if len(s) >= 5)
+
+
+def _vn_doc_heading(keys: list, results: list[dict], unit_n: str) -> str | None:
+    """Предмет просьбы — в заголовке другого подраздела (или его внутреннем заголовке), остальные слова просьбы —
+    в заголовке или тексте подраздела → «подраздел 2.4 «…»; подраздел 4.2, п. «…»» (до трёх мест) или None."""
+    hard = [k for k in keys if not _vn_soft(k[0][0])]
+    soft = [k for k in keys if _vn_soft(k[0][0])]
+    if not hard or len(hard) > 3:
+        return None
+    places: list[tuple[int, str, int, str]] = []
+    for r in results:
+        if str(r.get("n")) == unit_n or r.get("placeholder"):
+            continue
+        text = r.get("text") or ""
+        low_t = _REF_STRIP_RX.sub(" ", text).lower().replace("ё", "е")
+        heads = [r.get("chapter") or ""]
+        for line in text.splitlines():
+            if line.lstrip().startswith("#"):
+                h = _heading_of(line)
+                if h and h[1]:
+                    heads.append(h[1])
+        best: tuple[int, int, str] | None = None
+        for hi, h in enumerate(heads):
+            hl = _norm_chars(h).lower().replace("ё", "е")
+            if not all(k[1].search(hl) for k in hard):
+                continue
+            if any(not k[1].search(hl) and not k[1].search(low_t) for k in soft):
+                continue
+            sc = sum(2 for k in soft if k[1].search(hl)) + (1 if hi == 0 else 0)
+            if best is None or sc > best[0]:
+                best = (sc, hi, h)
+        if best is None and soft:
+            # заголовок подраздела — о самом действии («Оценка воздействия объекта на земельные ресурсы»), предмет
+            # («почв») — в его тексте, и не единожды (≥ 3: «почвенно-растительный покров» в 7.1 — не о почвах)
+            hl = _norm_chars(heads[0]).lower().replace("ё", "е")
+            if all(k[1].search(hl) for k in soft) and all(
+                    sum(1 for mm in k[1].finditer(low_t) if not re.match(r"\w*-", low_t[mm.end():mm.end() + 24])) >= 3
+                    for k in hard):
+                best = (0, 0, heads[0])
+        if best is not None:
+            places.append((best[0], str(r.get("n")), best[1], best[2]))
+    if not places:
+        return None
+    places.sort(key=lambda x: -x[0])
+    return "; ".join((f"подраздел {n} «{_clip(h, 80)}»" if hi == 0 else f"подраздел {n}, п. «{_clip(h, 80)}»")
+                     for _sc, n, hi, h in places[:2])
+
+
+def _vn_by_subject(what: str, lines: list[str], li: int, idx: "_VnIndex", valid: set[str] | None,
+                   topic: list[str], ch_per: str) -> str | None:
+    """v0.59 (Т13б, 11.1.13): отдельная строка «◈ ВНЕСТИ: показатели по пусковым комплексам 1, 2» — слов для поиска в
+    ней нет; тема — предложение над ней со ссылкой на том одного ПК («Определена потребность в ресурсах для строительства
+    [ПОС 5.1.2, стр. 80]») → то же ищется в томах той же серии названных ПК (ПОС 5.1.1.1) → строка «◈ ПРОВЕРИТЬ: … —
+    возможно, есть (по теме «…»): ПК 1 — …; ПК 2 — …» или None (темы со ссылкой на том ПК нет — не трогаем)."""
+    pks = sorted(_vn_pks(what, valid))
+    if not pks:
+        return None
+    subject, hint = "", []
+    for lj in range(li - 1, -1, -1):
+        s = lines[lj].strip()
+        if not s or s.startswith("◈"):
+            continue
+        if s.startswith("#") or s.count("|") >= 2 or _LIST_ITEM_RX.match(lines[lj]):
+            return None
+        hint = [f for f, _p in _line_refs(s)]
+        subject = re.sub(r"\s+", " ", _REF_STRIP_RX.sub(" ", _split_sentences(s)[-1])).strip(" .;:—–-")
+        break
+    if not subject:
+        return None
+    keys = _vn_keys(subject)
+    hint_f = {f for f in idx.fpk if any(_file_key(f) == _file_key(h) for h in hint)}
+    src_pk = {f for f in hint_f if idx.fpk.get(f)}
+    if len(keys) < 2 or not src_pk:
+        return None                           # тема без ссылки на том пускового комплекса — искать нечего
+    got: dict[str, dict] = {}
+    for pk in pks:
+        only: set[str] = set()
+        for f in src_pk:
+            only |= {f} if idx.fpk.get(f) == pk else idx.siblings(f, pk)
+        g = idx.find(keys, False, topic, hint_f, only_files=only or None, pks={pk}, period=ch_per, pk_only=True)
+        if g:
+            got[pk] = g
+    if not got:
+        return None
+    parts = [f"ПК {pk} — {_vn_loc(g['file'], g['page'])} — «{g['quote']}»" for pk, g in got.items()]
+    miss = [pk for pk in pks if pk not in got]
+    rep = f"◈ ПРОВЕРИТЬ: {what} — возможно, есть (по теме «{_clip(subject, 80)}»): " + "; ".join(parts)
+    if miss:
+        rep += f"; ПК {', '.join(miss)} — не нашлось"
+    return rep + "."
+
+
 def _vn_doc_sentence(keys: list, results: list[dict], unit_n: str) -> dict | None:
     """Предложение другого подраздела со ссылкой на источник, где есть все ключи пометки."""
     if len(keys) < 2:
@@ -6161,22 +6496,36 @@ def _vn_doc_sentence(keys: list, results: list[dict], unit_n: str) -> dict | Non
 # разделов томов (_VN_PHRASES); «стройплощадка» = «строительная площадка»; «данные о выбросах» — таблицы программы.
 _VN_PURPOSE_RX = re.compile(r"\s*,?\s+(?:для|с\s+целью)\s+(?:обосновани|оценк|разработк|определени|выбор)\w*\b.*$", re.I)
 _VN_PAREN_RX = re.compile(r"\s*\([^()]{0,160}\)")
-# (просьба, подпись в томе, окно рядом с подписью — необязательно): подписи разделов томов, где эти данные стоят
+# (просьба, подпись в томе, окно рядом с подписью — необязательно, слова, без которых подписи на странице нет — отбор
+# страниц до регэкспа, поиск идёт по всему корпусу): подписи разделов томов, где эти данные стоят
 _VN_PHRASES = [
     (re.compile(r"^(?:(?:перечень|состав|сведени\w*\s+о|данн\w*\s+о|потребност\w*\s+в)\s+)?(?:строительн\w+\s+)?"
                 r"(?:техник\w*|машин\w*(?:\s+и\s+механизм\w*)?)$", re.I),
      re.compile(r"потребност\w*\s+в\s+(?:основных\s+)?(?:строительных\s+)?(?:машин|механизм)\w*|ведомост\w*\s+"
                 r"(?:потребност\w*\s+в\s+)?(?:основных\s+)?(?:строительн\w+\s+)?(?:машин|механизм)\w*|перечень\s+"
-                r"(?:основн\w+\s+)?(?:строительн\w+\s+)?(?:техник|машин)\w*", re.I), None),
+                r"(?:основн\w+\s+)?(?:строительн\w+\s+)?(?:техник|машин)\w*", re.I), None, ("машин", "механизм", "техник")),
     (re.compile(r"водопотреблени|водоотведени|водопользовани", re.I),
-     re.compile(r"водопотреблени\w*\s+и\s+водоотведени\w*", re.I), None),
+     re.compile(r"водопотреблени\w*\s+и\s+водоотведени\w*", re.I), None, ("водопотреблен",)),
     (re.compile(r"исполнител\w*[^.;]{0,60}(?:контрол|мониторинг|наблюдени|ПЭК|ПЭМ)", re.I),
      re.compile(r"аккредитованн\w+\s+(?:испытательн\w+\s+)?(?:организаци|лаборатори)\w*", re.I),
-     re.compile(r"контрол|мониторинг|отбор\w*\s+проб|наблюдени", re.I)),
+     re.compile(r"контрол|мониторинг|отбор\w*\s+проб|наблюдени", re.I), ("аккредитован",)),
+    # v0.59 (Т13б, подраздел 3 «состав объекта, технологии, организацию строительства»): разделы ПОС — «2. Краткая
+    # характеристика объекта и условий строительства», «5. Организационно-технологическая схема строительства»,
+    # «Технологическая последовательность … работ»
+    (re.compile(r"^(?:(?:краткая\s+)?(?:состав|характеристик\w*|описани\w*)\s+(?:объекта|сооружений)"
+                r"(?:\s+(?:и\s+)?(?:условий\s+)?строительства)?|общие\s+сведения\s+об?\s+объекте)$", re.I),
+     re.compile(r"(?:краткая\s+)?характеристика\s+объекта(?:\s+и\s+условий\s+строительства)?|состав\s+объекта|"
+                r"общие\s+сведения\s+об?\s+объекте", re.I), None, ("характеристика объекта", "состав объекта", "сведения об")),
+    (re.compile(r"^(?:технологи\w*(?:\s+(?:производства\s+)?(?:строительн\w+\s+)?работ)?|методы\s+(?:производства|"
+                r"выполнения)\s+(?:основных\s+)?(?:строительн\w+\s+)?работ|технологическ\w+\s+(?:решени|последовательност)\w*)$",
+                re.I),
+     re.compile(r"технологическ\w+\s+последовательност\w*\s+(?:производства\s+|выполнения\s+|устройства\s+)?"
+                r"(?:строительн\w+\s+|основных\s+)?работ|методы\s+производства\s+(?:основных\s+)?(?:строительн\w+\s+)?работ|"
+                r"организационно-технологическ\w+\s+схем\w*", re.I), None, ("технологическ",)),
+    (re.compile(r"^организаци\w*\s+(?:строительства|строительных\s+работ|работ)$", re.I),
+     re.compile(r"организационно-технологическ\w+\s+схем\w*(?:\s+строительства)?|календарн\w+\s+план\w*\s+строительства|"
+                r"общ\w+\s+организаци\w+\s+строительства", re.I), None, ("организационно-технологическ", "календарн", "организаци")),
 ]
-# слова, без которых подписи раздела на странице нет (отбор страниц до регэкспа — поиск по всему корпусу)
-_VN_PHRASE_LIT = {rx.pattern[:24]: lits for (_r, rx, _c), lits in zip(_VN_PHRASES, (("машин", "механизм", "техник"),
-                                                                                   ("водопотреблен",), ("аккредитован",)))}
 _VN_LIT_RX = re.compile(r"(?<![а-яё])(?:Федеральн\w+\s+закон\w*|Постановлени\w+\s+Правительств\w*|ГОСТ\s*(?:Р\s*)?\d|"
                         r"(?<![А-ЯЁ])СП\s*\d|СанПиН|СНиП)", re.I)
 
@@ -6184,11 +6533,10 @@ _VN_LIT_RX = re.compile(r"(?<![а-яё])(?:Федеральн\w+\s+закон\w*
 def _vn_phrase(it: str, idx: "_VnIndex", hint_files: set[str], period: str = "") -> dict | None:
     """Типовая просьба («технику», «водопотребление и водоотведение стройплощадки», «исполнителей контроля») → подпись
     раздела тома, где эти данные стоят; окно того же периода весомее, только другого периода — мимо."""
-    for req, page_rx, ctx_rx in _VN_PHRASES:
+    for req, page_rx, ctx_rx, lit in _VN_PHRASES:
         if not req.search(it or ""):
             continue
         best = None
-        lit = _VN_PHRASE_LIT.get(page_rx.pattern[:24], ())
         for f, pg, clean, low in idx.pages:
             if lit and not any(x in low for x in lit):
                 continue                      # дешёвый отбор страниц до регэкспа
@@ -6200,6 +6548,8 @@ def _vn_phrase(it: str, idx: "_VnIndex", hint_files: set[str], period: str = "")
                 if _VN_TOC_RX.search(clean[a:b]):
                     continue
                 score = (6 if f in hint_files else 0) + (3 if _PERIOD_DOC_RX.search(f) else 0)
+                if re.search(r"\d{1,2}\.\s*$", clean[max(0, m.start() - 6):m.start()]):
+                    score += 4                # v0.59: подпись с номером раздела («5. Организационно-технологическая…»)
                 if period in _VN_PER_WIN:
                     own, other = _VN_PER_WIN[period]
                     if own.search(win):
@@ -6275,6 +6625,11 @@ def _vn_lookup(what: str, hint: list[str], n: str, results: list[dict], doc_tabl
                 if ds:
                     hit = f"возможно, есть — см. подраздел {ds['n']}: «{ds['quote']}»"
                     stat["doc"] += 1
+                else:
+                    dh = _vn_doc_heading(keys, results, n)      # v0.59: предмет — в заголовках документа
+                    if dh:
+                        hit = f"возможно, есть — см. {dh}"
+                        stat["doc"] += 1
         if hit:
             found.append(hit if len(items) <= 1 else f"{_clip(it, 60)} — {hit}")
         else:
@@ -6348,6 +6703,18 @@ def resolve_vnesti(results: list[dict], pages: dict | None, valid: set[str] | No
                 stat["total"] += 1
                 what, hint = _vn_what(seg, line, s0)
                 found, left = _vn_lookup(what, hint, n, results, doc_tables, idx, valid, topic, ch_per, stat)
+                if not found and len(segs) == 1 and not line[:s0].strip() and not line[e0:].strip() \
+                        and not _vn_keys(what):
+                    # v0.59: «◈ ВНЕСТИ: показатели по пусковым комплексам 1, 2» — по теме предложения над строкой
+                    rep2 = _vn_by_subject(what, lines, li, idx, valid, topic, ch_per)
+                    if rep2:
+                        stat["replaced"] += 1
+                        stat["corpus"] += 1
+                        if len(stat["samples"]) < 60:
+                            stat["samples"].append({"unit": n, "what": what, "new": rep2})
+                        out.append(rep2)
+                        pos = len(line)
+                        break
                 if not found:
                     continue
                 tail_dot = seg.rstrip().endswith(".")
@@ -6448,6 +6815,11 @@ def finalize_unit_text(text: str, n: str, chapter: str, *, context: str = "",
             t = fix_ref_pages(t, src, log)
         except Exception as e:  # noqa: BLE001
             print(f"[gen] страницы ссылок: {type(e).__name__}: {e}", flush=True)
+        # v0.59 (Т13б, п. 2): ссылка на страницу оглавления → страница раздела
+        try:
+            t = fix_toc_refs(t, src, log)
+        except Exception as e:  # noqa: BLE001
+            print(f"[gen] ссылки на оглавление: {type(e).__name__}: {e}", flush=True)
         t = mark_value_sources(t, context, pages=pages, valid_pks=valid_pks, src=src, chapter=chapter)
         t = mark_unsupported_numbers(t, context, src=src)
     t = mark_pk_only_values(t, pk_vals or [])
@@ -6709,7 +7081,7 @@ def _ai_who(cfg) -> tuple[str, str]:
 
 
 _MARK_KINDS = (
-    ("ВНЕСТИ", r"◈ ВНЕСТИ"),
+    ("ВНЕСТИ", r"(?<![«\"])◈ ВНЕСТИ"),        # v0.59: упоминание в кавычках («помечено «◈ ВНЕСТИ»») — не пометка
     ("обрыв", r"◈ ОБРЫВ"),
     ("страница", r"нет на указанной странице|а не \d+ \(|нет такой строки"),
     ("строка", r"строка собрана из разных строк"),
@@ -7405,7 +7777,11 @@ def _gaps_of(r: dict) -> list[str]:
             continue
         # v0.58 (Т9, мелочи 4.5; Т12): только сама пометка «◈ ВНЕСТИ …» (без соседних «◈ ПРОВЕРИТЬ»), по границе слова,
         # «◈ ВНЕСТИ:» с перечнем под ним — вместе с пунктами перечня (было: «Подраздел 1: ◈ ВНЕСТИ:» и ничего)
-        at = line.find("◈ ВНЕСТИ")
+        # v0.59 (Т13б): упоминание «◈ ВНЕСТИ» в кавычках — не пометка (служебная строка частичного подраздела в 10.1)
+        marks = _vn_marks(line)
+        if not marks:
+            continue
+        at = marks[0].start()
         dot = line.rfind(". ", 0, at)
         st = dot + 2 if dot >= 0 else 0               # с начала предложения («Глубина промерзания составляет ◈ ВНЕСТИ»)
         if "◈" in line[st:at]:

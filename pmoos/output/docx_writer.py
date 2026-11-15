@@ -1383,6 +1383,116 @@ def _loc_reason(a: dict, loc: str) -> str:
     return f"{why} — в том автоматически не вносится: проверьте место по замечанию и внесите вручную"
 
 
+# v0.59, п.1–3: «ПРОВЕРЕНО — ВНЕСТИ» (решение эксперта, поле ответа force_apply) и значения, которые программа подставила
+# вместо заглушек ИИ (filled_values / filled_values_volume: [{placeholder, value, source, page, how}])
+FILLED_REASON = "значения подставлены программой"
+FORCED_VIA = "по решению эксперта («Проверено — внести»)"
+
+
+def force_for(a: dict, tok: str = "") -> bool:
+    """v0.59, п.2: эксперт отметил «Проверено — внести» для тома tok — force_apply {"6.1": true} или {"*": true}
+    (ставит интерфейс через правку ответа). Том без номера («» — единственный том без «6.x» в имени) — любая отметка."""
+    fa = a.get("force_apply")
+    if fa is True:
+        return True
+    if not isinstance(fa, dict) or not fa:
+        return False
+    if fa.get("*") or (tok and fa.get(str(tok))):
+        return True
+    return not tok and any(bool(v) for v in fa.values())
+
+
+def filled_for(a: dict, tok: str = "") -> list[dict]:
+    """v0.59, п.3: значения, которые программа подставила вместо заглушек ИИ в «стало», идущее в ЭТОТ том. Раскладка по
+    томам (_volume_answers) кладёт их в «_filled»: правка по тому — filled_values_volume[том], верхнее «стало» —
+    filled_values; без неё — по тому строки, иначе верхние. Записи без значения отбрасываются."""
+    if "_filled" in a:
+        raw = a.get("_filled")
+    else:
+        fvv = a.get("filled_values_volume")
+        raw = (fvv.get(str(tok)) if isinstance(fvv, dict) and tok else None) or a.get("filled_values")
+    out: list[dict] = []
+    for f in raw or []:
+        if isinstance(f, dict) and str(f.get("value") or "").strip():
+            out.append({k: f.get(k, "") for k in ("placeholder", "value", "source", "page", "how")})
+    return out
+
+
+def _filled_src(f: dict) -> str:
+    """«ПОС, том 5.1.2, стр. 125» — откуда программа взяла подставленное значение."""
+    src = str(f.get("source") or "").strip()
+    if not src:
+        src = "«было» тома" if "было" in str(f.get("how") or "") else "источника ответа"
+    pg = str(f.get("page") or "").strip()
+    return src[:90] + (f", стр. {pg}" if pg else "")
+
+
+def filled_note(filled) -> str:
+    """«<номер>» → «206» (из ПОС, стр. 12); … — для причины ручной строки, статуса и перечня (без повторов)."""
+    parts = []
+    for f in filled or []:
+        ph = str(f.get("placeholder") or "").strip()
+        v = str(f.get("value") or "").strip()
+        if v:
+            parts.append((f"«{ph[:50]}» → " if ph else "") + f"«{v[:60]}» (из {_filled_src(f)})")
+    return "; ".join(dict.fromkeys(parts))
+
+
+def filled_mark(text: str, filled) -> str:
+    """v0.59, п.3: «[◈ подставлено из …, стр. N — проверить]» после значения, которое программа подставила вместо
+    заглушки ИИ, — в «_РУЧНЫХ_ПРАВКАХ», выносках PDF, перечне и ТАБЛИЦЕ изменений (в тело тома — без пометки). Значение
+    ищется по границам слов (первое вхождение); стоящие за ним пометки «[⚠ …]» остаются перед ◈. Уже помеченное
+    значение повторно не помечается."""
+    if not text or not filled:
+        return text
+    out = text
+    for f in filled:
+        v = str(f.get("value") or "").strip()
+        if not v:
+            continue
+        rx = re.compile(("(?<![0-9A-Za-zА-Яа-яЁё])" if v[0].isalnum() else "") + re.escape(v)
+                        + ("(?![0-9A-Za-zА-Яа-яЁё])" if v[-1].isalnum() else ""))
+        m = rx.search(out)
+        if not m:
+            continue
+        end = m.end()
+        tail = re.match(r"(?:\s*\[⚠[^\]\n]*\])*", out[end:])
+        end += tail.end() if tail else 0
+        if re.match(r"\s*\[◈", out[end:]):
+            continue                         # уже помечено (то же значение у другой заглушки или повторный вызов)
+        out = out[:end] + f" [◈ подставлено из {_filled_src(f)} — проверить]" + out[end:]
+    return out
+
+
+def _filled_hint(filled, forced: bool = False) -> str:
+    """Причина ручной строки с подставленными значениями (v0.59, п.3)."""
+    note = filled_note(filled)
+    note = clip_phrases(note, 300) if note else ""
+    return f"{FILLED_REASON}" + (f" ({note})" if note else "") + \
+        ("" if forced else " — проверьте и отметьте «Проверено — внести»")
+
+
+# части причины, которые описывают МЕСТО в томе, а не предупреждение (в статус «внесено по решению эксперта» не идут)
+_PLACE_PART_RX = re.compile(r"^(?:«было» в томе:|«было» найдено в томе:|похожее место в томе:|найденное место:|"
+                            r"похожее место в п\.)")
+
+
+def _forced_warn_text(s: str) -> str:
+    """v0.59, п.2: причины, по которым программа увела бы правку вручную, — для статуса «⚠ внесено по решению эксперта —
+    …»: без повторов, без частей о месте в томе и без концовок «— внести вручную» (эксперт уже решил внести)."""
+    parts = []
+    for p in _top_parts(dedup_reasons(s or "")):
+        p = p.strip()
+        if not p or _PLACE_PART_RX.match(p):
+            continue
+        p = re.sub(r"\s*—\s*в том автоматически не вносится:[^;]*?внесите вручную", "", p)
+        p = re.sub(r",?\s*(?:и\s+)?(?:внести|внесите)\s+(?:вручную|во\s+всех\s+местах\s+вручную)(?:\s+в\s+нужный\s+пункт)?", "", p)
+        p = re.sub(r"\s*[—:]\s*$", "", p).strip()
+        if p:
+            parts.append(p)
+    return "; ".join(dict.fromkeys(parts))
+
+
 def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[list[dict], "_Index"]:
     """ПЛАН правок для одного тома: где и что менять. Общий для preview и записи.
     Элемент: {number, mode: replace|insert|manual|skip, idx, k, score,
@@ -1429,7 +1539,9 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
              "mark_src": _mark_src(a, decode_garbled((a.get("edit_was") or "").strip())),
              # v0.58, Т13в, п.1: том строки («Куда» — по этому тому) и тома одного верхнего «стало» (причина ручной
              # строки по любой первой причине)
-             "vol": vol_token, "shared_top": [str(x) for x in (a.get("_shared_top") or [])]}
+             "vol": vol_token, "shared_top": [str(x) for x in (a.get("_shared_top") or [])],
+             # v0.59, п.2/п.3: эксперт отметил «Проверено — внести» для этого тома; значения, подставленные программой
+             "force": force_for(a, vol_token), "filled": filled_for(a, vol_token)}
         # Т13, п.3: место правки в ответе не совпадает с адресом замечания — правка в том не вносится (место, принятое
         # экспертом кнопкой «Принять место», — его решение); причина нужна и ручной строке по другой причине
         e["loc_why"] = "" if (e["place_accepted"] or str(a.get("_insert_after") or "").strip()) else _loc_reason(a, loc)
@@ -1635,6 +1747,12 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             e["hint"] = cosm + _dry_place(ix, was, shall, remark, used)
             plan.append(e)
             continue
+        if e["filled"] and not e["force"]:
+            # v0.59, п.3: заглушки ИИ программа заполнила значениями из «было»/источников — это её догадка о месте
+            # значения; автоматически не вносится, пока эксперт не проверит и не отметит «Проверено — внести»
+            e["hint"] = _filled_hint(e["filled"]) + _dry_place(ix, was, shall, remark, used)
+            plan.append(e)
+            continue
         # Т8, A6: неподтверждённые числа ответа, которые есть в ЭТОМ «стало» (6.2 №42: «500 м», «27 км» — адрес
         # полигона реален, замену не блокируем, но в перечне и PDF — «⚠ проверить числа»)
         e["unsup_numbers"] = _unsup_nums_in(a.get("unsupported_numbers"), shall)
@@ -1780,7 +1898,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
                 used.update(range(x["idx"], x["idx"] + x["k"]))
             if e["place_accepted"]:
                 via = (via + " " if via else "") + "(место принято экспертом)"
-            e.update(mode="replace", idx=i, k=k, score=round(s, 2), via=via,
+            e.update(mode="replace", idx=i, k=k, score=round(s, 2), via=via, _kept=list(kept),
                      kept_heading=decode_garbled(" ".join(ix.text[j] for j in kept)),
                      par_text=decode_garbled(" ".join(ix.text[i:i + k]))[:200],
                      found_text=decode_garbled("\n".join(ix.text[i:i + k]))[:3000],
@@ -1848,7 +1966,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
                         break
                     used.update(range(i6, i6 + k6))
                     used.update(kept6)
-                    e.update(mode="replace", idx=i6, k=k6, score=round(s6, 2), was=found,
+                    e.update(mode="replace", idx=i6, k=k6, score=round(s6, 2), was=found, _kept=list(kept6),
                              via=f"в п. {h} найдено предложение, которое правка уточняет",
                              kept_heading=decode_garbled(" ".join(ix.text[j] for j in kept6)),
                              par_text=found[:200], found_text=decode_garbled("\n".join(ix.text[i6:i6 + k6]))[:3000],
@@ -1980,8 +2098,17 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             e["hint"] = ("дословная цитата «было» в томе не найдена" if was else
                          "в ответе нет цитаты «было», а заголовок пункта из «где править» в томе не найден")
         plan.append(e)
+    # v0.59, п.2: строки тома, которые занимает правка с отметкой «Проверено — внести», — если проверка противоречий
+    # (_mark_related) уведёт её вручную, по решению эксперта она встанет на то же место (иначе оно числилось бы занятым)
+    for e in plan:
+        if e.get("force") and _plan_windows(e):
+            own: set[int] = set(e.get("_kept") or [])
+            for i_, k_ in _plan_windows(e):
+                own.update(range(i_, i_ + k_))
+            e["_own"] = sorted(own)
     _more_reasons(plan, ix, own_pk, used)
     _mark_related(plan, ix)
+    _force_rows(plan, ix, own_pk, used)
     for e in plan:
         lw = (e.get("loc_why") or "").split(" — в том автоматически")[0]
         h0 = e.get("hint") or ""
@@ -1989,6 +2116,12 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             # Т13, п.7: «место правки не совпадает с адресом замечания» — во всех документах (было только в Ответах и
             # ТАБЛИЦЕ: у ручных по другой причине в перечне, PDF и «_РУЧНЫХ_ПРАВКАХ» его не было)
             e["hint"] = (h0.rstrip("; ") + "; " if h0 else "") + lw
+        if e["mode"] == "manual" and e.get("filled") and not _has_reason(e.get("hint") or "", FILLED_REASON):
+            # v0.59, п.3: подставленные значения — причина и у строки, ушедшей вручную по другой причине
+            h0 = (e.get("hint") or "").rstrip("; ")
+            e["hint"] = (h0 + "; " if h0 else "") + _filled_hint(e["filled"], forced=bool(e.get("force")))
+        e.pop("_kept", None)
+        e.pop("_own", None)
     for e in plan:
         if e["mode"] == "manual" and not e.get("candidate") and not e.get("candidate_blocked"):
             # Т9 (приёмка: у 89 строк кандидата нет, а причины нет — интерфейс не мог объяснить, почему нет кнопки
@@ -2061,6 +2194,174 @@ def _more_reasons_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> Non
     if add:
         e["more_reasons"] = add
         e["hint"] = (hint + "; " if hint else "") + "; ".join(add)
+
+
+def _force_struct(ix: "_Index", i: int, k: int, was: str, shall: str, kept_h: str) -> str:
+    """v0.59, п.2: СТРУКТУРНЫЕ защиты замены — их не снимает и решение эксперта «Проверено — внести»: фрагмент таблицы,
+    окно больше «было» (стёрся бы соседний текст), граница списка, перечень → сплошной абзац, оборванное предложение,
+    подпись таблицы/заголовок пункта в окне, заголовок пункта внутри «стало» (граница пункта). → причина или «»."""
+    return _unsafe_replace(ix, i, k, was) or _list_boundary(ix, i, k, was) or _orphan_tail(ix, i, k, was) \
+        or _list_to_paragraph(ix, i, k, shall) or _eats_caption(ix, i, k, shall) or _heading_reason(shall, kept_h)
+
+
+def _force_rows(plan: list[dict], ix: "_Index", own_pk: str, used: set[int]) -> None:
+    """v0.59, п.2: ПРОВЕРЕНО — ВНЕСТИ (решение эксперта, force_apply этого тома). Ручная строка вносится, даже если её
+    увели вручную СОДЕРЖАТЕЛЬНЫЕ правила (чужой ПК, противоречие, заглушка, косметика, новый норматив, «правка не
+    завершена», подставленные значения, место не по адресу замечания): «было» найдено в томе уверенно (≥ REPLACE_MIN_SCORE)
+    и проходят СТРУКТУРНЫЕ защиты (_force_struct, штамп, служебный текст) → замена; без «было» и с заголовком пункта из
+    «где править» → вставка после заголовка. Прежние причины — в forced_warn (статус «⚠ внесено по решению эксперта — …»).
+    Иначе — вручную с причиной «отмечено «внести», но место в томе не найдено / замена небезопасна: …». Строка, которую
+    программа внесла бы и сама, — как есть; с подставленными значениями — тоже «по решению эксперта»."""
+    for e in plan:
+        if not e.get("force"):
+            continue
+        if e.get("mode") in ("replace", "insert"):
+            if e.get("filled"):
+                e["forced"] = True
+                e["forced_warn"] = _filled_hint(e["filled"], forced=True)
+            continue
+        if e.get("mode") != "manual" or not (e.get("shall") or "").strip():
+            continue
+        try:
+            _force_one(e, ix, own_pk, used)
+        except Exception as ex:  # noqa: BLE001 — сбой одной строки не роняет план тома: строка остаётся ручной
+            print(f"[m5] №{e.get('number')}: «Проверено — внести» не применено: {ex}", flush=True)
+
+
+def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
+    """Одна ручная строка с отметкой «Проверено — внести» (см. _force_rows)."""
+    hint0 = (e.get("hint") or "").rstrip("; ")
+    lw = (e.get("loc_why") or "").split(" — в том автоматически")[0]
+    warn = _forced_warn_text("; ".join(x for x in (
+        hint0, lw if lw and lw not in hint0 else "",
+        _filled_hint(e["filled"], forced=True) if e.get("filled") and not _has_reason(hint0, FILLED_REASON) else "")
+        if x))
+    shall, was = e["shall"], (e.get("was") or "").strip()
+
+    def fail(kind: str, why: str) -> None:
+        e["force_failed"] = True
+        e["hint"] = f"отмечено «внести», но {kind}: {why}" + (f"; {hint0}" if hint0 else "")
+        if kind != "место в томе не найдено":
+            e.pop("candidate", None)
+            e["candidate_blocked"] = e["hint"]
+
+    if e.get("stamp"):
+        return fail("замена небезопасна", f"в «стало» штамп/колонтитул листа («{e['stamp'][:50]}») — это не текст тома")
+    if re.search(r"см\.\s*поле|edit_shall|edit_was|^\s*attachments\s*$", shall, re.I | re.M):
+        return fail("замена небезопасна", "в «стало» служебная пометка (ссылка на поле ответа) вместо текста правки")
+    if not e.get("instr_removed"):
+        sw, instr = _strip_instructions(shall)
+        if instr:
+            if len(_norm(sw)) < 30:
+                return fail("замена небезопасна", f"в «стало» только указание исполнителю, а не текст тома: «{instr[0][:80]}»")
+            shall = sw
+            e["shall"] = sw
+            e["instr_removed"] = instr
+            e["instr_note"] = "из «стало» убрано указание исполнителю (выполнить вручную): «" + \
+                "; ".join(x[:80] for x in instr) + "»"
+    # место, которое строка занимала до проверки противоречий, — снова её
+    excl = set(used) - set(e.get("_own") or [])
+    heads_all = [(h, ix.find_heading(h, kind), kind) for kind, h in _loc_hints(e.get("location") or "")]
+    if was:
+        i, k, s, via = -1, 0, 0.0, ""
+        for h, hi_, _kind in heads_all:
+            if hi_ < 0:
+                continue
+            i2, k2, s2 = ix.find(was, excl, hi_, min(len(ix.pars), hi_ + 400))
+            if s2 >= REPLACE_MIN_SCORE and s2 > s:
+                i, k, s, via = i2, k2, s2, f"«было» в п. {h}"
+        if i < 0:
+            i2, k2, s2 = ix.find(was, excl)
+            if s2 >= REPLACE_MIN_SCORE:
+                i, k, s, via = i2, k2, s2, "«было» найдено в томе"
+            else:
+                i3, k3, s3 = ix.find(was, set())
+                if i3 >= 0 and s3 >= REPLACE_MIN_SCORE:
+                    return fail("место в томе не найдено", "место «было» в томе уже занято другой правкой («"
+                                + decode_garbled(" ".join(ix.text[i3:i3 + k3]))[:80] + "»)")
+                if i2 >= 0 and s2 >= 0.5:
+                    return fail("место в томе не найдено", f"цитата «было» найдена в томе не дословно (сходство "
+                                f"{int(round(s2 * 100))} %): «{decode_garbled(' '.join(ix.text[i2:i2 + k2]))[:100]}» — "
+                                f"примите место или поправьте «было»")
+                return fail("место в томе не найдено", "дословная цитата «было» в томе не найдена")
+        i, k, kept = _trim_window(ix, i, k, was, excl)
+        kept_h = decode_garbled(" ".join(ix.text[j] for j in kept))
+        bad = _force_struct(ix, i, k, was, shall, kept_h)
+        if bad:
+            return fail("замена небезопасна", f"{bad}; найденное место: «{decode_garbled(' '.join(ix.text[i:i + k]))[:100]}»")
+        # та же фраза «было» в томе ещё раз (как у обычной замены, Т8 A11/Т9): все места — через те же структурные защиты
+        extra: list[dict] = []
+        similar: list[dict] = []
+        ex2 = excl | set(range(i, i + k)) | set(kept)
+        main_core = _occ_core(ix, i, k, was)
+        for _ in range(6):
+            i8, k8, s8 = ix.find(was, ex2)
+            if i8 < 0 or s8 < REPLACE_MIN_SCORE:
+                break
+            i8, k8, kept8 = _trim_window(ix, i8, k8, was, ex2)
+            ex2 |= set(range(i8, i8 + k8)) | set(kept8)
+            core8 = _occ_core(ix, i8, k8, was)
+            if not (_same_text(core8, was) or (main_core and _same_text(core8, main_core))):
+                similar.append({"idx": i8, "k": k8, "score": round(s8, 2), "section": _section_of(ix, i8),
+                                "par_text": decode_garbled(" ".join(ix.text[i8:i8 + k8]))[:200]})
+                continue
+            kh8 = decode_garbled(" ".join(ix.text[j] for j in kept8))
+            b8 = _force_struct(ix, i8, k8, was, shall, kh8)
+            if b8:
+                return fail("замена небезопасна", f"фраза «было» стоит в томе ещё раз, и там {b8} (место «"
+                            f"{decode_garbled(' '.join(ix.text[i8:i8 + k8]))[:80]}») — внести во всех местах вручную")
+            extra.append({"idx": i8, "k": k8, "score": round(s8, 2), "section": _section_of(ix, i8),
+                          "kept_heading": kh8, "par_text": decode_garbled(" ".join(ix.text[i8:i8 + k8]))[:200],
+                          "found_text": decode_garbled("\n".join(ix.text[i8:i8 + k8]))[:3000],
+                          "keep_lines": _keep_lines(ix, i8, k8)})
+        used.update(range(i, i + k))
+        used.update(kept)
+        for x in extra:
+            used.update(range(x["idx"], x["idx"] + x["k"]))
+        e.update(mode="replace", idx=i, k=k, score=round(s, 2), via=f"{via}; {FORCED_VIA}", kept_heading=kept_h,
+                 par_text=decode_garbled(" ".join(ix.text[i:i + k]))[:200],
+                 found_text=decode_garbled("\n".join(ix.text[i:i + k]))[:3000],
+                 keep_lines=_keep_lines(ix, i, k), section=_section_of(ix, i))
+        e.pop("extra", None)
+        e.pop("similar_places", None)
+        if extra:
+            e["extra"] = extra
+            e["via"] += f"; фраза встречается в томе {1 + len(extra)} раз — заменены все"
+        if similar:
+            e["similar_places"] = similar
+    else:
+        # ДОБАВЛЕНИЕ (без «было»): после заголовка пункта из «где править» — как «Вставить после заголовка»
+        ins = [(h, hi_) for h, hi_, kind in heads_all if hi_ >= 0 and kind == "item" and "." in h]
+        if not ins:
+            tab = [h for h, hi_, kind in heads_all if hi_ >= 0 and kind == "table"]
+            if tab:
+                return fail("вставка небезопасна", f"правка относится к таблице {tab[0]} — внести в таблицу вручную")
+            return fail("место в томе не найдено", "в ответе нет цитаты «было», а заголовок пункта из «где править» "
+                        "в томе не найден")
+        why_i = _heading_reason(shall, "", insert=True)
+        if why_i:
+            return fail("вставка небезопасна", why_i)
+        for h, hi_ in ins:
+            i6, _k6, s6 = ix.find(shall, excl, hi_, min(len(ix.pars), hi_ + 400))
+            if i6 >= 0 and s6 >= 0.97:
+                e.update(mode="skip", hint=f"такой текст уже есть в п. {h} — менять нечего")
+                e.pop("candidate", None)
+                return
+            end_ = ix.heading_end(hi_)
+            if hi_ in excl or end_ in excl:
+                continue
+            used.update(range(hi_, end_ + 1))
+            e.update(mode="insert", idx=end_, k=1, via=f"после заголовка п. {h}; {FORCED_VIA}",
+                     par_text=decode_garbled(" ".join(ix.text[hi_:end_ + 1]))[:160], section=f"п. {h}")
+            break
+        else:
+            return fail("место в томе не найдено", f"после заголовка п. {ins[0][0]} уже вносится другая правка")
+    e["forced"] = True
+    e["forced_warn"] = warn
+    e["hint"] = ""
+    e.pop("candidate", None)
+    e.pop("candidate_blocked", None)
+    e.pop("occurrences", None)
 
 
 _VOL_IN_LOC_RX = re.compile(r"(?i)том\w*\s*№?\s*(\d+(?:\.\d+)+)")
@@ -2174,8 +2475,11 @@ def _no_candidate_reason(e: dict) -> str:
 
 def _plan_warn(e: dict) -> str:
     """Т9: предупреждение внесённой правки уже в предпросмотре (до записи): та же тема в другой правке тома, похожий
-    (не тот же) текст в другом месте; у ручной — та же тема во внесённой правке. «» — нет."""
+    (не тот же) текст в другом месте; у ручной — та же тема во внесённой правке. «» — нет.
+    v0.59, п.2: у правки, внесённой по решению эксперта, — первым «⚠ внесено по решению эксперта — <что было не так>»."""
     out: list[str] = []
+    if e.get("forced"):
+        out.append(forced_status(e))
     for r in (e.get("related") or [])[:2]:
         out.append(f"⚠ та же тема в правке №{r['number']} ({r['mode']}) — согласуйте формулировки")
     if e.get("similar_places"):
@@ -2184,6 +2488,14 @@ def _plan_warn(e: dict) -> str:
     if e.get("related_note"):
         out.append("⚠ " + e["related_note"])
     return "; ".join(out)
+
+
+def forced_status(e: dict) -> str:
+    """v0.59, п.2: статус правки, внесённой по решению эксперта: «⚠ внесено по решению эксперта — <предупреждения>»
+    (вставка — «⚠ вставлено …»); предупреждения — до 500 знаков по границе части, полностью — в примечании перечня."""
+    word = "вставлено" if e.get("mode") == "insert" else "внесено"
+    fw = (e.get("forced_warn") or "").strip()
+    return f"⚠ {word} по решению эксперта" + (f" — {clip_phrases(fw, 500)}" if fw else "")
 
 
 def _plan_windows(e: dict) -> list[tuple[int, int]]:
@@ -4481,6 +4793,8 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                 else:
                     _table_after(par, _md_table_rows(shall))
         stats[mode] += 1
+        if e.get("forced"):
+            stats["forced"] = stats.get("forced", 0) + 1      # v0.59, п.2: из них по решению эксперта
 
     if manual:
         from docx.enum.text import WD_BREAK
@@ -4529,6 +4843,8 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
             _std_run(rs)
             rs.bold = True
             shall_txt = _marked(e["shall"], e)          # Т8, Б-Т8-5: пометка у самого значения
+            # v0.59, п.3: значения, подставленные программой вместо заглушек ИИ, — «[◈ подставлено из …, стр. N — проверить]»
+            shall_txt = filled_mark(shall_txt, e.get("filled"))
             if re.search(r"^\s*(?:edit_shall|edit_was|attachments)\s*$|см\.\s*поле\s+edit_", shall_txt or "", re.I):
                 shall_txt = "(текст правки ИИ не составил — написать вручную по замечанию)"
             md_rows = _md_table_rows(shall_txt) if e.get("is_table") else []
@@ -4851,6 +5167,16 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                     (f" ({e.get('via')})" if e.get("via") else "") + \
                     (f"; {e['via_note']}" if e.get("via_note") else "") + \
                     (f"; {e['instr_note']}" if e.get("instr_note") else "")
+                if e.get("forced"):
+                    # v0.59, п.2: эксперт отметил «Проверено — внести» — программа увела бы правку вручную (или в ней
+                    # значения, подставленные программой): без «✓», «⚠ внесено по решению эксперта — <что было не так>»
+                    st0 = status
+                    status = forced_status(e) + ("" if st0.startswith("✓") else "; " + re.sub(r"^\s*⚠\s*", "", st0))
+                    fw = (e.get("forced_warn") or "").strip()
+                    note += "; внесено по решению эксперта («Проверено — внести»)" + \
+                        (f": программа не внесла бы правку сама — {fw}" if fw else "")
+                elif e.get("filled"):
+                    note += "; " + _filled_hint(e["filled"], forced=True)
                 if expected > 1:
                     # Т9: у каждого места — его пункт тома («п. 1», «п. 2.1.4»): раньше перечень и выноски называли
                     # одно «где» из ответа («п. 1, п. 2.1.4 (стр. 16)») для обоих мест
@@ -4932,7 +5258,12 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                      "section": e.get("section") or "",
                      "found": (e.get("found_text") or "")[:600] if e["mode"] == "replace" else "",
                      # Т8, Б-Т8-5: «стало», задание и приложения — с пометками у неподтверждённых значений
-                     "was": (e.get("was") or "")[:600], "shall": _marked(e.get("shall") or "", e)[:1300],
+                     # v0.59, п.3: и «[◈ подставлено из …, стр. N — проверить]» у значений, подставленных программой
+                     "was": (e.get("was") or "")[:600],
+                     "shall": filled_mark(_marked(e.get("shall") or "", e), e.get("filled"))[:1300],
+                     # v0.59, п.2/п.4: внесено по решению эксперта; отметка была, но внести не удалось; что подставлено
+                     "forced": bool(e.get("forced")), "force_failed": bool(e.get("force_failed")),
+                     "filled": list(e.get("filled") or []),
                      "calc_task": _marked((e.get("calc_task") or "")[:900], e),
                      "sources": list(e.get("sources") or []),
                      "attachments": [_marked(_defuse_requisites(x, e.get("att_ents") or [])[0] if e.get("att_ents") else x,
@@ -4954,6 +5285,9 @@ def _write_report(project: str, report: dict) -> Path:
     doc.add_paragraph(f"Объект: {project}. Сформировано: {report.get('at', '')}. "
                       f"Итог: заменено по месту {report['stats'].get('replace', 0)}, "
                       f"вставлено под заголовок пункта (старый текст не тронут) {report['stats'].get('insert', 0)}, "
+                      # v0.59, п.2: из них по решению эксперта («Проверено — внести»)
+                      + (f"из замен и вставок по решению эксперта («Проверено — внести») "
+                         f"{report['stats'].get('forced', 0)}, " if report['stats'].get('forced') else "") +
                       f"вручную {report['stats'].get('manual', 0)}, "
                       f"пропущено (нет правки / без изменений) {report['stats'].get('skip', 0)}, "
                       f"не внесено {report['stats'].get('missing', 0)}, "
@@ -5072,6 +5406,11 @@ def volume_statuses(project: str) -> dict[str, dict[str, dict]]:
             d = {k: r.get(k) or "" for k in ("status", "note", "mode", "found", "section", "where", "was")}
             # v0.58, Т13в, п.1: «где» по этому тому — только из перечня новой версии (там есть location_answer)
             d["location"] = (r.get("location") or "") if "location_answer" in r else ""
+            # v0.59, п.4: внесено по решению эксперта / отметка была, но не внесено; что программа подставила
+            # (ТАБЛИЦА изменений пишет статус и источник подставленных значений)
+            d["forced"] = bool(r.get("forced"))
+            d["force_failed"] = bool(r.get("force_failed"))
+            d["filled"] = [f for f in (r.get("filled") or []) if isinstance(f, dict)]
             out.setdefault(str(r.get("number")), {})[tok] = d
     return out
 
@@ -5161,6 +5500,13 @@ def _answers_key(answers: list[dict]) -> tuple:
                   "shall_placeholder_wipes"):
             h.update(str(a.get(f) or "").encode("utf-8", "replace"))
             h.update(b"\x1f")
+        # v0.59: решение эксперта «Проверено — внести» и значения, подставленные программой, — только если они есть
+        # (отпечаток ответов без них прежний: перечень прошлой версии не считается устаревшим)
+        for f in ("force_apply", "filled_values", "filled_values_volume", "_filled"):
+            if a.get(f):
+                h.update(f"{f}=".encode() + json.dumps(a.get(f), ensure_ascii=False, sort_keys=True,
+                                                       default=str).encode("utf-8", "replace"))
+                h.update(b"\x1f")
         h.update(b"\x1e")
     return (len(answers), h.hexdigest())
 
@@ -5211,6 +5557,13 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
                 a = dict(a, edit_was=_orig, was_verified=bool((a.get("placements") or {}).get("_orig_verified")))
         ve = (a.get("volume_edits") or {}).get(tok) if tok else None
         top_shall = (a.get("edit_shall") or "").strip()
+        # v0.59, п.3: значения, подставленные программой, — те, что в «стало», которое идёт в этот том (правка по тому —
+        # filled_values_volume[том], верхнее — filled_values). Проверка R-apply: если верхнего filled_values нет, а по
+        # тому записано filled_values_volume[том] без своей правки по тому (№6: volume_edits пустой) — берём его,
+        # иначе подставленные значения терялись в статусе, ◈-пометках и ТАБЛИЦЕ
+        has_fill = bool(a.get("filled_values") or a.get("filled_values_volume"))
+        fvv = a.get("filled_values_volume") if isinstance(a.get("filled_values_volume"), dict) else {}
+        top_fill = list(a.get("filled_values") or (fvv.get(tok) if tok else None) or [])
         if isinstance(ve, dict) and (ve.get("edit_shall") or "").strip() \
                 and _META_RX.search(ve["edit_shall"]) and top_shall and not _META_RX.search(top_shall):
             # ИИ в правке по тому сослался на общее поле («см. поле edit_shall») —
@@ -5218,15 +5571,19 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
             a2 = dict(a)
             a2["edit_location"] = ve.get("edit_location") or a.get("edit_location", "")
             a2["edit_was"] = ve.get("edit_was") or a.get("edit_was", "")
+            if has_fill:
+                a2["_filled"] = top_fill
             out.append(a2)
         elif isinstance(ve, dict) and (ve.get("edit_shall") or "").strip():
             a2 = dict(a)
             a2["edit_location"] = ve.get("edit_location") or a.get("edit_location", "")
             a2["edit_was"] = ve.get("edit_was") or ""
             a2["edit_shall"] = ve["edit_shall"]
+            if has_fill:
+                a2["_filled"] = list(fvv.get(tok) or [])
             out.append(a2)
         else:
-            out.append(a)
+            out.append(dict(a, _filled=top_fill) if has_fill else a)
     # Т13, п.1: ОДНО верхнее «стало» (без своей правки по тому) уходит в тома РАЗНЫХ пусковых комплексов — план
     # не вносит его автоматически, если в нём есть данные, зависящие от ПК (_pk_dependent)
     if tok:
@@ -5313,7 +5670,12 @@ def preview_corrections(project: str, sources: list) -> dict:
                                    "was_full": (e.get("found_text") or e.get("was") or "")[:3000],
                                    "candidate": e.get("candidate"), "candidate_blocked": e.get("candidate_blocked", ""),
                                    "places": 1 + len(e.get("extra") or []),
-                                   "volume_token": _src_volume_token(src)})
+                                   "volume_token": _src_volume_token(src),
+                                   # v0.59, п.1–3: отметка эксперта «Проверено — внести» для этого тома, внесено ли по
+                                   # ней, не удалось ли; значения, подставленные программой (интерфейс их показывает)
+                                   "force_apply": bool(e.get("force")), "forced": bool(e.get("forced")),
+                                   "force_failed": bool(e.get("force_failed")),
+                                   "filled": list(e.get("filled") or [])})
             result["stats"][e["mode"]] = result["stats"].get(e["mode"], 0) + 1
         result["volumes"].append(vol)
         result["total"] += len(plan)
@@ -5352,11 +5714,19 @@ def _pdf_items(plan: list[dict], ix: "_Index", warn_after: dict | None = None) -
                 warn = e["related_note"] + "; " + warn   # Т9: та же тема во внесённой правке — первым, не обрежется
         else:
             warn = (warn_after or {}).get(str(e["number"]), "")
-        stamp_row = e["mode"] == "manual" and hint.startswith("в «стало» штамп")
+            if not warn and e.get("forced"):
+                # v0.59, п.2: внесено по решению эксперта — «⚠ ПРОВЕРИТЬ» в выноске и до записи тома (статуса перечня
+                # ещё нет), чтобы она не выглядела чистой правкой
+                warn = forced_status(e)
+        # v0.59: штамп — по признаку строки (причина «отмечено «внести», но …» теперь может стоять первой)
+        stamp_row = e["mode"] == "manual" and (bool(e.get("stamp")) or hint.startswith("в «стало» штамп"))
         warn = dedup_reasons(warn)                       # v0.58, Т13в, п.1: без повторов причины
         it = {"number": e["number"], "edit_was": e.get("was", ""), "edit_shall": e["shall"],
-              # Т8, Б-Т8-5: в тексте выноски — «[⚠ нет в источниках]» / «[⚠ число не подтверждено]» у значения
-              "edit_shall_marked": _marked(e["shall"], e),
+              # Т8, Б-Т8-5: в тексте выноски — «[⚠ нет в источниках]» / «[⚠ число не подтверждено]» у значения;
+              # v0.59, п.3: и «[◈ подставлено из …, стр. N — проверить]» у значений, подставленных программой
+              "edit_shall_marked": filled_mark(_marked(e["shall"], e), e.get("filled")),
+              # v0.59, п.2/п.3: внесено по решению эксперта; что программа подставила (строка «◈» в выноске)
+              "forced": bool(e.get("forced")), "filled_note": filled_note(e.get("filled")),
               # v0.58, Т13в, п.1: «ГДЕ» — по этому тому (как «Куда» в «_РУЧНЫХ_ПРАВКАХ»)
               "edit_location": where_for_volume(e), "remark": e.get("remark", ""),
               # Т13, п.3: и пункт не тот, что в замечании («не совпадает с адресом замечания») — у пункта из ответа
@@ -5528,6 +5898,8 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
                 print(f"[m5] {src.name}: предупреждения в PDF не добавлены: {ex}", flush=True)
         for k in ("replace", "insert", "manual", "skip", "reserved"):
             report["stats"][k] += int(stats.get(k, 0))
+        if stats.get("forced"):
+            report["stats"]["forced"] = report["stats"].get("forced", 0) + int(stats["forced"])
         vol_rep = {"volume": src.name, "output": out.name, "rows": rows, "stats": stats,
                    "aux": (aux_path.name if aux_path else ""), "from_pdf": from_pdf}
         # ПРАВКИ ПОВЕРХ ОРИГИНАЛЬНОГО PDF (v0.55): если том загружали как PDF,

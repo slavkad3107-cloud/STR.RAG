@@ -19,20 +19,37 @@ def _loc_for_volume(loc: str, tok: str) -> str:
     return loc_for_volume(loc, tok)
 
 
+def _filled_src_note(st: dict | None) -> str:
+    """v0.59, п.4: источник значений, которые программа подставила вместо заглушек ИИ («подставлено программой:
+    «<номер>» → «206» (из ПОС, стр. 12)»), — из строки перечня тома; «» — нечего."""
+    filled = (st or {}).get("filled") or []
+    if not filled:
+        return ""
+    from .docx_writer import filled_note
+    note = filled_note(filled)
+    return f"подставлено программой: {note}" if note else ""
+
+
 def _vol_status(st: dict | None) -> str:
-    """Статус строки перечня (КОРР_финал-проверка) для таблицы: «в томе: ⚠ заменено — …» / «в томе: вручную — причина»."""
+    """Статус строки перечня (КОРР_финал-проверка) для таблицы: «в томе: ⚠ заменено — …» / «в томе: вручную — причина».
+    v0.59, п.4: «в томе: ⚠ внесено по решению эксперта — <что было не так>» и источник подставленных программой
+    значений — у любой строки, где они есть (у ручной причина уже их называет — тогда без повтора)."""
     if not st or not st.get("status"):
         return ""
+    from .docx_writer import clip_phrases, dedup_reasons
     s = str(st["status"])
+    fill = _filled_src_note(st)
     if s == "вручную":
         why = re.sub(r"^в разделе ручного размещения;?\s*", "", str(st.get("note") or "")).strip()
         # v0.58, Т13, п.2 (доработка): причина из частей («своя; противоречит правке №7 …») обрезалась на 220 знаках
         # посреди слова («…противоречит правке №7 того ж») — теперь по границе части, как в выноске PDF
-        from .docx_writer import clip_phrases, dedup_reasons
         # v0.58, Т13в, п.1: все причины ручной строки (их стало больше) — без повторов, до 1000 знаков
+        if fill and "подставлены программой" not in why:
+            why = (why + "; " if why else "") + fill
         s = "вручную" + (f" — {clip_phrases(dedup_reasons(why), 1000)}" if why else "")
         return "в томе: " + s
-    from .docx_writer import clip_phrases, dedup_reasons
+    if fill and "подставлен" not in s:
+        s = s + "; " + fill
     return "в томе: " + clip_phrases(dedup_reasons(s), 1000)
 
 
@@ -104,6 +121,10 @@ def changes_rows(project: str) -> list[dict]:
             # статус строки перечня ЭТОГО тома (ответ в одном томе — статус единственной строки перечня)
             per_vol = vst.get(num) or {}
             st_v = per_vol.get(vol_tok) if vol_tok else (next(iter(per_vol.values())) if len(per_vol) == 1 else None)
+            if st_v and st_v.get("filled") and shall_txt != "—":
+                # v0.59, п.4: у значений, подставленных программой, — «[◈ подставлено из …, стр. N — проверить]»
+                from .docx_writer import filled_mark
+                shall_txt = filled_mark(shall_txt, st_v["filled"])
             rows.append({
                 "number": num,
                 "volume": vol_tok,

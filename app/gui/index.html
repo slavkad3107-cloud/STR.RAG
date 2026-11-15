@@ -689,6 +689,50 @@ function toggleClip(btn) {
   if (!box) return;
   btn.textContent = box.classList.toggle("clip") ? "▼ показать целиком" : "▲ свернуть";
 }
+/* ── v0.59, п.1: «ПРОВЕРЕНО — ВНЕСТИ» (решение эксперта). Галочка по каждому тому-адресату правки: отметка force_apply
+   ответа ({"6.1": true} / {"*": true}) — правка этого тома при записи вносится, даже если программа увела её вручную
+   содержательным правилом (чужой ПК, противоречие, заглушка, косметика, новый норматив, «правка не завершена»,
+   подставленные значения); защиты структуры тома (таблица, список, граница пункта, штамп) остаются. Сохраняется через
+   api corr_force (в answers.json и decisions.jsonl); снятие галочки — убрать отметку. ── */
+function forceVolumes(a) {
+  const s = new Set([...(a.target_volumes || []).map(String), ...Object.keys(a.volume_edits || {}),
+                     ...Object.keys(a.force_apply || {}).filter(t => t !== "*")]);
+  return [...s].filter(t => t.trim()).sort();
+}
+function forceOn(a, tok) { const fa = a.force_apply || {}; return !!(fa["*"] || fa[String(tok)]); }
+function forceBox(a) {
+  if (a.status === "rejected") return "";
+  if (!String(a.edit_shall || "").trim() && !Object.values(a.volume_edits || {}).some(e => e && String(e.edit_shall || "").trim())) return "";
+  const vols = forceVolumes(a);
+  const toks = vols.length ? vols : ["*"];
+  return `<div class="mut" style="margin-top:4px"><b>ПРОВЕРЕНО — ВНЕСТИ</b> (ваше решение: правка вносится в том при записи, даже если программа увела её вручную — чужой ПК, противоречие с другой правкой, заглушка, косметика, подставленные значения; защиты структуры тома остаются; в документах — «⚠ внесено по решению эксперта»):</div>` +
+    toks.map(t => `<label style="display:inline-block;margin-right:12px"><input type="checkbox" data-force="${esc(t)}" ${forceOn(a, t) ? "checked" : ""}> внести в ${t === "*" ? "все тома" : "том " + esc(t)}</label>`).join("");
+}
+/* v0.59, п.3: значения, которые программа подставила вместо заглушек ИИ (filled_values / filled_values_volume:
+   {placeholder, value, source, page, how}) — ««<номер>» → «206» (из ПОС, стр. 12)» */
+function filledNote(list) {
+  const seen = new Set(), out = [];
+  for (const f of list || []) {
+    const v = String((f && f.value) || "").trim();
+    if (!v) continue;
+    const src = String(f.source || "").trim() || (String(f.how || "").includes("было") ? "«было» тома" : "источника ответа");
+    const s = (f.placeholder ? `«${String(f.placeholder).slice(0, 50)}» → ` : "") + `«${v.slice(0, 60)}» (из ${src}${f.page ? `, стр. ${f.page}` : ""})`;
+    if (!seen.has(s)) { seen.add(s); out.push(s); }
+  }
+  return out.join("; ");
+}
+function filledBox(a) {
+  const parts = [];
+  const top = filledNote(a.filled_values || []);
+  if (top) parts.push(top);
+  for (const [t, l] of Object.entries(a.filled_values_volume || {})) { const n = filledNote(l); if (n) parts.push(`том ${t}: ${n}`); }
+  if (!parts.length) return "";
+  const ai = [];
+  if (String(a.edit_shall_ai || "").trim()) ai.push(String(a.edit_shall_ai));
+  for (const [t, e] of Object.entries(a.volume_edits || {})) if (e && String(e.edit_shall_ai || "").trim()) ai.push(`том ${t}: ${e.edit_shall_ai}`);
+  const orig = ai.length ? `<details><summary class="mut">исходное «стало» ИИ (до подстановки)</summary><div class="mut" style="white-space:pre-wrap">${esc(ai.join("\n\n"))}</div></details>` : "";
+  return `<div class="warn">◈ Программа подставила значения вместо заглушек ИИ — проверьте: ${esc(parts.join("; "))}. В том автоматически не вносится, пока не отмечено «Проверено — внести»; в «_РУЧНЫХ_ПРАВКАХ» и выносках PDF значения помечены «[◈ подставлено из …]».${orig}</div>`;
+}
 /* блок предпросмотра одной правки (по «🔎 Проверить размещение правок»): «станет» — целиком (shall_full).
    v0.58 (приёмки Т9–Т11: «причина „Принять место не предлагается“ показана дважды подряд»): причину показывает
    blockedNotes над предпросмотром — здесь её строки больше нет; подсказка плана (hint), которую blockedNotes уже
@@ -699,8 +743,14 @@ function previewBlock(ch, cands) {
   const hasCand = (cands || []).some(c => String(c.volume) === String(ch.volume));
   const hintNoted = !hasCand && !ch.blocked && ch.mode === "manual" && !!ch.hint;
   // одной строкой: #ansDetail — white-space:pre-wrap, перенос в шаблоне дал бы пустую строку
+  // v0.59, п.1–3: «⚠ внесено по решению эксперта» у внесённой по отметке; у ручной строки — галочка «Проверено — внести
+  // в том …» (та же, что в карточке; отметка без результата — причина в hint: «отмечено «внести», но …»);
+  // «◈ подставлено программой» — значения вместо заглушек ИИ
+  const forcedTag = ch.forced ? ` <span class="warn">⚠ ${ch.mode === "insert" ? "вставлено" : "внесено"} по решению эксперта («Проверено — внести»)</span>` : "";
   let h = `<div style="margin:4px 0;padding:4px 6px;border-left:3px solid var(--b)">` +
-    `<div class="mut"><b>том ${esc(ch.volume)}</b> · ${esc(ruSec(ch.placed || ""))}${ch.hint && !hintNoted ? ` <span class="warn">(${esc(ch.hint)})</span>` : ""}</div>`;
+    `<div class="mut"><b>том ${esc(ch.volume)}</b> · ${esc(ruSec(ch.placed || ""))}${forcedTag}${ch.hint && !hintNoted ? ` <span class="warn">(${esc(ch.hint)})</span>` : ""}</div>` +
+    ((ch.filled || []).length ? `<div class="mut">◈ подставлено программой (проверить): ${esc(filledNote(ch.filled))}</div>` : "") +
+    (ch.mode === "manual" && shall ? `<div><label><input type="checkbox" data-force="${esc(ch.volume)}" ${ch.force_apply ? "checked" : ""}> Проверено — внести в том ${esc(ch.volume)}${ch.force_apply ? " (отмечено; внести не удалось — см. причину выше)" : ""}</label></div>` : "");
   if (was && shall) {
     const d = diffHtml(was, shall);
     h += clipBox("Было / найдено в томе (удалённое зачёркнуто):", d.was, was.length) +
@@ -795,6 +845,7 @@ function showAns(i) {
     <div class="mut">ИСТОЧНИКИ ответа (том · место · текст фрагмента; «🖼 лист» — страница, если исходник ещё в объекте):</div>
     ${(a.sources||[]).map(s => srcLine(s, a.sources_unverified)).join("") || "<div class='msg'>источники не указаны</div>"}
     ${(a.target_volumes||[]).length ? `<div class="mut">Тома-адресаты правки: <b>${esc(a.target_volumes.join(", "))}</b></div>` : ""}
+    ${filledBox(a)}${forceBox(a)}
     ${(a.unsupported_requisites||[]).length ? `<div class="warn">⚠ Реквизиты, которых нет в источниках (проверить/заменить плейсхолдером): ${esc(a.unsupported_requisites.join("; "))}</div>` : ""}
     ${(a.unsupported_numbers||[]).length ? `<div class="warn">⚠ Числа в «стало», которых нет в источниках рядом с местом правки: ${esc(a.unsupported_numbers.join("; "))}${a.shall_unverified ? " — правка в том автоматически НЕ вносится" : ""}. В сдаточных документах такие числа помечены «[⚠ число не подтверждено]», расчётные — «[⚠ расчётное — до расчёта]».</div>` : ""}
     ${(a.foreign_pk_values||[]).length ? `<div class="warn">⚠ Показатель другого пускового комплекса: ${esc(a.foreign_pk_values.join("; "))} — правка в том автоматически НЕ вносится.</div>` : ""}
@@ -865,6 +916,21 @@ function showAns(i) {
       if (window._previewCh) delete window._previewCh[String(a.number)];   // предпросмотр устарел
       await renderAnswers();
     } catch (e) { err(e); }
+  });
+  // v0.59, п.1: галочки «Проверено — внести в том …» (в карточке и у ручной строки предпросмотра — одна отметка)
+  $("ansDetail").querySelectorAll("[data-force]").forEach(cb => cb.onchange = async () => {
+    const tok = cb.dataset.force, on = cb.checked;
+    const where = tok === "*" ? "все тома" : `том ${tok}`;
+    if (on && flagged(a) && !confirm(`Ответ №${a.number} — пометки проверки: ${a.review_flags.join("; ")}.\n\n` +
+        `Внести правку в ${where} по вашему решению? Программа сама её не внесла бы; в документах статус будет ` +
+        "«⚠ внесено по решению эксперта», защиты структуры тома (таблица, список, граница пункта) остаются.")) { cb.checked = false; return; }
+    try {
+      await api("corr_force", {project: P, number: a.number, volume: tok, on});
+      toast(on ? `Отмечено «Проверено — внести» (${where}). Нажмите «🔎 Проверить размещение» — правка встанет в том при записи.`
+               : `Отметка «Проверено — внести» (${where}) снята.`);
+      if (window._previewCh) delete window._previewCh[String(a.number)];   // предпросмотр устарел
+      const sel = window._ansSel; await renderAnswers(); showAns(sel);
+    } catch (e) { cb.checked = !on; err(e); }
   });
   $("ansDetail").querySelectorAll("[data-scan]").forEach(b => b.onclick = () => {
     $("scanBox2").innerHTML = `<img class="scan" src="${b.dataset.scan}&t=${Date.now()}"
@@ -991,7 +1057,9 @@ async function checkPlacement() {
       // «станет» и «было» — ЦЕЛИКОМ (Т8, C6: сервер резал «станет» до 300 знаков); старый сервер — как было
       const shall = c.shall_full || c.correction || "", was = c.was_full || c.was || "";
       (chs[String(c.number)] = chs[String(c.number)] || []).push({volume: c.volume_token || v.volume, placed: c.placed, hint: c.hint || "",
-                                                                  blocked: c.candidate_blocked || "", mode: c.mode || "", was, shall});
+                                                                  blocked: c.candidate_blocked || "", mode: c.mode || "", was, shall,
+                                                                  // v0.59, п.1–3: отметка «Проверено — внести», внесено ли по ней, подставленные значения
+                                                                  force_apply: !!c.force_apply, forced: !!c.forced, force_failed: !!c.force_failed, filled: c.filled || []});
       if (c.candidate && c.candidate.text) (cands[String(c.number)] = cands[String(c.number)] || []).push({volume: c.volume_token || v.volume, text: c.candidate.text, score: c.candidate.score, shall, mode: c.candidate.mode || "replace", heading: c.candidate.heading || "", note: c.candidate.note || "", warn: c.candidate.warn || []});
     }
     window._placement = map; window._placeCands = cands; window._previewCh = chs;

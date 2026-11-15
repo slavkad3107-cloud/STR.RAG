@@ -1356,6 +1356,442 @@ def _alnum_key_v(t: str) -> str:
     return re.sub(r"[^0-9a-zа-я]+", "", (t or "").lower().replace("ё", "е"))
 
 
+# ─────────── v0.59 (приёмка Т13, «fill»): ПОДСТАНОВКА ЗНАЧЕНИЙ ВМЕСТО ЗАГЛУШЕК ИИ — без ИИ, на перепроверке ───────────
+# Т13а: ИИ ставит заглушку «<…>» там, где значение ЕСТЬ — в самом «было» (№11: «РОСС RU.CG04.H00023», «4.70»; №23:
+# «от 28.02.2019 № 206»; №17: «27 м3») или в источниках ответа (№12: Qог 0,213467 м3/с из приложения 3.1 тома). Флаги
+# shall_placeholder_wipes / shall_data_in_sources это показывали, а подставлять приходилось эксперту. Теперь программа
+# подставляет сама — только уверенные случаи, — записывает что/откуда (filled_values / filled_values_volume), хранит
+# исходное «стало» ИИ (edit_shall_ai) и держит правку «не завершённой», пока эксперт подставленное не проверит.
+FILL_HOW_WAS = "из «было»"
+FILL_HOW_SRC = "из источника ответа"
+# заглушка сама говорит, что значение должно стать ДРУГИМ (пересчёт, уточнение, новое, перспектива) — старое значение
+# «было» не возвращается: «<значение по пересчёту> т» (№17), «<уточнённое значение>» (№12), «<расчётное значение>» (№21)
+_FILL_NEW_RX = re.compile(r"расч[её]т|пересч[её]т|рассчит|уточн|нов(?:ое|ый|ая|ые)|обновл|актуал|скоррект|перспект|"
+                          r"измен|будущ|проектн", re.I)
+# единицы РЕЗУЛЬТАТОВ расчёта (массы и объёмы отходов, выбросы, концентрации, плата, шум): в расчётном ответе такое
+# значение из «было» не возвращается, если заглушка велит взять его из источника или «значение» вообще («<значение по
+# ведомостям объемов работ> т», №62 — замечание как раз требует пересчитать количество); исходные данные (высота — м,
+# температура, скорость, расход ГВС, реквизиты, годы, версии) и голые заглушки «<объем>», «<количество>» — возвращаются
+_FILL_RESULT_FAMS = {"t", "kg", "mg", "m3", "m3year", "t_year", "g_s", "mg_m3", "mgl", "mgkg", "t_m3", "kg_m3", "rub",
+                     "rub_t", "db", "tday", "m3_h", "m3_day"}
+_FILL_PAGE_RX = re.compile(r"стр\.\s*(\d+)")
+
+
+def _fill_value_text(seg: str) -> str:
+    """Значение «было» для вставки: тире PDF-конверсии («œ») по краям — долой, внутри — «–»; разрыв «1990- 2019» →
+    «1990-2019»; хвостовая пунктуация и незакрытая скобка («717/14/15-П-2/ПОС1) œ» → «717/14/15-П-2/ПОС1»)."""
+    v = re.sub(r"^\s*œ\s*|\s*œ\s*$", "", seg or "")
+    v = re.sub(r"\s*œ\s*", " – ", v)
+    v = re.sub(r"(?<=\d)\s*[-‑–]\s+(?=\d)", "-", v)
+    v = re.sub(r"\s+", " ", v).strip(" ,;:(–—")
+    if v.count(")") > v.count("("):
+        v = v.rstrip(" )–—-:;,")
+    return v
+
+
+def _value_start(w: str, reg: list) -> int:
+    """Начало значения в участке «было» reg (как у placeholder_wipes): слова строчными перед числом («январь), ℃ -10,8»)
+    — не значение, минус перед числом — значение."""
+    k0 = 0
+    while k0 < len(reg) - 1 and not re.search(r"\d", reg[k0][0]) and re.fullmatch(r"[а-яёa-z]+", w[reg[k0][1]: reg[k0][2]]):
+        k0 += 1
+    st0 = reg[k0][1]
+    if st0 and w[st0 - 1: st0] in "-−":
+        st0 -= 1
+    return st0
+
+
+def _fill_pairs_was(was: str, shall: str, *, calc: bool = False) -> dict[int, tuple[str, str]]:
+    """Какие заглушки «стало» (индекс по порядку _ph_rx) стоят ОДИН К ОДНОМУ на месте значения/реквизита «было» →
+    {индекс: (значение, семейство единицы)}. Правило — то же, что у placeholder_wipes (короткий участок: ≤ 3 слова,
+    ≤ 40 знаков, с цифрой, не ссылка «таблице 5.4», не однозначный номер строки без единицы), и строже: участок «стало»
+    — одна заглушка и ничего больше (иначе ИИ переписал участок, а не стёр значение), заглушка не велит взять другое
+    значение (_FILL_NEW_RX), в расчётном ответе результат расчёта (единица из _FILL_RESULT_FAMS) не возвращается, если
+    заглушка называет источник или «значение»."""
+    if not (was or "").strip() or not (shall or "").strip():
+        return {}
+    rx = _ph_rx()
+    if not rx.search(shall):
+        return {}
+    import difflib
+    w = _dehyphen(was)
+    sh = _dehyphen(shall)
+    ph_ms = list(rx.finditer(sh))
+    phs = [m.group(0) for m in ph_ms]
+    cnt = iter(range(10 ** 6))
+    s = rx.sub(lambda m: f" \x00{next(cnt)}\x00 ", sh)
+    wt, st = _wtoks(w), _wtoks(s)
+    sm = difflib.SequenceMatcher(None, [k for k, _a, _b in wt], [k for k, _a, _b in st], autojunk=False)
+    out: dict[int, tuple[str, str]] = {}
+
+    def _one(idx: int, reg: list, last: bool, strict: bool = False) -> None:
+        """Одна заглушка (idx) против участка «было» reg (слова); last — за участком в «было» и «стало» одно слово;
+        strict (несколько заглушек подряд, «<значение> <значение> <значение>» ← строка таблицы «12800 4380 6,35»):
+        голое число без единицы — только под заглушкой «номер/дата/год/версия» («№ <номер>» ← «№ 206»)."""
+        if idx >= len(phs) or not reg or len(reg) > 3 or not any(re.search(r"\d", k) for k, _a, _b in reg):
+            return
+        inner = phs[idx].strip("<>[]_ ")
+        if _PH_VALUE_RX.fullmatch(inner) or _FILL_NEW_RX.search(inner):
+            return
+        if strict and not _WIPE_REQ_RX.search(w[reg[0][1]: reg[-1][2]]) and \
+                not _UNIT_AFTER_RX.match(w[reg[-1][1]: reg[-1][2]]) and not re.search(r"номер|дат|год|верси", inner, re.I):
+            return
+        full = w[reg[0][1]: reg[-1][2]]
+        if len(full) > 40:
+            return
+        is_req = bool(_WIPE_REQ_RX.search(full))
+        if not is_req and not re.search(r"\d", _WIPE_REF_RX.sub(" ", full)):
+            return                                        # «таблице 5.4» — адрес, а не значение
+        seg_w = w[_value_start(w, reg): reg[-1][2]]
+        # доработка после проверки (№55): точка сокращения «2045 г.» — часть значения (слова-токены её не берут), иначе
+        # «стало» получится «на 2045 г: …» вместо «на 2045 г.:»; не берётся, когда точка уже стоит в «стало» за заглушкой
+        end = reg[-1][2]
+        if w[end: end + 1] == "." and re.fullmatch(r"[а-яё]{1,4}", reg[-1][0]) and \
+                sh[ph_ms[idx].end(): ph_ms[idx].end() + 1] != ".":
+            seg_w = w[_value_start(w, reg): end + 1]
+        # заглушка называет ИСТОЧНИК («<значение по справке № 7794>», «<… по данным дорожного управления>»): это тот же
+        # документ, по которому значение стоит в томе (его слова есть в «было» — «<значение по МРР-2017>» при
+        # «реализующему приложения МРР-2017»), или НОВЫЙ (№53: справка ЦГМС неактуальна, №55: данные запрошены) —
+        # тогда старое значение не возвращается; и в любом ответе результат расчёта «по источнику» не возвращается
+        sp = _SLOT_SRC_SPLIT_RX.split(" " + inner + " ", maxsplit=1)
+        names_src = len(sp) > 1
+        if names_src:
+            keys = _slot_keys(sp[1]) - _SLOT_STOP - _SLOT_HEAD_STOP
+            if not keys or not (keys & _slot_keys(w)):
+                return
+        # единица следом в «было» и та же в «стало» («2» → «2 м»): семейство — для правила результатов расчёта
+        fam = ""
+        unit_after = False
+        if last:
+            um = _UNIT_AFTER_RX.match(w[wt[i2][1]: wt[i2][2]])
+            if um and um.end() == wt[i2][2] - wt[i2][1]:
+                fam, unit_after = (um.lastgroup or ""), True
+        if not fam:
+            nm = _NUM_TOK_RX.search(seg_w)
+            if nm:
+                fam = _unit_fam_at(seg_w, nm.end())[0]
+        if not unit_after and not is_req and not any(len(re.sub(r"\D", "", k)) >= 2 for k, _a, _b in reg):
+            return                                        # однозначный номер строки/пункта без единицы
+        if fam.split("_")[0] in _FILL_RESULT_FAMS and \
+                (names_src or (calc and re.search(r"значен|результ|итог", inner, re.I))):
+            return
+        val = _fill_value_text(seg_w)
+        if val:
+            out[idx] = (val, fam)
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag != "replace" or not all(k.startswith("\x00") for k, _a, _b in st[j1:j2]):
+            continue                                      # участок «стало» — только заглушки, без своих слов ИИ
+        idxs = [int(k.strip("\x00")) for k, _a, _b in st[j1:j2]]
+        same_after = i2 < len(wt) and j2 < len(st) and wt[i2][0] == st[j2][0]
+        if len(idxs) == 1:
+            _one(idxs[0], wt[i1:i2], same_after)          # одна заглушка — на месте значения из ≤ 3 слов
+        elif len(idxs) == i2 - i1:
+            for n_, idx in enumerate(idxs):               # «от <дата> № <номер>» ← «от 28.02.2019 № 206»: по одному
+                _one(idx, wt[i1 + n_: i1 + n_ + 1], same_after and n_ == len(idxs) - 1, strict=True)
+    return out
+
+
+def _page_of_text(project: str | None, probe: str, files: list[str]) -> int | str:
+    """Страница кэша поиска (bm25_corpus.pkl), где в файлах files встречается текст probe (первые 8 слов, по
+    границам слов); нет кэша / не нашлось / нашлось на разных страницах разных файлов — «»."""
+    words = re.findall(r"[А-Яа-яЁёA-Za-z0-9]+", probe or "")[:8]
+    if len(words) < 4 or not project:
+        return ""
+    rx = re.compile(r"[\W_]+".join(re.escape(x) for x in words), re.I)
+    pages = (_project_corpus(project).get("pages") or {})
+    hits = sorted({pg for (f, pg), chunks in pages.items() if f in files and rx.search("\n".join(chunks))})
+    return hits[0] if len(hits) == 1 else ""
+
+
+def _pages_with_number(project: str | None, num: str, fam: str, files: list[str],
+                       topic: set | None = None) -> list[tuple[str, int]]:
+    """(файл, страница) кэша поиска, где стоит число num («0,213467» = «0.213467») С ТОЙ ЖЕ единицей (и в скобках:
+    «0.213467 [м3/с]») и рядом (±120 знаков) хоть одно слово темы заглушки — для записи «откуда» у значения из задания
+    расчётчику; без единицы/темы страница не засчитывается («26» найдётся на любой странице)."""
+    if not project or not num:
+        return []
+    c = _cn(num)
+    rx = re.compile(r"(?<![\d.,])" + re.escape(c).replace(",", "[.,]") + r"0*(?![\d])")
+    pages = (_project_corpus(project).get("pages") or {})
+    out: list[tuple[str, int]] = []
+    for (f, pg), chunks in pages.items():
+        if f not in files:
+            continue
+        text = "\n".join(chunks)
+        for m in rx.finditer(text):
+            after = re.sub(r"^\s*\[\s*", " ", text[m.end(): m.end() + 18])
+            if _fill_fam(after, 0) != fam:
+                continue
+            if topic and not (_slot_keys(text) & topic):      # страница — о том же (лист расчёта ДЭС: «Объёмный расход»)
+                continue
+            out.append((f, pg))
+            break
+    return sorted(out)
+
+
+# «куб.м/с», «куб. м/час», «куб.м/сут» — те же единицы, что «м3/с», «м3/ч», «м3/сут» (общий _UNIT_FAMILIES видит в них
+# «куб.м» = m3; для подстановки единица должна совпадать точно — №12: «<уточнённое значение> куб.м/с» ← «0,213467 м3/с»)
+_FILL_CUB_RX = re.compile(r"^\s{0,2}куб\w*\.?\s*м\w*\s*/\s*(с(?:ек)?\b|ч\w*|сут\w*)", re.I)
+
+
+def _fill_fam(text: str, pos: int) -> str:
+    """Семейство единицы сразу после pos — как _unit_fam_at, но «куб.м/с» → m3_s, «куб.м/ч» → m3_h, «куб.м/сут» → m3_day."""
+    fam = _unit_fam_at(text, pos)[0]
+    cm = _FILL_CUB_RX.match(text[pos: pos + 24])
+    if cm:
+        d = cm.group(1).lower()
+        return "m3_s" if d.startswith("с") and not d.startswith("сут") else "m3_day" if d.startswith("сут") else "m3_h"
+    return fam
+
+
+def _fill_from_was(a: dict, tok: str, shall: str, was: str, *, project: str | None, calc: bool,
+                   files: list[str]) -> tuple[str, list[dict]]:
+    """Подстановка п. 1 (из «было»): → (новое «стало», записи filled_values)."""
+    pairs = _fill_pairs_was(was, shall, calc=calc)
+    if not pairs:
+        return shall, []
+    rx = _ph_rx()
+    tv = [str(t) for t in (a.get("target_volumes") or [])]
+    src = f"том {tok}" if tok else ("том " + ", ".join(tv) if tv else "«было» тома")
+    page = _page_of_text(project, was, files) if files else ""
+    out: list[str] = []
+    recs: list[dict] = []
+    pos = 0
+    for i, m in enumerate(rx.finditer(shall)):
+        if i not in pairs:
+            continue
+        out.append(shall[pos: m.start()])
+        out.append(pairs[i][0])
+        pos = m.end()
+        recs.append({"placeholder": m.group(0), "value": pairs[i][0], "source": src, "page": page, "how": FILL_HOW_WAS})
+    out.append(shall[pos:])
+    return "".join(out), recs
+
+
+def _lab_pk_page(lab: str) -> tuple[str | None, int | str]:
+    """Подпись страницы-источника («ПОС1_том 5.1.3, стр. 100», «116-25С-ИЭИ, стр. 20 (таблица)») → (ПК тома или None —
+    общий документ без тома, страница или «»)."""
+    vm = _LAB_VOL_RX.search(lab or "")
+    pm = _FILL_PAGE_RX.search(lab or "")
+    return (pk_of(vm.group(1)) if vm else None), (int(pm.group(1)) if pm else "")
+
+
+def _fill_from_sources(a: dict, tok: str, shall: str, *, project: str | None, pool: list[tuple[str, str]],
+                       was_all: str, confirm: str, calc: bool, files: list[str]) -> tuple[str, list[dict]]:
+    """Подстановка п. 2 (из источников ответа): кандидаты — как у placeholder_data (число той же единицы, подпись
+    которого содержит ключи темы заглушки: ≥ 2 на странице-источнике, ≥ 1 в задании расчётчику, и оно подтверждено
+    источниками/томом), но подставляется ТОЛЬКО когда все кандидаты — одно и то же значение, источник — свой ПК (том
+    своего ПК или общий документ без тома) и страница известна (у задания расчётчику — страница своего тома, где это
+    число стоит). Заглушка-название («<марка светильника>») не заполняется: в ведомостях ТКР.НО два светильника
+    (FREGAT LED 100 и FREGAT LED 200) — разные значения, подсказка остаётся. В расчётном ответе подставляются только
+    исходные данные: «<…по расчёту>» не ищется (как у подсказки), результат расчёта в источниках не стоит."""
+    rx = _ph_rx()
+    if not rx.search(shall):
+        return shall, []
+    tv = [str(t) for t in (a.get("target_volumes") or [])]
+    own_pk = pk_of(tok) if tok else (pk_of(tv[0]) if len(tv) == 1 else None)
+    own_vol = tok or (tv[0] if len(tv) == 1 else "")
+    fills: dict[int, tuple[str, dict]] = {}
+    for i, m in enumerate(rx.finditer(shall)):
+        inner = m.group(0).strip("<>[]_ ")
+        if _CALC_SLOT_RX.search(inner) or (inner and _NAME_SLOT_RX.search(inner)):
+            continue
+        words, inner_w, fam = _slot_words(shall, m.start(), m.end(), inner)
+        topic = words | inner_w
+        unit_after = bool(_unit_fam_at(shall, m.end())[0])
+        if unit_after:
+            fam = _fill_fam(shall, m.end())
+        if not fam:
+            continue
+        cands: list[tuple[int, str, str, str]] = []           # (k, число, единица, подпись источника)
+        for lab, text in pool:
+            need = 1 if lab == "задание расчётчику" else 2
+            if len(topic) < need or (need == 2 and _slot_source_ok(inner, lab) is False):
+                continue
+            masked = _mask_not_values(text)
+            for nm in _NUM_TOK_RX.finditer(masked):
+                nf, unit = _fill_fam(masked, nm.end()), _unit_fam_at(masked, nm.end())[1]
+                # единица — ТА ЖЕ (не основа: «<…, м3/сут>» ≠ «0,6 м3/час», №61 — подсказка так может, подстановка нет)
+                if not nf or nf != fam or _num_in(nm.group(0), was_all) or \
+                        (need == 1 and not _num_in(nm.group(0), confirm)):
+                    continue
+                near = (text[max(0, nm.start() - 120): nm.end() + 60] if need == 1 else
+                        _value_label(masked, nm.start(), nm.end()))
+                k = len(_slot_keys(near) & topic)
+                if k >= need:
+                    cands.append((k + (20 if need == 1 else 0), nm.group(0), unit, lab))
+        if not cands or len({_cn(c[1]) for c in cands}) != 1:
+            continue                                      # нет кандидатов или разные значения — остаётся подсказка
+        chosen: dict | None = None
+        for _k, num, unit, lab in sorted(cands, key=lambda x: -x[0]):
+            if lab == "задание расчётчику":
+                hits = _pages_with_number(project, num, fam, files, topic)
+                if not hits:
+                    continue
+                vol_src = f"том {own_vol}" if own_vol else volume_token(hits[0][0])
+                chosen = {"source": vol_src, "page": hits[0][1], "num": num, "unit": unit}
+            else:
+                pk, page = _lab_pk_page(lab)
+                if page == "" or (pk is not None and own_pk is not None and pk != own_pk) or \
+                        (pk is not None and own_pk is None):
+                    continue
+                chosen = {"source": re.sub(r",\s*стр\..*$", "", lab), "page": page, "num": num, "unit": unit}
+            break
+        if not chosen:
+            continue
+        val = chosen["num"] if unit_after else f"{chosen['num']} {chosen['unit']}".strip()
+        fills[i] = (val, {"placeholder": m.group(0), "value": val, "source": chosen["source"],
+                          "page": chosen["page"], "how": FILL_HOW_SRC})
+    if not fills:
+        return shall, []
+    out: list[str] = []
+    recs: list[dict] = []
+    pos = 0
+    for i, m in enumerate(rx.finditer(shall)):
+        if i not in fills:
+            continue
+        out.append(shall[pos: m.start()])
+        out.append(fills[i][0])
+        pos = m.end()
+        recs.append(fills[i][1])
+    out.append(shall[pos:])
+    return "".join(out), recs
+
+
+def fill_placeholders(project: str | None, a: dict, texts: dict[str, str]) -> tuple[int, list[str]]:
+    """v0.59: подставить значения вместо заглушек во всех проверяемых «стало» ИИ ответа (checked_shalls; «стало»
+    эксперта не трогается). Исходное «стало» ИИ — в edit_shall_ai (и volume_edits[том].edit_shall_ai; хранится первое,
+    повторная перепроверка его не перезаписывает), записи — в filled_values (верхнее «стало») / filled_values_volume[том]
+    ({placeholder, value, source, page, how}). → (сколько «стало» изменено, тексты страниц-источников подстановок — для
+    контекста сверки чисел). Повторный вызов на уже заполненном ответе ничего не меняет."""
+    if a.get("needs_ai") and not (a.get("edit_shall") or "").strip():
+        return 0, []
+    rx = _ph_rx()
+    parts = [(t, s, f) for t, s, f in checked_shalls(a) if s.strip() and not _expert_field(a, f) and rx.search(s)]
+    if not parts and not filled_records(a):
+        return 0, []
+    calc = calc_real(a.get("calc_task"))
+    ve = a.get("volume_edits") or {}
+    top_was = (a.get("edit_was") or "").strip() if a.get("was_verified") or not a.get("edit_was_unverified") else ""
+    src_all = source_texts(project, a) if project else []
+    src = source_texts(project, a, skip_tags=("ТОМ-АДРЕСАТ",)) if project else []
+    toks = [str(t) for t in (a.get("target_volumes") or []) if str(t) in texts]
+    confirm = "\n".join([t for _l, t in src_all] + [texts.get(t) or "" for t in toks])
+    calc_txt = str(a.get("calc_task") or "")
+    pool = ([("задание расчётчику", calc_txt)] if calc_txt.strip() and calc else []) + src
+    was_all = "\n".join([str(a.get("edit_was") or "")] +
+                        [str(ed.get("edit_was") or "") for ed in ve.values() if isinstance(ed, dict)])
+    try:
+        oos = oos_volumes(project, "OOS") if project else {}
+    except Exception:  # noqa: BLE001
+        oos = {}
+    changed = 0
+    ctx: list[str] = []
+    for tok, shall, f in parts:
+        ed = ve.get(tok) if tok else None
+        was = top_was
+        if isinstance(ed, dict) and (ed.get("edit_was") or "").strip():
+            was = str(ed["edit_was"])
+        vols = [tok] if tok else [str(t) for t in (a.get("target_volumes") or [])]
+        files = [oos[v] for v in vols if v in oos]
+        new, recs = _fill_from_was(a, tok, shall, was, project=project, calc=calc, files=files)
+        new, recs2 = _fill_from_sources(a, tok, new, project=project, pool=pool, was_all=was_all, confirm=confirm,
+                                        calc=calc, files=files)
+        recs += recs2
+        if not recs or new == shall:
+            continue
+        if tok and isinstance(ed, dict):
+            ed.setdefault("edit_shall_ai", ed.get("edit_shall") or shall)
+            ed["edit_shall"] = new
+            fvv = a.setdefault("filled_values_volume", {})
+            if not isinstance(fvv, dict):
+                fvv = a["filled_values_volume"] = {}
+            fvv.setdefault(str(tok), [])
+            fvv[str(tok)] = list(fvv[str(tok)]) + recs
+        else:
+            a.setdefault("edit_shall_ai", a.get("edit_shall") or shall)
+            a["edit_shall"] = new
+            a["filled_values"] = list(a.get("filled_values") or []) + recs
+        changed += 1
+    # страницы, откуда взяты значения (все записи ответа, не только этого прохода — иначе на повторной перепроверке
+    # контекст сверки чисел другой и флаги «плавают»)
+    pages = (_project_corpus(project).get("pages") or {}) if project else {}
+    inv = {v: k for k, v in oos.items()}
+    for r in filled_records(a):
+        if str(r.get("how") or "") != FILL_HOW_SRC:
+            continue
+        s_, pg = str(r.get("source") or ""), r.get("page")
+        lab = f"{s_}, стр. {pg}"
+        hit = [t for l_, t in src_all if l_.startswith(lab)]
+        if not hit and isinstance(pg, int):
+            vm = _LAB_VOL_RX.search(s_)
+            f = oos.get(vm.group(1)) if vm else None
+            hit = ["\n".join(pages.get((f, pg)) or [])] if f else []
+            hit = [h for h in hit if h.strip()]
+        ctx += hit[:1]
+    return changed, ctx
+
+
+def filled_records(a: dict) -> list[dict]:
+    """Все записи подстановки ответа (верхнее «стало» и правки по томам), без повторов одной пары заглушка → значение."""
+    out: list[dict] = []
+    seen: set = set()
+    recs = list(a.get("filled_values") or [])
+    fvv = a.get("filled_values_volume")
+    if isinstance(fvv, dict):
+        for v in fvv.values():
+            recs += list(v or [])
+    for r in recs:
+        if not isinstance(r, dict) or not str(r.get("value") or "").strip():
+            continue
+        key = (str(r.get("placeholder") or ""), str(r.get("value") or ""), str(r.get("source") or ""))
+        if key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
+
+
+def filled_unreviewed(a: dict) -> list[dict]:
+    """Записи подстановки, «стало» которых эксперт ещё НЕ правил (expert_fields) и том не отмечен «проверено — внести»
+    (force_apply {"6.1": true} / {"*": true}): пока они есть — правка «не завершена: значения подставлены программой —
+    проверьте». Верхнее «стало» считается, пока оно участвует в проверке (checked_shalls)."""
+    fa = a.get("force_apply")
+    fa = fa if isinstance(fa, dict) else ({"*": True} if fa is True else {})
+    own = {t for t, _s, _f in shall_parts(a) if t}
+    top_vols = [str(t) for t in (a.get("target_volumes") or []) if str(t) not in own]   # куда идёт верхнее «стало»
+
+    def forced(t: str) -> bool:
+        if fa.get("*"):
+            return True
+        if t:
+            return bool(fa.get(str(t)))
+        return bool(top_vols) and all(bool(fa.get(v)) for v in top_vols)
+    out: list[dict] = []
+    chk = {f for _t, _s, f in checked_shalls(a)}
+    if "edit_shall" in chk and not _expert_field(a, "edit_shall") and not forced(""):
+        out += [r for r in (a.get("filled_values") or []) if isinstance(r, dict)]
+    fvv = a.get("filled_values_volume")
+    if isinstance(fvv, dict):
+        for t, recs in fvv.items():
+            if ve_field(t, "edit_shall") in chk and not _expert_field(a, ve_field(t, "edit_shall")) and not forced(t):
+                out += [r for r in (recs or []) if isinstance(r, dict)]
+    return out
+
+
+def filled_text(recs: list, n: int = 3) -> str:
+    """«<номер сертификата>» → «РОСС RU.CG04.H00023» (из «было», том 6.1, стр. 29); … — для причины и сдаточных."""
+    parts = []
+    for r in recs[:n]:
+        src = str(r.get("source") or "").strip()
+        pg = str(r.get("page") or "").strip()
+        how = str(r.get("how") or "").strip()
+        where = ", ".join(x for x in (how, src, f"стр. {pg}" if pg else "") if x)
+        parts.append(f"«{str(r.get('placeholder') or '')[:40]}» → «{str(r.get('value') or '')[:60]}»" +
+                     (f" ({where})" if where else ""))
+    return "; ".join(parts) + (f" и ещё {len(recs) - n}" if len(recs) > n else "")
+
+
 # ВЫВОД О НЕПРИМЕНИМОСТИ / ОТСУТСТВИИ в «стало» (Т13, №5: «данные водные объекты не относятся к рыбохозяйственным.
 # Расчет ущерба водным биоресурсам не выполнялся» — документа ВБР в базе нет): закрывает замечание «по существу»
 _CONCL_RX = re.compile(
@@ -1659,6 +2095,15 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                 cat_state = ""
             if cat_state:
                 changed += 1
+        # v0.59 (fill): заглушки ИИ, для которых значение есть в «было» или в источниках ответа, заполняются ДО
+        # остальных флагов — они считаются уже по заполненному «стало» (затирание и «данные есть» по ним снимаются,
+        # а числа сверяются и со страницами, откуда взяты значения)
+        fill_ctx: list[str] = []
+        try:
+            _nf, fill_ctx = fill_placeholders(project, a, texts)
+            changed += _nf
+        except Exception:  # noqa: BLE001 — подстановка вторична, флаги считаются по тому, что есть
+            fill_ctx = []
         shall = (a.get("edit_shall") or "").strip()
         if not shall and a.get("needs_ai"):
             continue                                        # заглушка «ИИ не ответил» — флагов нет
@@ -1685,9 +2130,15 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         ext_sources = [x for x in (a.get("sources") or []) + (a.get("retrieved_sources") or [])
                        if not _is_oos_source(x, oos_files)]
         ctx = "\n".join(near_parts) + "\n" + (a.get("remark") or "") + "\n" + passport_txt + "\n" + \
-            "\n".join(str(x.get("snippet") or "") for x in ext_sources)
+            "\n".join(str(x.get("snippet") or "") for x in ext_sources) + "\n" + "\n".join(fill_ctx)
         old = list(a.get("unsupported_numbers") or [])
         new = unsupported_numbers(shall, ctx, project=project) if shall else []
+        # v0.59 (fill): число, подставленное из страницы-источника, подтверждено ею по построению (единица на странице
+        # может стоять в скобках — «0.213467 [м3/с]», детектор пары её не видит)
+        _fsrc = {_cn(_NUM_TOK_RX.match(str(r.get("value") or "")).group(0)) for r in filled_records(a)
+                 if r.get("how") == FILL_HOW_SRC and _NUM_TOK_RX.match(str(r.get("value") or ""))}
+        if _fsrc:
+            new = [x for x in new if not (_NUM_TOK_RX.match(x) and _cn(_NUM_TOK_RX.match(x).group(0)) in _fsrc)]
         if new:
             # приёмка, рек. 7: 78 % флагов были ложными — число есть в томе, но дальше 1500
             # знаков. Окрестность обязательна только когда «стало» МЕНЯЕТ число из «было»

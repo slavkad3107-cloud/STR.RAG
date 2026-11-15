@@ -461,6 +461,15 @@ def api_answers(q, body):
                "calc_numbers": a.get("calc_numbers") or [],
                "was_kept_from_previous": bool(a.get("was_kept_from_previous")),
                "edit_was_candidates": a.get("edit_was_candidates") or [],
+               # v0.59, п.1/п.3: решение эксперта «Проверено — внести» по томам ({"6.1": true} / {"*": true}) и
+               # значения, которые программа подставила вместо заглушек ИИ (карточка показывает «◈ подставлено»)
+               "force_apply": _force_map(a.get("force_apply")),
+               "filled_values": [f for f in (a.get("filled_values") or []) if isinstance(f, dict)],
+               # исходное «стало» ИИ до подстановки (по томам — внутри volume_edits[том].edit_shall_ai)
+               "edit_shall_ai": a.get("edit_shall_ai") or "",
+               "filled_values_volume": {str(t): [f for f in (v or []) if isinstance(f, dict)]
+                                        for t, v in (a.get("filled_values_volume") or {}).items()}
+               if isinstance(a.get("filled_values_volume"), dict) else {},
                "attachments": a.get("attachments") or [],
                "edit_was_src": a.get("edit_was_src") or {},
                "sources": [{"file": s.get("file", ""), "loc": s.get("loc", ""),
@@ -543,6 +552,58 @@ def api_corr_accept(q, body):
     return {"ok": True, "status": a.get("status"), "edit_was": a.get("edit_was", "")}
 
 
+def _force_map(raw) -> dict:
+    """v0.59, п.1: force_apply ответа в виде {том: true} (True — {"*": true}; мусор — {})."""
+    if raw is True:
+        return {"*": True}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(t): True for t, v in raw.items() if v and str(t).strip()}
+
+
+def set_force_apply(project: str, number: str, volume: str, on: bool) -> dict:
+    """v0.59, п.1: «ПРОВЕРЕНО — ВНЕСТИ» (решение эксперта): отметка force_apply[том] ответа — правка этого тома при записи
+    вносится, даже если программа увела её вручную содержательным правилом (чужой ПК, противоречие, заглушка, косметика,
+    подставленные значения…); структурные защиты остаются. volume «*» — все тома. Снятие галочки — убрать отметку.
+    block1_answers.edit_answer новое поле не пропускает (_EDIT_FIELDS) — пишем прямо в answers.json его же атомарной
+    записью (_save: tmp + replace) и, как другие решения, строкой в decisions.jsonl."""
+    from pmoos.pipeline.block1_answers import _audit_entry, _save, load_answers
+    from pmoos.paths import project_paths
+    tok = str(volume or "").strip() or "*"
+    data = load_answers(project) or {}
+    a = next((x for x in data.get("answers", []) if str(x.get("number")) == str(number)), None)
+    if a is None:
+        raise KeyError(f"замечание №{number} не найдено")
+    fa = _force_map(a.get("force_apply"))
+    if on:
+        fa[tok] = True
+    else:
+        fa.pop(tok, None)
+        if tok == "*":
+            fa = {}
+    if fa:
+        a["force_apply"] = fa
+    else:
+        a.pop("force_apply", None)
+    _save(project, data)
+    what = ("отмечено" if on else "снято") + " «Проверено — внести»" + (" (все тома)" if tok == "*" else f", том {tok}")
+    try:
+        dec = project_paths(project)["decisions"]
+        dec.parent.mkdir(parents=True, exist_ok=True)
+        with dec.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(_audit_entry(data, str(number), "force_apply", what), ensure_ascii=False) + "\n")
+    except OSError as ex:  # noqa: BLE001 — журнал решений не должен ронять саму отметку
+        print(f"[m4] decisions.jsonl: {ex}", flush=True)
+    return {"ok": True, "number": str(number), "force_apply": fa}
+
+
+def api_corr_force(q, body):
+    """v0.59, п.1: галочка «Проверено — внести в том …» в карточке ответа и в предпросмотре корректировки:
+    {project, number, volume, on}."""
+    return set_force_apply(body["project"], str(body.get("number", "")), str(body.get("volume", "")),
+                           bool(body.get("on", True)))
+
+
 _VE_FIELDS = ("edit_location", "edit_was", "edit_shall")
 _VE_NAMES = {"edit_location": "«где»", "edit_was": "«было»", "edit_shall": "«стало»"}
 
@@ -579,9 +640,20 @@ def api_answer_edit(q, body):
     ve_req = _clean_volume_edits(fields.pop("volume_edits", None))
     if ve_req:
         fields["volume_edits"] = ve_req
+    # v0.59, п.1: fields.force_apply = {"6.1": true, "6.2": false} — отметки «Проверено — внести» по томам
+    # (edit_answer поле не знает — ставим своей записью, после правки полей ответа)
+    fa_req = fields.pop("force_apply", None)
     before = next((a for a in (load_answers(p) or {}).get("answers", []) if str(a.get("number")) == num), {})
     top_before = str(before.get("edit_shall") or "")
-    res = edit_answer(p, num, fields)
+    res = edit_answer(p, num, fields) if (fields or fa_req is None) else (before, [])
+    if isinstance(fa_req, dict):
+        for tok, on in fa_req.items():
+            set_force_apply(p, num, str(tok), bool(on))
+        if isinstance(res, tuple):
+            res = (next((a for a in (load_answers(p) or {}).get("answers", []) if str(a.get("number")) == num), res[0]),) \
+                + tuple(res[1:])
+        elif isinstance(res, dict):
+            res = next((a for a in (load_answers(p) or {}).get("answers", []) if str(a.get("number")) == num), res)
 
     def _lst(w) -> list[str]:
         w = [w] if isinstance(w, str) else list(w or []) if isinstance(w, (list, tuple)) else []
@@ -1163,6 +1235,7 @@ ROUTES_BIN = {"scan": api_scan, "page_scan": api_page_scan}
 ROUTES_JSON["answer_edit"] = api_answer_edit
 ROUTES_JSON["corr_report"] = api_corr_report
 ROUTES_JSON["corr_accept"] = api_corr_accept
+ROUTES_JSON["corr_force"] = api_corr_force           # v0.59, п.1: «Проверено — внести»
 ROUTES_JSON["missing_docs"] = api_missing_docs
 ROUTES_JSON["reask"] = api_reask
 
