@@ -4360,7 +4360,7 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
         for m in _VOLREF_RX.finditer(s):
             if not _volume_known(m.group(1), known_volumes) and not (named and _volume_known(m.group(1), named)):
                 out.append(m.group(0).strip())             # «Том 8» — в проекте такого нет
-    out = _b_more(s, pools, pools_req, out)                 # v0.62, аудит B: номер и дата одной записью, даты актов
+    out = _b_more(s, pools, pools_req, out, raws_req)       # v0.62, аудит B: номер и дата одной записью, даты актов
     return list(dict.fromkeys(out))
 
 
@@ -6580,11 +6580,15 @@ def _b_reg_items(num: str, dtype: str) -> list:
         return []
 
 
-def _b_more(s: str, pools: tuple, pools_req: tuple, out: list) -> list:
-    """Дополнительные сущности аудита B к списку сторожа новизны (_novel_entities): записи «номер + дата» (B-02, B-03)."""
-    if not s or not re.search(r"от", s, re.I):
+def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple = ()) -> list:
+    """Дополнительные сущности аудита B к списку сторожа новизны (_novel_entities): записи «номер + дата» (B-02, B-03),
+    затем реквизиты, которых прежние правила не видели (B-01, _b_tokens)."""
+    if not s:
         return out
     s2, pos = _b_dehyph(s)
+    out = _b_tokens(s, s2, pos, pools, pools_req, out)
+    if not re.search(r"от", s, re.I):
+        return out
     covered = " " + " ".join(_tok_norm(x).strip() for x in out) + " "
     res = list(out)
     for m in _B_REC_RX.finditer(s2):
@@ -6616,7 +6620,7 @@ def _b_more(s: str, pools: tuple, pools_req: tuple, out: list) -> list:
             # ДОКУМЕНТ ПРОЕКТА (письмо, справка, ответ…): пара — в источниках, базе проекта или томе
             if any(_b_pair_in(num_t, forms, pl) for pl in pools_req):
                 continue
-            if not any(_tok_near(pl, num_t) for pl in pools_req):
+            if not _ref_confirmed("№ " + num, s2, m.start(), pools_req, requisite=True, raws=raws_req):
                 lab = rec                     # и номера нигде нет — выдуман весь реквизит
             else:
                 lab = f"{rec} (дата не подтверждена)"
@@ -6627,4 +6631,122 @@ def _b_more(s: str, pools: tuple, pools_req: tuple, out: list) -> list:
         if lab not in res:
             res.append(lab)
             covered += num_t + " "
+    return res
+
+
+# B-01: реквизиты, которых прежние правила не видели — общий подход вместо перечня форматов: похожий на реквизит токен
+# должен ДОСЛОВНО (по словам, _tok_norm) найтись в замечании/источниках ответа, базе проекта, томе или справочнике.
+# Виды: код «буквы + номер с разделителями» (МУК 4.3.2194-07, СТО …, ТУ …, ПНД Ф …, МРР-3.2.04.02-00, Л020-00113-60/…);
+# дата документа «от …» без номера (в том числе словами, с годом из двух цифр, с переносом строки); кадастровый номер;
+# код ФККО; код вещества; организация без кавычек («АО Экопромсервис», «ИП Кузнецов А.В.»); закон «5-ФЗ»; номер после
+# «сертификат/лицензия/свидетельство/паспорт/реестр». Обычные обозначения нормативов (ГОСТ, СП, СНиП, СанПиН, РД…) —
+# прежние правила (_REF_RX и справочник).
+_B_CODE_RX = re.compile(
+    r"(?<![0-9A-Za-zА-Яа-яЁё./\-‐‑–])(?P<fam>[А-ЯЁA-Z]{1,6}(?:[ \t][А-ЯЁA-Z]{1,2}(?![0-9A-Za-zА-Яа-яЁё]))?)(?:[-‐‑–]|[ \t])?"
+    r"(?P<num>\d[0-9A-Za-zА-Яа-яЁё]*(?:[./:\-‐‑–][0-9A-Za-zА-Яа-яЁё]+)+)(?![0-9A-Za-zА-Яа-яЁё]|[./:\-‐‑–][0-9A-Za-zА-Яа-яЁё])")
+_B_CODE_SKIP = {"ГОСТ", "ГОСТ Р", "СП", "СНИП", "РД", "ОДМ", "ВСН", "МУ", "ГН", "ISO", "ИСО", "IEC", "МЭК", "РФ", "N"}
+_B_KAD_RX = re.compile(r"(?<![\d:])\d{2}:\d{2}:\d{6,7}:\d{1,7}(?![\d:])")
+_B_FKKO_RX = re.compile(r"(?i:фкко|(?<![а-яё])код\w*)[^\d\n]{0,25}?(?P<c>\d[  ]?\d{2}[  ]?\d{3}[  ]?\d{2}[  ]?\d{2}"
+                        r"[  ]?\d)(?![\d.,])")
+_B_SUBST_RX = re.compile(r"(?<![А-Яа-яЁё])(?i:код\w*)[ \t]+(?:(?i:вещества|зв)[ \t]+)?(?P<c>\d{4})(?![\d.,/\-])")
+_B_ORG_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:ООО|ОАО|ЗАО|ПАО|АО|ИП|ФГБУ|ФГУП|ГУП|МУП|ГБУ|ГКУ|ФБУ)[ \t]+"
+                       r"(?P<name>[А-ЯЁ][а-яё]{2,}(?:-[А-ЯЁа-яё][а-яё]+)?(?:[ \t]+[А-ЯЁ]\.[ \t]?[А-ЯЁ]\.)?)")
+_B_LAW1_RX = re.compile(r"(?<![\d\-‐‑–./])(?P<n>\d)[ \t]*[-‐‑–][ \t]*ФЗ(?![А-Яа-яЁё])")
+_B_IDW_RX = re.compile(r"(?<![а-яё])(?:сертификат|лицензи|свидетельств|паспорт|аттестат|реестр|регистрационн)[а-яё]*", re.I)
+_B_IDTOK_RX = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё])(?=[0-9A-Za-zА-Яа-яЁё]*\d)[0-9A-Za-zА-Яа-яЁё]{2,}(?:[./:\-‐‑–][0-9A-Za-zА-Яа-яЁё]+)+")
+_B_DOCW_RX = re.compile(r"(?<![а-яё])(?:письм|справк|ответ|заключени|договор|лиценз|сертификат|протокол|разрешени|выписк|"
+                        r"свидетельств|аттестат|уведомлени|запрос|соглашени|(?<![а-яё])акт(?:а|у|ом|ы|ов|е)?(?![а-яё]))", re.I)
+_B_LONE_DATE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])от" + _B_WS + r"(?P<d>" + _B_DATE + r")", re.I)
+
+
+def _b_in_pools(tok: str, pools: tuple) -> bool:
+    """Слова tok (_tok_norm без краёв) — по границам слов в одном из пулов; к последнему слову может быть приклеено «г»
+    («2025г» в тексте скана)."""
+    if not tok:
+        return True
+    for pl in pools:
+        if not pl:
+            continue
+        if _tok_near(pl, tok):
+            return True
+        i = pl.find(" " + tok)
+        n = 0
+        while i >= 0 and n < 200:
+            j = i + 1 + len(tok)
+            if pl[j:j + 2] == "г " or pl[j:j + 5] == "года ":
+                return True
+            i = pl.find(" " + tok, i + 1)
+            n += 1
+    return False
+
+
+def _b_reg_pool() -> str:
+    """Справочник нормативов словами (_tok_norm) — тот же кэш, что у _code_in_registry."""
+    _code_in_registry("")
+    return _REG_TOKENS.get("t") or ""
+
+
+def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: list) -> list:
+    """B-01: токены-реквизиты, которые не нашлись дословно ни в источниках, ни в базе, ни в томе, ни в справочнике."""
+    res = list(out)
+    covered = " " + " ".join(_tok_norm(x).strip() for x in res) + " "
+    every = pools_req + (_b_reg_pool(),)
+
+    def span(a: int, b: int) -> str:
+        return s[pos[a]: pos[b - 1] + 1].strip()
+
+    def add(lab: str, tok: str) -> None:
+        nonlocal covered
+        if not lab or " " + tok + " " in covered or lab in res:
+            return
+        res.append(lab)
+        covered += tok + " "
+    for m in _B_CODE_RX.finditer(s2):
+        fam = re.sub(r"\s+", " ", m.group("fam")).upper()
+        if fam in _B_CODE_SKIP or (fam.split(" ")[0] in _CODE_NOT_DOC and fam != "СН") \
+                or len(re.sub(r"\D", "", m.group("num"))) < 3 \
+                or re.fullmatch(r"\d+[.,]\d+", m.group("num")):
+            continue                          # «ПОС 3.397 км» — значение, а не код документа
+        lab = span(m.start(), m.end())
+        if _METH_CODE_RX.fullmatch(lab):
+            continue                          # «МРР-2017» — прежняя проверка кода методики
+        tok = _tok_norm(lab).strip()
+        if not _b_in_pools(tok, every):
+            add(lab, tok)
+    for rx, grp in ((_B_KAD_RX, 0), (_B_FKKO_RX, "c"), (_B_SUBST_RX, "c")):
+        for m in rx.finditer(s2):
+            a, b = m.span(grp)
+            lab = span(a, b)
+            tok = _tok_norm(lab).strip()
+            if not (_b_in_pools(tok, pools_req) or _b_in_pools(tok.replace(" ", ""), pools_req)):
+                add(lab, tok)
+    for m in _B_ORG_RX.finditer(s2):
+        tok = _tok_norm(m.group("name")).strip()
+        if not _b_in_pools(tok, pools_req):
+            add(span(m.start(), m.end()), tok)
+    for m in _B_LAW1_RX.finditer(s2):
+        tok = m.group("n") + " фз"
+        if not _b_in_pools(tok, pools + (_b_reg_pool(),)):
+            add(span(m.start(), m.end()), tok)
+    for w in _B_IDW_RX.finditer(s2):
+        for m in _B_IDTOK_RX.finditer(s2, w.end(), min(len(s2), w.end() + 60)):
+            tok = _tok_norm(m.group(0)).strip()
+            if len(re.sub(r"[^0-9a-zа-я]", "", tok)) >= 5 and not _b_in_pools(tok, every):
+                add(span(m.start(), m.end()), tok)
+    rec_spans = [m.span() for m in _B_REC_RX.finditer(s2)]
+    for m in _B_LONE_DATE_RX.finditer(s2):
+        if any(a <= m.start() < b for a, b in rec_spans):
+            continue                          # дата записи «№ … от …» — проверка записи (_b_more)
+        win = s2[max(0, m.start() - 80): m.start()]
+        dws = list(_B_DOCW_RX.finditer(win))
+        if not dws or "№" in win[dws[-1].end():] or _norm_type_before(win):
+            continue                          # дата не документа проекта (у актов — дата акта, у записи — запись)
+        p = _b_date_parts(m.group("d"))
+        if not p:
+            continue
+        forms = _b_date_forms(p)
+        if any(" " + f + " " in covered for f in forms):
+            continue
+        if not any(_b_in_pools(f, pools_req) for f in forms):
+            add(span(m.start("d"), m.end("d")), forms[0])
     return res
