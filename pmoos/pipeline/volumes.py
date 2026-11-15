@@ -2729,6 +2729,7 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         pp_all = None
     vol_tok_cache: dict[str, str] = {}
     app_ranges: dict | None = None
+    oos_toks: set | None = None                       # v0.62 (A-03): тома ООС проекта — для ссылок на другой том
     changed = cleared = added = nochange = 0
     for a in answers:
         # Т9: категория и шаблонное «Задание расчётчику» — по текущему классификатору (без ИИ), иначе исправленный
@@ -3036,6 +3037,25 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                     a.pop("location_struct", None)
                 changed += 1
             if st and a.get("confidence") == "high":
+                a["confidence"] = "medium"
+                changed += 1
+        except Exception:  # noqa: BLE001 — проверка вторична
+            pass
+        # v0.62 (A-03): ссылка на ДРУГОЙ том ООС в текстах ответа (не том-адресат и не том из замечания)
+        try:
+            if oos_toks is None:
+                try:
+                    oos_toks = set(texts) | set(oos_volumes(project, "OOS"))
+                except Exception:  # noqa: BLE001
+                    oos_toks = set(texts)
+            fv = foreign_volume_refs(a, oos_toks)
+            if fv != (a.get("foreign_volume_refs") or []):
+                if fv:
+                    a["foreign_volume_refs"] = fv
+                else:
+                    a.pop("foreign_volume_refs", None)
+                changed += 1
+            if fv and a.get("confidence") == "high":
                 a["confidence"] = "medium"
                 changed += 1
         except Exception:  # noqa: BLE001 — проверка вторична
@@ -4375,3 +4395,65 @@ def location_struct_text(a: dict, tok: str = "") -> str:
         return vals[0] if vals else ""
     pref = "адрес правки не сходится с томом: "
     return pref + "; ".join(v[len(pref):] if v.startswith(pref) else v for v in vals)
+
+
+# ───────────── v0.62 (A-03): ссылка на ДРУГОЙ том ООС в тексте ответа, «стало», задании расчётчику ─────────────
+# Том правки сверялся только в поле «где править» (location_mismatch). В текстах ответов к томам 6.1 / 6.2 / 6.3 Опочки
+# стояло «(НИИ Атмосфера, 2012 г., Том 6.2, приложение 4.2)», «Том 6.1, Приложение 4.3» — том другого пускового
+# комплекса (№11, 36, 56; у №56 — внутри «стало» для тома 6.3), без пометки. Теперь: тома ООС проекта, названные в
+# текстах ответа, которых нет ни среди томов-адресатов, ни в самом замечании, → foreign_volume_refs (пометка у ссылки,
+# причина в статусе); в «стало» — правка в обычном пути только вручную (отметка «Проверено — внести» — решение эксперта).
+# Поля, которые написал эксперт, не проверяются.
+FVOL_FIELDS = ("answer", "correction", "edit_shall", "calc_task", "missing_data")
+
+
+def _fvol_texts(a: dict) -> list[tuple[str, str]]:
+    """[(поле, текст)] ответа, где ищется ссылка на другой том; ответ — без приставки программы."""
+    try:
+        from .block1_answers import _draft_answer
+    except Exception:  # noqa: BLE001
+        _draft_answer = (lambda s: s)
+    out: list[tuple[str, str]] = []
+    for f in FVOL_FIELDS:
+        t = str(a.get(f) or "")
+        if f == "answer":
+            t = _draft_answer(t)
+        if t.strip():
+            out.append((f, t))
+    for tok, ed in (a.get("volume_edits") or {}).items():
+        if isinstance(ed, dict) and str(ed.get("edit_shall") or "").strip():
+            out.append((f"volume_edits.{tok}.edit_shall", str(ed["edit_shall"])))
+    return out
+
+
+def foreign_volume_refs(a: dict, oos_toks) -> list[str]:
+    """Тома ООС проекта (oos_toks), названные в текстах ответа, — не тома-адресаты и не тома из замечания; по порядку
+    номеров. Нет томов-адресатов или томов ООС — []."""
+    oos = {str(t) for t in (oos_toks or ())}
+    tv = {str(t) for t in (a.get("target_volumes") or [])}
+    if not oos or not tv:
+        return []
+    allowed = tv | _vol_tokens_of(a.get("remark") or "")
+    found: set[str] = set()
+    for f, t in _fvol_texts(a):
+        if _expert_field(a, f):
+            continue
+        found |= (_vol_tokens_of(t) & oos) - allowed
+    return sorted(found, key=lambda x: tuple(int(p) for p in x.split(".") if p.isdigit()))
+
+
+def foreign_volume_in_shall(a: dict, shall: str, tok: str = "") -> list[str]:
+    """Тома из foreign_volume_refs ответа, названные в этом «стало» (правка в том tok)."""
+    refs = [str(x) for x in (a.get("foreign_volume_refs") or [])]
+    if not refs or not (shall or "").strip():
+        return []
+    named = _vol_tokens_of(shall)
+    return [x for x in refs if x in named and x != str(tok)]
+
+
+def foreign_volume_reason(a: dict, vols: list[str], tok: str = "") -> str:
+    """Причина ручного внесения: в «стало» ссылка на другой том ООС."""
+    tv = [str(t) for t in (a.get("target_volumes") or [])]
+    to = f"том {tok}" if tok else ("том " + ", ".join(tv) if tv else "этот том")
+    return (f"в «стало» ссылка на другой том ООС ({', '.join('том ' + v for v in vols)}), а правка — в {to}: проверьте "
+            f"ссылку и внесите вручную")

@@ -472,6 +472,8 @@ def api_answers(q, body):
                "location_mismatch_reason": a.get("location_mismatch_reason") or "",
                # v0.62 (A-04): «где править» не сходится с самим томом — {том: причина}
                "location_struct": a.get("location_struct") or {},
+               # v0.62 (A-03): тома ООС, на которые ссылается ответ, хотя замечание не к ним
+               "foreign_volume_refs": a.get("foreign_volume_refs") or [],
                "unsupported_numbers": a.get("unsupported_numbers") or [],
                "shall_unverified": bool(a.get("shall_unverified")),
                "no_change": bool(a.get("no_change")),

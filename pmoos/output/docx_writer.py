@@ -1415,23 +1415,35 @@ def _struct_reason(a: dict, tok: str) -> str:
         return ""
 
 
-def _struct_to_hint(e: dict) -> None:
-    """v0.62 (A-04): ручная строка — причина «адрес правки не сходится с томом» дописывается (во всех документах, как
-    «место не совпадает с адресом замечания»); замена/вставка, внесённые без решения эксперта, — не вносятся: строка
-    уходит вручную с этой причиной."""
-    sw = e.get("struct_why") or ""
-    if not sw:
-        return
-    h0 = e.get("hint") or ""
-    if e["mode"] == "manual":
-        if sw not in h0:
-            e["hint"] = (h0.rstrip("; ") + "; " if h0 else "") + sw
-    elif e["mode"] in ("replace", "insert") and not e.get("forced") and not e.get("place_accepted"):
-        e["vol_section"] = e.get("vol_section") or e.get("section") or ""
-        e["vol_place"] = e.get("vol_place") or (e.get("par_text") or "")[:100]
-        e.update(mode="manual", idx=-1, k=0, hint=f"{sw} — в том автоматически не вносится: проверьте адрес по тому "
-                                                    f"и внесите вручную")
-        e.pop("extra", None)
+def _fvol_reason(a: dict, shall: str, tok: str) -> str:
+    """v0.62 (A-03): причина «в «стало» ссылка на другой том ООС» для правки в том tok (volumes.foreign_volume_in_shall
+    по полю ответа foreign_volume_refs); поля нет или ссылки в «стало» нет — «»."""
+    try:
+        from ..pipeline.volumes import foreign_volume_in_shall, foreign_volume_reason
+        vols = foreign_volume_in_shall(a, shall, tok)
+        return foreign_volume_reason(a, vols, tok) if vols else ""
+    except Exception:  # noqa: BLE001 — причина вторична
+        return ""
+
+
+def _struct_to_hint(e: dict, demote: bool = False) -> None:
+    """v0.62: дополнительные причины строки — A-04 «адрес правки не сходится с томом» (struct_why) и A-03 «в «стало»
+    ссылка на другой том ООС» (fvol_why). demote=True (до отметок эксперта): замена/вставка с такой причиной не вносится
+    сама — строка уходит вручную с этой причиной (по отметке «Проверено — внести» _force_rows вернёт её, причина — в
+    предупреждении). demote=False (конец плана): у ручной строки причина дописывается — во всех документах."""
+    for key, tail in (("struct_why", "проверьте адрес по тому и внесите вручную"), ("fvol_why", "")):
+        sw = e.get(key) or ""
+        if not sw:
+            continue
+        h0 = e.get("hint") or ""
+        if e["mode"] == "manual":
+            if not demote and sw not in h0:
+                e["hint"] = (h0.rstrip("; ") + "; " if h0 else "") + sw
+        elif demote and e["mode"] in ("replace", "insert") and not e.get("forced") and not e.get("place_accepted"):
+            e["vol_section"] = e.get("vol_section") or e.get("section") or ""
+            e["vol_place"] = e.get("vol_place") or (e.get("par_text") or "")[:100]
+            e.update(mode="manual", idx=-1, k=0, hint=sw + (f" — в том автоматически не вносится: {tail}" if tail else ""))
+            e.pop("extra", None)
 
 
 # v0.59, п.1–3: «ПРОВЕРЕНО — ВНЕСТИ» (решение эксперта, поле ответа force_apply) и значения, которые программа подставила
@@ -1842,6 +1854,8 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         # v0.62 (A-04): «где править» не сходится с самим томом (пункта/таблицы нет, таблица или «было» вне пункта) —
         # отдельной причиной: первая причина строки не меняется, автозамена с такой причиной не идёт (см. конец плана)
         e["struct_why"] = "" if e["place_accepted"] else _struct_reason(a, vol_token)
+        # v0.62 (A-03): в «стало» ссылка на другой том ООС — в обычном пути только вручную (отметка эксперта — его решение)
+        e["fvol_why"] = _fvol_reason(a, shall, vol_token)
         # признак выдумки — сразу, до ранних выходов: от него зависит резерв приложений (Т8: ранний выход по
         # «заявлению о сделанном» снимал признак, и в «_РУЧНЫЕ_ПРАВКИ» появлялись заготовки приложений №15/№37)
         e["suspect"] = bool(a.get("unsupported_requisites")) or any(
@@ -2409,6 +2423,8 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             for i_, k_ in _plan_windows(e):
                 own.update(range(i_, i_ + k_))
             e["_own"] = sorted(own)
+    for e in plan:
+        _struct_to_hint(e, demote=True)       # v0.62 (A-03/A-04): до отметок эксперта — по ним строка может встать
     _more_reasons(plan, ix, own_pk, used)
     _mark_related(plan, ix)
     _force_rows(plan, ix, own_pk, used)
@@ -2582,8 +2598,10 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
     hint0 = (e.get("hint") or "").rstrip("; ")
     lw = (e.get("loc_why") or "").split(" — в том автоматически")[0]
     sw = e.get("struct_why") or ""                    # v0.62 (A-04): адрес не сходится с томом — в предупреждение
+    fw = e.get("fvol_why") or ""                      # v0.62 (A-03): ссылка на другой том ООС в «стало» — тоже
     warn = _forced_warn_text("; ".join(x for x in (
         hint0, lw if lw and lw not in hint0 else "", sw if sw and sw not in hint0 else "",
+        fw if fw and fw not in hint0 else "",
         _filled_hint(e["filled"], forced=True) if e.get("filled") and not e.get("filled_reviewed")
         and not _has_reason(hint0, FILLED_REASON) else "")
         if x))
@@ -3393,7 +3411,9 @@ def _mark_src(a: dict, was: str, tok: str = "") -> dict:
             "unsupported_numbers": [str(x) for x in (a.get("unsupported_numbers") or [])],
             "unsupported_numbers_side": dict(side) if isinstance(side, dict) else {},
             "calc_numbers": [str(x) for x in (a.get("calc_numbers") or [])], "edit_was": was,
-            "filled_values": filled_for(a, tok)}
+            "filled_values": filled_for(a, tok),
+            # v0.62 (A-03): ссылка на другой том ООС — пометка у неё в ручном файле, перечне и PDF
+            "foreign_volume_refs": [str(x) for x in (a.get("foreign_volume_refs") or []) if str(x) != str(tok)]}
 
 
 def _marked(text: str, e: dict, numbers: bool = True) -> str:
@@ -6018,7 +6038,8 @@ def _answers_key(answers: list[dict]) -> tuple:
             h.update(b"\x1f")
         # v0.59: решение эксперта «Проверено — внести» и значения, подставленные программой, — только если они есть
         # (отпечаток ответов без них прежний: перечень прошлой версии не считается устаревшим)
-        for f in ("force_apply", "filled_values", "filled_values_volume", "_filled", "location_struct"):
+        for f in ("force_apply", "filled_values", "filled_values_volume", "_filled", "location_struct",
+                  "foreign_volume_refs"):
             if a.get(f):
                 h.update(f"{f}=".encode() + json.dumps(a.get(f), ensure_ascii=False, sort_keys=True,
                                                        default=str).encode("utf-8", "replace"))
