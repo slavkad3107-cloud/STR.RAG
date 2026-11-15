@@ -263,7 +263,8 @@ def _volume_tokens(text: str) -> set[str]:
     num = r"\d+(?:\.\d+)+"
     # после слова «том/тома» — ЦЕПОЧКА номеров: «6.1, 6.2 и 6.3», «6.1–6.3»
     # (ревью: «тома 6.1 и 6.2» давало только 6.1)
-    for m in _re.finditer(r"том[аеу]?\s*№?\s*(" + num + r"(?:\s*(?:,|;|и|[-–—])\s*" + num + r")*)", low):
+    # v0.62 (A-02): «в томах 6.1, 6.2», «томов 6.1 и 6.3», «томам 6.1–6.3» — те же перечни томов
+    for m in _re.finditer(r"том(?:ах|ами|ам|ов|[аеу])?\s*№?\s*(" + num + r"(?:\s*(?:,|;|и|[-–—])\s*" + num + r")*)", low):
         chain = m.group(1)
         parts = _re.split(r"\s*(?:,|;|и)\s*", chain)
         for part in parts:
@@ -2713,13 +2714,20 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
 _VOL_IN_LOC_RX = re.compile(r"(?i)том\w*\s*№?\s*(\d+(?:\.\d+)+)")
 
 
+def _loc_volumes(loc: str) -> set[str]:
+    """v0.62 (A-02): тома, названные в «где править», — С ПЕРЕЧНЯМИ («Том 6.1, 6.2, 6.3, п. 4.4», «Тома 6.1–6.3»,
+    «в томах 6.1 и 6.2»): раньше бралось только первое число после слова «Том», и строка тома 6.2 сообщала «в ответе
+    указан том 6.1», хотя ответ называл все три тома (№73 на Опочке)."""
+    return _volume_tokens(loc) | set(_VOL_IN_LOC_RX.findall(loc or ""))
+
+
 def loc_for_volume(loc: str, tok: str) -> str:
     """Т13, п.7: «где» верхней правки, адресованной нескольким томам («Том 6.1, п. 2.1.4; Том 6.2, п. 2.1.4; …»), —
     только часть про этот том; если ответ называет другие тома, а этот нет — «Том 6.2 (в ответе: Том 6.1, п. 6.6)»."""
     loc = (loc or "").strip()
     if not loc or not tok:
         return loc
-    named = set(_VOL_IN_LOC_RX.findall(loc))
+    named = _loc_volumes(loc)
     if not named:
         return loc
     if tok not in named:
@@ -2727,7 +2735,7 @@ def loc_for_volume(loc: str, tok: str) -> str:
     if len(named) == 1:
         return loc
     parts = [p.strip() for p in re.split(r";\s*(?=(?i:том))", loc) if p.strip()]
-    mine = [p for p in parts if tok in _VOL_IN_LOC_RX.findall(p)]
+    mine = [p for p in parts if tok in _loc_volumes(p)]
     return "; ".join(mine) or loc
 
 
@@ -2738,7 +2746,7 @@ def where_for_volume(e: dict) -> str:
     определить вручную». Без тома строки — «где» ответа как есть."""
     loc = (e.get("location") or "").strip()
     tok = str(e.get("vol") or "")
-    named = set(_VOL_IN_LOC_RX.findall(loc))
+    named = _loc_volumes(loc)
     if not tok or not named or tok in named:
         return loc_for_volume(loc, tok) if tok else loc
     other = ", ".join(sorted(named))
@@ -3239,8 +3247,36 @@ def _section_of(ix: "_Index", i: int) -> str:
             continue
         if sum(1 for q in range(j + 1, min(n, j + 7)) if len(ix.text[q]) > 60) < 2:
             continue                       # строка таблицы/перечня «1 Земли…», а не заголовок пункта
+        if m and not caps and not t.isupper() and _list_item_line(ix, j, m.group(1)):
+            continue                       # v0.62 (A-02): «2. Работы должны выполняться…» — пункт перечня, не раздел
         return f"п. {m.group(1)}" if m else f"раздел «{t[:50]}»"
     return ""
+
+
+_LIST_ITEM_SPAN = 15
+
+
+def _list_item_line(ix: "_Index", j: int, num: str) -> bool:
+    """v0.62 (A-02): строка j с одноуровневым номером «N.» — пункт нумерованного перечня, а не заголовок раздела: рядом
+    (до 15 строк) стоит соседний пункт того же перечня — «N−1.» выше или «N+1.» ниже. №73 на Опочке: «было» начиналось
+    с «2. Работы должны выполняться в строгом соответствии с Проектом…» (перечень мероприятий в п. 4.4), и строка тома
+    получала адрес «Том 6.2, п. 2». Составные номера («4.4», «2.1.4») и заголовки ЗАГЛАВНЫМИ не трогаются."""
+    if "." in num or not num.isdigit():
+        return False
+    k = int(num)
+    n = len(ix.text)
+
+    def _has(v: int, lines) -> bool:
+        pref = f"{v}."
+        pref2 = f"{v})"
+        for q in lines:
+            if q < 0 or q >= n or q in ix.toc:
+                continue
+            t = decode_garbled(ix.text[q]).lstrip()
+            if (t.startswith(pref) or t.startswith(pref2)) and len(t) > len(pref) and t[len(pref)] in " \t ":
+                return True
+        return False
+    return (k > 1 and _has(k - 1, range(j - _LIST_ITEM_SPAN, j))) or _has(k + 1, range(j + 1, j + 1 + _LIST_ITEM_SPAN))
 
 
 def _keep_lines(ix: "_Index", i: int, k: int) -> list[int]:
