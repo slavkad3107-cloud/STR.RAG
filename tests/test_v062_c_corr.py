@@ -358,3 +358,93 @@ def test_c03_reason_when_quote_runs_over_repeated_lines(DW):
              force_apply={"6.1": True})
     e = DW.plan_corrections(d, [a], "6.1")[0][0]
     assert e.get("force_failed") and "повторяется в томе пять и более раз" in e["hint"] and "не найдена" not in e["hint"], e["hint"]
+
+
+# ───────────────────────── C-02: «было» / «стало» не обрезаются молча ─────────────────────────
+def test_c02_manual_file_keeps_whole_was_and_shall(DW):
+    # «было» — 46 строк таблицы (больше 1000 знаков) + хвост; на main в «_РУЧНЫЕ_ПРАВКИ» оставались первые 600 знаков
+    from docx import Document
+    tail = "КОНЕЦ-ЦИТАТЫ-БЫЛО"
+    was = "\n".join(T73 * 2) + "\n" + tail
+    shall = "\n".join(x.replace("Еженедельно", S73) for x in T73 * 4) + "\nКОНЕЦ-ТЕКСТА-СТАЛО"
+    assert len(was) > 1000 and len(shall) > 2000
+    a = _ans("24", was, shall, remark="х", answer_overclaims=True, edit_location="Том 6.1, п. 7.3, Таблица 7.3",
+             calc_task="Пересчитать таблицу. " * 60 + "КОНЕЦ-ЗАДАНИЯ")
+    d = _doc73()
+    plan, ix = DW.plan_corrections(d, [a], "6.1")
+    assert plan[0]["mode"] == "manual"
+    aux = Document()
+    DW._apply_plan(d, plan, ix, aux_doc=aux)
+    text = "\n".join(p.text for p in aux.paragraphs)
+    assert tail in text, "«было» в ручном файле должно быть целиком"
+    assert "КОНЕЦ-ТЕКСТА-СТАЛО" in text and "КОНЕЦ-ЗАДАНИЯ" in text
+    i_was, i_shall = text.index("БЫЛО: "), text.index("СТАЛО: ")
+    assert i_was < text.index(tail) < i_shall
+
+
+def _pdf(tmp_path, lines):
+    import fitz
+    d = fitz.open()
+    d.new_page().insert_text((72, 80), "Title page", fontsize=11)
+    p = d.new_page()
+    for k, ln in enumerate(lines):
+        p.insert_text((72, 80 + 18 * k), ln, fontsize=11)
+    src = tmp_path / "vol.pdf"
+    d.save(str(src))
+    d.close()
+    return src
+
+
+def _notes(path):
+    import fitz
+    out = []
+    with fitz.open(str(path)) as d:
+        for pg in d:
+            for an in pg.annots() or []:
+                if an.type[1] == "Text":
+                    out.append((an.info.get("content") or "", an.rect, pg.rect))
+    return out
+
+
+def test_c02_pdf_note_whole_text_up_to_new_limits(tmp_path):
+    # «стало» 3000 знаков и «было» 1400 — в выноске целиком (на main: 1300 и 400 без пометки)
+    from pmoos.output import pdf_patch as PP
+    src = _pdf(tmp_path, ["5.1 Waste types and amounts", "Waste is collected in containers and removed by a licensed company"])
+    was = "Waste is collected in containers and removed by a licensed company " + "old text " * 148 + "WAS-END"
+    shall = "Waste is collected in closed containers " + "new text " * 325 + "SHALL-END"
+    assert 1300 < len(was) <= PP.NOTE_WAS_MAX and 2900 < len(shall) <= PP.NOTE_SHALL_MAX
+    out = tmp_path / "o.pdf"
+    rep = PP.annotate_pdf(src, [{"number": "5", "edit_was": was, "edit_shall": shall, "edit_location": "Том 6.1, п. 5.1",
+                                 "warn": "ответ помечен «ПРАВКА НЕ ЗАВЕРШЕНА»"}], out)
+    notes = _notes(out)
+    assert len(notes) == 1 and rep["rows"][0]["number"] == "5"
+    c = notes[0][0]
+    assert "WAS-END" in c and c.rstrip().endswith("SHALL-END") and "обрезано" not in c
+
+
+def test_c02_pdf_note_cut_is_marked_and_stays_on_page(tmp_path):
+    # длиннее пределов — обрезка с пометкой, где полный текст; значок выноски на странице; файл не раздувается
+    from pmoos.output import pdf_patch as PP
+    src = _pdf(tmp_path, ["5.1 Waste types and amounts", "Waste is collected in containers and removed by a licensed company"])
+    was = "Waste is collected in containers and removed by a licensed company " + "old text " * 400 + "WAS-END"
+    shall = "Waste is collected in closed containers " + "new text " * 900 + "SHALL-END"
+    items = [{"number": "5", "edit_was": was, "edit_shall": shall, "edit_location": "Том 6.1, п. 5.1", "warn": "проверить"},
+             {"number": "6", "edit_was": "", "edit_shall": shall, "edit_location": "Том 6.1, п. 9.9 (нет такого)", "warn": "x"},
+             {"number": "7", "edit_was": was, "edit_shall": shall, "edit_location": "Том 6.1, п. 5.1", "applied": True,
+              "forced": True, "warn": "внесено по решению эксперта"}]
+    out = tmp_path / "o.pdf"
+    PP.annotate_pdf(src, items, out)
+    notes = _notes(out)
+    assert len(notes) == 3
+    mark_manual, mark_applied = "[обрезано — полный текст в файле ручных правок]", "[обрезано — полный текст в таблице изменений]"
+    by = {re.search(r"№(\d+)", c).group(1): c for c, _r, _p in notes}
+    assert by["5"].count(mark_manual) == 2 and by["5"].rstrip().endswith(mark_manual)      # и «было», и «стало»
+    assert by["6"].count(mark_manual) == 1
+    assert by["7"].count(mark_applied) == 2 and mark_manual not in by["7"]
+    assert all("WAS-END" not in c and "SHALL-END" not in c for c in by.values())
+    for c, rect, page in notes:
+        assert len(c) < PP.NOTE_WAS_MAX + PP.NOTE_SHALL_MAX + 2500
+        assert page.x0 <= rect.x0 and rect.x1 <= page.x1 and page.y0 <= rect.y0 and rect.y1 <= page.y1, (rect, page)
+    # текст выноски лежит в PDF строкой UTF-16 в шестнадцатеричной записи — около 4 байт на знак, не больше
+    assert out.stat().st_size - src.stat().st_size < 5 * sum(len(c) for c, _r, _p in notes) + 5000, "файл раздут"
+    assert PP._cut_note("абв", 10) == "абв" and PP._cut_note("", 10) == "" and PP._cut_note(None, 10) == ""

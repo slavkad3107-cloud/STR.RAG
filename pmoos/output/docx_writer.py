@@ -5233,7 +5233,9 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                 _std_run(ri)
                 ri.italic = True
             if e.get("was"):
-                rw = p.add_run(f"БЫЛО: {e['was'][:600]} ")
+                # v0.62 (аудит, C-02): «было» целиком — раньше обрывалось на 600 знаках без пометки (у правки таблицы —
+                # посреди ячейки, и эксперт не видел, где кончается заменяемый фрагмент)
+                rw = p.add_run(f"БЫЛО: {e['was']} ")
                 _std_run(rw)
                 rw.italic = True
             # Т9 (приёмка: у 29 из 89 записей без «было» — расчётные, заглушки, добавления — текст правки шёл сразу за
@@ -5256,7 +5258,7 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
             _std_run(r3)
             _yellow(r3)
             if e.get("calc_task"):
-                r4 = p.add_run(f" ЗАДАНИЕ РАСЧЁТЧИКУ: {_marked(e['calc_task'][:900], e)}")
+                r4 = p.add_run(f" ЗАДАНИЕ РАСЧЁТЧИКУ: {_marked(e['calc_task'], e)}")   # v0.62, C-02: без обрезки
                 _std_run(r4)
                 r4.italic = True
             if md_rows:
