@@ -270,7 +270,7 @@ def _volume_tokens(text: str) -> set[str]:
     # после слова «том/тома» — ЦЕПОЧКА номеров: «6.1, 6.2 и 6.3», «6.1–6.3»
     # (ревью: «тома 6.1 и 6.2» давало только 6.1)
     # v0.62 (A-02): «в томах 6.1, 6.2», «томов 6.1 и 6.3», «томам 6.1–6.3» — те же перечни томов
-    for m in _re.finditer(r"том(?:ах|ами|ам|ов|[аеу])?\s*№?\s*(" + num + r"(?:\s*(?:,|;|и|[-–—])\s*" + num + r")*)", low):
+    for m in _re.finditer(r"том(?:ах|ами|ам|ов|[аеу])?\s*(?:№\s*)?(" + num + r"(?:\s*(?:,|;|и|[-–—])\s*" + num + r")*)", low):
         chain = m.group(1)
         parts = _re.split(r"\s*(?:,|;|и)\s*", chain)
         for part in parts:
@@ -2781,7 +2781,7 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
     e.pop("occurrences", None)
 
 
-_VOL_IN_LOC_RX = re.compile(r"(?i)том\w*\s*№?\s*(\d+(?:\.\d+)+)")
+_VOL_IN_LOC_RX = re.compile(r"(?i)том\w*\s*(?:№\s*)?(\d+(?:\.\d+)+)")    # v0.62 (R-A-06): без перебора
 
 
 # v0.62 (A-13): пустой адрес правки — одними словами во всех документах (было: «место в замечании не указано» в ручном
@@ -2789,7 +2789,7 @@ _VOL_IN_LOC_RX = re.compile(r"(?i)том\w*\s*№?\s*(\d+(?:\.\d+)+)")
 NO_PLACE_TEXT = "место правки не указано"
 
 # v0.62 (A-05): страница цитаты «было» в адресе на несколько томов — с номером своего тома
-_WAS_VOL_NOTE_RX = re.compile(r"\s*\(«было»:\s*том\s+(\d+(?:\.\d+)*),\s*стр\.[^()]{0,30}\)")
+_WAS_VOL_NOTE_RX = re.compile(r"\(«было»:\s*том\s+(\d+(?:\.\d+)*),\s*стр\.[^()]{0,30}\)")   # R-A-06: без «\s*» в начале
 
 
 def _loc_volumes(loc: str) -> set[str]:
@@ -2809,7 +2809,7 @@ def loc_for_volume(loc: str, tok: str) -> str:
     # тома она остаётся, у других не показывается (раньше «(стр. 70)» тома 6.1 стояла и в строках томов 6.2 и 6.3)
     wm = _WAS_VOL_NOTE_RX.search(loc)
     if wm:
-        core = (loc[:wm.start()] + loc[wm.end():]).strip()
+        core = (loc[:wm.start()].rstrip() + loc[wm.end():]).strip()
         part = loc_for_volume(core, tok)
         return f"{part} {wm.group(0).strip()}" if wm.group(1) == str(tok) and \
             not part.startswith(f"Том {tok} (в ответе:") else part
