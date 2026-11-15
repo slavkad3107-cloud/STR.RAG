@@ -462,6 +462,28 @@ def _novel_in_shall(a: dict) -> list[str]:
     return [x for x in ents if tok_norm(x) not in base]
 
 
+def _b_soft_records(ents: list) -> list[str]:
+    """v0.62, R_B (R-05): из меток сторожа — записи с неподтверждённой датой или шифром (docx_writer.b_label_split)."""
+    try:
+        from ..output.docx_writer import b_label_split
+    except Exception:  # noqa: BLE001
+        return []
+    out = []
+    for x in ents or []:
+        bl = b_label_split(str(x))
+        if bl and bl[0] not in out:
+            out.append(bl[0])
+    return out
+
+
+def _b_soft_join(reason: str, soft: list) -> str:
+    """Причина + «уточнить по оригиналу документа: <записи>» (без пометок в скобках — их ставят сдаточные)."""
+    if not soft:
+        return reason
+    tail = "уточнить по оригиналу документа: " + "; ".join(soft[:3])
+    return f"{reason}; {tail}" if reason else tail
+
+
 # диапазон пикетажа «км 35+200 – км 41+120» / «ПК 136+50 – 170+47,06»
 _PICKET_RANGE_RX = re.compile(
     r"(?:км|пк)\.?\s*\d{1,4}\s*\+\s*\d{1,3}(?:[.,]\d+)?\s*[–—-]\s*(?:(?:км|пк)\.?\s*)?\d{1,4}\s*\+\s*\d{1,3}(?:[.,]\d+)?",
@@ -863,35 +885,40 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
         return (f"указать в «стало» конкретные места/организации, которых требует замечание, — в «стало» только "
                 f"общие слова («{gen}»)")
     ents = _novel_in_shall(a)
+    # v0.62, R_B (R-05): «<запись> (дата не подтверждена | шифр документа не подтверждён…)» — не главная причина: она не
+    # вытесняет прежнюю и печатается после неё одной записью (пометку у записи ставят сдаточные — без повтора)
+    soft = _b_soft_records(ents)
+    ents = [x for x in ents if not _b_soft_records([x])]
     if ents:
-        return "подтвердить источник ссылок/реквизитов в «стало»: " + "; ".join(ents[:4])
+        return _b_soft_join("подтвердить источник ссылок/реквизитов в «стало»: " + "; ".join(ents[:4]), soft)
     md = (a.get("missing_data") or "").strip()
     if not _is_replacement(a):
         nums = [str(x) for x in (a.get("unsupported_numbers") or []) if "расчётное" not in str(x)]
         if nums:
-            return "подтвердить по источникам числа добавляемого текста: " + _num_labels_text(nums, shall)
+            return _b_soft_join("подтвердить по источникам числа добавляемого текста: " + _num_labels_text(nums, shall),
+                                soft)
         if md:
             fm = _FUTURE_RX.search(_yo(said)) if _has_claim(said, _FUTURE_RX) else None
-            return (f"получить недостающие данные — ответ сам обещает доделать после их получения "
-                    f"(«{fm.group(0)[:60]}»)" if fm else "получить недостающие данные")
+            return _b_soft_join(f"получить недостающие данные — ответ сам обещает доделать после их получения "
+                                f"(«{fm.group(0)[:60]}»)" if fm else "получить недостающие данные", soft)
     # v0.58b (Т13, п. 1): правка по виду готова, но заявлению ответа не отвечает
     cosm = cosmetic_edit(a)
     if cosm and _has_claim(said, _DONE_RX, _CLAIM_MORE_RX, _EDIT_MADE_RX):
-        return (f"по существу замечания правки нет — «стало» меняет только {cosm}, а замечание требует "
-                "дополнить текст тома; дополнить «стало» или убрать заявление из ответа")
+        return _b_soft_join(f"по существу замечания правки нет — «стало» меняет только {cosm}, а замечание требует "
+                            "дополнить текст тома; дополнить «стало» или убрать заявление из ответа", soft)
     dropped = dropped_values(a)
     if dropped:                                          # №54: таблица со значениями → одни заголовки
-        return ("вернуть значения — «стало» убирает значения «было» без замены: " + "; ".join(dropped) +
-                ("…" if len(dropped) >= 6 else ""))
+        return _b_soft_join("вернуть значения — «стало» убирает значения «было» без замены: " + "; ".join(dropped) +
+                            ("…" if len(dropped) >= 6 else ""), soft)
     if md and _has_claim(said, _FUTURE_RX):              # №54: «после получения данных ПОС будут пересчитаны»
         fm = _FUTURE_RX.search(_yo(said))
-        return ("получить недостающие данные — ответ сам обещает доделать после их получения" +
-                (f" («{fm.group(0)[:60]}»)" if fm else ""))
+        return _b_soft_join("получить недостающие данные — ответ сам обещает доделать после их получения" +
+                            (f" («{fm.group(0)[:60]}»)" if fm else ""), soft)
     unb = unbacked_claim(a, said)
     if unb:                                              # №4, 37, 47, 64, 67, 73: заявлено то, чего в «стало» нет
-        return (f"внести в «стало» то, что ответ называет сделанным («{unb}»), — в изменённом тексте «стало» "
-                "этого нет; или убрать это заявление из ответа")
-    return ""
+        return _b_soft_join(f"внести в «стало» то, что ответ называет сделанным («{unb}»), — в изменённом тексте «стало» "
+                            "этого нет; или убрать это заявление из ответа", soft)
+    return _b_soft_join("", soft)
 
 
 def overclaim_text(a: dict, reason: str) -> str:

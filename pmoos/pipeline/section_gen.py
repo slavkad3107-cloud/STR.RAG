@@ -2282,7 +2282,9 @@ _PAGE_MARK_RX = re.compile(r"(?<![А-Яа-яЁё])(?:стр|с|л|лист\w*)\.
 # «ПК 1‑3» — диапазон (не один ПК), а «ПК 1 – 7,3 км» — ПК 1 и его значение
 _PK_AT_RX = re.compile(r"(?:(?<![А-Яа-яЁёA-Za-z])ПК|пусков\w*\s+комплекс\w*)\s*(?:№\s*)?(\d)(?!\d|[.,+]\d)"
                        r"(?!\s*[-–—]\s*\d(?![\d.,]))"
-                       r"|(?<![\d.,])(\d)\s*-?\s*(?:го|й|ой|ом|ому|м)?\s+пусков\w*|\b(I{1,3})\s+пусков\w*", re.I)
+                       # v0.62 (R_B): «\s*-?\s*(…)?\s+» — три соседних квантора по пробелам, перебор на «1» + тысячи
+                       # пробелов (510 с); то же множество совпадений линейно (фаззинг 200 тыс. строк, тексты Опочки)
+                       r"|(?<![\d.,])(\d)(?:\s*-)?(?:\s*(?:го|й|ой|ом|ому|м)\s+|\s+)пусков\w*|\b(I{1,3})\s+пусков\w*", re.I)
 _COL_RATIO_RX = re.compile(r"кратн\w*|превышени\w*|дол\w*\s+ПДК|в\s+долях|отношени\w*|процент\w*\s+от|%\s*от", re.I)
 # метки периода в томе (Т9, Б-Т9-1): «Всего за период реконструкции», «Количество (за весь период реконструкции)»,
 # «период эксплуатации», «2045 год» (год расчёта выбросов эксплуатации); «теплого периода года» — не период объекта
@@ -9321,6 +9323,8 @@ def mark_source_refs(results: list[dict], target: str = "OOS") -> int:
 # Ссылки ИИ на страницы «[файл, стр. N]» и уже стоящие пометки «◈ …» в проверку не идут.
 _B10_POOL: dict = {}
 _B10_MASK_RX = re.compile(r"\[[^\[\]\n]{0,400}\]")
+_B10_MAX_CHARS, _B10_MAX_LINE, _B10_MAX_SEC = 40000, 3000, 3.0     # R_B (R-07): предел на подраздел (Опочка: строка до 1,3 тыс.)
+_B10_PARTIAL = "◈ ПРОВЕРИТЬ: реквизиты в части текста не проверены — текст слишком длинный."
 _B10_HINT_RX = re.compile(r"\d|[«\"]|(?<![А-Яа-яЁё])(?:ООО|ОАО|ЗАО|ПАО|АО|ИП|ФГБУ|ФГУП|ГУП|МУП|ГБУ|Департамент|Управлени|Комитет|"
                           r"Министерств|Служб|Инспекци|[Оо]тдел|[А-ЯЁ][а-яё]*надзор|предприяти|лаборатори|завод|полигон)")
 
@@ -9346,24 +9350,39 @@ def mark_unsupported_requisites(text: str, context: str, *, pages: "dict | None"
     if not text or not (context or "").strip():
         return text
     try:
-        from ..output.docx_writer import _novel_entities, b_label_split
+        from ..output.docx_writer import B_LONG_LABEL, _novel_entities, b_label_split
     except Exception:  # noqa: BLE001 — без сторожа: как раньше
         return text
     tok, key = _b10_pool(pages)
     out: list[str] = []
+    # R_B (R-07): сбойный ответ ИИ (десятки тысяч знаков кодов, дат, «АО …») — проверка ограничена: не больше
+    # _B10_MAX_CHARS знаков (из строки — не больше _B10_MAX_LINE) и _B10_MAX_SEC секунд на подраздел; остаток — одна пометка
+    # (на Опочке: до 21 тыс. знаков и ≈1 с на подраздел — предел не достигается)
+    t_start, checked, partial = time.monotonic(), 0, False
     for line in text.split("\n"):
         core = line.split("◈")[0]
-        if not core.strip() or "◈ ПРОВЕРИТЬ: реквизит" in line or core.lstrip().startswith(("Подраздел ", "#")):
+        if not core.strip() or "◈ ПРОВЕРИТЬ: реквизит" in line or line.strip() == _B10_PARTIAL or \
+                core.lstrip().startswith(("Подраздел ", "#")):
             out.append(line)
             continue
         core = _B10_MASK_RX.sub(lambda m: " " * len(m.group(0)), core)
         if not _B10_HINT_RX.search(core):
             out.append(line)                  # ни цифр, ни кавычек, ни имени организации — реквизита нет (быстро)
             continue
+        if partial or checked >= _B10_MAX_CHARS or time.monotonic() - t_start > _B10_MAX_SEC:
+            partial = True
+            out.append(line)
+            continue
+        if len(core) > _B10_MAX_LINE:
+            core, partial = core[:_B10_MAX_LINE], True
+        checked += len(core)
         try:
             ents = _novel_entities(core, context, extra_key=key, extra_tokens=tok)
-        except Exception:  # noqa: BLE001 — сбой проверки строки не роняет подраздел
+        except Exception as e:  # noqa: BLE001 — сбой проверки строки не роняет подраздел, но не молча
+            print(f"[gen] сторож реквизитов: строка не проверена — {type(e).__name__}: {e}", flush=True)
             ents = []
+        if B_LONG_LABEL in ents:              # предел сторожа (ссылок/записей/токенов в строке) — общая пометка подраздела
+            ents, partial = [e for e in ents if e != B_LONG_LABEL], True
         if ents:
             parts = []
             for e in ents[:3]:
@@ -9371,6 +9390,8 @@ def mark_unsupported_requisites(text: str, context: str, *, pages: "dict | None"
                 parts.append(f"«{bl[0]}» — {bl[1]}" if bl else f"реквизит «{e}» не найден в исходных данных")
             line = line.rstrip() + " ◈ ПРОВЕРИТЬ: " + "; ".join(parts) + "."
         out.append(line)
+    if partial:
+        out.append(_B10_PARTIAL)
     return "\n".join(out)
 
 

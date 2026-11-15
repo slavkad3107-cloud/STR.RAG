@@ -624,6 +624,7 @@ def mark_text(text: str, a: dict, *, numbers: bool = True) -> str:
     t = _mark_filled(_mark_t13(_mark_unconfirmed(fkko_not_number(text), a), a), a)
     t = _mark_fvol(t, a)                         # v0.62 (A-03): ссылка на другой том ООС
     t = _mark_foreign(t)                        # v0.62, аудит B-12: посторонние письменности в тексте ИИ
+    t = _mark_stale(t)                          # v0.62, R_B (R-03): норматив заменён/отменён по справочнику программы
     return _mark_numbers(t, a) if numbers else t
 
 
@@ -1805,6 +1806,26 @@ def _mark_foreign(t: str) -> str:
         return t
     for m in reversed(list(B_FOREIGN_RX.finditer(t or ""))):
         t = _put_mark(t, m.end(), MARK_FOREIGN)
+    return t
+
+
+def _mark_stale(t: str) -> str:
+    """v0.62, R_B (R-03): после норматива, который справочник программы числит заменённым или отменённым, —
+    «[⚠ по справочнику программы заменён на … — проверить]» (замена — до первой скобки); повторно не ставится."""
+    try:
+        from .docx_writer import stale_normatives
+    except Exception:  # noqa: BLE001
+        return t
+    ins: list[tuple[int, str]] = []
+    for ref, note in stale_normatives(t or ""):
+        what = note.split(" заменён", 1)[1] if " заменён" in note else note.split(" утратил силу", 1)[-1]
+        verb = "заменён" if " заменён" in note else "утратил силу"
+        what = re.split(r" \(| — проверить", what, 1)[0].strip(" ,;")
+        mark = f"[⚠ по справочнику программы {verb}{(' ' + what) if verb == 'заменён' and what else ''} — проверить]"
+        rx = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё])" + re.escape(ref) + r"(?![0-9A-Za-zА-Яа-яЁё]|[./\-]\d)")
+        ins += [(m.end(), mark) for m in rx.finditer(t)]
+    for pos, mark in sorted(set(ins), reverse=True):
+        t = _put_mark(t, pos, mark)
     return t
 
 

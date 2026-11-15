@@ -918,6 +918,11 @@ function candScoreWarn(c) {
     h = `<div class="mut">${note}</div>`;
   return h + sw.map(w => `<div class="warn">⚠ ${esc(w)}</div>`).join("");
 }
+/* v0.62, R_B (R-04): метки «<запись> (дата не подтверждена | дата акта не подтверждена | шифр документа не подтверждён…)» —
+   номер есть в источниках, не подтверждена дата/шифр: своя строка карточки, не «возможна выдумка ИИ» */
+const B_SOFT_RX = /\s\((?:дата не подтверждена|дата акта не подтверждена|шифр документа не подтверждён[^()]*)\)$/;
+function bHard(xs) { return (xs || []).filter(x => !B_SOFT_RX.test(String(x))); }
+function bSoft(a) { return [...new Set([...(a.unsupported_entities || []), ...(a.unsupported_entities_att || [])].map(String).filter(x => B_SOFT_RX.test(x)))]; }
 /* неподтверждённое в ответе — то, что кнопка внесёт в том вместе с правкой */
 function answerUnconfirmed(a) {
   const out = [], uniq = xs => [...new Set(xs.map(String))];
@@ -967,8 +972,10 @@ function showAns(i) {
     ${(a.unsupported_requisites||[]).length ? `<div class="warn">⚠ Реквизиты, которых нет в источниках (проверить/заменить плейсхолдером): ${esc(a.unsupported_requisites.join("; "))}</div>` : ""}
     ${(a.unsupported_numbers||[]).length ? `<div class="warn">⚠ Числа в «стало», которых нет в источниках рядом с местом правки: ${esc(a.unsupported_numbers.join("; "))}${a.shall_unverified ? " — правка в том автоматически НЕ вносится" : ""}. В сдаточных документах такие числа помечены «[⚠ число не подтверждено]», расчётные — «[⚠ расчётное — до расчёта]».</div>` : ""}
     ${(a.foreign_pk_values||[]).length ? `<div class="warn">⚠ Показатель другого пускового комплекса: ${esc(a.foreign_pk_values.join("; "))} — правка в том автоматически НЕ вносится.</div>` : ""}
-    ${(a.unsupported_entities||[]).length ? `<div class="warn">⚠ Ссылки и организации, которых нет ни в замечании, ни в источниках, ни в томе (возможна выдумка ИИ): ${esc(a.unsupported_entities.join("; "))}.</div>` : ""}
-    ${(a.unsupported_entities_att||[]).length ? `<div class="warn">⚠ В «что приложить» организации и реквизиты, которых нет в источниках (в сдаточные документы уйдут как «____ (уточнить)», в тексте, исправленном вручную, — с пометкой «[⚠ нет в источниках]»): ${esc(a.unsupported_entities_att.join("; "))}</div>` : ""}
+    ${bHard(a.unsupported_entities).length ? `<div class="warn">⚠ Ссылки и организации, которых нет ни в замечании, ни в источниках, ни в томе (возможна выдумка ИИ): ${esc(bHard(a.unsupported_entities).join("; "))}.</div>` : ""}
+    ${bSoft(a).length ? `<div class="warn">⚠ Номер есть в источниках, но не подтверждена дата (или шифр) документа: ${esc(bSoft(a).join("; "))} — в томе неподтверждённая дата (шифр) будет заменена на «____ (уточнить)», в сдаточных — с пометкой; впишите по оригиналу документа.</div>` : ""}
+    ${bHard(a.unsupported_entities_att).length ? `<div class="warn">⚠ В «что приложить» организации и реквизиты, которых нет в источниках (в сдаточные документы уйдут как «____ (уточнить)», в тексте, исправленном вручную, — с пометкой «[⚠ нет в источниках]»): ${esc(bHard(a.unsupported_entities_att).join("; "))}</div>` : ""}
+    ${(a.stale_notes||[]).length ? `<div class="warn">${esc(a.stale_notes.join("; "))} (правку не блокирует)</div>` : ""}
     ${Object.keys(a.unsupported_numbers_side||{}).length ? `<div class="warn">⚠ Числа без источника ${a.unsupported_numbers_side.calc_task ? "в задании расчётчику: " + esc(a.unsupported_numbers_side.calc_task.join("; ")) : ""}${a.unsupported_numbers_side.correction ? " в описании правки: " + esc(a.unsupported_numbers_side.correction.join("; ")) : ""} — проверить по тому/изысканиям.</div>` : ""}
     ${a.calc_task ? `<div class="warn">📐 Задание расчётчику (ИИ расчёт не выполняет, числа в «стало» заменены полями): ${esc(a.calc_task.slice(0, 600))}</div>` : ""}
     ${(a.calc_numbers||[]).length ? `<div class="warn">⚠ В расчётном ответе ИИ подставил числа без расчёта: ${esc(a.calc_numbers.join("; "))} — правка в том не вносится.</div>` : ""}
