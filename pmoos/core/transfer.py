@@ -545,8 +545,18 @@ def _own_files_diff(dpath: Path) -> tuple[list[str], list[str]]:
     «_*», журналов и кэшей: что «Забрать» (/MIR) удалит (нет в облаке) или заменит (в облаке другой)."""
     root = data_root()
 
-    def entries(base: Path) -> dict[str, tuple[int, int]]:
-        out: dict[str, tuple[int, int]] = {}
+    def _digest(files: list[Path], base: Path) -> str:
+        """Содержимое небольших файлов (настройки, справочник, выгрузки): файл, изменённый без смены размера
+        (config.yaml), тоже «будет заменён» (проверка R_E, v0.62)."""
+        import hashlib
+        h = hashlib.sha1()
+        for f in sorted(files):
+            h.update(str(f.relative_to(base)).encode("utf-8", "replace"))
+            h.update(f.read_bytes())
+        return h.hexdigest()
+
+    def entries(base: Path) -> dict[str, tuple]:
+        out: dict[str, tuple] = {}
         try:
             items = list(base.iterdir())
         except OSError:
@@ -557,12 +567,11 @@ def _own_files_diff(dpath: Path) -> tuple[list[str], list[str]]:
                     or n.endswith((".log", ".lock", ".tmp", ".sqlite", ".sqlite-wal", ".sqlite-shm"))):
                 continue
             try:
-                if e.is_dir():
-                    files = [f for f in e.rglob("*") if f.is_file()]
-                    out[n + "\\"] = (len(files), sum(f.stat().st_size for f in files))
-                else:
-                    st = e.stat()
-                    out[n] = (1, st.st_size)
+                files = [f for f in e.rglob("*") if f.is_file()] if e.is_dir() else [e]
+                size = sum(f.stat().st_size for f in files)
+                # содержимое сравнивается, пока это дёшево (до 50 МБ); большие папки — по числу файлов и размеру
+                dig = _digest(files, base) if size <= 50 * 2**20 else ""
+                out[n + "\\" if e.is_dir() else n] = (len(files), size, dig)
             except OSError:
                 continue
         return out
