@@ -4442,7 +4442,8 @@ def _registry_conflict(shall: str, start: int, end: int, head: str) -> "tuple[st
     if organ.startswith("минист"):
         organ = ""                     # «Министерство природных ресурсов…» — полное имя, со справочником не сверить
     dates = [d for d in (_date_norm(x) for x in _DATE_ANY_RX.finditer(clause)) if d]
-    if not (organ or dates):
+    okey = _b_organ_key(clause)            # v0.62, B-08: орган и полным именем
+    if not (organ or okey or dates):
         # перед номером нет ни органа, ни даты: тип акта и дату ПОСЛЕ номера («ПП РФ № 881 от 29.05.2024») уже
         # сверяет _known_actual — сущность остаётся прежней («№ 881 от 29.05.2024»)
         return None
@@ -4462,7 +4463,7 @@ def _registry_conflict(shall: str, start: int, end: int, head: str) -> "tuple[st
         if organ.startswith(("мпр", "минпри")):
             return "минпри" in idt or "мпр " in idt          # МПР России — прежнее имя Минприроды (6.x №26)
         return organ.replace("ё", "е") in idt
-    if date and any(str(it.get("date") or "") == date for it in same):
+    if date and any(str(it.get("date") or "") == date and _b_organ_ok(okey, it) for it in same):
         # номер и дата совпали со справочником — акт тот же, расходится лишь имя органа (вышестоящее министерство,
         # прежнее название: «Приказом Минсельхоза РФ от 06.05.2020 № 238» — в справочнике приказ Росрыболовства от
         # той же даты; так пишет и сам том 6.2 №46) — не выдумка
@@ -4473,6 +4474,8 @@ def _registry_conflict(shall: str, start: int, end: int, head: str) -> "tuple[st
                 or _doc_type_of(str(it.get("id") or "") + " " + str(it.get("title") or "")[:40]) == dtype]
     if organ:
         cand = [it for it in cand if _organ_ok(it)]
+    if okey:
+        cand = [it for it in cand if _b_organ_ok(okey, it)]
     if date:
         cand = [it for it in cand if not str(it.get("date") or "") or str(it.get("date")) == date]
     if cand:
@@ -4507,6 +4510,9 @@ def _label_confirmed(ref: str, pools: tuple) -> bool:
     d = _date_norm(md[-1]) if md else ""
     if d:
         d_rx = re.compile(" " + re.escape(_tok_norm(d).strip()) + " ")
+        okey = _b_organ_key(ref)
+        if okey:                           # v0.62, B-08: «приказом Минсельхоза … № 109» ≠ «приказ Минприроды … № 109»
+            return any(_b_num_date_organ(p, num, d_rx, okey) for p in pools)
         return any(_tok_near(p, num, before=d_rx, win_b=150) or _tok_near(p, num, after=d_rx, win_a=150) for p in pools)
     mo = list(_ORGAN_RX.finditer(ref)) or list(_NORM_STEM_RX.finditer(ref))
     if not mo:
@@ -5361,7 +5367,10 @@ def _new_refs_pos(shall: str, basis: str) -> list[tuple[str, int]]:
                 seen.add(conf[0])
                 out.append(conf)
             continue
-        if _known_actual(head, ref, doc_type=_doc_type_of((shall or "")[max(0, m.start() - 90): m.start()] + " " + head)):
+        _tm = list(_DOC_TYPE_RX.finditer((shall or "")[max(0, m.start() - 90): m.start()]))
+        _req_doc = bool(_tm) and _tm[-1].group(1).lower() in _DOC_REQ_TYPES     # v0.62, B-08: «письмо № 273», «справка № 87»
+        if not _req_doc and \
+                _known_actual(head, ref, doc_type=_doc_type_of((shall or "")[max(0, m.start() - 90): m.start()] + " " + head)):
             continue                                        # действующий норматив из справочника (номер + дата) программы
         if _ref_confirmed(ref, shall or "", m.start(), pools, raws=(basis or "",)):
             continue
@@ -5403,6 +5412,9 @@ def _known_actual(ref: str, full: str = "", doc_type: str = "") -> bool:
         m_date = re.search(r"от\s*(\d{1,2})\.(\d{1,2})\.(\d{2,4})", full or ref)
         items = list(_registry().values())
         same_num = [it for it in items if _norm_key(str(it.get("id") or "")) == k]
+        fam = _b_family(ref)                   # v0.62, B-08: «ГОСТ Р 17.4.3.02-85» — не «ГОСТ 17.4.3.02-85»
+        if fam:
+            same_num = [it for it in same_num if _b_family(str(it.get("id") or "")) in ("", fam)]
         for it in same_num:
             if str(it.get("status") or "") != "actual":
                 continue
@@ -5422,7 +5434,9 @@ def _known_actual(ref: str, full: str = "", doc_type: str = "") -> bool:
             return False                       # номер в справочнике есть, но тип/дата/статус не те
         # документ-замена, названный в справочнике («№ 2409-р» в replaced_by у ПП-913) и своей записи не имеющий
         for it in items:
-            if re.search(r"№\s*" + re.escape(k) + r"(?![\d])", str(it.get("replaced_by") or "")):
+            mrb = re.search(r"№\s*" + re.escape(k) + r"(?![\d])", str(it.get("replaced_by") or ""))
+            # v0.62, B-08: только тот же вид акта («договор № 470/пр», «письмо № 182» — не приказ из «чем заменён»)
+            if mrb and doc_type and _doc_type_of(str(it.get("replaced_by") or "")[:mrb.start()]) == doc_type:
                 return True
         return False
     except Exception:  # noqa: BLE001
@@ -6586,7 +6600,12 @@ def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple =
     if not s:
         return out
     s2, pos = _b_dehyph(s)
+    # небольшой исходный текст источников (замечание, переданный текст базы) — тоже словами: пул и текст бывают разные
+    _raw_t = tuple(_tok_norm(r) for r in (raws_req or ()) if r and len(r) < 200000)
+    pools_a = pools + _raw_t[:2]
+    pools_d = pools_req + _raw_t
     out = _b_tokens(s, s2, pos, pools, pools_req, out)
+    out = _b_famtitles(s, pools_req, out)                  # B-08: «СП 51.13330.2011 «Строительная климатология»»
     if not re.search(r"от", s, re.I):
         return out
     covered = " " + " ".join(_tok_norm(x).strip() for x in out) + " "
@@ -6609,7 +6628,7 @@ def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple =
         before = s2[max(0, m.start() - 90): m.start()]
         if _norm_type_before(before):
             # АКТ: пара «номер + дата» в замечании/источниках/базе проекта (том — не свидетель) или дата из справочника
-            if any(_b_pair_in(num_t, forms, pl) for pl in pools):
+            if any(_b_pair_in(num_t, forms, pl) for pl in pools_a):
                 continue
             items = _b_reg_items(num, _doc_type_of(before + " № " + num))
             dn = f"{p[0]:02d}.{p[1]:02d}.{p[2]}"
@@ -6618,7 +6637,7 @@ def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple =
             lab = f"{rec} (дата акта не подтверждена)"
         else:
             # ДОКУМЕНТ ПРОЕКТА (письмо, справка, ответ…): пара — в источниках, базе проекта или томе
-            if any(_b_pair_in(num_t, forms, pl) for pl in pools_req):
+            if any(_b_pair_in(num_t, forms, pl) for pl in pools_d):
                 continue
             if not _ref_confirmed("№ " + num, s2, m.start(), pools_req, requisite=True, raws=raws_req):
                 lab = rec                     # и номера нигде нет — выдуман весь реквизит
@@ -6749,4 +6768,102 @@ def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: l
             continue
         if not any(_b_in_pools(f, pools_req) for f in forms):
             add(span(m.start("d"), m.end("d")), forms[0])
+    return res
+
+
+# B-08: справочник нормативов подтверждает акт только своего вида, органа и обозначения. Орган — по ключу и из краткого
+# («Минсельхоз»), и из полного имени («Министерства сельского хозяйства»); вышестоящее министерство совместимо только со
+# своим ведомством (том 6.2 Опочки: «Приказом Минсельхоза РФ от 06.05.2020 № 238» — в справочнике приказ Росрыболовства).
+_B_ORGANS = (
+    ("минсельхоз", r"минсельхоз|министерств\w*\s+сельского\s+хозяйства"),
+    ("минприроды", r"минприроды|(?<![а-яё])мпр(?![а-яё])|министерств\w*\s+природных\s+ресурсов"),
+    ("росрыболовство", r"росрыболовств|федеральн\w+\s+агентств\w+\s+по\s+рыболовству"),
+    ("росприроднадзор", r"росприроднадзор|федеральн\w+\s+служб\w+\s+по\s+надзору\s+в\s+сфере\s+природопользования"),
+    ("росгидромет", r"росгидромет"),
+    ("минстрой", r"минстро|министерств\w*\s+строительства"),
+    ("минздрав", r"минздрав|министерств\w*\s+здравоохранения"),
+    ("минтранс", r"минтранс|министерств\w*\s+транспорта"),
+    ("правительство", r"правительств"),
+    ("госкомэкологии", r"госкомэколог"),
+    ("главсанврач", r"главн\w+\s+государственн\w+\s+санитарн\w+\s+врач|роспотребнадзор"),
+)
+_B_ORGAN_RXS = [(k, re.compile(r"(?<![а-яё])(?:" + rx + r")", re.I)) for k, rx in _B_ORGANS]
+_B_PARENT = {"росрыболовство": "минсельхоз", "росприроднадзор": "минприроды", "росгидромет": "минприроды"}
+
+
+def _b_organ_key(text: str) -> str:
+    """Орган, названный в тексте ПОСЛЕДНИМ (ближе к номеру): ключ из _B_ORGANS или «»."""
+    best, pos = "", -1
+    for k, rx in _B_ORGAN_RXS:
+        for m in rx.finditer(text or ""):
+            if m.start() > pos:
+                best, pos = k, m.start()
+    return best
+
+
+def _b_item_organ(it) -> str:
+    idt = str(it.get("id") or "") + " " + str(it.get("title") or "")[:60]
+    k = _b_organ_key(str(it.get("id") or "")) or _b_organ_key(idt)
+    if not k and _doc_type_of(idt) in ("пп", "распоряжение"):
+        k = "правительство"
+    return k
+
+
+def _b_organ_ok(okey: str, it) -> bool:
+    """Орган текста совместим с органом записи справочника: тот же, не назван, или вышестоящее министерство ведомства."""
+    ik = _b_item_organ(it)
+    return not okey or not ik or okey == ik or _B_PARENT.get(ik) == okey or _B_PARENT.get(okey) == ik
+
+
+def _b_num_date_organ(pool: str, num: str, d_rx: "re.Pattern", okey: str, limit: int = 3000) -> bool:
+    """Номер с той же датой рядом (±150 знаков) в пуле — и орган перед ним (≤ 200 знаков) совместим с okey или не назван."""
+    pat = " " + num + " "
+    i = pool.find(pat) if pool else -1
+    n = 0
+    while i >= 0 and n < limit:
+        if d_rx.search(pool[max(0, i - 150): i + 1]) or d_rx.search(pool[i + len(pat) - 1: i + len(pat) + 150]):
+            k = _b_organ_key(pool[max(0, i - 200): i])
+            if not k or k == okey or _B_PARENT.get(k) == okey or _B_PARENT.get(okey) == k:
+                return True
+        i = pool.find(pat, i + 1)
+        n += 1
+    return False
+
+
+def _b_family(ref: str) -> str:
+    """Обозначение стандарта/свода правил в ссылке («гостр», «гост», «сп», «снип», «санпин»…) или «» (акт по номеру)."""
+    try:
+        from ..normatives.engine import _canon, _EDITION_DOCS
+        doc = _canon(ref)[0]
+        return doc if doc in _EDITION_DOCS else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+# название в кавычках после обозначения стандарта/свода правил («СП 51.13330.2011 «Строительная климатология»»): номер
+# есть в справочнике — название должно совпасть с названием его записи; нет — название должно найтись в источниках
+_B_FAMTITLE_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?P<ref>(?:ГОСТ(?:[ \t]?Р)?|СП|СНиП|СанПиН|РД|ГН|ОДМ|ВСН|МУ)[ \t]*"
+                            r"\d[\d./\-–‑]*\d)\*?[ \t]*[«\"](?P<t>[^»\"\n]{8,160})[»\"]")
+
+
+def _b_famtitles(s: str, pools_req: tuple, out: list) -> list:
+    try:
+        from ..normatives.engine import _registry, _canon
+        reg = list(_registry().values())
+    except Exception:  # noqa: BLE001
+        return out
+    res = list(out)
+    for m in _B_FAMTITLE_RX.finditer(s or ""):
+        title = m.group("t").strip()
+        key = _alnum_key(title)[:30]
+        c = _canon(_cmp_chars(m.group("ref")))
+        same = [it for it in reg if _canon(_cmp_chars(str(it.get("id") or ""))) == c]
+        if same:
+            ok = any(key and (key in _alnum_key(str(it.get("title") or ""))
+                              or _alnum_key(str(it.get("title") or ""))[:30] in _alnum_key(title)) for it in same)
+        else:
+            ok = _b_in_pools(_tok_norm(title).strip(), pools_req)
+        lab = f"название документа «{title[:70]}»"
+        if not ok and lab not in res:
+            res.append(lab)
     return res
