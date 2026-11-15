@@ -2470,6 +2470,8 @@ def _more_reasons_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> Non
             e["vol_place"] = decode_garbled(" ".join(ix.text[i:i + k]))[:100]
     kept_h = decode_garbled(" ".join(ix.text[j] for j in kept)) if kept else ""
     more: list[str] = []
+    if was and i < 0:
+        more.append(_whole_was_reason(ix, was))      # v0.62 (аудит, C-03): цитата в томе дословно, но место не берётся
     shared = [str(x) for x in (e.get("shared_top") or [])]
     if shared:
         dep = _pk_dependent(shall)
