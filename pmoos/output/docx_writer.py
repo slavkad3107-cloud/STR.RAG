@@ -490,6 +490,14 @@ class _Index:
         from docx.oxml.ns import qn as _qn
         self.pars = list(_all_paragraphs(doc))
         self.text = [(p.text or "") for p in self.pars]
+        # v0.62 (аудит, C-01): ЯЧЕЙКА ТАБЛИЦЫ Word каждого абзаца — путь ближайшего w:tc («» — абзац вне таблицы). Окно
+        # замены из абзацев РАЗНЫХ ячеек (или ячейки и текста вне таблицы) склеивало ячейки: весь текст «стало» вставал в
+        # первую, остальные пустели, статус «✓ заменено». Путь, а не id элемента: lxml отдаёт временные прокси
+        _tree = doc.element.getroottree()
+        self.cell: list[str] = []
+        for p in self.pars:
+            _tc = next(iter(p._p.iterancestors(_qn("w:tc"))), None)
+            self.cell.append(_tree.getpath(_tc) if _tc is not None else "")
         # ДЕРЖАТЕЛИ НЕТЕКСТОВОГО СОДЕРЖИМОГО: абзацы с рисунком, текстовой
         # рамкой (в PDF-конверсиях один «пустой» абзац держит до 1500 рамок =
         # страницы тома) или полем. В окно замены такие абзацы НЕ попадают —
@@ -4777,6 +4785,13 @@ def _list_boundary(ix: "_Index", i: int, k: int, was: str) -> str:
 
 def _unsafe_replace(ix: "_Index", i: int, k: int, was: str) -> str:
     """Причина, по которой замену окна [i, i+k) делать нельзя («» — можно)."""
+    # v0.62 (аудит, C-01): окно захватывает абзацы разных ячеек таблицы Word (или ячейку и текст вне таблицы)
+    _cells = {ix.cell[j] for j in range(i, i + k) if ix.norm[j]} if getattr(ix, "cell", None) else set()
+    if len(_cells) > 1:
+        return (("«было» — фрагмент таблицы: захватывает текст вне таблицы и ячейку таблицы" if "" in _cells else
+                 f"«было» — фрагмент таблицы: захватывает несколько ячеек ({len(_cells)})")
+                + "; замена склеила бы ячейки (весь текст встал бы в первую, остальные опустели бы) — внести в таблицу "
+                  "вручную")
     lines = [decode_garbled(ix.text[j]).strip() for j in range(i, i + k)]
     nonempty = [l for l in lines if l]
     short = [l for l in nonempty if len(l) < 28]
@@ -5121,6 +5136,11 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                 for j in range(w_idx + 1, w_idx + w_k):
                     if j in w_keep:
                         continue
+                    # v0.62 (аудит, C-01), страховка: текст стёрт в ДРУГОЙ ячейке таблицы, чем та, куда встала правка,
+                    # — ячейки склеены; финал-проверка (verify_corrected) скажет об этом вместо «✓ заменено»
+                    _cl = getattr(ix, "cell", None)
+                    if _cl and ix.norm[j] and _cl[j] != _cl[w_idx]:
+                        e.setdefault("cells_glued", []).append(decode_garbled(ix.text[j]).strip()[:80])
                     _blank_par_text(ix.pars[j])
                     _drop_if_empty(ix.pars[j])
             else:  # insert после заголовка
@@ -5575,6 +5595,14 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                     status = ("⚠ заменено, рядом остался устаревший норматив" if status.startswith("✓")
                               else status + "; рядом остался устаревший норматив")
                     note += f"; в соседних строках осталась ссылка на {left} — удалить вручную"
+                if e.get("cells_glued"):
+                    # v0.62 (аудит, C-01), страховка: замена стёрла текст в соседних ячейках таблицы (перенесла его в
+                    # первую ячейку) — без «✓»: таблицу восстановить по исходному тому
+                    _cg = [str(x) for x in e["cells_glued"]]
+                    _cgt = "; ".join(f"«{x[:50]}»" for x in _cg[:4]) + (f" и ещё {len(_cg) - 4}" if len(_cg) > 4 else "")
+                    status = ("⚠ заменено — в таблице опустели ячейки, восстановить таблицу вручную" if status.startswith("✓")
+                              else status + "; в таблице опустели ячейки — восстановить таблицу вручную")
+                    note += f"; замена захватила несколько ячеек таблицы: текст ячеек {_cgt} стёрт — сверьте таблицу с исходным томом"
                 if e.get("similar_places"):
                     # Т9 (Б-Т8-6): похожий, но не тот же текст (другие числа/слова) — не заменён: эксперт сверяет сам
                     sim = "; ".join((f"{x.get('section')} " if x.get("section") else "") + f"«{(x.get('par_text') or '')[:70]}»"
