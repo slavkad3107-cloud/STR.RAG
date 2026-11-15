@@ -58,6 +58,10 @@ def test_r_a06_long_inputs_are_linear():
         "DW.loc_for_volume": lambda s: DW.loc_for_volume(s, "6.2"),
         "DW._volume_tokens": DW._volume_tokens,
         "V.target_volumes": lambda s: V.target_volumes(s, {"6.1": "a", "6.2": "b"}),
+        # шаблоны адреса из main, которые зовёт сверка A-04 по «где править» ИИ
+        "V.address_refs": V.address_refs,
+        "V.volume_segments": V.volume_segments,
+        "V.remark_address": V.remark_address,
     }
     slow = []
     for name, fn in funcs.items():
