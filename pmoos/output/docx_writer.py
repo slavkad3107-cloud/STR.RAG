@@ -6570,16 +6570,22 @@ def _b_pair_in(num_t: str, forms: list[str], pool: str, limit: int = 3000) -> bo
     if not pool or not num_t:
         return False
     alt = "|".join(re.escape(f) for f in forms)
-    rx_after = re.compile(r"(?:(?:исх|вх) )?от (?:" + alt + r")(?:г|года)?(?= |$)")
-    rx_before = re.compile(r"(?:^| )от (?:" + alt + r")(?:г|года)? (?:(?:г|года|n) ){0,2}$")
-    pat = " " + num_t + " "
-    i = pool.find(pat)
-    n = 0
-    while i >= 0 and n < limit:
-        if rx_after.match(pool, i + len(pat)) or rx_before.search(pool[max(0, i - 60): i + 1]):
-            return True
-        i = pool.find(pat, i + 1)
-        n += 1
+    # «от» бывает приклеено к дате или к номеру («№7⏎от14.11.2023г.» — 70 мест в базе Опочки: доп. соглашение № 7)
+    rx_after = re.compile(r"(?:(?:исх|вх) )?от ?(?:" + alt + r")(?:г|года)?(?= |$)")
+    # между датой и номером бывает «за», «исх.», «рег.», «вх.» («На Ваш запрос от 22.08.2022 исх. № 2387», том 3.5.1)
+    rx_before = re.compile(r"(?:^| )от ?(?:" + alt + r")(?:г|года)? (?:(?:г|года|n|за|исх|рег|вх) ){0,3}$")
+    for pat, glued in ((" " + num_t + " ", False), (" " + num_t + "от", True)):
+        i = pool.find(pat)
+        n = 0
+        while i >= 0 and n < limit:
+            j = i + len(pat)
+            if glued:
+                if re.match(r" ?(?:" + alt + r")(?:г|года)?(?= |$)", pool[j: j + 40]):
+                    return True
+            elif rx_after.match(pool, j) or rx_before.search(pool[max(0, i - 60): i + 1]):
+                return True
+            i = pool.find(pat, i + 1)
+            n += 1
     return False
 
 
