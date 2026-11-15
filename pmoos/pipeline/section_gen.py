@@ -9152,7 +9152,7 @@ def _main() -> None:
 _MD_ESC_PIPE = "\ue001"
 _MD_LIST_PIPE_RX = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+(?=\|)")
 _MD_SEP_ANY_RX = re.compile(r":?[-–—]+:?")
-_MD_CAPTION_RX = re.compile(r"^\s*#*\s*Таблица\s+(?:№\s*)?\d")
+_MD_CAPTION_RX = re.compile(r"^[\s#]*Таблица\s+(?:№\s*)?\d")      # проверка R_C, п. 4: без перебора
 _MD_NUMLIKE_RX = re.compile(r"[\d\s.,%+\-–—]*")
 
 
