@@ -246,7 +246,9 @@ def form_units(target: str) -> list[dict]:
     return units
 
 
-_STATUS_RX = re.compile(r"^[\s*_#>]*СТАТУС\s*:\s*[*_]*\s*(ДОСТАТОЧНО|НЕДОСТАТОЧНО|ЧАСТИЧНО)[^\n]*", re.I | re.M)
+# («\s*(?:[*_]+\s*)?» — то же, что «\s*[*_]*\s*», но ряд пробельных после «СТАТУС:» разбирается одним способом: два
+# соседних «\s*» делили его всеми способами — 20 тыс. переводов строк после двоеточия давали 12 с; v0.61.0)
+_STATUS_RX = re.compile(r"^[\s*_#>]*СТАТУС\s*:\s*(?:[*_]+\s*)?(ДОСТАТОЧНО|НЕДОСТАТОЧНО|ЧАСТИЧНО)[^\n]*", re.I | re.M)
 
 
 def _status_search(text: str):
@@ -279,7 +281,7 @@ def _parse_status(text: str) -> tuple[bool, str, str]:
     ok = m.group(1).upper() in ("ДОСТАТОЧНО", "ЧАСТИЧНО")
     line = m.group(0)
     need = "" if ok else re.sub(
-        r"^[\s*_#>]*СТАТУС\s*:\s*[*_]*\s*НЕДОСТАТОЧНО\s*[*_]*\s*[—\-–:]*\s*(нужно\s*:)?\s*", "",
+        r"^[\s*_#>]*СТАТУС\s*:\s*(?:[*_]+\s*)?НЕДОСТАТОЧНО\s*(?:[*_]+\s*)?(?:[—\-–:]+\s*)?(?:нужно\s*:\s*)?", "",
         line, flags=re.I).strip(" *_:")
     end = m.end()
     if not ok:
@@ -6103,7 +6105,8 @@ _VN_LEAD_CLAUSE_RX = re.compile(r"^\s*(?:так\s+как|поскольку|по
 
 
 def _vn_comma_split(s: str, stop: Any = None) -> list[str]:
-    """Куски строки по «;» / «,» вне скобок; stop(остаток) — True → эта запятая не граница."""
+    """Куски строки по «;» / «,» вне скобок; stop(s, начало куска, место запятой) — True → эта запятая не граница
+    (индексы, а не срезы: срез всего остатка на каждой запятой — лишнее копирование на длинной цепочке запятых)."""
     parts: list[str] = []
     depth, st = 0, 0
     for i, ch in enumerate(s):
@@ -6112,7 +6115,7 @@ def _vn_comma_split(s: str, stop: Any = None) -> list[str]:
         elif ch == ")":
             depth = max(0, depth - 1)
         elif ch in ";," and depth == 0:
-            if stop is not None and stop(s[st:i], s[i + 1:]):
+            if stop is not None and stop(s, st, i):
                 continue
             parts.append(s[st:i])
             st = i + 1
@@ -6200,14 +6203,15 @@ def _vn_has_noun(part: str) -> bool:
     return any(_vn_noun_like(w) for w in _vn_words(part))
 
 
-def _vn_dangling(head: str, has_noun: bool | None = None) -> bool:
+def _vn_dangling(head: str, has_noun: bool | None = None, ws: list[str] | None = None) -> bool:
     """Кусок просьбы перед запятой не самостоятелен: в нём нет существительного, или он кончается предлогом / союзом,
     или определением, за которым предмет ещё не назван («Сведения о топографических,» — предмет «условиях» дальше;
-    «численность работающих,» — предмет есть, часть целая). has_noun — уже известно, есть ли в куске существительное
-    (длинный кусок: head — только его хвост, _vn_split)."""
+    «численность работающих,» — предмет есть, часть целая). has_noun / ws — уже известные «есть ли в куске
+    существительное» и последние слова куска (длинный кусок, _vn_split: копятся по мере его роста)."""
     if has_noun is False:
         return True
-    ws = _vn_words(_VN_PAREN_RX.sub(" ", head))
+    if ws is None:
+        ws = _vn_words(_VN_PAREN_RX.sub(" ", head))
     if not ws:
         return True
     if has_noun is None and not any(_vn_noun_like(w) for w in ws):
@@ -6223,11 +6227,13 @@ def _vn_dangling(head: str, has_noun: bool | None = None) -> bool:
     return bool(prev in _VN_NONINSTR_PREP and _VN_AMBIG_END_RX.search(last.split("-")[-1]) and len(last) >= 4)
 
 
-def _vn_adj_row(head: str, rest: str) -> bool:
+def _vn_adj_row(head: str, rest: str, ws: list[str] | None = None) -> bool:
     """Ревизия v0.59c: запятая между однородными определениями к одному слову, которое стоит дальше («ООПТ федерального,
     регионального и местного значения»; «численность работающих, площадь» — нет): кусок кончается определением, а за
-    запятой идёт определение с тем же окончанием (согласование в ряду), и предмет у них общий."""
-    ws = _vn_words(_VN_PAREN_RX.sub(" ", head))
+    запятой идёт определение с тем же окончанием (согласование в ряду), и предмет у них общий. ws — последние слова
+    куска, если уже известны."""
+    if ws is None:
+        ws = _vn_words(_VN_PAREN_RX.sub(" ", head))
     # наречие перед определением («потенциально плодородного», «максимально разовых») — не в счёт
     nxt = [w for w in _vn_words(rest) if not (len(w) >= 6 and _VN_ADV_RX.search(w.lower().replace("ё", "е")))]
     if not ws or not nxt or not _vn_adjish(ws[-1]) or not _vn_adjish(nxt[0]):
@@ -6250,6 +6256,8 @@ def _vn_headless(part: str) -> bool:
     «…, о реквизитах договоров с ними»): нет сокращения / определения, а каждое существительное стоит в косвенном падеже
     (-ов, -ей, -ах, -ами …) или коротким словом без окончания («почв», «вод», «тип»). Для такой части страница подсказки
     должна содержать ещё и слово из остальной просьбы (предмет) — иначе «почвы … подземной воды» на любой странице."""
+    if _vn_lead_pronoun(part or ""):
+        return True                           # «направление их движения», «их агрессивность» — предмет в соседней части
     ws = [w for w in _vn_words(_VN_PAREN_RX.sub(" ", part or "")) if w.lower().replace("ё", "е") not in _VN_FUNC_WORDS]
     nouns = [w for w in ws if _vn_noun_like(w)]
     if not nouns or any(_vn_adjish(w) for w in ws):
@@ -6264,28 +6272,53 @@ def _vn_headless(part: str) -> bool:
     return True
 
 
-_VN_HEAD_WIN = 400                # кусок просьбы не длиннее — разбирается целиком (как в v0.59b)
-_VN_HEAD_TAIL = 240               # длиннее — на границе смотрим хвост: два последних слова + скобка до 160 знаков
+_VN_HEAD_WIN = 400                # кусок просьбы не длиннее — разбирается целиком (как в v0.59b); длиннее — по мере роста
 
 
-def _vn_head_tail(head: str) -> str:
-    """Хвост длинного накопленного куска просьбы (с начала слова) — для проверок на границе-запятой: последнее слово и
-    определение перед ним; проверка не зависит от длины куска (финальная приёмка v0.59c)."""
-    if len(head) <= _VN_HEAD_WIN:
-        return head
-    t = head[-_VN_HEAD_TAIL:]
-    i = t.find(" ")
-    return t[i + 1:] if i >= 0 else t
-
-
-# личное местоимение в первых двух словах ПЕРВОЙ части («направление их движения, уровень грунтовых вод», «их
-# агрессивность, …») — предмет назван в соседней части; такая часть не отрывается и одна не ищется (финальная приёмка
-# v0.59c: порядок «…вод, направление их движения» закрывал _vn_anaphoric, обратный — нет)
+# личное местоимение в первых двух словах части («направление их движения, уровень грунтовых вод», «их агрессивность,
+# …», «…; 2) их количество») — предмет назван в соседней части: такая часть — «без своего главного слова» (_vn_headless):
+# страница подсказки должна содержать и слова соседней части. (Первая редакция правила не давала делить просьбу после
+# такой части вовсе — склеивалась вся просьба, а подсказки по самостоятельным частям терялись; v0.61.0.)
 _VN_PRONOUNS = {"их", "его", "ее", "них", "ним", "ними", "ней", "нем", "него", "нее"}
 
 
-def _vn_lead_pronoun(head: str) -> bool:
-    return any(w.lower().replace("ё", "е") in _VN_PRONOUNS for w in _vn_words(_VN_PAREN_RX.sub(" ", head))[:2])
+def _vn_lead_pronoun(part: str) -> bool:
+    # до первой запятой: «Отходы, их количество и класс опасности», «Грунт, его объём» — предмет назван в той же части
+    head = re.split(r"[,;]", _VN_PAREN_RX.sub(" ", part[:200]), maxsplit=1)[0]
+    return any(w.lower().replace("ё", "е") in _VN_PRONOUNS for w in _vn_words(head)[:2])
+
+
+# слова зачина перед нумерованным перечнем: просьба как таковая, а не предмет («Следует привести:», «А именно:»,
+# «В том числе:», «Должны быть приведены следующие сведения:»)
+_VN_INTRO_WORDS = {"следует", "требуется", "необходимо", "нужно", "надо", "просьба", "прошу", "просим", "должны", "должен",
+                   "должна", "должно", "быть", "отразить", "отражены", "перечислить", "перечислены", "включить", "включая",
+                   "включены", "прописать", "прописаны", "назвать", "названы", "привести", "приведены", "указать", "указаны",
+                   "уточнить", "уточнены", "добавить", "добавлены", "дополнить", "представить", "представлены", "описать",
+                   "описаны", "дать", "даны", "а", "именно", "следующие", "следующее", "следующих", "следующим", "сведения",
+                   "данные", "информацию", "информация", "в", "том", "числе", "также", "такие", "как", "и", "по", "о", "об",
+                   "учесть", "обоснованы", "рассчитаны", "определены", "оценены", "учтены", "предусмотрены", "показаны",
+                   "выполнены", "разработаны"}
+# глагол-просьба в неопределённой форме («Обосновать:», «Рассчитать:», «Предусмотреть:») — по окончанию; существительные
+# с таким же окончанием — исключения
+_VN_INFINITIVE_RX = re.compile(r"^[а-яё]{3,}(?:ать|ять|ить|еть|уть|ыть|оть|ти|чь)(?:ся)?$")
+_VN_NOT_INFINITIVE = {"печать", "кровать", "память", "рукоять", "благодать", "треть", "ртуть", "площадь", "сеть", "путь"}
+
+
+def _vn_intro_lead(lead: str) -> bool:
+    """Зачин перед нумерованным перечнем без своего предмета поиска («Привести: 1) …», «Указать — 1. …», «показатели:
+    1. …», «Должны быть приведены: …») — не часть просьбы; длинный зачин (больше 200 знаков) — не зачин."""
+    t = (lead or "").strip(" :;—–-")
+    if not t:
+        return True
+    if len(t) > 200:
+        return False
+    ws = []
+    for w in _vn_words(t):
+        lw = w.lower().replace("ё", "е")
+        if lw in _VN_INTRO_WORDS or (len(lw) >= 6 and lw not in _VN_NOT_INFINITIVE and _VN_INFINITIVE_RX.match(lw)):
+            continue
+        ws.append(w)
+    return not ws or not _vn_keys(" ".join(ws))
 
 
 def _vn_numbered(s: str) -> list[str]:
@@ -6305,7 +6338,7 @@ def _vn_numbered(s: str) -> list[str]:
         return [s]
     # зачин перед перечнем («Привести: 1) …», «Указать — 1. …», «показатели: 1. …») без своего предмета поиска — не
     # часть просьбы (финальная приёмка v0.59c: попадал в «не нашлось: «Привести»»)
-    out = [lead] if lead.strip(" :;—–-") and _vn_keys(lead) else []
+    out = [] if _vn_intro_lead(lead) else [lead]
     for i, m in enumerate(ms):
         end = ms[i + 1].start() if i + 1 < len(ms) else len(s)
         out.append(s[m.end():end])
@@ -6322,35 +6355,42 @@ def _vn_split(what: str) -> list[tuple[str, str]]:
     s = what or ""
 
     def _mk_stop() -> Any:
-        # Финальная приёмка v0.59c: кусок до 400 знаков разбирается целиком (как раньше); у более длинного на каждой
-        # запятой смотрим только хвост (_vn_head_tail) и начало остатка (rest[:160]), а «есть ли в куске существительное»
-        # копится по мере роста куска — разбор всего растущего куска заново давал квадратичное время на цепочке
-        # «и, и, и …» слабой модели (20 тыс. знаков — 12 с на один вызов; в v0.59b было линейно)
-        seen = {"key": None, "upto": 0, "noun": False}
+        # Финальная приёмка v0.59c / v0.61.0: кусок до 400 знаков на каждой запятой разбирается целиком (как раньше); у
+        # более длинного «есть ли существительное» и два последних слова копятся по мере роста куска (каждый знак
+        # разбирается один раз) — разбор всего растущего куска заново давал квадратичное время на цепочке «и, и, и …»
+        # слабой модели (20 тыс. знаков — 12 с на один вызов; в v0.59b было линейно). Запятая — граница только вне
+        # скобок, поэтому отрезок между двумя вызовами содержит скобки целиком.
+        seen: dict = {"st": -1, "upto": 0, "noun": False, "last": []}
 
-        def _has_noun(head: str, rest: str) -> bool:
-            key = len(head) + len(rest)           # один и тот же растущий кусок: начало не менялось
-            if seen["key"] != key:
-                seen.update(key=key, upto=0, noun=False)
-            if not seen["noun"]:
-                seen["noun"] = _vn_has_noun(_VN_PAREN_RX.sub(" ", head[seen["upto"]:]))
-            seen["upto"] = len(head)
-            return seen["noun"]
+        def _track(c: str, st: int, i: int) -> None:
+            if seen["st"] != st:              # новый кусок (начало сдвинулось)
+                seen.update(st=st, upto=st, noun=False, last=[])
+            if i > seen["upto"]:
+                ws = _vn_words(_VN_PAREN_RX.sub(" ", c[seen["upto"]:i]))
+                if ws:
+                    seen["noun"] = seen["noun"] or any(_vn_noun_like(w) for w in ws)
+                    seen["last"] = (seen["last"] + ws)[-2:]
+                seen["upto"] = i
 
-        def _stop(head: str, rest: str) -> bool:
-            nxt = rest[:160]
-            long_head = len(head) > _VN_HEAD_WIN
-            tail = _vn_head_tail(head)
-            noun = _has_noun(head, rest) if long_head else None
-            if _VN_LIST_NUM_RX.match(nxt) and not re.search(r"\d\s*$", tail[-40:]):
+        def _stop(c: str, st: int, i: int) -> bool:
+            nxt = c[i + 1:i + 161]
+            if _VN_LIST_NUM_RX.match(nxt) and not re.search(r"\d\s*$", c[max(st, i - 40):i]):
                 return False                  # v0.59c: «…; 2) продолжительность …» — нумерация пунктов, граница
                 #                               (ревизия: «1,5. Мощность» — дробь, не номер)
-            return bool(re.match(r"\s*\d", nxt) or _VN_CONT_RX.match(nxt) or _VN_LEAD_CLAUSE_RX.match(head[:80])
-                        or _vn_dangling(tail, noun) or _vn_adj_row(tail, nxt)
-                        or _vn_anaphoric(_vn_comma_split(nxt)[0]) or _vn_lead_pronoun(head[:80]))
+            if re.match(r"\s*\d", nxt) or _VN_CONT_RX.match(nxt) or _VN_LEAD_CLAUSE_RX.match(c[st:st + 200]):
+                return True
+            if i - st > _VN_HEAD_WIN:
+                _track(c, st, i)
+                head, noun, ws = "", seen["noun"], seen["last"]
+            else:
+                head, noun, ws = c[st:i], None, None
+            return bool(_vn_dangling(head, noun, ws) or _vn_adj_row(head, nxt, ws)
+                        or _vn_anaphoric(_vn_comma_split(nxt)[0]))
         return _stop
 
     out: list[tuple[str, str]] = []
+    pend = ""                                 # первая часть без своего предмета («1) валовых; 2) максимально разовых
+    #                                           выбросов», «по каждому ПК, …») — уточнение к следующей части (v0.61.0)
     for chunk in _vn_numbered(s):
         for p in _vn_comma_split(chunk, _mk_stop()):
             p = _VN_LIST_NUM_RX.sub("", p, count=1) if _VN_LIST_NUM_RX.match(p) else p
@@ -6360,9 +6400,15 @@ def _vn_split(what: str) -> list[tuple[str, str]]:
             if (_VN_ALL_PK_RX.search(disp) and not _vn_keys(_VN_ALL_PK_RX.sub(" ", disp))) or not _vn_has_noun(disp):
                 if out:                       # «…; по каждому ПК», «…, валовых и разовых» — уточнение к предыдущей
                     out[-1] = (out[-1][0] + ", " + disp, out[-1][1])
-                    continue
-            srch = _VN_LEAD_RX.sub("", _vn_clean_what(disp).strip(" .;:—–-"))
-            out.append((disp, srch or disp))
+                else:
+                    pend = (pend + ", " + disp) if pend else disp
+                continue
+            srch = _VN_LEAD_RX.sub("", _vn_clean_what(disp).strip(" .;:—–-")) or disp
+            if pend:                          # в тексте — вместе с уточнением, поиск — по самой части
+                disp, pend = pend + ", " + disp, ""
+            out.append((disp, srch))
+    if pend:                                  # вся просьба — одна часть без своего предмета
+        out.append((pend, _VN_LEAD_RX.sub("", _vn_clean_what(pend).strip(" .;:—–-")) or pend))
     return out
 
 
@@ -6418,17 +6464,28 @@ def _vn_keys(item: str) -> list[tuple[tuple[str, ...], Any]]:
         # (слова о действии — «мер» → «мероприятия», «оценк» — ищутся как прежде, по началу слова: _vn_doc_heading)
         # (финальная приёмка v0.59c: «до 6 любых букв» цепляло другое слово — «сумм» → «суммарному показателю»; теперь
         # только формы самого слова и прилагательного от него: «воды / водами / водных», «шума / шумового»)
-        tail = _VN_STEM_NOT.get(st, "") if (len(st) > 4 or _vn_soft(st)) else \
-            _VN_STEM_NOT.get(st, "") + _VN_SHORT_TAIL
-        keys.append(((st,), re.compile(r"(?<![а-яa-z])" + re.escape(st) + tail), wi))
+        if len(st) > 4 or _vn_soft(st):
+            keys.append(((st,), re.compile(r"(?<![а-яa-z])" + re.escape(st) + _VN_STEM_NOT.get(st, "")), wi))
+            continue
+        # v0.61.0: у слова на согласную срезанное «окончание» может быть частью корня («объём» → «объ», «систем» → «сист»,
+        # «покров» → «покр», «приём» → «при») — ищутся ещё и формы самого слова («объёмов», «системы», «покрова»); основа
+        # на гласную / «ъ» / «ь» сама словом не бывает («при» — предлог, «водо», «объ») — только с окончанием («слоя»)
+        opt = "" if (lw != st and st[-1] in "аеиоуыэюяъь") else "?"
+        alts = [re.escape(st) + _VN_STEM_NOT.get(st, "") + _VN_SHORT_ENDS + opt + r"(?![а-яa-z])"]
+        if lw != st and lw[-1] not in "аеиоуыэюяь":
+            alts.append(re.escape(lw) + _VN_SHORT_TAIL)
+        keys.append(((st,), re.compile(r"(?<![а-яa-z])(?:" + "|".join(alts) + ")"), wi))
     return keys
 
 
 # окончания короткой основы (≤ 4 букв): падежные формы существительного или прилагательное от него (суффикс + окончание)
 # («почвенно-растительный», «водно-болотные» — первая часть сложного прилагательного: суффикс + «о»)
-_VN_SHORT_TAIL = (r"(?:(?:н|нн|енн|ян|ан|ов|ев)?(?:ый|ий|ой|ая|яя|ое|ее|ую|юю|ые|ие|ых|их|ым|им|ыми|ими|ого|его|ому|ему|"
-                  r"ом|ем)|(?:н|енн|ян|ан|ов|ев)о|иями|ями|ами|иях|иям|ием|ьями|ьях|ьям|ьев|ах|ях|ам|ям|ов|ев|ей|ою|ею|"
-                  r"ью|ия|ие|ию|ии|ья|ье|ьи|[аяуюыиеоьй])?(?![а-яa-z])")
+# (суффиксы прилагательных: «водный», «почвенный», «шумовой»; творительный падеж «линией», «сырьём»; суффиксы -ьн-,
+# -ейн-, -ист- не берутся: «линия» → «линейного объекта», «сила» → «сильный», «угол» → «угольная» — другие слова)
+_VN_SHORT_ENDS = (r"(?:(?:н|нн|енн|ян|ан|ов|ев)?(?:ый|ий|ой|ая|яя|ое|ее|ую|юю|ые|ие|ых|их|ым|им|ыми|"
+                  r"ими|ого|его|ому|ему|ом|ем)|(?:н|енн|ян|ан|ов|ев)о|иями|ями|ами|иях|иям|ием|ией|иею|ьями|ьях|ьям|ьев|"
+                  r"ьем|ьею|ах|ях|ам|ям|ов|ев|ей|ою|ею|ью|ия|ие|ию|ии|ья|ье|ьи|[аяуюыиеоьй])")
+_VN_SHORT_TAIL = _VN_SHORT_ENDS + r"?(?![а-яa-z])"
 _VN_STEM_NOT = {"площад": r"(?!о?к)", "участ": r"(?!н|и|в)", "зон": r"(?!д|т)", "сток": r"(?!ий|ого|ая)"}
 # основа → (подстроки для отбора страниц, регэксп): так же пишут в томах (ревью v0.57, р. 2: «Результаты расчёта
 # рассеивания ЗВ в атмосфере на период реконструкции» не находились по «загрязняющих веществ в атмосферном воздухе»)
@@ -7009,7 +7066,7 @@ def _vn_doc_sentence(keys: list, results: list[dict], unit_n: str) -> dict | Non
 # Теперь: просьба без цели и скобок; пункты перечня под «◈ ВНЕСТИ:» ищутся по одному; для типовых просьб — подписи
 # разделов томов (_VN_PHRASES); «стройплощадка» = «строительная площадка»; «данные о выбросах» — таблицы программы.
 _VN_PURPOSE_RX = re.compile(_VN_GAP + r"(?:для|с\s+целью)\s+(?:обосновани|оценк|разработк|определени|выбор)\w*\b.*$", re.I)
-_VN_PAREN_RX = re.compile(r"\s*\([^()]{0,160}\)")
+_VN_PAREN_RX = re.compile(r"(?<!\s)\s*\([^()]{0,160}\)")     # («(?<!\s)» — ряд пробелов перед скобкой берётся один раз)
 # (просьба, подпись в томе, окно рядом с подписью — необязательно, слова, без которых подписи на странице нет — отбор
 # страниц до регэкспа, поиск идёт по всему корпусу): подписи разделов томов, где эти данные стоят
 _VN_PHRASES = [
@@ -7086,7 +7143,8 @@ def _vn_clean_what(what: str) -> str:
     w = _VN_PAREN_RX.sub(lambda m: "" if (len(re.findall(r"[А-Яа-яЁё]{2,}", m.group(0))) >= 3 or re.match(
         r"\s*\(\s*(?:при|включ|если|по\s|для\s|в\s+том|кроме|за\s+исключ)", m.group(0), re.I)) else m.group(0),
         what or "")
-    w = re.sub(r"\s*\([^()]*$", "", w) if len(re.findall(r"[А-Яа-яЁё]", re.sub(r"\s*\([^()]*$", "", w))) >= 3 else w
+    w = re.sub(r"(?<!\s)\s*\([^()]*$", "", w) \
+        if len(re.findall(r"[А-Яа-яЁё]", re.sub(r"(?<!\s)\s*\([^()]*$", "", w))) >= 3 else w
     w = _VN_PURPOSE_RX.sub("", w)             # (выше — незакрытая скобка ИИ «(например, по ОКН — 16,8 км» отрезана)
     # ревизия Т14б: вводное придаточное «Так как в разных источниках … (7,3 км для ПК1, …), уточнить …» — до первой
     # запятой вне скобок (и ещё раз, если дальше «что …»: «в связи с тем, что …, уточнить …»)
@@ -7374,6 +7432,13 @@ def _vn_lookup(what: str, hint: list[str], n: str, results: list[dict], doc_tabl
                             strict=len(items) > 1)
     if whole:
         return [whole], []
+    if len(items) == 1 and _vn_cmp(items[0][1]) != _vn_cmp(what_c):
+        # v0.61.0: от просьбы осталась одна часть без зачина («Привести значения: 1) валовых; 2) максимально разовых
+        # выбросов» → «максимально разовых выбросов») — ищется и она, а не только просьба целиком со словами зачина
+        it1 = items[0][1]
+        one = _vn_item_lookup(it1, what_c, _vn_keys(it1), hint, n, results, idx, valid, topic, ch_per, stat, pks_req, each_pk)
+        if one:
+            return [one], []
     if len(items) <= 1:
         return [], [what]
     named_f = {idx.resolve(f0) for f0, _p in refs or []} - {None}
@@ -7403,6 +7468,11 @@ def _vn_lookup(what: str, hint: list[str], n: str, results: list[dict], doc_tabl
         else:
             left.append(disp)
     return found, left
+
+
+def _vn_cmp(s: str) -> str:
+    """Текст для сравнения двух формулировок просьбы — слова без знаков и регистра."""
+    return " ".join(re.findall(r"[0-9a-zа-яё]+", (s or "").lower()))
 
 
 def _vn_clip_req(s: str, n: int) -> str:

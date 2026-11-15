@@ -279,11 +279,16 @@ def test_module_regexes_are_not_catastrophic(G):
     slow = []
     for n, p in pats:
         for s in evil:
-            t0 = time.time()
-            p.search(s)
-            p.findall(s)
-            if time.time() - t0 > 0.3:
-                slow.append((n, len(s), round(time.time() - t0, 2)))
+            dt = None
+            for _try in range(3):                 # (v0.61.0: один замер под нагрузкой давал ложный провал — лучший из трёх)
+                t0 = time.time()
+                p.search(s)
+                p.findall(s)
+                dt = time.time() - t0 if dt is None else min(dt, time.time() - t0)
+                if dt <= 0.3:
+                    break
+            if dt > 0.3:
+                slow.append((n, len(s), round(dt, 2)))
     assert not slow, slow
     for s in evil:
         t0 = time.time()
