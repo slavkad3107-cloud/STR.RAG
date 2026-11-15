@@ -1131,6 +1131,9 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
             out.append("значения подставлены программой")
     except Exception:  # noqa: BLE001
         pass
+    # v0.62, D-02: правка эксперта без перепроверки пометок (томов не было или сбой) — пометки ниже могут быть неполными
+    if a.get("flags_stale") and "пометки не перепроверены" not in out:
+        out.append("пометки не перепроверены")
     # v0.58, Т13в, п.2: связи с другими правками тома из перечня корректировки (только в сдаточных — _with_corr)
     for x in a.get("_corr_notes") or []:
         lab = f"⚠ {x}"
@@ -1300,7 +1303,10 @@ LEGEND = ("Пометки: «⚠НЕ ПРОВЕРЕН» — ответ не пр
           "вместо заглушки ИИ подставила программа (из «было» тома или страницы-источника) — сверить; "
           "«⚠ том N: противоречит правке №M» / «⚠ том N: та же тема в правке №M» — по "
           "перечню корректировки томов правки одного тома говорят об одном по-разному (или правят один абзац) — "
-          "согласовать. Перед сдачей пометки снять, данные уточнить.")
+          "согласовать; «пометки не перепроверены» — ответ правили, а сверка его ссылок и чисел с томами не выполнена "
+          "(тома не загружены или сбой) — загрузите тома и нажмите «Проверить размещение правок»; «поиск выполнен не "
+          "полностью» — часть поиска источников по замечанию не выполнена (сбой), ответ мог не учесть документы — "
+          "переспросить. Перед сдачей пометки снять, данные уточнить.")
 
 
 def _answers(project: str) -> dict[str, Any]:
@@ -1448,6 +1454,9 @@ def build_answers_table_docx(project: str, *, out_path: str | Path | None = None
     rm.font.size = Pt(9)
     leg = doc.add_paragraph().add_run(LEGEND)
     leg.font.size = Pt(8)
+    _bn = _corr_broken_note(project)            # v0.62, D-03: перечень корректировки повреждён — предупредить
+    if _bn:
+        doc.add_paragraph().add_run("⚠ " + _bn).bold = True
 
     table = doc.add_table(rows=1, cols=len(_HEADERS))
     table.style = "Table Grid"
@@ -1505,6 +1514,11 @@ def build_answers_table_xlsx(project: str, *, out_path: str | Path | None = None
 
     warn_fill = PatternFill("solid", fgColor="FDE3D6")           # не проверен / есть пометки проверки
     r = 2
+    _bn = _corr_broken_note(project)            # v0.62, D-03: перечень корректировки повреждён — строкой под шапкой
+    if _bn:
+        ws.cell(row=r, column=1, value="⚠")
+        ws.cell(row=r, column=5, value="⚠ " + _bn).fill = warn_fill
+        r += 1
     for a in rows:
         values = [
             # пометка у номера — как в docx (Т9-А: лист «Пометки» описывал «⚠ПРОВЕРИТЬ», а в строках его не было)
@@ -1547,22 +1561,55 @@ def build_all(project: str) -> dict[str, Path]:
     }
 
 
-def build_deliverables(project: str, out_dir: str | Path | None = None) -> dict[str, Path]:
+def build_deliverables(project: str, out_dir: str | Path | None = None, *,
+                       errors: list | None = None) -> dict[str, Path]:
     """Все сдаточные документы по ответам одной командой (Т8, C8: после правок их нужно перевыпустить):
     «Ответы_на_замечания_<проект>.docx/.xlsx», «ТАБЛИЦА_изменений.xlsx», «ВЕДОМОСТЬ_недостающих_данных.xlsx».
-    out_dir — папка (по умолчанию out проекта). Ответы только читаются — answers.json не меняется."""
+    out_dir — папка (по умолчанию out проекта). answers.json меняется только перепроверкой пометок у ответов, правленых
+    без неё (v0.62, D-02: flags_stale).
+    v0.62, D-04: каждый файл — отдельно: открытый в Excel/Word файл не мешает остальным; не обновлённые — строками в
+    errors (если список передан), иначе — исключение со сводкой «не обновлены: …» после попытки записать все."""
     from .changes_table import build_changes_xlsx
     from .gaps import build_gaps_xlsx
     d = Path(out_dir) if out_dir else None
+    try:                                       # v0.62, D-02: пометки ответов, правленых без перепроверки, — заново
+        from ..pipeline.block1_answers import recheck_stale_flags
+        recheck_stale_flags(project)
+    except Exception as e:  # noqa: BLE001 — не перепроверенные останутся с пометкой «пометки не перепроверены»
+        print(f"[deliverables] перепроверка пометок не выполнена: {e}", flush=True)
 
     def _p(name: str) -> Path | None:
         return d / name if d else None
-    return {
-        "answers_docx": build_answers_table_docx(project, out_path=_p(f"Ответы_на_замечания_{project}.docx")),
-        "answers_xlsx": build_answers_table_xlsx(project, out_path=_p(f"Ответы_на_замечания_{project}.xlsx")),
-        "changes": build_changes_xlsx(project, out_path=_p("ТАБЛИЦА_изменений.xlsx")),
-        "gaps": build_gaps_xlsx(project, out_path=_p("ВЕДОМОСТЬ_недостающих_данных.xlsx")),
-    }
+    jobs = (("answers_docx", f"Ответы_на_замечания_{project}.docx", build_answers_table_docx),
+            ("answers_xlsx", f"Ответы_на_замечания_{project}.xlsx", build_answers_table_xlsx),
+            ("changes", "ТАБЛИЦА_изменений.xlsx", build_changes_xlsx),
+            ("gaps", "ВЕДОМОСТЬ_недостающих_данных.xlsx", build_gaps_xlsx))
+    out: dict[str, Path] = {}
+    bad: list[str] = []
+    for key, name, fn in jobs:
+        try:
+            out[key] = fn(project, out_path=_p(name))
+        except PermissionError:
+            from .docx_writer import busy_text
+            bad.append(busy_text([name], again="повторите"))
+        except Exception as e:  # noqa: BLE001
+            bad.append(f"«{name}»: {str(e)[:200]}")
+    if bad:
+        if errors is None:
+            raise RuntimeError("не обновлены: " + "; ".join(bad)
+                               + (f" (обновлены: {', '.join(p.name for p in out.values())})" if out else ""))
+        errors.extend(bad)
+    return out
+
+
+def _corr_broken_note(project: str) -> str:
+    """v0.62, D-03: текст предупреждения, если перечень корректировки томов (КОРР_финал-проверка.json) повреждён."""
+    try:
+        from .docx_writer import volume_statuses_meta
+        meta = volume_statuses_meta(project)
+    except Exception:  # noqa: BLE001
+        return ""
+    return str(meta.get("note") or "") if meta.get("broken") else ""
 
 
 if __name__ == "__main__":
@@ -1575,5 +1622,10 @@ if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("использование: python -m pmoos.output.answers_table <проект> [папка]")
         raise SystemExit(2)
-    for _k, _v in build_deliverables(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None).items():
+    _errs: list = []                          # v0.62, D-04: обновлённые — печатаются, не обновлённые — код возврата 1
+    for _k, _v in build_deliverables(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None, errors=_errs).items():
         print(f"{_k}: {_v}")
+    for _e in _errs:
+        print(f"НЕ ОБНОВЛЁН: {_e}")
+    if _errs:
+        raise SystemExit(1)

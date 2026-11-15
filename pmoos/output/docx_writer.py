@@ -5630,8 +5630,7 @@ def _write_report(project: str, report: dict) -> Path:
     """Отчёт финал-проверки: JSON (для интерфейса) + docx-таблица (для папки out)."""
     out_dir = project_paths(project)["out"]
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / f"{_REPORT_NAME}.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    # v0.62, D-03: JSON перечня пишет _write_report_safe (после docx, через временный файл)
     doc = Document()
     from .common import set_default_font, add_title, add_heading
     set_default_font(doc)
@@ -5646,6 +5645,12 @@ def _write_report(project: str, report: dict) -> Path:
                       f"пропущено (нет правки / без изменений) {report['stats'].get('skip', 0)}, "
                       f"не внесено {report['stats'].get('missing', 0)}, "
                       f"приложений зарезервировано {report['stats'].get('reserved', 0)}.")
+    # v0.62, D-01/D-04: незагруженные тома и тома, не записанные из-за открытого файла, — в начале перечня
+    for _m in report.get("missing_volumes") or []:
+        doc.add_paragraph(str(_m.get("text") or ""))
+    for _v in report.get("volumes", []):
+        if _v.get("busy"):
+            doc.add_paragraph(f"⚠ {_v.get('volume')}: {_v.get('error')}")
     # ПЕРЕЧЕНЬ ИЗМЕНЕНИЙ (вердикт dex 15.09: главный сдаваемый документ —
     # реестр правок с точной привязкой: № · том · где · БЫЛО · СТАЛО ·
     # основание · способ внесения)
@@ -5697,7 +5702,7 @@ def _write_report(project: str, report: dict) -> Path:
                          + (f"\nЗАДАНИЕ РАСЧЁТЧИКУ: {r['calc_task']}" if r.get("calc_task") else "")).strip()
             c[7].text = "; ".join(r["attachments"])
     p = out_dir / f"{_REPORT_NAME}.docx"
-    doc.save(str(p))
+    _atomic_save(p, lambda t: doc.save(str(t)))          # v0.62, D-03: через временный файл
     return p
 
 
@@ -5811,6 +5816,9 @@ def volume_statuses_meta(project: str) -> dict:
     rep = last_report(project)
     if not rep:
         return empty
+    if rep.get("broken"):
+        # v0.62, D-03: перечень повреждён — статусов нет, но и молчать нельзя: сдаточные ставят предупреждение
+        return dict(empty, broken=True, note=REPORT_BROKEN_NOTE)
     cur_all: list[dict] | None = None
     try:
         cur_all = [x for x in (_load_answers(project).get("answers") or []) if isinstance(x, dict)]
@@ -5888,8 +5896,9 @@ def last_report(project: str) -> dict:
         return {}
     try:
         return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        return {}
+    except Exception as e:  # noqa: BLE001
+        # v0.62, D-03: битый перечень — не «перечня нет» (сдаточные молча строились без статусов «в томе»), а признак
+        return {"broken": True, "error": str(e)[:200]}
 
 
 def repair_structure(doc) -> int:
@@ -5978,6 +5987,11 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
     """Ответы данного тома: по полю «Том ООС» и по «Том X.Y» в тексте ответа.
     Ответ, называющий несколько томов («Том 6.1, Том 6.2, Том 6.3»), идёт в
     КАЖДЫЙ из них; не отнесённые ни к одному тому — в первый."""
+    # v0.62, D-01: ответ, адресованный только незагруженным томам (target_volumes), в чужой том не идёт —
+    # ни при одном, ни при нескольких томах (раньше: один том брал все ответы, несовпавшие — в первый том)
+    _loaded = _loaded_volume_tokens(srcs)
+    if _loaded is not None:
+        answers = [a for a in answers if not _addressed_unloaded(a, _loaded)]
     if len(srcs) <= 1:
         mine = list(answers)
     else:
@@ -6131,6 +6145,9 @@ def preview_corrections(project: str, sources: list) -> dict:
             result["stats"][e["mode"]] = result["stats"].get(e["mode"], 0) + 1
         result["volumes"].append(vol)
         result["total"] += len(plan)
+    # v0.62, D-01: тома-адресаты, которых нет среди загруженных, — их правки никуда не идут, сказать об этом
+    result["missing_volumes"] = unloaded_volumes(answers, srcs)
+    result["warnings"] = [m["text"] for m in result["missing_volumes"]]
     return result
 
 
@@ -6259,6 +6276,7 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
     out_dir.mkdir(parents=True, exist_ok=True)
     outs: list[Path] = []
     failed: list[str] = []
+    plan_failed: list[str] = []                     # v0.62, D-04: тома, которые не открылись (не «файл занят»)
     report: dict = {"at": datetime.now().isoformat(timespec="seconds"), "volumes": [],
                     "stats": {"replace": 0, "insert": 0, "manual": 0, "skip": 0,
                               "missing": 0, "reserved": 0},
@@ -6272,8 +6290,19 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
             raise
         except Exception as e:  # noqa: BLE001
             failed.append(f"{src.name}: {e}")
+            plan_failed.append(src.name)
             report["volumes"].append({"volume": src.name, "error": str(e)[:200], "rows": []})
             print(f"[m5] ПРОПУЩЕН {src.name}: {e}", flush=True)
+            continue
+        # v0.62, D-04: файл результата тома открыт в Word/Excel/просмотрщике PDF — том целиком пропускается (его
+        # прежние файлы остаются как были, без смеси старого и нового), остальные тома и перечень пишутся
+        _busy = _volume_busy_files(src, out_dir)
+        if _busy:
+            _bmsg = busy_text(_busy)
+            failed.append(f"{src.name}: {_bmsg}")
+            report["volumes"].append({"volume": src.name, "error": _bmsg, "rows": [], "busy": _busy,
+                                      "from_pdf": (src.parent / "_orig" / f"{src.stem}.pdf").exists()})
+            print(f"[m5] ПРОПУЩЕН {src.name}: {_bmsg}", flush=True)
             continue
         # документ сейчас будет МУТИРОВАН — из кэша вон ДО применения (ревью:
         # при сбое сохранения — том открыт в Word — изменённый doc оставался в
@@ -6320,11 +6349,19 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
         # узел 2: из PDF получается конверсия без рамок и штампов — это РАБОЧАЯ КОПИЯ, а не
         # исправленный том по форме (форму хранит _ПРАВКИ.pdf); из исходного .docx — _КОРР
         out = out_dir / (f"{src.stem}_РАБОЧАЯ_КОПИЯ.docx" if from_pdf else f"{src.stem}_КОРР.docx")
-        doc.save(str(out))
         aux_path = None
-        if len(aux.paragraphs) > 1:
-            aux_path = out_dir / f"{src.stem}_РУЧНЫЕ_ПРАВКИ.docx"
-            aux.save(str(aux_path))
+        try:
+            doc.save(str(out))
+            if len(aux.paragraphs) > 1:
+                aux_path = out_dir / f"{src.stem}_РУЧНЫЕ_ПРАВКИ.docx"
+                aux.save(str(aux_path))
+        except PermissionError as e:
+            # v0.62, D-04: файл открыли в Word уже во время записи — понятная ошибка у тома, остальные тома дальше
+            _bmsg = busy_text([Path(str(getattr(e, "filename", "") or out)).name])
+            failed.append(f"{src.name}: {_bmsg}")
+            report["volumes"].append({"volume": src.name, "error": _bmsg, "rows": [], "from_pdf": from_pdf})
+            print(f"[m5] {src.name}: {_bmsg}", flush=True)
+            continue
         # документ мутирован — из кэша вон, иначе повторная запись легла бы
         # поверх уже внесённых правок
         for k in [k for k in _PLAN_CACHE if k[0] == str(src)]:
@@ -6394,11 +6431,179 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
         print(f"[m5] {src.name}: замен {stats['replace']}, вставок {stats['insert']}, "
               f"вручную {stats['manual']}, приложений зарезервировано "
               f"{stats.get('reserved', 0)} → {out.name}", flush=True)
-    if failed and not outs:
+    if plan_failed and not outs and len(plan_failed) == len(srcs):
         raise RuntimeError("Ни один том не удалось открыть: " + "; ".join(failed)
                            + ". Откройте файлы в Word и пересохраните как .docx.")
+    # v0.62, D-01: тома-адресаты, которых нет среди загруженных, — строкой в ответе записи и в перечне
+    report["missing_volumes"] = unloaded_volumes(answers, srcs)
+    failed.extend(m["text"] for m in report["missing_volumes"])
+    # v0.62, D-03: перечень пишется через временный файл; сбой записи — в ответ (failed) и в report_error, а не только
+    # в консоль (раньше: «✅ Готово», пустая панель и сдаточные без статусов «в томе»)
+    _write_report_safe(project, report, failed)
+    _LAST_WRITTEN[project] = report
+    return outs, failed
+
+
+# ───────────── v0.62, D-01: тома-адресаты ответов, которых нет среди загруженных ─────────────
+def _loaded_volume_tokens(srcs) -> "set[str] | None":
+    """Номера загруженных томов; None — если у какого-то файла номер тома по имени не определяется (тогда нельзя
+    сказать, какого тома нет, — правило «не класть правку в чужой том» не применяется, всё как раньше)."""
+    toks: set[str] = set()
+    for s in srcs or []:
+        t = _src_volume_token(Path(s))
+        if not t:
+            return None
+        toks.add(t)
+    return toks or None
+
+
+def _addressed_tokens(a: dict) -> list[str]:
+    """Тома-адресаты ответа: target_volumes (определены по замечанию) + тома, где эксперт принял место или отметил
+    «Проверено — внести» (его решение по тому — тоже адрес)."""
+    toks = [str(t).strip() for t in (a.get("target_volumes") or []) if str(t).strip()]
+    for k in list((a.get("placements") or {}).keys()) + list((a.get("force_apply") or {}).keys()
+                                                             if isinstance(a.get("force_apply"), dict) else []):
+        k = str(k).strip()
+        if k and not k.startswith("_") and k != "*" and k not in toks:
+            toks.append(k)
+    return toks
+
+
+def _addressed_unloaded(a: dict, loaded: set) -> bool:
+    """Ответ адресован томам, ни один из которых не загружен (без тома-адресата — False: как раньше)."""
+    toks = [str(t).strip() for t in (a.get("target_volumes") or []) if str(t).strip()]
+    return bool(toks) and not any(t in loaded for t in _addressed_tokens(a))
+
+
+def _nums_short(nums: list[str]) -> str:
+    """«4, 50, 51, …, 69» → «4, 50–69» (подряд идущие целые номера — диапазоном)."""
+    out: list[str] = []
+    run: list[int] = []
+
+    def _flush() -> None:
+        if run:
+            out.append(str(run[0]) if len(run) == 1 else (f"{run[0]}, {run[1]}" if len(run) == 2
+                                                          else f"{run[0]}–{run[-1]}"))
+            run.clear()
+    for n in nums:
+        if str(n).isdigit() and (not run or int(n) == run[-1] + 1):
+            run.append(int(n))
+            continue
+        _flush()
+        if str(n).isdigit():
+            run.append(int(n))
+        else:
+            out.append(str(n))
+    _flush()
+    return ", ".join(out)
+
+
+def unloaded_volumes(answers: list[dict], sources: list) -> list[dict]:
+    """v0.62, D-01: тома, которым адресованы принятые ответы, но которых нет среди загруженных исходных томов →
+    [{"volume": "6.3", "numbers": [...], "text": "✗ том 6.3 не загружен — правки №… не внесены, загрузите том"}].
+    Номер тома у какого-то файла не определяется — [] (как раньше)."""
+    loaded = _loaded_volume_tokens([s for s in sources if s])
+    if loaded is None:
+        return []
+    miss: dict[str, list[str]] = {}
+    for a in answers:
+        if a.get("status") not in ("accepted", "edited"):
+            continue
+        toks = [str(t).strip() for t in (a.get("target_volumes") or []) if str(t).strip()]
+        for t in toks:
+            if t not in loaded and str(a.get("number")) not in miss.setdefault(t, []):
+                miss[t].append(str(a.get("number")))
+
+    def _key(t: str) -> tuple:
+        return tuple(int(x) if x.isdigit() else 0 for x in t.split("."))
+    out = []
+    for t in sorted(miss, key=_key):
+        nums = miss[t]
+        out.append({"volume": t, "numbers": nums,
+                    "text": f"✗ том {t} не загружен — правк{'а' if len(nums) == 1 else 'и'} №{_nums_short(nums)} "
+                            f"не внесен{'а' if len(nums) == 1 else 'ы'}, загрузите том"})
+    return out
+
+
+# ───────────── v0.62, D-03/D-04: запись перечня через временный файл, «файл открыт в другой программе» ─────────────
+REPORT_BROKEN_NOTE = ("перечень корректировки томов (КОРР_финал-проверка.json) повреждён — статусы «в томе» не показаны; "
+                      "нажмите «Сформировать откорректированный раздел» ещё раз")
+_LAST_WRITTEN: dict[str, dict] = {}     # перечень последней записи томов в этом процессе (даже если файл не записан)
+
+
+def _atomic_save(path: Path, write) -> None:
+    """write(tmp) пишет во временный файл рядом, затем os.replace на место: при сбое (нет места, обрыв) прежний файл
+    цел; файл открыт в Word — PermissionError, прежний файл цел, временный удаляется."""
+    import os
+    tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp{path.suffix}")
+    try:
+        write(tmp)
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def busy_text(names: list, again: str = "нажмите «Сформировать откорректированный раздел» ещё раз") -> str:
+    """Понятная причина для эколога: файл результата открыт в Word/Excel/просмотрщике PDF."""
+    names = [str(n) for n in names if str(n)]
+    what = ("файл «" + names[0] + "»") if len(names) == 1 else ("файлы «" + "», «".join(names) + "»")
+    return (f"{what} открыт{'' if len(names) == 1 else 'ы'} в другой программе (Word, Excel или просмотр PDF) — "
+            f"закройте и {again}")
+
+
+def file_busy(path: Path) -> bool:
+    """Файл существует и открыт другой программой без права записи (Word, Excel держат так открытый документ)."""
+    try:
+        if not Path(path).exists():
+            return False
+        with open(path, "r+b"):
+            return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _volume_busy_files(src: Path, out_dir: Path) -> list[str]:
+    """Имена файлов результата тома, которые сейчас открыты в другой программе (рабочая копия/_КОРР, ручные правки,
+    PDF с правками)."""
+    from_pdf = (src.parent / "_orig" / f"{src.stem}.pdf").exists()
+    names = [f"{src.stem}_РАБОЧАЯ_КОПИЯ.docx" if from_pdf else f"{src.stem}_КОРР.docx",
+             f"{src.stem}_РУЧНЫЕ_ПРАВКИ.docx"] + ([f"{src.stem}_ПРАВКИ.pdf"] if from_pdf else [])
+    return [n for n in names if file_busy(out_dir / n)]
+
+
+def _write_report_safe(project: str, report: dict, failed: list) -> None:
+    """Перечень: сначала DOCX (report_docx — в JSON только если он записан), затем JSON, оба через временный файл.
+    Сбой — в report["report_error"] и строкой в failed («⚠ перечень изменений не записан: …»)."""
+    errs: list[str] = []
     try:
         report["report_docx"] = str(_write_report(project, report))
+    except PermissionError:
+        report.pop("report_docx", None)
+        errs.append(busy_text([f"{_REPORT_NAME}.docx"]))
     except Exception as e:  # noqa: BLE001
-        print(f"[m5] отчёт финал-проверки не записан: {e}", flush=True)
-    return outs, failed
+        report.pop("report_docx", None)
+        errs.append(f"«{_REPORT_NAME}.docx»: {str(e)[:160]}")
+    if errs:
+        report["report_error"] = "; ".join(errs)
+    out_dir = project_paths(project)["out"]
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        data = json.dumps(report, ensure_ascii=False, indent=2)
+        _atomic_save(out_dir / f"{_REPORT_NAME}.json", lambda t: Path(t).write_text(data, encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001
+        errs.append(f"«{_REPORT_NAME}.json»: {str(e)[:160]}")
+        report["report_error"] = "; ".join(errs)
+    if errs:
+        msg = "⚠ перечень изменений не записан: " + "; ".join(errs)
+        failed.append(msg)
+        print(f"[m5] {msg}", flush=True)
+
+
+def last_written_report(project: str) -> dict:
+    """Перечень последней записи томов в этом процессе (с report_error, если файл не записался), иначе — с диска."""
+    return _LAST_WRITTEN.get(project) or last_report(project)

@@ -563,6 +563,7 @@ async function renderAnswers() {
          <button class="act" onclick="ansCtl('start')">🔁 Дозаполнить ${noAi} ответов</button></div>` : ""}
     <div class="bar"><i id="ansBar"></i></div>
     <div class="msg" id="ansMsg">—</div>
+    <div id="placeWarn">${window._placeWarn || ""}</div>
     <details style="margin-top:6px"><summary>📝 Доп. задание ИИ (необязательно)</summary>
       <textarea id="aiTask" rows="2" placeholder="Например: «всегда указывай пункт норматива»">${esc(task.value)}</textarea>
       <button class="sec" onclick="saveTask()">Сохранить задание</button>
@@ -977,9 +978,8 @@ function showAns(i) {
       // ревью v0.59b (F14): сервер после отметки перепроверяет флаги ответа по текстам томов (первый раз — загрузка томов,
       // до полминуты) — сказать об этом сразу, а не молчать
       toast(`Сохраняю отметку (${where}) и перепроверяю флаги ответа №${a.number} — первый раз это может занять до полуминуты…`);
-      await api("corr_force", {project: P, number: a.number, volume: tok, on});
-      toast(on ? `Отмечено «Проверено — внести» (${where}). Нажмите «🔎 Проверить размещение» — правка встанет в том при записи.`
-               : `Отметка «Проверено — внести» (${where}) снята.`);
+      const fr = await api("corr_force", {project: P, number: a.number, volume: tok, on});
+      toast(forceToast(on, where, fr), !!(fr && fr.flags_stale));     // v0.62, D-05
       if (window._previewCh) delete window._previewCh[String(a.number)];   // предпросмотр устарел
       const sel = window._ansSel; await renderAnswers(); showAns(sel);
     } catch (e) { cb.checked = !on; err(e); }
@@ -990,6 +990,12 @@ function showAns(i) {
       onerror="this.outerHTML='<div class=warn>Лист недоступен: исходник удалён после индексации — доступен текст фрагмента выше.</div>'">`;
     $("scanBox2").scrollIntoView({behavior: "smooth"});
   });
+}
+/* v0.62, D-05: сообщение после галочки «Проверено — внести»; перепроверка пометок не выполнилась — сказать сразу */
+function forceToast(on, where, fr) {
+  return (on ? `Отмечено «Проверено — внести» (${where}). Нажмите «🔎 Проверить размещение» — правка встанет в том при записи.`
+             : `Отметка «Проверено — внести» (${where}) снята.`) +
+    (fr && fr.flags_stale ? " ⚠ Пометки ответа не перепроверены (тома не загружены или сбой) — нажмите «🔎 Проверить размещение»." : "");
 }
 async function saveAnsEdit() {
   if (window._ansSel < 0) return;
@@ -1116,8 +1122,15 @@ async function checkPlacement() {
       if (c.candidate && c.candidate.text) (cands[String(c.number)] = cands[String(c.number)] || []).push({volume: c.volume_token || v.volume, text: c.candidate.text, score: c.candidate.score, shall, mode: c.candidate.mode || "replace", heading: c.candidate.heading || "", note: c.candidate.note || "", warn: c.candidate.warn || []});
     }
     window._placement = map; window._placeCands = cands; window._previewCh = chs;
+    // v0.62, D-01/D-05: тома, которых нет среди загруженных, и сбой перепроверки «было» — предупреждением над списком
+    const pw = [...(r.warnings || [])];
+    if (r.reverify && r.reverify.error)
+      pw.push(`⚠ перепроверка «было» и пометок не выполнена (${r.reverify.error}) — пометки могут быть устаревшими`);
+    window._placeWarn = pw.map(w => `<div class="warn">${esc(w)}</div>`).join("");
+    if ($("placeWarn")) $("placeWarn").innerHTML = window._placeWarn;
     (window._ans||[]).forEach((a, i) => { const el = $("ansPl"+i); if (el && map[String(a.number)]) el.textContent = map[String(a.number)].slice(0, 60); });
-    toast(`Размещение: по месту ${(r.stats.replace||0)+(r.stats.insert||0)}, вручную ${r.stats.manual||0}. Только ПРИНЯТЫЕ ответы.`);
+    toast(`Размещение: по месту ${(r.stats.replace||0)+(r.stats.insert||0)}, вручную ${r.stats.manual||0}. Только ПРИНЯТЫЕ ответы.` +
+          (pw.length ? ` ${pw[0]}${pw.length > 1 ? ` (+${pw.length - 1})` : ""}` : ""), pw.length > 0);
     if (window._ansSel >= 0) showAns(window._ansSel);
   } catch (e) { err(e); }
 }
@@ -1178,7 +1191,7 @@ async function renderExport() {
   try { cv = await api("corr_list"); } catch (e) {}
   const lastRep = await api("corr_report").catch(() => null);
   setTimeout(() => { const b = $("corrReport");
-    if (lastRep && (lastRep.volumes || []).length && b && !b.innerHTML.trim()) renderCorrReport(lastRep); }, 0);
+    if (lastRep && ((lastRep.volumes || []).length || lastRep.broken) && b && !b.innerHTML.trim()) renderCorrReport(lastRep); }, 0);
   $("tab4").innerHTML = `
   <div class="card"><h3>📝 ОТКОРРЕКТИРОВАННЫЙ РАЗДЕЛ (том с внесёнными правками)</h3>
     <div class="msg">Загрузите исходные тома раздела ООС (Word или PDF). В том вносятся только надёжные правки
@@ -1258,11 +1271,15 @@ function corrPdfShown(v) {
 }
 function renderCorrReport(rep) {
   const box = $("corrReport"); if (!box) return;
+  // v0.62, D-03: перечень повреждён — сказать, а не показать пустое место
+  if (rep.broken) { box.innerHTML = `<div class="warn">⚠ Перечень изменений (КОРР_финал-проверка) повреждён: ${esc(rep.error || "")} — нажмите «📝 Сформировать откорректированный раздел» ещё раз.</div>`; return; }
   if (!rep.volumes) { box.innerHTML = ""; return; }
   const st = rep.stats || {};
   box.innerHTML = `<h3>Финал-проверка откорректированного раздела</h3>
     <div class="msg">заменено ${st.replace||0} · вставлено под заголовок ${st.insert||0} · вручную ${st.manual||0} · пропущено ${st.skip||0} · не внесено ${st.missing||0} ·
       приложений зарезервировано ${st.reserved||0} ${rep.report_docx ? `<button class="sec" onclick="openPath(${JSON.stringify(rep.report_docx)})">Открыть отчёт</button>` : ""}</div>
+    ${rep.report_error ? `<div class="warn">⚠ Перечень изменений не записан: ${esc(rep.report_error)}</div>` : ""}
+    ${(rep.missing_volumes || []).map(m => `<div class="warn">${esc(m.text)}</div>`).join("")}
     ${rep.volumes.map(v => `${corrVolTitle(v)}${v.error ? ` <span class="warn">⚠ ${esc(v.error)}</span>` : ""}
       ${corrPdfShown(v) ? ` <span class="msg">· PDF поверх оригинала: по месту ${v.pdf.placed}, у пункта ${v.pdf.at_heading||0}, в сводке на стр. 1 — ${v.pdf.loose||0} (всего ${v.pdf.total})
         <button class="sec" onclick="openPath(${JSON.stringify(v.pdf.output)})">Открыть PDF</button></span>` : (v.pdf && v.pdf.error ? ` <span class="warn">PDF: ${esc(v.pdf.error)}</span>` : "")}
@@ -1275,8 +1292,14 @@ async function corrWrite() {
   $("corrBox").textContent = "Внесение правок в тома…";
   try {
     const r = await api("corr_write", {project: P});
-    let t = "✅ Готово: " + r.names.join(", ");
-    if ((r.failed || []).length) t += "\n⚠ НЕ обработаны: " + r.failed.join("; ");
+    // v0.62, D-01/D-03/D-04: незагруженный том, открытый в Word файл, незаписанный перечень — «Готово частично»,
+    // каждая причина отдельной строкой; D-05: перепроверка перед записью не выполнена — тоже здесь
+    const bad = (r.failed || []);
+    let t = (bad.length || r.reverify_error ? (r.names.length ? "⚠ Готово частично: " : "⚠ Тома не записаны") : "✅ Готово: ")
+      + r.names.join(", ");
+    for (const f of bad) t += "\n" + (/^[⚠✗]/.test(f) ? f : "⚠ " + f);
+    if (r.reverify_error) t += "\n⚠ перепроверка «было» и пометок перед записью не выполнена (" + r.reverify_error +
+      ") — пометки могут быть устаревшими";
     $("corrBox").textContent = t;
     renderCorrReport(r.report || {});
     if (r.outputs[0]) {
@@ -1286,17 +1309,22 @@ async function corrWrite() {
       $("corrBox").appendChild(document.createElement("br"));
       $("corrBox").appendChild(b);
     }
-  } catch (e) { $("corrBox").textContent = ""; err(e); }
+  } catch (e) { $("corrBox").textContent = "⚠ Не выполнено: " + e.message; err(e); }   // v0.62, D-04: ошибка остаётся
 }
 async function doExport(kind) {
   $("expMsg").textContent = "Формирование…";
   try {
     const r = await api("export", {project: P, kind});
     const p1 = r.path || Object.values(r.paths || {})[0] || "";
-    $("expMsg").innerHTML = `<span class="ok">Готово:</span> ${esc(r.path || JSON.stringify(r.paths))}
-      <button class="sec" id="expOpen">Открыть</button>`;
+    // v0.62, D-04: часть сдаточных не обновлена (файл открыт в Excel/Word) — «Готово частично» и какие именно
+    const nu = r.not_updated || [];
+    $("expMsg").innerHTML = (nu.length ? `<span class="warn">⚠ Готово частично.</span> ` : `<span class="ok">Готово:</span> `) +
+      `${esc(r.path || JSON.stringify(r.paths))}` +
+      (nu.length ? `<div class="warn">⚠ Не обновлены: ${nu.map(esc).join("; ")}</div>` : "") +
+      (r.recheck && r.recheck.error ? `<div class="warn">⚠ ${esc(r.recheck.error)}</div>` : "") +
+      ` <button class="sec" id="expOpen">Открыть</button>`;
     $("expOpen").onclick = () => openPath(p1);
-  } catch (e) { $("expMsg").textContent = ""; err(e); }
+  } catch (e) { $("expMsg").textContent = "⚠ Не выполнено: " + e.message; err(e); }
 }
 async function openPath(p) {
   try { await api("open", {path: p}); } catch (e) { err(e); }

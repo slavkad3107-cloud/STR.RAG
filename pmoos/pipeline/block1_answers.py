@@ -2925,8 +2925,22 @@ def _edit_answer(project: str, number: str, fields: dict) -> dict:
                 _reflag(project, [a], _texts)
                 a["flags_rechecked_at"] = datetime.now().isoformat(timespec="seconds")
                 a.pop("flags_stale", None)   # ревью v0.59b (F14): отметки до правки ставились без своей перепроверки
-        except Exception:  # noqa: BLE001 — перепроверка вторична, правка сохраняется
+            else:
+                # v0.62, D-02: томов нет — раньше перепроверка молча не выполнялась, и выдуманные ссылки и числа правки
+                # уходили в сдаточные без пометок. Теперь — сверка с источниками ответа (без текста томов) и отметка
+                # «пометки не перепроверены» до полной перепроверки по томам
+                a["flags_stale"] = True
+                warnings.append(STALE_NO_VOLUMES)
+                try:
+                    _reflag(project, [a], {})
+                except Exception as _ex:  # noqa: BLE001
+                    print(f"[m4] сверка правки №{number} с источниками не выполнена: {_ex}", flush=True)
+        except Exception as ex:  # noqa: BLE001 — перепроверка вторична, правка сохраняется
             a["flags_stale"] = True
+            # v0.62, D-02: сбой — не молча (раньше даже не печатался)
+            print(f"[m4] перепроверка пометок №{number} после правки не выполнена: {ex}", flush=True)
+            warnings.append(f"пометки ответа не перепроверены после правки (сбой: {str(ex)[:120]}) — нажмите "
+                            f"«🔎 Проверить размещение правок»")
     _save(project, data)
     dec = project_paths(project)["decisions"]
     with dec.open("a", encoding="utf-8") as f:
@@ -3302,6 +3316,47 @@ def _main() -> None:
                    "message": f"Ошибка: {e}. Готовые ответы сохранены — "
                               f"«⏯ Продолжить» доделает остальные."})
         write_answers_state(a.project, st)
+
+
+# ─────────── v0.62, D-02: пометки ответов, правленых без перепроверки (flags_stale) ───────────
+STALE_LABEL = "пометки не перепроверены"
+STALE_NO_VOLUMES = ("исходные тома во ВЫГРУЗКУ не загружены — ссылки и числа «стало» сверены только с источниками ответа; "
+                    "загрузите тома и нажмите «🔎 Проверить размещение правок»")
+
+
+def recheck_stale_flags(project: str) -> dict:
+    """Перепроверить пометки только у ответов с flags_stale (правленых без перепроверки) по текстам томов — перед
+    сдаточными документами. Под замком записи answers.json: копии — вне замка, слияние — только если поля эксперта за
+    это время не менялись (как reverify_answers_locked). Томов нет — ничего не меняется, отметка остаётся."""
+    import copy
+    with _ANSWERS_LOCK:
+        data = load_answers(project) or {}
+        stale = [copy.deepcopy(a) for a in data.get("answers", []) if a.get("flags_stale")]
+        base = {str(a.get("number")): {k: copy.deepcopy(a.get(k)) for k in REVERIFY_KEEP_KEYS} for a in stale}
+    if not stale:
+        return {"stale": 0, "rechecked": 0}
+    from .volumes import _reflag, volume_texts
+    texts = volume_texts(project)
+    if not texts:
+        return {"stale": len(stale), "rechecked": 0, "error": STALE_NO_VOLUMES}
+    _reflag(project, stale, texts)
+    now = datetime.now().isoformat(timespec="seconds")
+    for a in stale:
+        a["flags_rechecked_at"] = now
+        a.pop("flags_stale", None)
+    n = 0
+    with _ANSWERS_LOCK:
+        data = load_answers(project) or {}
+        by = {str(a.get("number")): a for a in data.get("answers", [])}
+        for a in stale:
+            cur = by.get(str(a.get("number")))
+            if cur is not None and all(cur.get(k) == base[str(a.get("number"))].get(k) for k in REVERIFY_KEEP_KEYS):
+                cur.clear()
+                cur.update(a)
+                n += 1
+        if n:
+            _save(project, data)
+    return {"stale": len(stale), "rechecked": n}
 
 
 if __name__ == "__main__":

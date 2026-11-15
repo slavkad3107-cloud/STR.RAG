@@ -488,6 +488,8 @@ def api_answers(q, body):
                # тома, куда идёт правка по тому, а не верхнее «стало» (Т9, п. 1: предупреждение в карточке)
                "ve_override": _ve_override(a),
                "already_in_volume": bool(a.get("already_in_volume")),
+               # v0.62, D-02/D-05: пометки не перепроверены после правки/отметки (томов нет или сбой)
+               "flags_stale": bool(a.get("flags_stale")),
                "calc_task": a.get("calc_task") or "",
                "calc_numbers": a.get("calc_numbers") or [],
                "was_kept_from_previous": bool(a.get("was_kept_from_previous")),
@@ -633,6 +635,7 @@ def set_force_apply(project: str, number: str, volume: str, on: bool, recheck: b
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, _audit_entry, _save, load_answers
     from pmoos.paths import project_paths
     tok = str(volume or "").strip() or "*"
+    stale = False
     with _ANSWERS_LOCK:
         data = load_answers(project) or {}
         a = next((x for x in data.get("answers", []) if str(x.get("number")) == str(number)), None)
@@ -682,6 +685,7 @@ def set_force_apply(project: str, number: str, volume: str, on: bool, recheck: b
                 _save(project, data)
             if cur is not None:
                 fa = _force_map(cur.get("force_apply"))      # отметки — с диска (вторая галочка за это время не теряется)
+                stale = bool(cur.get("flags_stale"))         # v0.62, D-05: перепроверка не выполнилась — сказать
     what = ("отмечено" if on else "снято") + " «Проверено — внести»" + (" (все тома)" if tok == "*" else f", том {tok}")
     try:
         dec = project_paths(project)["decisions"]
@@ -690,7 +694,7 @@ def set_force_apply(project: str, number: str, volume: str, on: bool, recheck: b
             f.write(json.dumps(_audit_entry(data, str(number), "force_apply", what), ensure_ascii=False) + "\n")
     except OSError as ex:  # noqa: BLE001 — журнал решений не должен ронять саму отметку
         print(f"[m4] decisions.jsonl: {ex}", flush=True)
-    return {"ok": True, "number": str(number), "force_apply": fa}
+    return {"ok": True, "number": str(number), "force_apply": fa, "flags_stale": stale}
 
 
 def _recheck_answer_flags(project: str, a: dict) -> None:
@@ -882,7 +886,11 @@ def api_export(q, body):
     elif kind == "deliverables":
         # все сдаточные документы разом — перевыпуск после правок ответов (Т8, C8)
         from pmoos.output.answers_table import build_deliverables
-        return {"paths": {k: str(v) for k, v in build_deliverables(p).items()}}
+        errs: list = []                    # v0.62, D-04: открытый в Excel/Word файл — «не обновлены: …», остальные пишутся
+        paths = {k: str(v) for k, v in build_deliverables(p, errors=errs).items()}
+        if errs and not paths:
+            raise RuntimeError("не обновлены: " + "; ".join(errs))
+        return {"paths": paths, "not_updated": errs}
     elif kind == "draft":
         from pmoos.output.section_draft import build_section_draft
         tgt = str(_cfg().get("target_section", "OOS") or "OOS")
@@ -1048,16 +1056,19 @@ def api_corr_write(q, body):
         raise FileNotFoundError("сначала загрузите исходные тома (.docx)")
     # как перед предпросмотром — перепроверка флагов по полному тексту томов (ревью кода Т7: запись
     # без предпросмотра брала флаги до ручных правок)
+    rv_err = ""
     try:
         from pmoos.pipeline.block1_answers import reverify_answers_locked
         reverify_answers_locked(p)                  # v0.59c, Т14в, п.3: без потери отметок/правок за время перепроверки
     except Exception as e:  # noqa: BLE001
         _log(f"corr_write: перепроверка не выполнена: {e}")
+        rv_err = str(e)[:200]                       # v0.62, D-05: и в ответ — страница пишет это в статусе
     outs, failed = write_corrected_volumes(p, [str(s) for s in srcs])
-    from pmoos.output.docx_writer import last_report
+    from pmoos.output.docx_writer import last_written_report
     return {"outputs": [str(o) for o in outs],
             "names": [o.name for o in outs], "failed": failed,
-            "report": last_report(p)}
+            # v0.62, D-03: перечень этой записи (и с report_error, если файл не записался), а не прежний с диска
+            "report": last_written_report(p), "reverify_error": rv_err}
 
 
 def api_corr_report(q, body):

@@ -169,6 +169,8 @@ def statuses_warning(project: str) -> str:
         meta = volume_statuses_meta(project)
     except Exception:  # noqa: BLE001
         return ""
+    if meta.get("broken"):                     # v0.62, D-03: перечень повреждён — не молчать
+        return "⚠ " + str(meta.get("note") or "перечень корректировки томов повреждён — сформируйте тома заново")
     if not meta.get("stale") or meta.get("changed"):
         return ""
     return "⚠ статусы «в томе» — " + str(meta.get("note") or "по записи томов; ответы менялись позже — перезапишите тома")
