@@ -126,7 +126,7 @@ def test_d15_stop_writes_incomplete_file_and_keeps_full_document(G, tmp_path, mo
     out = G.run_section_gen("СТОП", "OOS", retrieve=retrieve, chat=chat, object_type="линейный")
     assert out != full and out.name == "ГЕНЕРАЦИЯ_OOS_СТОП_НЕПОЛНЫЙ_3-из-31.docx"
     assert full.read_bytes() == before                           # полный документ не тронут
-    assert "ДОКУМЕНТ НЕПОЛНЫЙ: генерация остановлена — обработано 3 из 31" in _doc_text(out)
+    assert "ДОКУМЕНТ НЕПОЛНЫЙ: генерация остановлена — сформировано 3 из 31" in _doc_text(out)
     assert G.read_state("СТОП")["status"] == "paused"
 
 

@@ -140,23 +140,63 @@ def _skip_reason(ext: str) -> str:
 
 def _convert_in(up: Path, flat: str, write_src, out: Saved) -> None:
     """Исходник .doc/.rtf/.odt → временная папка → .docx в папку загрузок (D-06).
-    Не удалось (нет LibreOffice/Word 2010+, битый файл) — в out.skipped с причиной."""
+    Переведённый файл называется «<имя> (из .doc).docx» — присланный рядом «<имя>.docx» не перезаписывается, а
+    повторная загрузка того же .doc заменяет свой же перевод. Перевод — LibreOffice, не дольше CONVERT_TIMEOUT с
+    (зависший снимается вместе со своими процессами); Word — только если его версия подходит (2010+, узнаётся один
+    раз). Не удалось — в out.skipped понятная причина, подробности — в журнал сервера."""
     import tempfile
-    from .convert import to_docx
+    from .convert import soffice_path, to_docx
+    ext = Path(flat).suffix.lower()
     tmpd = Path(tempfile.mkdtemp(prefix="strrag_up_"))   # не в папке загрузок: индексатор обходит её целиком
     try:
         src = tmpd / flat
         write_src(src)
-        res = to_docx(src, tmpd / "docx", prefer=("soffice", "word"))
-        dst = up / (Path(flat).stem + ".docx")
+        res, why = None, ""
+        if soffice_path():
+            try:
+                res = to_docx(src, tmpd / "docx", prefer=("soffice",), timeout=CONVERT_TIMEOUT)
+            except Exception as e:  # noqa: BLE001
+                print(f"[upload] перевод {flat} через LibreOffice: {e}", flush=True)
+                why = (f"LibreOffice не ответил за {CONVERT_TIMEOUT // 60} минуты — откройте файл в Word, сохраните "
+                       f"как .docx и загрузите снова" if "не ответил за" in str(e) else
+                       "LibreOffice не смог прочитать файл (возможно, он повреждён или защищён паролем) — откройте "
+                       "его в Word, сохраните как .docx и загрузите снова")
+        if res is None and not why.startswith("LibreOffice не ответил") and _word_ok():
+            try:
+                res = to_docx(src, tmpd / "docx", prefer=("word",), timeout=CONVERT_TIMEOUT)
+            except Exception as e:  # noqa: BLE001
+                print(f"[upload] перевод {flat} через Word: {e}", flush=True)
+                why = "Word не смог перевести файл — откройте его в Word, сохраните как .docx и загрузите снова"
+        if res is None:
+            out.skipped.append((flat, why or (f"для перевода {ext} в .docx нужен LibreOffice (бесплатный) — "
+                                              f"установите его или сохраните файл как .docx в Word и загрузите снова")))
+            return
+        dst = up / f"{Path(flat).stem} (из {ext}).docx"
         shutil.copyfile(str(res["path"]), str(dst))
         out.append(dst.name)
         out.notes.append(f"{flat} → {dst.name} ({res.get('note') or res.get('method')})")
     except Exception as e:  # noqa: BLE001
-        out.skipped.append((flat, f"формат {Path(flat).suffix.lower()} не удалось перевести в .docx "
-                                  f"({str(e)[:120]}) — сохраните как .docx и загрузите снова"))
+        print(f"[upload] перевод {flat}: {e}", flush=True)
+        out.skipped.append((flat, f"файл {ext} не удалось перевести в .docx — откройте его в Word, сохраните как "
+                                  f".docx и загрузите снова"))
     finally:
         shutil.rmtree(tmpd, ignore_errors=True)
+
+
+CONVERT_TIMEOUT = 120            # с на файл при загрузке (у томов — свой, 900 с: там PDF и OCR)
+_WORD_OK: bool | None = None
+
+
+def _word_ok() -> bool:
+    """Word годится для перевода (2010+)? Узнаётся один раз за работу программы (запуск Word через COM — секунды)."""
+    global _WORD_OK
+    if _WORD_OK is None:
+        try:
+            from .convert import word_version
+            _WORD_OK = word_version() >= 14
+        except Exception:  # noqa: BLE001
+            _WORD_OK = False
+    return bool(_WORD_OK)
 
 
 def _unpack_zip(zf, up: Path) -> Saved:

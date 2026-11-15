@@ -1774,7 +1774,17 @@ def main(open_browser: bool = True):
         busy = probe.connect_ex((HOST, port)) == 0
         probe.close()
         if busy:
-            who = _probe_port(port)     # без прокси, 3 попытки по 5 с, по признаку STRRAG
+            # без прокси, по признаку STRRAG. Доработка: живой наш сервер отвечает за миллисекунды; молчит — сразу
+            # сообщение «проверяю…» и ещё одна попытка, всего не больше ~5 с (убийства нет — долго ждать незачем)
+            who = _probe_port(port, attempts=1, timeout=0.8)
+            if who == "silent":
+                close_note = _start_note(f"Программа уже запущена или порт {port} занят — проверяю…")
+                try:
+                    who = _probe_port(port, attempts=1, timeout=3.0)
+                    owner = _pid_on_port(port) if who == "silent" else None
+                    busy_ours = bool(owner and owner != me and _owner_is_ours(owner))
+                finally:
+                    close_note()
             if who == "ours":
                 # наш сервер уже РАБОТАЕТ и отвечает — второй не нужен
                 # (embedded-Qdrant однопроцессный), просто открываем браузер
@@ -1783,18 +1793,17 @@ def main(open_browser: bool = True):
                 _log(f"сервер уже работает: http://{HOST}:{port}/")
                 return
             if who == "silent":
-                # D-10: молчит 15 с. Если по командной строке это НАШ сервер — он занят долгой
+                # D-10: молчит. Если по командной строке это НАШ сервер — он занят долгой
                 # операцией (запись томов, сдаточные…) или завис; снаружи не различить, поэтому
                 # НИКОГДА не убиваем (раньше taskkill /F обрывал работу на полуслове):
                 # открываем браузер и выходим. Чужую программу тоже не трогаем.
-                owner = _pid_on_port(port)
-                if owner and owner != me and _owner_is_ours(owner):
+                if busy_ours:
                     if open_browser:
                         _open_url(f"http://{HOST}:{port}/")
-                    _log(f"сервер уже работает, но не ответил за 15 с (pid {owner}, порт {port}) — "
+                    _log(f"сервер уже работает, но не ответил за 4 с (pid {owner}, порт {port}) — "
                          "не трогаю" + (", открыт браузер" if open_browser else ""))
                     _START_MSG = (
-                        "СТРОЙ.RAG уже запущен, но сейчас занят (не ответил за 15 секунд) — "
+                        "СТРОЙ.RAG уже запущен, но сейчас занят (не ответил за несколько секунд) — "
                         "например, записывает тома или сдаточные файлы.\n\n"
                         "Ничего не прервано. Страница в браузере откроется, когда он освободится.\n\n"
                         "Если долго не отвечает — закройте свёрнутое окно «STROY.RAG» на панели "
@@ -1881,6 +1890,40 @@ def _start_box(text: str, icon: int = 0x10) -> None:
         pass
 
 
+_UI_NOTES = False      # окна-подсказки при запуске — только при запуске файлом (в проверках — журнал)
+
+
+def _start_note(text: str):
+    """Доработка D-10: подсказка «проверяю…» сразу, не дожидаясь проверки порта — окно без ожидания ответа (в своём
+    потоке), закрывается само по окончании проверки. Возвращает функцию «закрыть»."""
+    import os
+    _log("ПОДСКАЗКА ПОЛЬЗОВАТЕЛЮ: " + text)
+    if not _UI_NOTES or os.environ.get("STRRAG_NO_MSGBOX"):
+        return lambda: None
+    title = "СТРОЙ.RAG — запуск (проверка)"
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        th = threading.Thread(target=lambda: user32.MessageBoxW(None, text, title, 0x40 | 0x10000 | 0x40000),
+                              daemon=True)
+        th.start()
+    except Exception:  # noqa: BLE001
+        return lambda: None
+
+    def close() -> None:
+        try:
+            for _ in range(10):
+                hwnd = user32.FindWindowW(None, title)
+                if hwnd:
+                    user32.PostMessageW(hwnd, 0x0010, 0, 0)        # WM_CLOSE
+                    return
+                time.sleep(0.05)
+        except Exception:  # noqa: BLE001
+            pass
+    import time
+    return close
+
+
 def _log_file() -> str:
     try:
         from pmoos.paths import data_root
@@ -1891,6 +1934,7 @@ def _log_file() -> str:
 
 if __name__ == "__main__":
     _log(f"старт процесса pid={__import__('os').getpid()} argv={sys.argv}")
+    _UI_NOTES = True
     try:
         main(open_browser="--no-browser" not in sys.argv)
     except Exception as e:  # noqa: BLE001 — под pythonw иначе «тихо падает»
