@@ -4272,6 +4272,12 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
     Сам исправляемый том (ix) — НЕ источник: в нём та же ошибка, что и в «стало»; исключение —
     номера источников выбросов (volume_tokens): ИЗА, которые есть в приложении тома, реальны."""
     s = shall or ""
+    # v0.62, R_B (R-07): сбойный ответ ИИ в десятки тысяч знаков проверялся минутами — проверяется начало текста и не
+    # больше _B_MAX_REFS ссылок (записей и токенов — в _b_more/_b_tokens), дальше — одна сущность-пометка B_LONG_LABEL
+    # (на Опочке самое длинное «стало» — 2,3 тыс. знаков)
+    _cut = len(s) > _B_MAX_TEXT
+    if _cut:
+        s = s[:_B_MAX_TEXT]
     base = _alnum_key(basis) + (extra_key or "")
     pools = (_tok_norm(basis), extra_tokens or "")
     # реквизиты документов проекта и организации том цитирует — им он свидетель; нормативам — нет
@@ -4281,9 +4287,14 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
     raws = (basis or "", extra_text or _raw_of_tokens(extra_tokens))
     raws_req = raws + ((volume_text or "",) if volume_tokens else ())
     out: list[str] = []
+    n_refs = 0
     for ref, pos in _new_refs_pos(s, basis):
         tm = list(_DOC_TYPE_RX.finditer(s[max(0, pos - 90): pos]))
         req = bool(tm) and tm[-1].group(1).lower() in _REQUISITE_TYPES
+        n_refs += 1
+        if n_refs > _B_MAX_REFS:
+            _cut = True                                     # R_B (R-07): дальше ссылки не сверяются — пометка
+            break
         if _conflict_label(ref):
             if not _label_confirmed(ref, pools):            # Т8, Б-Т8-5(б): реквизиты норматива не из справочника
                 out.append(ref)
@@ -4370,6 +4381,8 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
             if not _volume_known(m.group(1), known_volumes) and not (named and _volume_known(m.group(1), named)):
                 out.append(m.group(0).strip())             # «Том 8» — в проекте такого нет
     out = _b_more(s, pools, pools_req, out, raws_req)       # v0.62, аудит B: номер и дата одной записью, даты актов
+    if _cut:
+        out.append(B_LONG_LABEL)
     return list(dict.fromkeys(out))
 
 
@@ -6491,6 +6504,9 @@ _B_REC_RX = re.compile(
     _B_N + _B_WS + r"(?P<n1>" + _B_NUM + r")" + _B_WS + r"(?:," + _B_WS + r")?от" + _B_WS + r"(?P<d1>" + _B_DATE + r")|"
     r"(?<![А-Яа-яЁёA-Za-z])от" + _B_WS + r"(?P<d2>" + _B_DATE + r")" + _B_WS + r"(?:(?:г\.?|года)" + _B_WS + r")?(?:,"
     + _B_WS + r")?" + _B_N + _B_WS + r"(?P<n2>" + _B_NUM + r")", re.I)
+_B_MAX_RECS, _B_MAX_TOKS, _B_MAX_REFS = 12, 60, 12    # R_B (R-07): предел на текст (на Опочке — до 6 ссылок и 5 записей)
+_B_MAX_TEXT = 12000                                     # R_B (R-07): дальше 12 тыс. знаков текст не проверяется
+B_LONG_LABEL = "реквизиты в части текста не проверены — текст слишком длинный"     # сработал любой из пределов выше
 _B_HYPH_RX = re.compile(r"(?<=[0-9A-Za-zА-Яа-яЁё])[-‐‑–][ \t]*\n[ \t]*(?=[0-9A-Za-zА-Яа-яЁё])")
 _B_MON_GEN = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября",
               "декабря")
@@ -6626,7 +6642,17 @@ def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple =
         return out
     covered = " " + " ".join(_tok_norm(x).strip() for x in out) + " "
     res = list(out)
+    seen: set = set()
     for m in _B_REC_RX.finditer(s2):
+        # R_B (R-07): сбойный ответ ИИ с тысячами записей — не больше _B_MAX_RECS разных записей на текст, повторы — один раз
+        rk = (m.group("n1") or m.group("n2") or "", m.group("d1") or m.group("d2") or "")
+        if rk in seen:
+            continue
+        if len(seen) >= _B_MAX_RECS:
+            if B_LONG_LABEL not in res:
+                res.append(B_LONG_LABEL)
+            break
+        seen.add(rk)
         num = (m.group("n1") or m.group("n2") or "").rstrip(".-‐‑–/")
         dt = m.group("d1") or m.group("d2") or ""
         if not num or not re.search(r"\d", num) or re.fullmatch(r"\d{1,3}[-‐‑–]ФЗ", num, re.I):
@@ -6730,6 +6756,14 @@ def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: l
     def span(a: int, b: int) -> str:
         return s[pos[a]: pos[b - 1] + 1].strip()
 
+    budget = [_B_MAX_TOKS]                    # R_B (R-07): не больше _B_MAX_TOKS поисков токенов по пулам на текст
+
+    def spend(n: int = 1) -> bool:
+        budget[0] -= n
+        if budget[0] < 0 and B_LONG_LABEL not in res:
+            res.append(B_LONG_LABEL)
+        return budget[0] >= 0
+
     def add(lab: str, tok: str) -> None:
         nonlocal covered
         if not lab or " " + tok + " " in covered or lab in res:
@@ -6746,6 +6780,8 @@ def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: l
         if _METH_CODE_RX.fullmatch(lab):
             continue                          # «МРР-2017» — прежняя проверка кода методики
         tok = _tok_norm(lab).strip()
+        if " " + tok + " " in covered or not spend():
+            continue
         if not _b_in_pools(tok, every):
             add(lab, tok)
     for rx, grp in ((_B_KAD_RX, 0), (_B_FKKO_RX, "c"), (_B_SUBST_RX, "c")):
@@ -6753,20 +6789,28 @@ def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: l
             a, b = m.span(grp)
             lab = span(a, b)
             tok = _tok_norm(lab).strip()
+            if " " + tok + " " in covered or not spend():
+                continue
             if not (_b_in_pools(tok, pools_req) or _b_in_pools(tok.replace(" ", ""), pools_req)):
                 add(lab, tok)
     for m in _B_ORG_RX.finditer(s2):
         tok = _tok_norm(m.group("name")).strip()
+        if " " + tok + " " in covered or not spend():
+            continue
         if not _b_in_pools(tok, pools_req):
             add(span(m.start(), m.end()), tok)
     for m in _B_LAW1_RX.finditer(s2):
         tok = m.group("n") + " фз"
+        if " " + tok + " " in covered or not spend():
+            continue
         if not _b_in_pools(tok, pools + (_b_reg_pool(),)):
             add(span(m.start(), m.end()), tok)
     for w in _B_IDW_RX.finditer(s2):
         for m in _B_IDTOK_RX.finditer(s2, w.end(), min(len(s2), w.end() + 60)):
             tok = _tok_norm(m.group(0)).strip()
-            if len(re.sub(r"[^0-9a-zа-я]", "", tok)) >= 5 and not _b_in_pools(tok, every):
+            if len(re.sub(r"[^0-9a-zа-я]", "", tok)) < 5 or " " + tok + " " in covered or not spend():
+                continue
+            if not _b_in_pools(tok, every):
                 add(span(m.start(), m.end()), tok)
     rec_spans = [m.span() for m in _B_REC_RX.finditer(s2)]
     for m in _B_LONE_DATE_RX.finditer(s2):
@@ -6780,7 +6824,7 @@ def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: l
         if not p:
             continue
         forms = _b_date_forms(p)
-        if any(" " + f + " " in covered for f in forms):
+        if any(" " + f + " " in covered for f in forms) or not spend(len(forms)):
             continue
         if not any(_b_in_pools(f, pools_req) for f in forms):
             add(span(m.start("d"), m.end("d")), forms[0])
