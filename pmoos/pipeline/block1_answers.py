@@ -824,8 +824,9 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
     try:                                   # v0.62, аудит B-12: посторонние письменности в «стало»
         from ..output.docx_writer import foreign_script
         _fs = foreign_script(shall)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         _fs = []
+        print(f"[ответы] проверка посторонних символов в «стало» не выполнена: {str(e)[:200]}", flush=True)
     if _fs:
         return "убрать из «стало» посторонние символы (" + "; ".join(_fs[:2]) + ") — проверить текст"
     ph = _PLACEHOLDER_RX.search(shall)

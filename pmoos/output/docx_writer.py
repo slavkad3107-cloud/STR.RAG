@@ -2677,6 +2677,30 @@ def _force_rows(plan: list[dict], ix: "_Index", own_pk: str, used: set[int]) -> 
             print(f"[m5] №{e.get('number')}: «Проверено — внести» не применено: {ex}", flush=True)
 
 
+def _drop_repeated_reason(hint0: str, why: str) -> str:
+    """R-F-05 (итоговая проверка v0.62): причина отказа по отметке «внести» печаталась дважды подряд — второй раз в
+    прежней причине строки («…; <та же причина> и внести вручную», «…; при замене: <та же причина>»). Из прежней
+    причины убирается часть (до следующего «; »), которая повторяет причину отказа."""
+    w = (why or "").strip()
+    out = hint0 or ""
+    if len(w) < 12:
+        return out
+    for _ in range(4):
+        i, n = out.find(w), len(w)
+        if i < 0 and len(w) > 60:
+            i, n = out.find(w[:60]), 60
+        if i < 0:
+            break
+        j = out.find("; ", i + n)
+        j = len(out) if j < 0 else j + 2
+        s = out.rfind("; ", 0, i)
+        s = 0 if s < 0 else s + 2
+        if out[s:i].strip() not in ("", "при замене:"):
+            s = i
+        out = (out[:s] + out[j:]).rstrip("; ").strip()
+    return out
+
+
 def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
     """Одна ручная строка с отметкой «Проверено — внести» (см. _force_rows)."""
     hint0 = (e.get("hint") or "").rstrip("; ")
@@ -2693,7 +2717,8 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
 
     def fail(kind: str, why: str) -> None:
         e["force_failed"] = True
-        e["hint"] = f"отмечено «внести», но {kind}: {why}" + (f"; {hint0}" if hint0 else "")
+        h0 = _drop_repeated_reason(hint0, why)        # R-F-05: прежняя причина строки — та же, что причина отказа
+        e["hint"] = f"отмечено «внести», но {kind}: {why}" + (f"; {h0}" if h0 else "")
         # кандидат места остаётся при «место не найдено» и при заглушках (v0.59b, п.1: причина не в месте, а в тексте)
         if kind not in ("место в томе не найдено", "в «стало» остались заглушки", FORCE_META_KIND):
             e.pop("candidate", None)
@@ -6473,8 +6498,9 @@ def preview_corrections(project: str, sources: list) -> dict:
     try:                                          # v0.62 (A-10): ПК по титулам не найдены — строка в предпросмотре
         from ..pipeline.volumes import pk_note
         result["pk_note"] = pk_note(project)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         result["pk_note"] = ""
+        print(f"[m5] строка о пусковых комплексах для предпросмотра не получена: {str(e)[:200]}", flush=True)
     for si, src in enumerate(srcs):
         mine = _volume_answers(answers, srcs, si, src)
         vol = {"volume": src.name, "changes": [], "answers": len(mine)}

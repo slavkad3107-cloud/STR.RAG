@@ -183,7 +183,7 @@ async function switchProject() {
   }
   P = next; localStorage.setItem("strrag_prj", P);
   remarksPath = "";
-  window._placeWarn = "";                    // проверка R_D, R-D-06: предупреждения размещения — от прежнего объекта
+  window._placeWarn = ""; window._placeMissing = {};                    // проверка R_D, R-D-06: предупреждения размещения — от прежнего объекта
   await refreshHeader();
   showTab(0);
 }
@@ -224,7 +224,7 @@ async function reloadProjects(selectName) {
   P = META.projects.includes(selectName) ? selectName : (META.projects[0] || "");
   $("prj").value = P; localStorage.setItem("strrag_prj", P);
   remarksPath = "";
-  window._placeWarn = "";                    // проверка R_D, R-D-06
+  window._placeWarn = ""; window._placeMissing = {};                    // проверка R_D, R-D-06
   await refreshHeader(); showTab(0);
 }
 async function delProject() {
@@ -1003,7 +1003,7 @@ function showAns(i) {
     <label>ГДЕ ПРАВИТЬ (том, пункт, таблица): <input type="text" id="edLoc" value="${esc(ruSec(a.edit_location))}" style="width:100%"></label>
     <h3>КАК ДОЛЖНО БЫТЬ</h3>${(a.ve_override||[]).length ? `<div class="mut">В ${a.ve_override.length > 1 ? "тома" : "том"} ${esc(a.ve_override.join(", "))} идут правки по томам (ниже), а не это поле.</div>` : ""}${ta("edShall", a.edit_shall, 5)}
     <div id="veTopWarn">${veTopWarn(a, a.edit_shall)}</div>
-    <div class="mut">встанет в том: ${pl ? esc(pl) : "нажмите «🔎 Проверить размещение правок» (нужны загруженные тома во ВЫГРУЗКЕ)"}</div>
+    <div class="mut">встанет в том: ${pl ? esc(pl) : placeHint(a)}</div>
     ${blockedNotes((window._previewCh||{})[String(a.number)], (window._placeCands||{})[String(a.number)])}
     ${((window._previewCh||{})[String(a.number)]||[]).length ? `<div class="mut" style="margin-top:4px"><b>ПРЕДПРОСМОТР ПРАВКИ</b> — было → станет (удалённое зачёркнуто красным, добавленное — зелёным; куда и как — в строке над текстом):</div>` +
       window._previewCh[String(a.number)].map(ch => previewBlock(ch, (window._placeCands||{})[String(a.number)])).join("") : ""}
@@ -1213,6 +1213,10 @@ async function checkPlacement() {
       if (c.candidate && c.candidate.text) (cands[String(c.number)] = cands[String(c.number)] || []).push({volume: c.volume_token || v.volume, text: c.candidate.text, score: c.candidate.score, shall, mode: c.candidate.mode || "replace", heading: c.candidate.heading || "", note: c.candidate.note || "", warn: c.candidate.warn || []});
     }
     window._placement = map; window._placeCands = cands; window._previewCh = chs;
+    // R-F-07: ответы к незагруженному тому — карточка говорит «том не загружен», а не «нажмите Проверить размещение»
+    window._placeMissing = {};
+    for (const mv of (r.missing_volumes || [])) for (const n of (mv.numbers || []))
+      (window._placeMissing[String(n)] = window._placeMissing[String(n)] || []).push(String(mv.volume));
     // v0.62, D-01/D-05: тома, которых нет среди загруженных, и сбой перепроверки «было» — предупреждением над списком
     const pw = [...(r.warnings || [])];
     if (r.reverify && r.reverify.error)
@@ -1330,7 +1334,7 @@ async function renderExport() {
   </div>`;
   document.querySelectorAll("[data-cdel]").forEach(b =>
     b.onclick = async () => {
-      try { await api("corr_delete", {project: P, name: b.dataset.cdel}); window._placeWarn = ""; renderExport(); }
+      try { await api("corr_delete", {project: P, name: b.dataset.cdel}); window._placeWarn = ""; window._placeMissing = {}; renderExport(); }
       catch (e) { err(e); }
     });
 }
@@ -1345,7 +1349,7 @@ async function corrUpload(files) {
       if (r.note) notes.push(`${r.saved}: ${r.note}`);
     } catch (e) { bad.push(`⚠ НЕ загружен: ${f.name} — ${e.message}`); }   // D-06: копим, не затираем успехом
   }
-  window._placeWarn = "";                    // проверка R_D, R-D-06: тома сменились — прежнее размещение устарело
+  window._placeWarn = ""; window._placeMissing = {};                    // проверка R_D, R-D-06: тома сменились — прежнее размещение устарело
   if (bad.length) toast(`Загружено томов: ${n}; НЕ загружено: ${bad.length} — причины под кнопкой «Сформировать».`, true);
   else toast(`Загружено томов: ${n}`);
   await renderExport();
@@ -1424,13 +1428,20 @@ async function doExport(kind) {
     // v0.62, D-04: часть сдаточных не обновлена (файл открыт в Excel/Word) — «Готово частично» и какие именно
     const nu = r.not_updated || [];
     $("expMsg").innerHTML = (nu.length ? `<span class="warn">⚠ Готово частично.</span> ` : `<span class="ok">Готово:</span> `) +
-      `${esc(r.path || JSON.stringify(r.paths))}` +
+      `${esc(r.path || Object.values(r.paths || {}).map(p => String(p).split(/[\\/]/).pop()).join(", "))}` +
       (nu.length ? `<div class="warn">⚠ Не обновлены: ${nu.map(esc).join("; ")}</div>` : "") +
       (r.recheck && r.recheck.error ? `<div class="warn">⚠ ${esc(r.recheck.error)}</div>` : "") +
       ` <button class="sec" id="expOpen">Открыть</button>`;
     $("expOpen").onclick = () => openPath(p1);
   } catch (e) { $("expMsg").textContent = "⚠ Не выполнено: " + e.message; err(e); }
   } finally { unlock(); }
+}
+/* R-F-07 (итоговая проверка v0.62): что написать в карточке, когда места правки нет */
+function placeHint(a) {
+  const mv = (window._placeMissing || {})[String(a.number)];
+  if (mv && mv.length)
+    return esc(`том ${mv.join(", ")} не загружен — правка не размещена; загрузите том во ВЫГРУЗКЕ и нажмите «🔎 Проверить размещение правок»`);
+  return "нажмите «🔎 Проверить размещение правок» (нужны загруженные тома во ВЫГРУЗКЕ)";
 }
 async function openPath(p) {
   try { await api("open", {path: p}); } catch (e) { err(e); }

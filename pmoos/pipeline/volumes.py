@@ -4434,8 +4434,11 @@ def volume_address_index(project: str | None) -> dict[str, dict]:
         for tok, fname in oos.items():
             if by_file.get(fname):
                 out[tok] = address_index(by_file[fname], apps_all.get(tok) or {})
-    except Exception:  # noqa: BLE001 — указатель вторичен: без него адрес просто не сверяется
+    except Exception as e:  # noqa: BLE001 — указатель вторичен: без него адрес просто не сверяется
         out = {}
+        # R-F-08: один раз на объект (итог кэшируется) — иначе сверка «адрес не сходится с томом» молча не выполняется
+        print(f"[адрес] указатель пунктов и таблиц томов не построен — сверка адреса правки с томом не выполняется: "
+              f"{str(e)[:200]}", flush=True)
     rec["_addr_index"] = out
     return out
 

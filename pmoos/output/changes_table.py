@@ -80,8 +80,9 @@ def changes_rows(project: str) -> list[dict]:
     try:                                       # v0.62 (проверка R_D, R-D-03): тома, не записанные / не загруженные
         from .docx_writer import unwritten_volumes
         unwr = unwritten_volumes(project)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         unwr = {}
+        print(f"[таблица изменений] незаписанные тома не определены: {str(e)[:200]}", flush=True)
     rows: list[dict] = []
     for a in (load_answers(project) or {}).get("answers", []):
         if a.get("status") == "rejected":

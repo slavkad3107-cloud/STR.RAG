@@ -301,8 +301,9 @@ def _mark_unconfirmed(body: str, a: dict) -> str:
                     new = b_defuse_record(t[_s:_e], note)
                     t = t[:_s] + new + t[_e:]
                     p = _s + len(new)
-                except Exception:  # noqa: BLE001 — без заглушки: только пометка
-                    pass
+                except Exception as e:  # noqa: BLE001 — без заглушки: только пометка
+                    print(f"[сдаточные] заглушка на неподтверждённой дате не поставлена (осталась пометка): "
+                          f"{str(e)[:200]}", flush=True)
             t = _put_mark(t, p, f"[⚠ {note}]")
             continue
         t = _put_mark(t, p, MARK_ENT)           # с конца: места пометок впереди не сдвигаются
@@ -635,6 +636,9 @@ _FVOL_CHAIN_RX = re.compile(r"(?<![А-Яа-яЁё])[Тт]ом(?:ах|ами|ам
                             r"(?:\s*(?:,|;|и|[-–—])\s*" + _FVOL_NUM + r")*)")
 
 
+_STANDING_MARK_RX = re.compile(r"\[[◈⚠?][^\[\]\n]{0,400}\]")       # пометка программы, уже стоящая в тексте
+
+
 def _mark_fvol(t: str, a: dict) -> str:
     """v0.62 (A-03): «Том 6.2 [⚠ другой том ООС], приложение 4.2» — после номера тома ООС из foreign_volume_refs
     ответа (не том-адресат и не том замечания). Поля нет (ответ прежней версии) — текст как есть.
@@ -644,9 +648,14 @@ def _mark_fvol(t: str, a: dict) -> str:
     if not t or not (refs or soft):
         return t
     ins: dict[int, str] = {}
+    # R-F-03 (итоговая проверка): внутри уже стоящих пометок «[◈ подставлено из …: том 6.3, стр. 22 — проверить]»,
+    # «[⚠ …]», «[? …]» том не помечается — иначе пометка вставала внутрь пометки
+    marks = [(mm.start(), mm.end()) for mm in _STANDING_MARK_RX.finditer(t)]
     for m in _FVOL_CHAIN_RX.finditer(t):
         base = m.start(1)
         for nm in re.finditer(r"(?<![\d.])" + _FVOL_NUM + r"(?![\d])", m.group(1)):
+            if any(s <= base + nm.start() < e for s, e in marks):
+                continue
             if nm.group(0) in refs or nm.group(0) in soft:
                 ins[base + nm.end()] = MARK_FVOL if nm.group(0) in refs else MARK_FVOL_SOFT
     for pos in sorted(ins, reverse=True):
