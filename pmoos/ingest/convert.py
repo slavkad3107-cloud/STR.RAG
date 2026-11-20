@@ -54,30 +54,54 @@ def word_version() -> float:
         return 0.0
 
 
+_LO_PROFILES: list[Path] = []      # свои профили LibreOffice этого процесса (удаляются при выходе)
+
+
+def _lo_profile(fresh: bool = False) -> Path:
+    """Свой профиль LibreOffice для переводов программы (v0.62). С общим профилем пользователя перевод молча не
+    создавал .docx, если LibreOffice уже открыт у пользователя или идёт второй перевод (два из четырёх одновременных
+    переводов падали с «LibreOffice не создал .docx»). Профиль — во временной папке, один на процесс; fresh — новый
+    (для повтора после сбоя)."""
+    import atexit
+    import os
+    import tempfile
+    if _LO_PROFILES and not fresh:
+        return _LO_PROFILES[0]
+    d = Path(tempfile.gettempdir()) / f"strrag_lo_{os.getpid()}_{len(_LO_PROFILES)}"
+    if not _LO_PROFILES:
+        atexit.register(lambda: [shutil.rmtree(p, ignore_errors=True) for p in _LO_PROFILES])
+    _LO_PROFILES.append(d)
+    return d
+
+
 def _convert_via_soffice(src: Path, dst_dir: Path, timeout: int = 900) -> Path:
     exe = soffice_path()
     if not exe:
         raise RuntimeError("LibreOffice не найден")
-    args = [exe, "--headless", "--norestore"]
-    if src.suffix.lower() == ".pdf":
-        args.append("--infilter=writer_pdf_import")
-    args += ["--convert-to", "docx:MS Word 2007 XML", "--outdir", str(dst_dir), str(src)]
-    # v0.62 (D-06): по таймауту снимается ВСЁ дерево процессов этого перевода (soffice.exe → soffice.bin), иначе
-    # зависший soffice.bin держал профиль LibreOffice, и следующие переводы тоже вставали
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=_NOWIN)
-    try:
-        so, se = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, creationflags=_NOWIN)
-        try:
-            proc.communicate(timeout=10)
-        except Exception:  # noqa: BLE001
-            pass
-        raise TimeoutError(f"LibreOffice не ответил за {timeout} с")
     out = dst_dir / (src.stem + ".docx")
-    if not out.exists():
-        raise RuntimeError((se or so or "LibreOffice не создал .docx")[:300])
-    return out
+    last = ""
+    for attempt in range(2):          # второй заход — с новым профилем (первый мог не успеть создать свой)
+        args = [exe, "-env:UserInstallation=" + _lo_profile(fresh=attempt > 0).as_uri(), "--headless", "--norestore"]
+        if src.suffix.lower() == ".pdf":
+            args.append("--infilter=writer_pdf_import")
+        args += ["--convert-to", "docx:MS Word 2007 XML", "--outdir", str(dst_dir), str(src)]
+        # v0.62 (D-06): по таймауту снимается ВСЁ дерево процессов этого перевода (soffice.exe → soffice.bin), иначе
+        # зависший soffice.bin держал профиль LibreOffice, и следующие переводы тоже вставали
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=_NOWIN)
+        try:
+            so, se = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, creationflags=_NOWIN)
+            try:
+                proc.communicate(timeout=10)
+            except Exception:  # noqa: BLE001
+                pass
+            raise TimeoutError(f"LibreOffice не ответил за {timeout} с")
+        if out.exists():
+            return out
+        last = (se or so or "LibreOffice не создал .docx")[:300]
+        print(f"[convert] LibreOffice не создал .docx для «{src.name}» (попытка {attempt + 1} из 2): {last[:160]}", flush=True)
+    raise RuntimeError(last or "LibreOffice не создал .docx")
 
 
 def _convert_via_word(src: Path, dst: Path, timeout: int = 900) -> None:
