@@ -358,3 +358,104 @@ def test_d14_deleted_object_data_do_not_return_to_namesake(monkeypatch):
         assert _files_in_base("Труба") == {"Свежий.txt"}
     finally:
         V._close_all()
+
+
+# ─────────────────────────── D-04 (остаток): одиночная выгрузка при открытом файле ───────────────────────────
+class _Held:
+    """Файл «открыт в Excel»: другим разрешено только чтение — запись даёт PermissionError, как у открытого документа."""
+
+    def __init__(self, path):
+        self.path, self.h = str(path), None
+
+    def __enter__(self):
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                    wintypes.DWORD, wintypes.HANDLE]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.k32 = k32
+        self.h = k32.CreateFileW(self.path, 0x80000000 | 0x40000000, 1, None, 3, 0x80, None)
+        assert self.h not in (None, wintypes.HANDLE(-1).value), "не удалось занять файл"
+        return self
+
+    def __exit__(self, *a):
+        self.k32.CloseHandle(self.h)
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="блокировка файла открытой программой — поведение Windows")
+def test_d04_single_export_with_file_open_in_excel_gives_clear_reason():
+    import app.gui.server as S
+    from pathlib import Path
+    from pmoos.pipeline import block1_answers as B
+    B._save("Д04", {"answers": [{"number": "1", "remark": "з", "answer": "о", "status": "accepted",
+                                 "missing_data": "нет справки о фоне"}]})
+    first = Path(S.api_export({}, {"project": "Д04", "kind": "gaps"})["path"])
+    assert first.exists()
+    with _Held(first):
+        with pytest.raises(RuntimeError) as ei:            # на v0.62: PermissionError «[Errno 13] Permission denied: 'C:\\…'»
+            S.api_export({}, {"project": "Д04", "kind": "gaps"})
+    msg = str(ei.value)
+    assert first.name in msg and "открыт в другой программе" in msg and "Errno" not in msg
+    assert Path(S.api_export({}, {"project": "Д04", "kind": "gaps"})["path"]).exists()   # закрыли — выгрузка проходит
+
+
+# ─────────────────────────── D-17в: одно действие записи на объект — и с двух вкладок ───────────────────────────
+def test_d17_second_write_from_another_tab_is_refused(monkeypatch):
+    import threading
+    import app.gui.server as S
+    started, release, done = threading.Event(), threading.Event(), []
+
+    def slow(q, body):
+        started.set()
+        release.wait(10)
+        return {"names": [], "failed": [], "outputs": [], "report": {}}
+    monkeypatch.setattr(S, "_corr_write_do", slow)
+    monkeypatch.setattr(S, "_export_do", slow)
+    t = threading.Thread(target=lambda: done.append(S.api_corr_write({}, {"project": "Вкл"})))
+    t.start()
+    assert started.wait(5)
+    with pytest.raises(RuntimeError) as ei:                # вторая вкладка браузера, тот же объект
+        S.api_corr_write({}, {"project": "Вкл"})
+    assert "уже выполняется" in str(ei.value) and "вкладке" in str(ei.value)
+    release.set()
+    t.join(10)
+    assert done and S.api_corr_write({}, {"project": "Вкл"})["names"] == []     # первая закончилась — можно снова
+    # выгрузка сдаточных — то же; сбой внутри действия замок не оставляет
+    monkeypatch.setattr(S, "_export_do", lambda q, b: (_ for _ in ()).throw(ValueError("сбой")))
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            S.api_export({}, {"project": "Вкл", "kind": "gaps"})
+    assert not S._ACTIVE
+
+
+# ─────────────────────────── «идёт» при чужом процессе с тем же номером ───────────────────────────
+def test_stale_running_state_with_foreign_process_under_same_pid(monkeypatch):
+    from datetime import timedelta
+    import app.gui.server as S
+    import pmoos.index.indexer as I
+    import pmoos.core.session_guard as G
+    monkeypatch.setattr(I, "_pid_alive", lambda pid: True)          # процесс с таким номером жив…
+    monkeypatch.setattr(S, "_FOREIGN_CACHE", {})
+    asked = []
+
+    def cmdline(pid):
+        asked.append(pid)
+        return cmds[pid]
+    monkeypatch.setattr(G, "_cmdline", cmdline)
+    old = (datetime.now() - timedelta(minutes=10)).isoformat(timespec="seconds")
+    cmds = {4321: r"C:\Windows\System32\svchost.exe -k netsvcs",                # …но это чужая программа
+            4322: r"C:\venv\Scripts\python.exe -m pmoos.pipeline.block1_answers --project X", 4323: ""}
+    written = []
+    st = S._stale_fix({"status": "running", "pid": 4321, "heartbeat": old}, written.append, "Индексация")
+    assert st["status"] == "paused" and "прервал" in st["message"] and written     # на v0.62: «идёт» навсегда
+    for pid in (4322, 4323):                               # наш процесс (завис, но жив) и «не узнали» — не трогаем
+        st = S._stale_fix({"status": "running", "pid": pid, "heartbeat": old}, written.append, "Поиск ответов")
+        assert st["status"] == "running"
+    n = len(asked)
+    fresh = datetime.now().isoformat(timespec="seconds")
+    st = S._stale_fix({"status": "running", "pid": 4321, "heartbeat": fresh}, written.append, "Индексация")
+    assert st["status"] == "running"                       # пульс свежий — командную строку не спрашиваем
+    S._stale_fix({"status": "running", "pid": 4322, "heartbeat": old}, written.append, "Поиск ответов")
+    assert len(asked) == n                                 # и не чаще раза в минуту на процесс

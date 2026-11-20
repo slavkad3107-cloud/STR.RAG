@@ -56,6 +56,28 @@ def _log(msg: str) -> None:
 _JOBS: dict[str, dict] = {}
 _JOBS_LOCK = threading.Lock()
 
+# v0.63, D-17в: действия записи, идущие в процессе сервера, — не больше одного на объект (и с двух вкладок браузера)
+_ACTIVE: set = set()
+
+
+class _single:
+    """with _single("corr_write", объект, текст_отказа): … — второе такое же действие по объекту не запускается."""
+
+    def __init__(self, action: str, project: str, text: str):
+        self.key, self.text = (action, project), text
+
+    def __enter__(self):
+        with _JOBS_LOCK:
+            if self.key in _ACTIVE:
+                raise RuntimeError(self.text)
+            _ACTIVE.add(self.key)
+        return self
+
+    def __exit__(self, *exc):
+        with _JOBS_LOCK:
+            _ACTIVE.discard(self.key)
+        return False
+
 
 def _cfg():
     from pmoos.config import load_config
@@ -389,7 +411,7 @@ def _stale_fix(st: dict, write, label: str, log=None) -> dict:
     from pmoos.index.indexer import _pid_alive
     pid = int(st.get("pid") or 0)
     if pid:
-        if _pid_alive(pid):
+        if _pid_alive(pid) and not _pid_foreign(pid, st):
             return st
         why = f"процесс {pid} завершился"
     else:
@@ -422,6 +444,36 @@ def _stale_fix(st: dict, write, label: str, log=None) -> dict:
     except Exception:  # noqa: BLE001
         pass
     return st
+
+
+# v0.63: после перезагрузки компьютера посреди индексации / ответов / генерации номер процесса из файла состояния мог
+# достаться другой программе. Проверка «процесс жив» отвечала «да», и статус навсегда оставался «идёт» (индексация при
+# этом не запускалась: «уже идёт»). Признак: пульса нет дольше 3 минут (он бьётся каждые 5 с), а командная строка
+# процесса — не наша. Командную строку узнаём не чаще раза в минуту на процесс.
+_FOREIGN_CACHE: dict[int, tuple[float, bool]] = {}
+
+
+def _pid_foreign(pid: int, st: dict) -> bool:
+    import time
+    from datetime import datetime
+    try:
+        age = (datetime.now() - datetime.fromisoformat(st.get("heartbeat") or st.get("updated_at") or "")).total_seconds()
+    except (ValueError, TypeError):
+        return False                            # пульса нет вовсе — как раньше, верим номеру процесса
+    if age < 180:
+        return False
+    hit = _FOREIGN_CACHE.get(pid)
+    now = time.monotonic()
+    if hit and now - hit[0] < 60:
+        return hit[1]
+    try:
+        from pmoos.core.session_guard import _cmdline
+        cmd = (_cmdline(pid) or "").lower()
+    except Exception:  # noqa: BLE001
+        cmd = ""
+    foreign = bool(cmd) and "pmoos" not in cmd  # не узнали командную строку — не трогаем
+    _FOREIGN_CACHE[pid] = (now, foreign)
+    return foreign
 
 
 def api_answers_state(q, body):
@@ -975,6 +1027,23 @@ def api_decide(q, body):
 
 
 def api_export(q, body):
+    """v0.63. D-04 (остаток): одиночная кнопка выгрузки при открытом в Word/Excel файле отвечала «[Errno 13] Permission
+    denied: 'C:\\…'» — теперь понятная причина, как у «Все сдаточные документы». D-17в: вторая такая же выгрузка по
+    тому же объекту (другая вкладка браузера), пока идёт первая, не запускается."""
+    p = str(body.get("project") or "")
+    with _single("export", p, "выгрузка документов по этому объекту уже выполняется (возможно, в другой вкладке "
+                              "браузера) — дождитесь её окончания"):
+        try:
+            return _export_do(q, body)
+        except PermissionError as e:
+            from pmoos.output.docx_writer import busy_text
+            nm = Path(str(getattr(e, "filename", "") or "")).name
+            raise RuntimeError(busy_text([nm], again="нажмите кнопку ещё раз") if nm else
+                               "файл результата открыт в другой программе (Word, Excel) — закройте его и нажмите "
+                               "кнопку ещё раз") from e
+
+
+def _export_do(q, body):
     p, kind = body["project"], body.get("kind")
     if kind == "answers_docx":
         from pmoos.output.answers_table import build_answers_table_docx as f
@@ -1148,6 +1217,15 @@ def api_corr_preview(q, body):
 
 
 def api_corr_write(q, body):
+    """v0.63, D-17в: «Сформировать откорректированный раздел» с двух вкладок браузера запускал два прохода записи в
+    одни и те же файлы (защита v0.62 — только кнопка на своей странице). Второй запрос, пока идёт первый, отклоняется."""
+    with _single("corr_write", str(body.get("project") or ""),
+                 "запись откорректированного раздела уже выполняется (возможно, в другой вкладке браузера) — "
+                 "дождитесь её окончания"):
+        return _corr_write_do(q, body)
+
+
+def _corr_write_do(q, body):
     """СФОРМИРОВАТЬ откорректированный раздел: *_КОРР.docx с правками
     («было»→«стало» по месту с жёлтой заливкой; остальное — по якорям)."""
     from pmoos.output.docx_writer import write_corrected_volumes
