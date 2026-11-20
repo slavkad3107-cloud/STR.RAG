@@ -483,7 +483,22 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
             if not _reindex_allowed(project, cfg, state, confirm_lost, store=store):
                 store.close()
                 return state
-            dropped = store.drop_collection(project)
+            try:
+                dropped = store.drop_collection(project)
+            except RuntimeError as e:
+                # круг 2 (R-D63-04): причина по делу (раньше — «Не удалось загрузить модель/векторную БД: … 'C:\…
+                # Проверьте, что установлены зависимости (запустите install.bat…»). Коллекцию возвращаем в список
+                # базы: её файл остался, поиск работает по прежним данным
+                print(f"[indexer] переиндексация с нуля не начата: {e}", flush=True)
+                try:
+                    store.ensure_collection(project)
+                except Exception as e2:  # noqa: BLE001
+                    print(f"[indexer] коллекция не возвращена в список базы: {e2}", flush=True)
+                store.close()
+                state.update({"status": "error", "pid": 0,
+                              "message": f"✗ Переиндексация не начата, база не стёрта: {e}"})
+                write_state(project, state)
+                return state
             try:  # BM25-кэш от старой коллекции больше не валиден
                 (paths["root"] / "bm25_corpus.pkl").unlink(missing_ok=True)
             except OSError:

@@ -215,8 +215,13 @@ def collection_listed(name: str) -> bool:
         pass
     # v0.63, D-14: коллекции в списке нет, а папка с её данными осталась (так «удаляли» версии до 0.63: Windows не давал
     # стереть открытый файл) — при создании коллекции с тем же именем эти данные вернулись бы
+    # круг 2 (R-D63-04): сверяется настоящее имя папки на диске — путь с точкой в конце («pmoos_X.») открыл бы папку
+    # ДРУГОЙ коллекции («pmoos_X»)
     try:
-        return (qdrant_dir() / "collection" / cn / "storage.sqlite").exists()
+        from pathlib import Path
+        from .index.vectorstore import real_collection_entry
+        entry = real_collection_entry(qdrant_dir() / "collection", cn)
+        return entry is not None and (Path(entry.path) / "storage.sqlite").exists()
     except OSError:
         return False
 

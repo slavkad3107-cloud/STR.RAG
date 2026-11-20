@@ -602,3 +602,97 @@ def test_r2_leftover_flag_meaning_in_neighbour_cases(monkeypatch):
         assert "Свой.txt" in _files_in_base("Битый") and not leftover_flag("Битый").exists()
     finally:
         V._close_all()
+
+
+# ─────────────────────────── круг 2, R-D63-04: чужая папка под именем-двойником ───────────────────────────
+@pytest.mark.skipif(__import__("os").name != "nt", reason="точки в конце имени и связи папок — поведение Windows")
+def test_r4_name_with_trailing_dot_or_link_never_touches_another_folder(monkeypatch, tmp_path):
+    import subprocess
+    import app.gui.server as S
+    import pmoos.index.vectorstore as V
+    from pmoos.config import load_config
+    from pmoos.paths import qdrant_dir
+    from pmoos.projects import collection_listed, drop_leftover_collection
+    I = _index_env(monkeypatch)
+    link = None
+    try:
+        _put("ОПОЧКА", "Том.txt", "Протяжённость участка 5,92 км. ")
+        I.run_indexing("ОПОЧКА")
+        V._close_all()
+        root = qdrant_dir() / "collection"
+        live = root / V.collection_name("ОПОЧКА")
+        orphan = root / "pmoos_"                               # папка без записи в списке базы (опыт E3 проверяющего)
+        orphan.mkdir()
+        (orphan / "storage.sqlite").write_bytes(b"x")
+        assert (root / "pmoos_ОПОЧКА.").exists()               # Windows: путь с точкой открывает папку без точки
+        # «ОПОЧКА.» — не остаток и не удаляется; «.» не удаляет папку «pmoos_»
+        assert collection_listed("ОПОЧКА.") is False and collection_listed(".") is False
+        assert drop_leftover_collection("ОПОЧКА.") == ""
+        store = V.VectorStore(load_config(), dim=8)
+        try:
+            for bad in ("ОПОЧКА.", ".", "ОПОЧКА .", "ОПОЧКА..."):
+                with pytest.raises(RuntimeError) as ei:
+                    store.drop_collection(bad)
+                assert "заканчивается точкой" in str(ei.value)
+            assert store.drop_collection("ОПОЧК") is False     # соседнее имя (начало другого) — ничего не удаляет
+        finally:
+            store.close()
+        assert (live / "storage.sqlite").exists() and (orphan / "storage.sqlite").exists()
+        assert _files_in_base("ОПОЧКА") == {"Том.txt"}
+        # «+ Новый» не принимает имя с точкой в конце; точка внутри имени — можно
+        for bad in ("ОПОЧКА.", "Объект .", "..."):
+            with pytest.raises(ValueError) as ei:
+                S.api_project_new({}, {"name": bad})
+            assert "заканчиваться точкой" in str(ei.value)
+        assert S.api_project_new({}, {"name": "Объект v1.2"})["ok"] is True
+        # папка коллекции — связь на другое место: своё сообщение, цель цела
+        target = tmp_path / "другой диск"
+        target.mkdir()
+        (target / "storage.sqlite").write_bytes(b"data")
+        link = root / V.collection_name("Связь")
+        r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
+        assert r.returncode == 0, r.stdout.decode("cp866", "replace")
+        assert collection_listed("Связь") is True              # данные под этим именем в базе есть
+        store = V.VectorStore(load_config(), dim=8)
+        try:
+            with pytest.raises(RuntimeError) as ei:
+                store.drop_collection("Связь")
+        finally:
+            store.close()
+        msg = str(ei.value)
+        assert "связь (ссылка) на другое место" in msg and "занят другой программой" not in msg   # было: «…Cannot call rmtree on a symbolic link»
+        assert (target / "storage.sqlite").read_bytes() == b"data"
+    finally:
+        V._close_all()
+        if link is not None and link.exists():
+            subprocess.run(["cmd", "/c", "rmdir", str(link)], capture_output=True)
+
+
+def test_r4_busy_file_during_reindex_gives_plain_reason_and_keeps_base(monkeypatch):
+    import pmoos.index.vectorstore as V
+    from pmoos.paths import qdrant_dir
+    I = _index_env(monkeypatch)
+    fh = None
+    try:
+        _put("Занят", "А.txt", "Протяжённость участка 5,92 км. ")
+        I.run_indexing("Занят")
+        V._close_all()
+        _put("Занят", "А.txt", "Протяжённость участка 5,92 км. ")      # документ базы снова в загрузках — сверка пройдена
+        _put("Занят", "Б.txt", "Площадь отвода 14,1 га. ")
+        fh = open(qdrant_dir() / "collection" / V.collection_name("Занят") / "storage.sqlite", "rb")   # файл держит другая программа
+        st = I.run_indexing("Занят", reindex=True)
+        V._close_all()
+        msg = st["message"]
+        assert st["status"] == "error" and "Переиндексация не начата, база не стёрта" in msg
+        assert "файл базы занят другой программой" in msg and "storage.sqlite" in msg
+        assert "install.bat" not in msg and "зависимости" not in msg and ":\\" not in msg        # без хвоста не к делу и без обрывка пути
+        fh.close()
+        fh = None
+        assert _files_in_base("Занят") == {"А.txt"}                    # база цела и по-прежнему в списке — поиск работает
+        st = I.run_indexing("Занят", reindex=True)                      # файл освободился — повтор проходит
+        V._close_all()
+        assert st["status"] == "done" and _files_in_base("Занят") == {"А.txt", "Б.txt"}
+    finally:
+        if fh is not None:
+            fh.close()
+        V._close_all()

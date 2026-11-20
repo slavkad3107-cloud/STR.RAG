@@ -84,32 +84,81 @@ def _close_local_storage(client, name: str) -> None:
             print(f"[vectorstore] файл коллекции {name} не закрыт перед удалением: {e}", flush=True)
 
 
+def unsafe_name(name: str) -> bool:
+    """Круг 2 (R-D63-04): имя, которое Windows считает ДРУГИМ именем папки — точки и пробелы в конце отбрасываются
+    («pmoos_X.» открывает папку «pmoos_X»). С такими именами программа ничего не удаляет."""
+    s = str(name)
+    return s != s.rstrip(". ") or not s.strip(". ")
+
+
+def real_collection_entry(root, name: str):
+    """Настоящая запись каталога root с этим именем (без учёта регистра) или None. Сверяются ИМЕНА ЗАПИСЕЙ, а не «открывается
+    ли путь»: путь с точкой в конце, коротким именем 8.3 или иным двойником открывает ЧУЖУЮ папку."""
+    import os
+    if unsafe_name(name):
+        return None
+    try:
+        with os.scandir(root) as it:
+            for e in it:
+                if e.name.casefold() == str(name).casefold():
+                    return e
+    except OSError:
+        return None
+    return None
+
+
+def _is_link(entry) -> bool:
+    """Запись каталога — связь (symlink / junction), а не настоящая папка. Не узнали — считаем связью (не трогаем)."""
+    try:
+        if entry.is_symlink():
+            return True
+        return bool(getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400)   # REPARSE_POINT
+    except OSError:
+        return True
+
+
 def _purge_local_dir(client, name: str) -> bool:
-    """Удалить папку данных коллекции, если она осталась. → True — папка была и удалена; False — её не было. Удалить
-    не удалось (файл держит другая программа) — RuntimeError: иначе «удалено» сообщалось бы при живых данных."""
+    """Удалить папку данных коллекции, если она осталась. → True — папка была и удалена; False — её не было (или это
+    папка другой коллекции). Удалить не удалось (файл держит другая программа, папка — связь) — RuntimeError: иначе
+    «удалено» сообщалось бы при живых данных."""
     import gc
+    import os
     import shutil
+    from pathlib import Path
     d = _local_collection_dir(client, name)
-    if d is None or not d.exists():
+    if d is None:
+        return False
+    entry = real_collection_entry(d.parent, name)
+    if entry is None:                           # настоящей папки с таким именем нет (в т. ч. имя-двойник чужой папки)
         return False
     # Windows не различает регистр букв в именах папок: «папка есть» может означать папку ЖИВОЙ коллекции объекта,
     # имя которого отличается только регистром («ОПОЧКА» и «Опочка»), — её не трогаем
     live = getattr(getattr(client, "_client", None), "collections", None) or {}
     if any(str(n).casefold() == name.casefold() for n in live):
         return False
+    try:
+        inside = os.path.samefile(os.path.dirname(os.path.realpath(entry.path)), os.path.realpath(d.parent))
+    except OSError:
+        inside = False
+    if _is_link(entry) or not inside:
+        raise RuntimeError(f"данные поиска не удалены: папка «{entry.name}» в базе — связь (ссылка) на другое место; "
+                           f"такие папки программа не удаляет. Удалите связь вручную и повторите")
+    target = Path(entry.path)
     err: Exception | None = None
     for i in range(4):
         try:
-            shutil.rmtree(d)
+            shutil.rmtree(target)
         except OSError as e:
             err = e
             gc.collect()                        # отпустить незакрытые подключения к файлу в этом процессе
             time.sleep(0.3 * (i + 1))
-        if not d.exists():
+        if not target.exists():
             print(f"[vectorstore] папка данных коллекции {name} удалена", flush=True)
             return True
-    raise RuntimeError(f"данные поиска не удалены — файл базы занят другой программой ({str(err)[:160]}). Закройте "
-                       f"второе окно программы и повторите")
+    why = str(getattr(err, "strerror", "") or type(err).__name__).rstrip(". ")
+    fn = Path(str(getattr(err, "filename", "") or "")).name
+    raise RuntimeError(f"данные поиска не удалены — файл базы занят другой программой ({why}"
+                       f"{': ' + fn if fn else ''}). Закройте второе окно программы и повторите")
 
 
 class VectorStore:
@@ -192,8 +241,12 @@ class VectorStore:
     def drop_collection(self, project: str) -> bool:
         """Полностью удалить коллекцию проекта (для переиндексации «с нуля» —
         напр. при смене режима чанкинга). Возвращает True, если была удалена."""
-        c = self.client()
         name = collection_name(project)
+        if self.cfg.get("qdrant.mode", "embedded") != "server" and unsafe_name(name):
+            # круг 2 (R-D63-04): сама встроенная база удалила бы папку по этому пути — а это папка ДРУГОЙ коллекции
+            raise RuntimeError(f"данные поиска не удалены: название объекта «{project}» заканчивается точкой или "
+                               f"пробелом — Windows не отличает его папку от папки объекта без них")
+        c = self.client()
         existing = {col.name for col in c.get_collections().collections}
         if name not in existing:
             # v0.63, D-14: в списке базы коллекции нет, а папка с её данными осталась (так «удаляли» прежние версии) —

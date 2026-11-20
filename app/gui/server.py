@@ -114,6 +114,9 @@ def api_project_new(q, body):
     name = str(body.get("name", "")).strip()
     if not name:
         raise ValueError("пустое имя проекта")
+    if name != name.rstrip(". "):               # круг 2 (R-D63-04): Windows отбрасывает точку в конце имени папки —
+        raise ValueError("название объекта не должно заканчиваться точкой: Windows не отличает папку «X.» от «X», "
+                         "и объект делил бы файлы и базу с объектом без точки")
     # v0.62, D-14: новый объект с именем удалённого — его оставшиеся данные поиска удалить (или предупредить)
     from pmoos.projects import _dir_nocreate, _read, drop_leftover_collection
     from pmoos.paths import slugify
