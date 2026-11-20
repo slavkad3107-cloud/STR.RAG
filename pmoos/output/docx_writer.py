@@ -7968,6 +7968,20 @@ def _b_history(s: str, a: int, b: int) -> bool:
     return bool(_B_HIST_AFTER_RX.match(s, b))
 
 
+# v0.63 (B, п. 4): «Правительства» без названия — сразу за словом «от <дата>», дата или «№» (не «Правительства Москвы»,
+# «Правительства Псковской области»); последнее упоминание правительства перед номером
+_B_GOV_BARE_RX = re.compile(r"(?<![а-яё])правительств[а-яё]*\s+(?:от\s*)?(?:\d[^№]{0,40})?№?\s*$", re.I)
+_B_ACT_DATE = r"(\d{1,2}\.\d{1,2}\.(?:19|20)\d{2}|\d{1,2}\s+[а-яё]+\s+(?:19|20)\d{2})"
+
+
+def _b_act_date(before: str, after: str) -> str:
+    """Дата акта у номера: «от Д [г.] № N» вплотную перед номером, иначе «№ N от Д» сразу после → ДД.ММ.ГГГГ или «»
+    (те же правила, что в stale_normatives_at)."""
+    mm_ = re.search(r"от\s*" + _B_ACT_DATE + r"\s*(?:г\.?|года)?\s*$", (before or "")[-60:], re.I) or \
+        re.match(r"\s*от\s*" + _B_ACT_DATE, (after or "")[:40], re.I)
+    return _date_norm(_DATE_ANY_RX.match(mm_.group(1))) if mm_ else ""
+
+
 def stale_normatives_at(text: str) -> list[tuple[int, int, str, str]]:
     """R_B (допроверка, п. 3–4): найденные вхождения [(начало, конец, ссылка, пометка)]: сначала стандарты и своды
     правил по движку справочника — каждое вхождение обозначения ((-1, -1) — дословно в тексте не найдено), затем акты по
@@ -8008,9 +8022,14 @@ def stale_normatives_at(text: str) -> list[tuple[int, int, str, str]]:
         # R_B: тот же номер целиком («№ 536/пр» Минстроя — не «№ 536» Минприроды) и тот же орган, названный перед номером
         # (приказ МЧС № 50, постановление Администрации района № 17 — не акты справочника); орган не назван — не судим
         okey = _b_organ_key(before[-120:], _B_ORGAN_RXS_B09)
-        items = [it for it in items
-                 if re.sub(r"[\W_]", "", num.lower()) == re.sub(r"[\W_]", "", str(it.get("id") or "").lower().rsplit("№", 1)[-1])
-                 and okey and _b_organ_ok(okey, it)]
+        _same_num = [it for it in items
+                     if re.sub(r"[\W_]", "", num.lower()) == re.sub(r"[\W_]", "", str(it.get("id") or "").lower().rsplit("№", 1)[-1])]
+        items = [it for it in _same_num if okey and _b_organ_ok(okey, it)]
+        if not items and okey == "регион" and _B_GOV_BARE_RX.search(before[-120:]):
+            # v0.63 (B, п. 4): «постановление Правительства от 13.09.2016 № 913» — «РФ» не названо и региона нет, а дата
+            # та же, что у записи справочника об акте Правительства РФ: это он (без даты или с другой датой — не судим)
+            _d = _b_act_date(before, s[m.end(): m.end() + 40])
+            items = [it for it in _same_num if _d and str(it.get("date") or "") == _d and _b_item_organ(it) == "правительство"]
         if not items:
             continue
         # дата этого акта: «от Д [г.] № N» вплотную перед номером, иначе «№ N от Д» сразу после (в перечне «№ 913, от 29 июня
