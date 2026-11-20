@@ -1234,7 +1234,8 @@ def test_v056_defuse_requisites_and_registry_date(tmp_path, monkeypatch):
     n = [x for x in n if "881" not in x and "913" not in x]
     t, defused, remaining = DW._defuse_requisites("договор № 04-12345 от 12.03.2023 с ООО «Бетон-Рециклинг» по СП 2.1.6.279-2015", n + ["СП 2.1.6.279-2015"])
     assert t.count("____ (уточнить)") == 2 and remaining == ["название документа «Методика расчёта дорожного движения»", "СП 2.1.6.279-2015"]
-    # сквозной: правка с выдуманной лицензией вносится с заглушкой и помечается в перечне
+    # сквозной: правка с выдуманной лицензией в том НЕ вносится (v0.63, B, п. 2: раньше — «⚠ заменено, реквизиты заменены
+    # заглушками»; недоделанный текст в том не попадает) — вручную с причиной, в ручном разделе — «стало» с заглушками
     monkeypatch.setenv("PMOOS_DATA_DIR", str(tmp_path))
     from docx import Document
     from pmoos.paths import project_paths
@@ -1254,9 +1255,14 @@ def test_v056_defuse_requisites_and_registry_date(tmp_path, monkeypatch):
     outs, failed = DW.write_corrected_volumes("Обезвр", [str(src)])
     paras = [p.text for p in _all_out_paras(outs[0])]
     body = "\n".join(paras).split("ТРЕБУЮЩИЕ РУЧНОГО РАЗМЕЩЕНИЯ")[0]
-    assert "ЭкоТранс-Сервис" not in body and "____ (уточнить)" in body
+    assert "ЭкоТранс-Сервис" not in body and "____ (уточнить)" not in body
+    assert "Отходы передаются специализированной организации по договору." in body          # текст тома не тронут
     rows = {r["number"]: r for r in DW.last_report("Обезвр")["volumes"][0]["rows"]}
-    assert rows["1"]["status"].startswith("⚠ заменено, реквизиты заменены заглушками")
+    assert rows["1"]["status"] == "вручную", rows["1"]
+    assert "в «стало» остались заглушки: «____ (уточнить)» (её программа поставила вместо неподтверждённых реквизитов: " \
+        in rows["1"]["note"] and "впишите значение и внесите вручную" in rows["1"]["note"], rows["1"]["note"]
+    manual = "\n".join(paras).split("ТРЕБУЮЩИЕ РУЧНОГО РАЗМЕЩЕНИЯ")[1]
+    assert "____ (уточнить)" in manual and "ЭкоТранс-Сервис" not in manual.split("СТАЛО:")[-1]   # назван только в причине
 
 
 def test_v056_reflag_volume_is_not_a_source_and_requisites_defused(tmp_path, monkeypatch):
@@ -1276,7 +1282,7 @@ def test_v056_reflag_volume_is_not_a_source_and_requisites_defused(tmp_path, mon
     answers[0]["edit_was"] = "Категория земель принята по ГОСТ."
     V._reflag("Рефл", answers, texts)
     assert "ст. 87" in (answers[0].get("unsupported_entities_shall") or [])   # тома в основе нет → ловится
-    # реквизиты из ответа обезвреживаются, а не блокируют правку
+    # реквизиты из ответа обезвреживаются заглушкой; v0.63 (B, п. 2): правка с заглушкой в том не вносится — вручную
     from docx import Document
     from pmoos.paths import project_paths
     from pmoos.output import docx_writer as DW
@@ -1296,9 +1302,12 @@ def test_v056_reflag_volume_is_not_a_source_and_requisites_defused(tmp_path, mon
     ]}, ensure_ascii=False), encoding="utf-8")
     outs, failed = DW.write_corrected_volumes("Рефл", [str(src)])
     rows = {r["number"]: r for r in DW.last_report("Рефл")["volumes"][0]["rows"]}
-    assert rows["1"]["status"].startswith("⚠ заменено, реквизиты заменены заглушками")
+    assert rows["1"]["status"] == "вручную" and "остались заглушки: «____ (уточнить)»" in rows["1"]["note"], rows["1"]
+    assert "ООО «Выдумка»" in rows["1"]["note"] and "№ 5 от 01.02.2025" in rows["1"]["note"], rows["1"]["note"]
     body = "\n".join(p.text for p in Document(str(outs[0])).paragraphs)
-    assert "Выдумка" not in body and "____ (уточнить)" in body
+    assert "Выдумка" not in body and "____ (уточнить)" not in body        # в теле тома — ни выдумки, ни заглушки
+    full = "\n".join(p.text for p in _all_out_paras(outs[0]))
+    assert "____ (уточнить)" in full.split("ТРЕБУЮЩИЕ РУЧНОГО РАЗМЕЩЕНИЯ")[1]                    # заглушка — в ручном разделе
 
 
 def test_v056_duplicate_volumes(tmp_path, monkeypatch):
