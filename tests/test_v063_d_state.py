@@ -169,3 +169,192 @@ def test_d08_action_results_logged():
     assert "выгрузка · объект «Ж2» (deliverables): готово частично — Ответы.docx · НЕ ОБНОВЛЕНЫ: файл «Таблица.xlsx»" in log
     assert "выгрузка · объект «Ж2» (gaps): готово — Ведомость.xlsx" in log
     assert "answers" not in log
+
+
+# ─────────────────────────── D-14: остатки базы удалённого объекта с тем же именем ───────────────────────────
+def _files_in_base(project: str) -> set:
+    import pmoos.index.vectorstore as V
+    from pmoos.config import load_config
+    store = V.VectorStore(load_config(), dim=8)
+    try:
+        pts, _ = store.client().scroll(collection_name=V.collection_name(project), limit=500, with_payload=True)
+        return {str((pt.payload or {}).get("file")) for pt in pts}
+    finally:
+        store.close()
+
+
+def test_d14_leftover_is_dropped_by_first_indexing_and_blocks_search(monkeypatch):
+    import numpy as np
+    import app.gui.server as S
+    import pmoos.index.indexer as I
+    import pmoos.index.embeddings as E
+    import pmoos.index.vectorstore as V
+    import pmoos.data.registry as R
+    from pmoos.paths import project_paths
+    from pmoos.projects import (register_project, delete_project, collection_listed, leftover_flag, leftover_note)
+
+    class FakeEmbedder:
+        def __init__(self, cfg):
+            self.dim = 8
+
+        def embed_documents(self, texts, **k):
+            return np.random.default_rng(1).random((len(texts), 8), dtype=np.float32)
+
+    class Busy:
+        def __init__(self, cfg, dim):
+            raise RuntimeError("Локальная база Qdrant занята другим процессом.")
+    monkeypatch.setattr(E, "Embedder", FakeEmbedder)
+    monkeypatch.setattr(I, "_hf_model_cached", lambda name: True)
+    monkeypatch.setattr(R, "extract_from_index", lambda project, cfg=None, **k: {})
+    monkeypatch.setattr(R, "summary", lambda project: {"заполнено": 0})
+    real_vs = V.VectorStore
+    name = "Тёзка"
+    try:
+        register_project(name)
+        up = project_paths(name)["uploads"]
+        up.mkdir(parents=True, exist_ok=True)
+        (up / "Старый.txt").write_text("Протяжённость участка старого объекта 5,92 км. " * 60, encoding="utf-8")
+        I.run_indexing(name)
+        V._close_all()
+        assert _files_in_base(name) == {"Старый.txt"}
+        monkeypatch.setattr(V, "VectorStore", Busy)            # база занята: удаление объекта её не чистит
+        assert "данные поиска объекта не удалены" in delete_project(name)["warning"]
+        r = S.api_project_new({}, {"name": name})              # новый объект с тем же именем, база всё ещё занята
+        assert "удалятся сами при первом запуске индексации" in r["warning"]
+        assert leftover_flag(name).exists()
+        # предупреждение — постоянной строкой на вкладке БАЗА (раньше — только всплывающее при создании)
+        note = S.api_index_state({"project": name}, None)["leftover"]
+        assert "данные удалённого объекта" in note and "Запустите индексацию" in note
+        # поиск ответов, сбор показателей, генерация по базе удалённого объекта не запускаются
+        for call in (lambda: S.api_answers_ctl({}, {"project": name, "action": "start"}),
+                     lambda: S.api_collect({}, {"project": name}),
+                     lambda: S.api_gen({}, {"project": name, "action": "start"})):
+            with pytest.raises(RuntimeError) as ei:
+                call()
+            assert "удалённого объекта" in str(ei.value)
+        S.api_answers_ctl({}, {"project": name, "action": "stop"})    # «Стоп» отметка не блокирует
+        # база занята и при индексации — индексация не начинается (смешала бы два объекта), отметка остаётся
+        up = project_paths(name)["uploads"]
+        up.mkdir(parents=True, exist_ok=True)
+        (up / "Новый.txt").write_text("Протяжённость участка нового объекта 7,10 км. " * 60, encoding="utf-8")
+        st = I.run_indexing(name)
+        assert st["status"] == "error" and "Индексация не начата" in st["message"] and leftover_flag(name).exists()
+        # база свободна — первая индексация сама удаляет старые данные
+        monkeypatch.setattr(V, "VectorStore", real_vs)
+        st = I.run_indexing(name)
+        V._close_all()
+        assert st["status"] == "done" and list(st["files"]) == ["Новый.txt"]
+        assert _files_in_base(name) == {"Новый.txt"}           # на v0.62: {"Старый.txt", "Новый.txt"}
+        assert not leftover_flag(name).exists() and leftover_note(name) == ""
+        assert S.api_index_state({"project": name}, None)["leftover"] == ""
+        # отметка без самой коллекции (её уже удалили иначе) остатком не считается
+        leftover_flag("Другой").parent.mkdir(parents=True, exist_ok=True)
+        leftover_flag("Другой").write_text("x", encoding="utf-8")
+        assert not collection_listed("Другой") and leftover_note("Другой") == ""
+    finally:
+        monkeypatch.setattr(V, "VectorStore", real_vs)
+        V._close_all()
+
+
+def _index_env(monkeypatch):
+    import numpy as np
+    import pmoos.index.indexer as I
+    import pmoos.index.embeddings as E
+    import pmoos.data.registry as R
+
+    class FakeEmbedder:
+        def __init__(self, cfg):
+            self.dim = 8
+
+        def embed_documents(self, texts, **k):
+            return np.random.default_rng(1).random((len(texts), 8), dtype=np.float32)
+    monkeypatch.setattr(E, "Embedder", FakeEmbedder)
+    monkeypatch.setattr(I, "_hf_model_cached", lambda name: True)
+    monkeypatch.setattr(R, "extract_from_index", lambda project, cfg=None, **k: {})
+    monkeypatch.setattr(R, "summary", lambda project: {"заполнено": 0})
+    return I
+
+
+def _put(project: str, fname: str, text: str):
+    from pmoos.paths import project_paths
+    up = project_paths(project)["uploads"]
+    up.mkdir(parents=True, exist_ok=True)
+    (up / fname).write_text(text * 60, encoding="utf-8")
+    return up
+
+
+def test_d14_reindex_from_scratch_really_erases_old_fragments(monkeypatch):
+    """«♻ Переиндексировать заново»: до v0.63 встроенная база в Windows не удаляла файл коллекции, и фрагменты файлов,
+    которых уже нет среди загруженных, оставались в поиске рядом с новыми."""
+    import pmoos.index.vectorstore as V
+    from pmoos.paths import qdrant_dir
+    I = _index_env(monkeypatch)
+    try:
+        up = _put("Заново", "Старая редакция.txt", "Площадь участка по старой редакции 12,5 га. ")
+        I.run_indexing("Заново")
+        V._close_all()
+        assert _files_in_base("Заново") == {"Старая редакция.txt"}
+        (up / "Старая редакция.txt").unlink(missing_ok=True)       # исходник после индексации программа убирает сама
+        _put("Заново", "Новая редакция.txt", "Площадь участка по новой редакции 14,1 га. ")
+        st = I.run_indexing("Заново", reindex=True)
+        V._close_all()
+        assert st["status"] == "done"
+        assert _files_in_base("Заново") == {"Новая редакция.txt"}      # на v0.62: обе редакции
+        # и само удаление: папки с данными коллекции после drop_collection не остаётся
+        from pmoos.config import load_config
+        store = V.VectorStore(load_config(), dim=8)
+        try:
+            assert store.drop_collection("Заново") is True
+            assert not (qdrant_dir() / "collection" / V.collection_name("Заново")).exists()
+            assert store.drop_collection("Заново") is False            # нечего удалять
+        finally:
+            store.close()
+    finally:
+        V._close_all()
+
+
+def test_d14_deleted_object_data_do_not_return_to_namesake(monkeypatch):
+    """Удаление объекта при СВОБОДНОЙ базе: до v0.63 данные поиска оставались в папке базы и возвращались новому
+    объекту с тем же именем. И то же — для папок, оставленных прежними версиями (в списке базы их нет)."""
+    import app.gui.server as S
+    import pmoos.index.vectorstore as V
+    from pmoos.paths import qdrant_dir
+    from pmoos.projects import register_project, delete_project, collection_listed, leftover_flag
+    I = _index_env(monkeypatch)
+    try:
+        register_project("Мост")
+        _put("Мост", "Старый.txt", "Длина моста по старому объекту 120 м. ")
+        I.run_indexing("Мост")
+        V._close_all()
+        r = delete_project("Мост")
+        V._close_all()
+        folder = qdrant_dir() / "collection" / V.collection_name("Мост")
+        assert "warning" not in r and not folder.exists() and not collection_listed("Мост")
+        assert "warning" not in S.api_project_new({}, {"name": "Мост"})
+        _put("Мост", "Новый.txt", "Длина моста по новому объекту 95 м. ")
+        I.run_indexing("Мост")
+        V._close_all()
+        assert _files_in_base("Мост") == {"Новый.txt"}                 # на v0.62: {"Старый.txt", "Новый.txt"}
+        # папка, оставленная прежней версией: из списка базы коллекция убрана, файл данных на месте
+        register_project("Труба")
+        _put("Труба", "Прежний.txt", "Диаметр трубы прежнего объекта 1,5 м. ")
+        I.run_indexing("Труба")
+        V._close_all()
+        from pmoos.projects import _dir_nocreate, forget_project
+        import shutil
+        shutil.rmtree(_dir_nocreate("Труба"))
+        forget_project("Труба")
+        meta_p = qdrant_dir() / "meta.json"
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        meta["collections"].pop(V.collection_name("Труба"))
+        meta_p.write_text(json.dumps(meta), encoding="utf-8")
+        old = qdrant_dir() / "collection" / V.collection_name("Труба")
+        assert (old / "storage.sqlite").exists() and collection_listed("Труба")   # остаток виден (v0.62: «нет»)
+        assert "warning" not in S.api_project_new({}, {"name": "Труба"})          # база свободна — остаток удалён
+        assert not old.exists() and not leftover_flag("Труба").exists()
+        _put("Труба", "Свежий.txt", "Диаметр трубы нового объекта 2,0 м. ")
+        I.run_indexing("Труба")
+        V._close_all()
+        assert _files_in_base("Труба") == {"Свежий.txt"}
+    finally:
+        V._close_all()

@@ -415,6 +415,17 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
     state.setdefault("done_chunks", 0)
     write_state(project, state)
 
+    # v0.63, D-14: данные поиска удалённого объекта с тем же именем — удалить ДО первой индексации нового (иначе старые
+    # фрагменты смешались бы с новыми); не удалось — индексацию не начинать
+    _lo_err, _lo_dropped = _drop_leftover(project, cfg)
+    if _lo_err:
+        state.update({"status": "error", "pid": 0, "message": _lo_err})
+        write_state(project, state)
+        return state
+    if _lo_dropped:                      # в базе объекта теперь пусто — отметок «уже в базе» быть не должно
+        state.update({"files": {}, "done_files": 0, "total_chunks": 0, "done_chunks": 0})
+        write_state(project, state)
+
     # Нет файлов — не грузим модель (2 ГБ), сразу понятное сообщение.
     if not files:
         state["status"] = "done"
@@ -935,6 +946,40 @@ def _main() -> int:
         write_state(a.project, st)
         return 1
     return 0
+
+
+# ─────────── v0.63, D-14: остатки базы удалённого объекта с тем же именем ───────────
+def _drop_leftover(project: str, cfg) -> "tuple[str, bool]":
+    """Есть отметка projects.leftover_flag — удалить коллекцию объекта (она от удалённого тёзки) и снять отметку.
+    → (текст ошибки или «», удалена ли коллекция). Ошибка — индексацию не начинать: смешались бы два объекта."""
+    from ..projects import collection_listed, leftover_flag
+    flag = leftover_flag(project)
+    if not flag.exists():
+        return "", False
+    dropped = False
+    try:
+        if collection_listed(project):
+            from .vectorstore import VectorStore
+            store = VectorStore(cfg, dim=1024)
+            try:
+                dropped = bool(store.drop_collection(project))
+            finally:
+                store.close()
+        if collection_listed(project):
+            raise RuntimeError("коллекция осталась в базе после удаления")
+    except Exception as e:  # noqa: BLE001
+        print(f"[indexer] данные поиска удалённого объекта «{project}» не удалены: {e}", flush=True)
+        return (f"✗ Индексация не начата: в базе остались данные поиска удалённого объекта с таким же именем, удалить "
+                f"их не удалось ({str(e)[:200]}). Закройте второе окно программы, дождитесь конца других задач и "
+                f"запустите индексацию снова."), False
+    try:
+        flag.unlink(missing_ok=True)
+        (project_paths(project)["root"] / "bm25_corpus.pkl").unlink(missing_ok=True)
+    except OSError as e:
+        print(f"[indexer] отметка об остатках базы не снята: {e}", flush=True)
+    print(f"[indexer] данные поиска удалённого объекта с тем же именем: "
+          f"{'удалены' if dropped else 'в базе уже отсутствовали'}", flush=True)
+    return "", dropped
 
 
 # ─────────── v0.62, D-07: проблемные файлы индексации ───────────

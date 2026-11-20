@@ -55,6 +55,58 @@ def collection_name(project: str) -> str:
     return f"pmoos_{slugify(project)}"
 
 
+# ─────────── v0.63, D-14: настоящее удаление данных коллекции во встроенной базе ───────────
+# qdrant-client (local) при delete_collection убирает коллекцию из списка и делает rmtree(..., ignore_errors=True), не
+# закрыв её storage.sqlite. В Windows открытый файл не удаляется: папка с данными остаётся, а create_collection с тем же
+# именем читает из неё все старые точки. Итог до v0.63: «♻ Переиндексировать заново» ничего не стирало (старые
+# фрагменты оставались рядом с новыми), а новый объект с именем удалённого получал его фрагменты.
+def _local_collection_dir(client, name: str):
+    """Папка данных коллекции встроенной базы; None — серверный режим (там файлами управляет сервер)."""
+    from pathlib import Path
+    loc = getattr(client, "_client", None)
+    if not isinstance(getattr(loc, "collections", None), dict):
+        return None
+    try:
+        p = loc._collection_path(name)          # noqa: SLF001 — тот же путь, что использует сама база
+        if p:
+            return Path(p)
+    except Exception:  # noqa: BLE001
+        pass
+    return Path(qdrant_dir()) / "collection" / name
+
+
+def _close_local_storage(client, name: str) -> None:
+    col = (getattr(getattr(client, "_client", None), "collections", None) or {}).get(name)
+    if col is not None:
+        try:
+            col.close()
+        except Exception as e:  # noqa: BLE001
+            print(f"[vectorstore] файл коллекции {name} не закрыт перед удалением: {e}", flush=True)
+
+
+def _purge_local_dir(client, name: str) -> bool:
+    """Удалить папку данных коллекции, если она осталась. → True — папка была и удалена; False — её не было. Удалить
+    не удалось (файл держит другая программа) — RuntimeError: иначе «удалено» сообщалось бы при живых данных."""
+    import gc
+    import shutil
+    d = _local_collection_dir(client, name)
+    if d is None or not d.exists():
+        return False
+    err: Exception | None = None
+    for i in range(4):
+        try:
+            shutil.rmtree(d)
+        except OSError as e:
+            err = e
+            gc.collect()                        # отпустить незакрытые подключения к файлу в этом процессе
+            time.sleep(0.3 * (i + 1))
+        if not d.exists():
+            print(f"[vectorstore] папка данных коллекции {name} удалена", flush=True)
+            return True
+    raise RuntimeError(f"данные поиска не удалены — файл базы занят другой программой ({str(err)[:160]}). Закройте "
+                       f"второе окно программы и повторите")
+
+
 class VectorStore:
     def __init__(self, cfg: Config, dim):
         """dim: int ЛИБО callable() -> int (ленивое разрешение).
@@ -139,12 +191,16 @@ class VectorStore:
         name = collection_name(project)
         existing = {col.name for col in c.get_collections().collections}
         if name not in existing:
-            return False
+            # v0.63, D-14: в списке базы коллекции нет, а папка с её данными осталась (так «удаляли» прежние версии) —
+            # убрать папку, иначе при создании коллекции с тем же именем старые фрагменты вернутся
+            return _purge_local_dir(c, name)
         try:
+            _close_local_storage(c, name)       # v0.63, D-14: иначе Windows не даёт удалить открытый storage.sqlite
             c.delete_collection(collection_name=name)
-            return True
         except Exception:  # noqa: BLE001
             return False
+        _purge_local_dir(c, name)               # не удалилась — исключение: «удалено» при живых данных не сообщаем
+        return True
 
     def ensure_collection(self, project: str) -> None:
         from qdrant_client.http import models as qm

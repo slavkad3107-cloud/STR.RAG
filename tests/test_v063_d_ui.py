@@ -217,3 +217,20 @@ def test_d08_journal_buttons_and_collect_error_stays(tmp_path):
     assert "showLog('gen', 'genLog')" in out["exp"]                                 # журнал генерации — как был
     assert "showLog('server', 'uprLog')" in out["upr"]
     assert "kind=server" in out["req"] and "ОШИБКА · сбор показателей: диск" in out["box"]
+
+
+# ─────────────────────────── D-14: остатки базы удалённого объекта — постоянной строкой ───────────────────────────
+def test_d14_leftover_warning_stays_on_base_tab(tmp_path):
+    out = _run(tmp_path, """
+  P = "ОБ";
+  _replies.index_state = {status: "idle", total_files: 0, done_files: 0, problems: [], duplicates: [],
+                          leftover: "в базе поиска остались данные удалённого объекта с таким же именем «ОБ». Запустите индексацию"};
+  await pollStates();
+  out.box = _el("idxProblems").innerHTML;
+  _replies.index_state = {status: "done", total_files: 1, done_files: 1, duplicates: [], leftover: "",
+                          problems: [{file: "Скан.pdf", status: "empty", error: "текст не извлечён"}]};
+  await pollStates();
+  out.after = _el("idxProblems").innerHTML;
+""")
+    assert "В базе поиска остались данные удалённого объекта" in out["box"] and 'class="warn"' in out["box"]
+    assert "удалённого объекта" not in out["after"] and "Скан.pdf — без текста" in out["after"]

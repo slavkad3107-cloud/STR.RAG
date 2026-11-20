@@ -36,7 +36,7 @@ def register_project(name: str) -> str:
     return name
 
 
-_GHOST_FILES = {"versions.json"}
+_GHOST_FILES = {"versions.json", "leftover_collection.flag"}
 
 
 def _is_ghost_dir(d) -> bool:
@@ -203,8 +203,15 @@ def collection_listed(name: str) -> bool:
     from .paths import qdrant_dir
     try:
         meta = json.loads((qdrant_dir() / "meta.json").read_text(encoding="utf-8"))
-        return collection_name(name) in (meta.get("collections") or {})
+        if collection_name(name) in (meta.get("collections") or {}):
+            return True
     except Exception:  # noqa: BLE001 — базы нет или не читается
+        pass
+    # v0.63, D-14: коллекции в списке нет, а папка с её данными осталась (так «удаляли» версии до 0.63: Windows не давал
+    # стереть открытый файл) — при создании коллекции с тем же именем эти данные вернулись бы
+    try:
+        return (qdrant_dir() / "collection" / collection_name(name) / "storage.sqlite").exists()
+    except OSError:
         return False
 
 
@@ -229,9 +236,54 @@ def drop_leftover_collection(name: str) -> str:
         finally:
             store.close()
     except Exception as e:  # noqa: BLE001
+        _set_leftover_flag(name, True)
         return (f"в базе остались данные поиска удалённого объекта «{name}», удалить их сейчас нельзя — база занята "
-                f"({_busy_why(e)}). Перед индексацией нажмите «♻ Переиндексировать заново» — иначе старые данные "
-                f"смешаются с новыми")
-    return ("" if not collection_listed(name) else
-            f"в базе остались данные поиска удалённого объекта «{name}» — перед индексацией нажмите "
-            f"«♻ Переиндексировать заново»")
+                f"({_busy_why(e)}). Они удалятся сами при первом запуске индексации (или кнопкой «♻ Переиндексировать "
+                f"заново»); до этого поиск ответов, сбор показателей и генерация раздела для объекта отключены")
+    if not collection_listed(name):
+        _set_leftover_flag(name, False)
+        return ""
+    _set_leftover_flag(name, True)
+    return (f"в базе остались данные поиска удалённого объекта «{name}» — они удалятся сами при первом запуске "
+            f"индексации (или кнопкой «♻ Переиндексировать заново»); до этого поиск ответов, сбор показателей и "
+            f"генерация раздела для объекта отключены")
+
+
+# ─────────── v0.63, D-14: отметка «в базе — данные удалённого объекта с этим именем» ───────────
+# В v0.62 об этом говорило одно всплывающее сообщение при создании объекта (7 секунд). Пропустил — и первая индексация
+# смешивала старые фрагменты с новыми, а «Найти ответы» без индексации отвечал по документам удалённого объекта.
+def leftover_flag(name: str):
+    return _dir_nocreate(name) / "leftover_collection.flag"
+
+
+def _set_leftover_flag(name: str, on: bool) -> None:
+    try:
+        f = leftover_flag(name)
+        if on:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("в базе поиска остались данные удалённого объекта с этим именем; удалятся при индексации\n",
+                         encoding="utf-8")
+        else:
+            f.unlink(missing_ok=True)
+    except OSError as e:
+        print(f"[projects] отметка об остатках базы объекта «{name}» не обновлена: {e}", flush=True)
+
+
+def leftover_note(name: str) -> str:
+    """Текст постоянного предупреждения (вкладка БАЗА) и отказа запускать поиск по чужим данным; «» — остатков нет.
+    Отметка без самой коллекции (её уже удалили) остатком не считается."""
+    try:
+        if not leftover_flag(name).exists() or not collection_listed(name):
+            return ""
+    except OSError:
+        return ""
+    return (f"в базе поиска остались данные удалённого объекта с таким же именем «{name}». Запустите индексацию на "
+            f"вкладке БАЗА — она сначала удалит старые данные. До этого поиск ответов, сбор показателей и генерация "
+            f"раздела отключены: они работали бы по документам удалённого объекта")
+
+
+def require_no_leftover(name: str) -> None:
+    """Перед поиском ответов, сбором показателей, генерацией: остатки базы удалённого объекта — понятный отказ."""
+    note = leftover_note(name)
+    if note:
+        raise RuntimeError(note[0].upper() + note[1:])

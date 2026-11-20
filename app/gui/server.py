@@ -227,6 +227,11 @@ def api_index_state(q, body):
         out["problems"] = problem_files(st)
     except Exception:  # noqa: BLE001
         out["problems"] = []
+    try:                                        # v0.63, D-14: остатки базы удалённого объекта — постоянной строкой
+        from pmoos.projects import leftover_note
+        out["leftover"] = leftover_note(p)
+    except Exception:  # noqa: BLE001
+        out["leftover"] = ""
     try:
         from pmoos.pipeline.volumes import duplicate_volumes
         out["duplicates"] = duplicate_volumes(p)
@@ -271,6 +276,8 @@ def api_collect(q, body):
     if _idx_running(p):
         raise RuntimeError("идёт индексация — показатели соберутся сами по её "
                            "завершении (или дождитесь конца и повторите)")
+    from pmoos.projects import require_no_leftover
+    require_no_leftover(p)                      # v0.63, D-14: не собирать показатели по базе удалённого объекта
     with _JOBS_LOCK:
         if (_JOBS.get(p) or {}).get("running"):
             return {"ok": False, "error": "сбор уже идёт"}
@@ -348,6 +355,8 @@ def api_answers_ctl(q, body):
     from pmoos.pipeline import block1_answers as B
     p, action = body["project"], body.get("action")
     if action == "start":
+        from pmoos.projects import require_no_leftover
+        require_no_leftover(p)                  # v0.63, D-14: не отвечать по документам удалённого объекта
         rp = body.get("remarks_path") or None
         if not rp:
             # после F5 браузер теряет выбор — берём СВЕЖАЙШИЙ файл замечаний
@@ -1424,6 +1433,8 @@ def api_gen(q, body):
     from pmoos.pipeline import section_gen as G
     p, action = body["project"], body.get("action", "start")
     if action == "start":
+        from pmoos.projects import require_no_leftover
+        require_no_leftover(p)                  # v0.63, D-14: не писать раздел по документам удалённого объекта
         target = str(body.get("target") or _cfg().get("target_section", "OOS") or "OOS")
         pid = G.start_background(p, target, object_type=_ot(p))
         return {"pid": pid, "target": target}

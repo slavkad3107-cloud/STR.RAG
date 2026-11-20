@@ -1711,8 +1711,10 @@ async function pollStates() {
       const prb = s.problems || [];
       let pbox = $("idxProblems");
       if (!pbox && $("idxMsg")) { pbox = document.createElement("div"); pbox.id = "idxProblems"; $("idxMsg").after(pbox); }
-      if (pbox) pbox.innerHTML = prb.length ? `<div class="warn">⚠ Не попали в базу: ` + prb.map(p =>
-        `${esc(p.file)} — ${p.status === "empty" ? "без текста" : "ошибка"}: ${esc(p.error)}`).join("<br>") + `</div>` : "";
+      // v0.63, D-14: остатки базы удалённого объекта с тем же именем — постоянной строкой (раньше — всплывающее на 7 с)
+      if (pbox) pbox.innerHTML = (s.leftover ? `<div class="warn">⚠ ${esc(s.leftover[0].toUpperCase() + s.leftover.slice(1))}</div>` : "") +
+        (prb.length ? `<div class="warn">⚠ Не попали в базу: ` + prb.map(p =>
+        `${esc(p.file)} — ${p.status === "empty" ? "без текста" : "ошибка"}: ${esc(p.error)}`).join("<br>") + `</div>` : "");
       if (dbox) dbox.innerHTML = dups.length ? `<div class="warn">⚠ Возможные дубли томов в базе (числа удваиваются в подборке): ` +
         dups.map(d => `том ${esc(d.token)} (${esc(d.section)}): ${d.files.map(f => esc(f.name) + " — " + f.chunks + " фрагм.").join("; ")}`).join("<br>") +
         `<br>Оставьте один файл: удалите лишний во вкладке ЗАГРУЗКА и нажмите «♻ Переиндексировать заново».</div>` : "";
