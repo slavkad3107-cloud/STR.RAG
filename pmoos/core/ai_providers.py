@@ -426,8 +426,17 @@ def chat(cfg: Config, messages: list[Message], *, module: str | None = None,
                     # проверенная модель сработала у ОСНОВНОГО провайдера —
                     # запоминаем в конфиге, чтобы не ловить 404 на каждом вызове
                     try:
-                        cfg.set(f"ai.providers.{provider}.{role}", alt)
-                        cfg.save()
+                        _key = f"ai.providers.{provider}.{role}"
+                        _old = cfg.get(_key)
+                        cfg.set(_key, alt)
+                        # v0.63, D-16: в файл — поверх СВЕЖЕГО config.yaml и только если эту модель не сменили в
+                        # СЕРВИСЕ. Раньше фоновый процесс записывал всю свою копию настроек часовой давности и молча
+                        # затирал то, что пользователь изменил за время работы (раздел, провайдер, модели)
+                        from ..config import load_config as _load_config
+                        _fresh = _load_config()
+                        if _fresh.get(_key) == _old:
+                            _fresh.set(_key, alt)
+                            _fresh.save()
                         print(f"[ai] модель роли {role} у '{provider}' обновлена: {alt}",
                               flush=True)
                     except Exception:  # noqa: BLE001

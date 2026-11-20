@@ -410,10 +410,23 @@ class Config:
         clean = deepcopy(self.data)
         for prov in clean.get("ai", {}).get("providers", {}).values():
             prov.pop("api_key", None)
-        path.write_text(
-            yaml.safe_dump(clean, allow_unicode=True, sort_keys=False),
-            encoding="utf-8",
-        )
+        # v0.63: через временный файл — обрыв записи не оставит config.yaml обрезанным (обрезанный файл load_config
+        # молча заменял настройками по умолчанию: «пропадали» выбранный раздел, провайдер и модели)
+        import os
+        import threading
+        tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(
+                yaml.safe_dump(clean, allow_unicode=True, sort_keys=False),
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
 
 def config_path() -> Path:

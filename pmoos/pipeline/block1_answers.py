@@ -1769,8 +1769,12 @@ def run_block1(project: str, cfg: Config | None = None, *,
             out = load_answers(project)
     except Exception as e:  # noqa: BLE001
         print(f"[block1] повторная проверка «было»: {e}", flush=True)
+    # v0.63, D-16: «Готово: 75 ответов» при части ответов без ИИ (заглушки) выглядело как полный успех
+    _no_ai = sum(1 for _a in by_num.values() if _a.get("needs_ai"))
     _ans_progress(project, total, len(by_num),
-                  f"Готово: {len(by_num)} ответов.", status="done")
+                  f"Готово: {len(by_num)} ответов." + (
+                      f" Из них без ответа ИИ: {_no_ai} — проверьте модель во вкладке СЕРВИС и нажмите "
+                      f"«🔁 Дозаполнить» на вкладке ОТВЕТЫ." if _no_ai else ""), status="done")
     return out
 
 
@@ -3274,15 +3278,15 @@ def _replace_atomic(tmp: Path, dst: Path) -> None:
     tmp.replace(dst)
 
 
+# v0.63, D-16: один замок на запись состояния и на «прочитал-проверил-записал» пульса. Раньше пульс читал состояние
+# без замка: между его чтением («running») и записью главный поток успевал записать итог («Готово», причина ошибки),
+# и пульс затирал его прежним «running» — после выхода процесса интерфейс показывал «прервался» вместо итога.
+_ANS_STATE_LOCK = _threading.RLock()
+
+
 def write_answers_state(project: str, st: dict) -> None:
     import os
-    import threading
-    global _ANS_WRITE_LOCK
-    try:
-        _ANS_WRITE_LOCK
-    except NameError:
-        _ANS_WRITE_LOCK = threading.Lock()
-    with _ANS_WRITE_LOCK:
+    with _ANS_STATE_LOCK:
         st["updated_at"] = st["heartbeat"] = datetime.now().isoformat(timespec="seconds")
         p = _ans_state_path(project)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -3453,12 +3457,13 @@ def _start_ans_heartbeat(project: str) -> None:
         while True:
             time.sleep(5)
             try:
-                st = read_answers_state(project)
-                if int(st.get("pid") or 0) != os.getpid():
-                    return
-                if st.get("status") != "running":
-                    return
-                write_answers_state(project, st)
+                with _ANS_STATE_LOCK:           # v0.63, D-16: итог главного потока не затирается прежним «running»
+                    st = read_answers_state(project)
+                    if int(st.get("pid") or 0) != os.getpid():
+                        return
+                    if st.get("status") != "running":
+                        return
+                    write_answers_state(project, st)
             except Exception:  # noqa: BLE001
                 pass
 
