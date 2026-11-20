@@ -4717,6 +4717,14 @@ _PK_TITLE_DOC_RX = re.compile(r"(?:проектная|рабочая)[ \t\u00a0]
 _PK_PREPS = {"в", "во", "на", "для", "из", "по", "при", "к", "ко", "у", "о", "об", "от", "до", "с", "со", "за", "под",
              "над", "через"}
 _PK_STAMP_RX = re.compile(r"Кол\.?[ \t\u00a0]*уч")          # вместе с «Изм.» — основная надпись листа текста
+# v0.63 (ПК тома со сканом титула): распознанный текст первых страниц лежит в базе как обычный текст страницы, но
+# распознавание (Tesseract, rus+eng) на настоящих титулах Опочки читает римские «II» и «III» как русские «П» и «Ш»:
+# «Часть 2. П пусковой комплекс», «Книга 3. Ш пусковой комплекс» — у 30 томов из 48 ПК по распознанному титулу не
+# определялся («I» читается верно; неверного ПК не было ни разу). На ТИТУЛЬНОЙ странице отдельная заглавная «П» / «Ш»
+# прямо перед «пусковой комплекс» (именительный падеж) — II / III пусковой комплекс.
+_PK_OCR_LETTERS = {"П": "2", "Ш": "3"}
+_PK_OCR_RX = re.compile(_PK_NW + r"(?P<ocr>[ПШ])[ \t\u00a0]+(?P<w>[Пп]усковой|ПУСКОВОЙ)[ \t\u00a0]+"
+                        r"(?:комплекс|КОМПЛЕКС)(?P<e>)(?![А-Яа-яЁё])")
 _PK_PART_SPLIT_RX = re.compile(r"[(),]")
 
 
@@ -4733,6 +4741,8 @@ def _is_title_page(text: str) -> bool:
 
 def _pk_value(m) -> str | None:
     g = m.groupdict()
+    if g.get("ocr"):                          # v0.63: «П» / «Ш» распознанного титула — II / III
+        return _PK_OCR_LETTERS.get(g["ocr"])
     if g.get("rom"):
         return _PK_ROMAN.get(g["rom"].upper())
     for k in ("num", "num2"):
@@ -4761,7 +4771,7 @@ def title_pks(text: str, title_page: bool = False) -> set[str]:
             out.add("*")
             continue
         found: list[tuple[int, int, str, bool]] = []
-        for rx in (_PK_BEFORE_RX, _PK_AFTER_RX, _PK_ABBR_RX):
+        for rx in (_PK_BEFORE_RX, _PK_AFTER_RX, _PK_ABBR_RX) + ((_PK_OCR_RX,) if title_page else ()):
             for m in rx.finditer(seg):
                 v = _pk_value(m)
                 if v:
@@ -4790,7 +4800,7 @@ def _title_parts_pks(seg: str) -> set[str]:
         if not part or len(part) > 160:
             continue
         found = []
-        for rx in (_PK_BEFORE_RX, _PK_AFTER_RX):
+        for rx in (_PK_BEFORE_RX, _PK_AFTER_RX, _PK_OCR_RX):
             for m in rx.finditer(part):
                 v = _pk_value(m)
                 if v and (m.group("w") or "").lower() == "пусковой" and not m.group("e"):
