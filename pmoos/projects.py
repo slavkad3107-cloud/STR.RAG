@@ -275,11 +275,58 @@ def _set_leftover_flag(name: str, on: bool) -> None:
         print(f"[projects] отметка об остатках базы объекта «{name}» не обновлена: {e}", flush=True)
 
 
+def leftover_state(name: str) -> str:
+    """Круг 2 (R-D63-02): что означает отметка об остатках базы.
+    «none» — отметки нет. «active» — отметка есть, и объект ещё ни разу не индексировался: данные в базе под его именем
+    — остаток удалённого тёзки. «void» — отметка есть, но у объекта уже есть проиндексированные файлы (в базе его
+    СОБСТВЕННЫЕ данные — отметку просто не удалось снять) либо реестр индексации не читается (сомнение — не удалять)."""
+    import time
+    try:
+        if not leftover_flag(name).exists():
+            return "none"
+    except OSError:
+        return "none"
+    p = _dir_nocreate(name) / "index_state.json"
+    if not p.exists():
+        return "active"
+    for _ in range(4):                          # в миг замены файла Windows отвечает читателю отказом — повторить
+        try:
+            st = json.loads(p.read_text(encoding="utf-8"))
+            files = st.get("files") if isinstance(st, dict) else None
+            if files is None:
+                return "active" if isinstance(st, dict) else "void"
+            if not isinstance(files, dict):
+                return "void"
+            return "void" if any(isinstance(fi, dict) and fi.get("status") == "done" and int(fi.get("chunks") or 0) > 0
+                                 for fi in files.values()) else "active"
+        except (OSError, ValueError, TypeError):
+            time.sleep(0.1)
+    return "void"
+
+
+def clear_leftover_flag(name: str) -> bool:
+    """Снять отметку об остатках базы (с повторами: файл мог быть занят антивирусом или синхронизацией). Не падает;
+    → снята ли. Неснятая отметка безвредна: при проиндексированных файлах она не действует (leftover_state → «void»)."""
+    import time
+    f = leftover_flag(name)
+    err: Exception | None = None
+    for _ in range(5):
+        try:
+            f.unlink(missing_ok=True)
+            return True
+        except OSError as e:
+            err = e
+            time.sleep(0.1)
+    print(f"[projects] отметка об остатках базы объекта «{name}» не снята ({type(err).__name__}) — она больше не "
+          f"действует: у объекта есть свои проиндексированные файлы", flush=True)
+    return False
+
+
 def leftover_note(name: str) -> str:
     """Текст постоянного предупреждения (вкладка БАЗА) и отказа запускать поиск по чужим данным; «» — остатков нет.
-    Отметка без самой коллекции (её уже удалили) остатком не считается."""
+    Отметка без самой коллекции (её уже удалили) и отметка у объекта, который уже индексировался, не действуют."""
     try:
-        if not leftover_flag(name).exists() or not collection_listed(name):
+        if leftover_state(name) != "active" or not collection_listed(name):
             return ""
     except OSError:
         return ""

@@ -520,3 +520,85 @@ def test_d18_broken_answers_message_reaches_page_uncut():
     assert len(str(ei.value)) > 400
     shown = S._err_text(ei.value)
     assert shown == str(ei.value) and shown.endswith("файлом answers.json.bak)")
+
+
+# ─────────────────────────── круг 2, R-D63-02: неснятая отметка об остатках базы ───────────────────────────
+def test_r2_stuck_leftover_flag_does_not_erase_own_data(monkeypatch):
+    """Опыт проверяющего (E8): отметку не удалось снять после первой индексации (файл занят) — следующая индексация
+    (дозагрузка тома) удаляла уже собственную коллекцию объекта, исходники которой программа стёрла."""
+    import pathlib
+    import app.gui.server as S
+    import pmoos.index.vectorstore as V
+    from pmoos.projects import (register_project, delete_project, leftover_flag, leftover_note, leftover_state,
+                                _set_leftover_flag)
+    I = _index_env(monkeypatch)
+    real_unlink = pathlib.Path.unlink
+
+    def stuck(self, *a, **k):                              # Windows: файл отметки держит другая программа
+        if self.name == "leftover_collection.flag":
+            raise PermissionError(13, "Отказано в доступе")
+        return real_unlink(self, *a, **k)
+    try:
+        register_project("Флаг")
+        _put("Флаг", "Старый.txt", "Длина моста по старому объекту 120 м. ")
+        I.run_indexing("Флаг")
+        V._close_all()
+        # остаток удалённого тёзки: коллекция в базе есть, объект создан заново с отметкой
+        import shutil
+        from pmoos.projects import _dir_nocreate, forget_project
+        shutil.rmtree(_dir_nocreate("Флаг"))
+        forget_project("Флаг")
+        register_project("Флаг")
+        _set_leftover_flag("Флаг", True)
+        assert leftover_state("Флаг") == "active" and "удалённого объекта" in leftover_note("Флаг")
+        monkeypatch.setattr(pathlib.Path, "unlink", stuck)
+        _put("Флаг", "Новый.txt", "Длина моста по новому объекту 95 м. ")
+        st = I.run_indexing("Флаг")                         # первая индексация: остаток удалён, отметка НЕ снялась
+        V._close_all()
+        assert st["status"] == "done" and _files_in_base("Флаг") == {"Новый.txt"} and leftover_flag("Флаг").exists()
+        # отметка больше не действует: вкладка БАЗА не пугает, поиск ответов / сбор / генерация не заблокированы
+        assert leftover_state("Флаг") == "void" and leftover_note("Флаг") == ""
+        assert S.api_index_state({"project": "Флаг"}, None)["leftover"] == ""
+        _put("Флаг", "Ещё.txt", "Ширина моста 12 м. ")
+        st = I.run_indexing("Флаг")                         # дозагрузка тома
+        V._close_all()
+        assert st["status"] == "done"
+        assert _files_in_base("Флаг") == {"Новый.txt", "Ещё.txt"}      # на f29a14b: {"Ещё.txt"} — «Новый» стёрт
+        monkeypatch.setattr(pathlib.Path, "unlink", real_unlink)
+        I.run_indexing("Флаг")                              # файл освободился — устаревшая отметка убирается сама
+        V._close_all()
+        assert not leftover_flag("Флаг").exists() and _files_in_base("Флаг") == {"Новый.txt", "Ещё.txt"}
+    finally:
+        monkeypatch.setattr(pathlib.Path, "unlink", real_unlink)
+        V._close_all()
+
+
+def test_r2_leftover_flag_meaning_in_neighbour_cases(monkeypatch):
+    import pmoos.index.vectorstore as V
+    from pmoos.paths import project_paths
+    from pmoos.projects import leftover_flag, leftover_state, _set_leftover_flag
+    from pmoos.index import indexer as IX
+    I = _index_env(monkeypatch)
+    try:
+        assert leftover_state("Нет") == "none"
+        # файлы объекта только с ошибкой / без текста / пропущены — своих данных в базе нет: отметка действует
+        _set_leftover_flag("Сосед", True)
+        IX.write_state("Сосед", {"status": "done", "files": {"а.pdf": {"status": "error", "chunks": 0},
+                                                               "б.pdf": {"status": "empty", "chunks": 0},
+                                                               "в.pdf": {"status": "skipped", "chunks": 0}}})
+        assert leftover_state("Сосед") == "active"
+        IX.write_state("Сосед", {"status": "done", "files": {"а.pdf": {"status": "done", "chunks": 7}}})
+        assert leftover_state("Сосед") == "void"
+        # реестр индексации не читается — сомнение: данные НЕ удаляются
+        _put("Битый", "Свой.txt", "Собственный документ объекта. ")
+        I.run_indexing("Битый")
+        V._close_all()
+        _set_leftover_flag("Битый", True)
+        project_paths("Битый")["index_state"].write_text('{"status": "done", "files": {"Свой.txt": {"sta', encoding="utf-8")
+        assert leftover_state("Битый") == "void"
+        _put("Битый", "Второй.txt", "Второй документ объекта. ")
+        I.run_indexing("Битый")
+        V._close_all()
+        assert "Свой.txt" in _files_in_base("Битый") and not leftover_flag("Битый").exists()
+    finally:
+        V._close_all()

@@ -350,6 +350,10 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
 
     # 1) СНАЧАЛА находим файлы и сразу показываем их число (чтобы не висело «0/0»).
     files = _iter_source_files(upload_dir)
+    # v0.63 (круг 2, R-D63-02): что значит отметка об остатках базы — решаем ДО первой записи состояния (по реестру
+    # индексации как он лежит на диске): отметка действует, только пока у объекта нет проиндексированных файлов
+    from ..projects import leftover_state as _leftover_state
+    _lo_state = _leftover_state(project)
     state = read_state(project)
     # ТИП ОБЪЕКТА ФИКСИРУЕТСЯ ПРИ ПЕРВОМ ЗАПУСКЕ (v0.30.3). Раньше «⏯ Продолжить»
     # брал тип из переключателя интерфейса на момент нажатия: переключил
@@ -418,7 +422,7 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
 
     # v0.63, D-14: данные поиска удалённого объекта с тем же именем — удалить ДО первой индексации нового (иначе старые
     # фрагменты смешались бы с новыми); не удалось — индексацию не начинать
-    _lo_err, _lo_dropped = _drop_leftover(project, cfg)
+    _lo_err, _lo_dropped = _drop_leftover(project, cfg, _lo_state)
     if _lo_err:
         state.update({"status": "error", "pid": 0, "message": _lo_err})
         write_state(project, state)
@@ -1007,12 +1011,20 @@ def _reindex_allowed(project: str, cfg, state: dict, confirm_lost: str, store=No
 
 
 # ─────────── v0.63, D-14: остатки базы удалённого объекта с тем же именем ───────────
-def _drop_leftover(project: str, cfg) -> "tuple[str, bool]":
-    """Есть отметка projects.leftover_flag — удалить коллекцию объекта (она от удалённого тёзки) и снять отметку.
-    → (текст ошибки или «», удалена ли коллекция). Ошибка — индексацию не начинать: смешались бы два объекта."""
-    from ..projects import collection_listed, leftover_flag
-    flag = leftover_flag(project)
-    if not flag.exists():
+def _drop_leftover(project: str, cfg, lo_state: str = "") -> "tuple[str, bool]":
+    """Отметка об остатках базы действует (projects.leftover_state == «active») — удалить коллекцию объекта (она от
+    удалённого тёзки) и снять отметку. → (текст ошибки или «», удалена ли коллекция). Ошибка — индексацию не начинать:
+    смешались бы два объекта.
+    Круг 2 (R-D63-02): отметка, пережившая первую индексацию (её не удалось снять), НЕ действует — в базе уже
+    собственные данные объекта, а исходники после индексации удалены: восстановить было бы не из чего."""
+    from ..projects import clear_leftover_flag, collection_listed, leftover_state
+    lo_state = lo_state or leftover_state(project)
+    if lo_state == "none":
+        return "", False
+    if lo_state != "active":
+        clear_leftover_flag(project)
+        print("[indexer] отметка об остатках базы устарела (у объекта есть свои проиндексированные файлы или реестр "
+              "индексации не читается) — данные поиска не удаляются", flush=True)
         return "", False
     dropped = False
     try:
@@ -1030,11 +1042,11 @@ def _drop_leftover(project: str, cfg) -> "tuple[str, bool]":
         return (f"✗ Индексация не начата: в базе остались данные поиска удалённого объекта с таким же именем, удалить "
                 f"их не удалось ({str(e)[:200]}). Закройте второе окно программы, дождитесь конца других задач и "
                 f"запустите индексацию снова."), False
+    clear_leftover_flag(project)                # не снялась — безвредно: после первой индексации она не действует
     try:
-        flag.unlink(missing_ok=True)
         (project_paths(project)["root"] / "bm25_corpus.pkl").unlink(missing_ok=True)
-    except OSError as e:
-        print(f"[indexer] отметка об остатках базы не снята: {e}", flush=True)
+    except OSError:
+        pass
     print(f"[indexer] данные поиска удалённого объекта с тем же именем: "
           f"{'удалены' if dropped else 'в базе уже отсутствовали'}", flush=True)
     return "", dropped
