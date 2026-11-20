@@ -234,3 +234,35 @@ def test_d14_leftover_warning_stays_on_base_tab(tmp_path):
 """)
     assert "В базе поиска остались данные удалённого объекта" in out["box"] and 'class="warn"' in out["box"]
     assert "удалённого объекта" not in out["after"] and "Скан.pdf — без текста" in out["after"]
+
+
+# ─────────────────────────── D-17 (остаток): страница не молчит, когда программа не отвечает ───────────────────────────
+def test_d17_poll_failure_banner_and_corr_list_error(tmp_path):
+    out = _run(tmp_path, """
+  P = "ОБ";
+  window._startupDone = true;
+  await pollStates();
+  out.ok0 = _el("pollWarn").style.display;
+  _fail.index_state = "net";                       // программа закрыта: запрос не доходит
+  await pollStates();
+  out.one = _el("pollWarn").style.display;          // один сбой — ещё не показываем
+  await pollStates();
+  out.two = [_el("pollWarn").style.display, _el("pollWarn").textContent];
+  delete _fail.index_state;
+  await pollStates();
+  out.back = [_el("pollWarn").style.display, _el("pollWarn").textContent];
+  _fail.answers_state = "файл состояния повреждён";  // сервер отвечает ошибкой
+  await pollStates(); await pollStates();
+  out.err = _el("pollWarn").textContent;
+  delete _fail.answers_state;
+  _fail.corr_list = "нет доступа к папке";
+  _replies.corr_report = {};
+  await renderExport();
+  out.exp = _el("tab4").innerHTML;
+""")
+    assert out["ok0"] in ("", "none") and out["one"] in ("", "none")
+    assert out["two"][0] == "block" and "Программа не отвечает" in out["two"][1] and "СТРОЙРАГ.bat" in out["two"][1]
+    assert out["back"] == ["none", ""]                     # опрос ожил — строка убрана
+    assert "не обновляется: файл состояния повреждён" in out["err"]
+    assert "Список загруженных томов не получен: нет доступа к папке" in out["exp"]   # раньше — «тома не загружены»
+    assert "исходные тома не загружены" not in out["exp"]

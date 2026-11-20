@@ -81,6 +81,7 @@ img.scan{max-width:100%;border:1px solid var(--line);border-radius:6px;margin-to
   <span class="mut" id="hdrInfo">—</span>
 </header>
 <nav id="nav"></nav>
+<div id="pollWarn" class="warn" style="display:none;padding:6px 14px;background:#fff3ea"></div>
 <main id="main"></main>
 <div id="toast"></div>
 
@@ -1326,7 +1327,7 @@ async function decideAll(status) {
 /* ── ВЫГРУЗКА ── */
 async function renderExport() {
   let cv = {volumes: []};
-  try { cv = await api("corr_list"); } catch (e) {}
+  try { cv = await api("corr_list"); } catch (e) { cv.error = e.message || String(e); }   // v0.63: сбой — не «тома не загружены»
   const lastRep = await api("corr_report").catch(() => null);
   setTimeout(() => { const b = $("corrReport");
     if (lastRep && ((lastRep.volumes || []).length || lastRep.broken) && b && !b.innerHTML.trim()) renderCorrReport(lastRep); }, 0);
@@ -1341,7 +1342,8 @@ async function renderExport() {
     <table style="margin:6px 0"><tbody>${cv.volumes.map(v =>
       `<tr><td>${esc(v.name)}${corrOrigNote(v)}${v.note ? ` <span class="msg">· ${esc(v.note)}</span>` : ""}</td><td style="width:80px">${v.kb} КБ</td>
        <td style="width:60px"><button class="sec" data-cdel="${esc(v.name)}">✖</button></td></tr>`).join("") ||
-      "<tr><td class='msg'>исходные тома не загружены</td></tr>"}</tbody></table>
+      (cv.error ? `<tr><td class='warn'>⚠ Список загруженных томов не получен: ${esc(cv.error)} — обновите страницу; подробности — «Журнал»</td></tr>`
+                : "<tr><td class='msg'>исходные тома не загружены</td></tr>")}</tbody></table>
     <div class="msg"><b>Что получится:</b><br>
       • том загружен как Word (.docx) → «…_КОРР.docx» — тот же том с внесёнными заменами;<br>
       • том загружен как PDF → «…_РАБОЧАЯ_КОПИЯ.docx» (текст тома без рамок и штампов — для работы) и «…_ПРАВКИ.pdf»
@@ -1747,7 +1749,21 @@ async function pollStates() {
         renderData();
       }
     }
-  } catch (e) { /* тихо: сервер мог быть занят */ }
+  } catch (e) { pollFail(e); return; }
+  pollFail(null);
+}
+/* v0.63, D-17 (остаток): раньше сбой опроса глотался молча — программа закрыта или упала, а страница показывала
+   последнее состояние («идёт… 12/75») сколько угодно. Два сбоя подряд — строка под вкладками; опрос ожил — строка
+   убирается. Один сбой не показываем: сервер мог быть занят долгим действием. */
+function pollFail(e) {
+  const box = $("pollWarn");
+  if (!e) { window._pollFails = 0; if (box) { box.style.display = "none"; box.textContent = ""; } return; }
+  window._pollFails = (window._pollFails || 0) + 1;
+  if (!box || window._pollFails < 2) return;
+  box.textContent = (e instanceof TypeError)
+    ? "⚠ Программа не отвечает (закрыта или перезапускается) — состояние на странице не обновляется и может быть устаревшим. Запустите СТРОЙРАГ.bat и обновите страницу."
+    : "⚠ Состояние на странице не обновляется: " + (e.message || e) + " — подробности: кнопка «Журнал» (журнал программы).";
+  box.style.display = "block";
 }
 
 boot();
