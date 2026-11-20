@@ -3549,12 +3549,76 @@ def _broken_answers_text(p: Path, e: Exception) -> str:
         n = len(json.loads(bak.read_text(encoding="utf-8")).get("answers") or [])
         when = datetime.fromtimestamp(bak.stat().st_mtime).strftime("%d.%m.%Y %H:%M")
         return (f"файл ответов answers.json повреждён ({why}). Есть резервная копия answers.json.bak от {when} "
-                f"(ответов: {n}). Восстановить: закройте программу и в папке {p.parent} замените answers.json "
-                f"файлом answers.json.bak")
+                f"(ответов: {n}). Восстановить: вкладка ОТВЕТЫ, кнопка «Восстановить из резервной копии» (или вручную: "
+                f"закройте программу и в папке {p.parent} замените answers.json файлом answers.json.bak)")
     except Exception:  # noqa: BLE001
         return (f"файл ответов answers.json повреждён ({why}), резервной копии нет. Восстановите answers.json из "
                 f"экспорта объекта или удалите его (в папке {p.parent}) и сформируйте ответы заново «① Найти ответы» — "
                 f"решения эксперта при этом пропадут")
+
+
+def answers_backup_info(project: str) -> dict:
+    """v0.63, D-18: состояние файла ответов для кнопки «Восстановить из резервной копии»: {"broken": answers.json не
+    читается, "why": почему, "backup": резервная копия есть и читается, "count": ответов в ней, "when": её время}."""
+    p = project_paths(project)["answers"]
+    bak = p.with_name(p.name + ".bak")
+    out = {"broken": False, "why": "", "backup": False, "count": 0, "when": ""}
+    if p.exists():
+        try:
+            json.loads(p.read_text(encoding="utf-8"))
+        except ValueError as e:
+            out["broken"], out["why"] = True, str(e)[:90]
+    try:
+        d = json.loads(bak.read_text(encoding="utf-8"))
+        if isinstance(d, dict):
+            out.update(backup=True, count=len(d.get("answers") or []),
+                       when=datetime.fromtimestamp(bak.stat().st_mtime).strftime("%d.%m.%Y %H:%M"))
+    except Exception:  # noqa: BLE001 — копии нет или она не читается
+        pass
+    return out
+
+
+def restore_answers_backup(project: str) -> dict:
+    """v0.63, D-18: восстановить answers.json из answers.json.bak (кнопка на вкладке ОТВЕТЫ; раньше — только инструкция
+    «закройте программу и замените файл»). Только когда answers.json НЕ читается: целый файл резервной копией (она на
+    одно сохранение старше) не заменяется. Повреждённый файл не удаляется — остаётся рядом под именем
+    answers_повреждён_<дата-время>.json. → {"count", "when", "kept"}."""
+    import os
+    import shutil
+    if answers_running(project):
+        raise RuntimeError("идёт поиск ответов — дождитесь окончания или нажмите «⏹ Стоп», затем повторите "
+                           "восстановление")
+    with _ANSWERS_LOCK:
+        p = project_paths(project)["answers"]
+        bak = p.with_name(p.name + ".bak")
+        info = answers_backup_info(project)
+        if not info["broken"]:
+            raise ValueError("файл ответов читается — восстанавливать нечего (резервная копия не применена)")
+        if not info["backup"]:
+            raise ValueError("резервной копии answers.json.bak нет или она тоже не читается — восстановите ответы из "
+                             "экспорта объекта или сформируйте заново")
+        kept = p.with_name(f"answers_повреждён_{datetime.now():%Y%m%d-%H%M%S}.json")
+        tmp = p.with_name(p.name + f".restore.{os.getpid()}.tmp")
+        try:
+            shutil.copy2(bak, tmp)
+            json.loads(tmp.read_text(encoding="utf-8"))     # копия легла целиком
+            shutil.copy2(p, kept)                           # повреждённый файл — сохранить (вдруг пригодится)
+            _replace_atomic(tmp, p)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    try:                                                    # сообщение «Ошибка: файл ответов повреждён» больше не верно
+        st = read_answers_state(project)
+        if st.get("status") == "error" and "повреждён" in str(st.get("message") or ""):
+            st.update({"status": "paused", "pid": 0,
+                       "message": f"Ответы восстановлены из резервной копии от {info['when']} (ответов: "
+                                  f"{info['count']}). «① Найти ответы» доделает недостающие."})
+            write_answers_state(project, st)
+    except Exception as e:  # noqa: BLE001
+        print(f"[block1] состояние после восстановления ответов не обновлено: {e}", flush=True)
+    return {"count": info["count"], "when": info["when"], "kept": kept.name}
 
 
 # ─────────── v0.62 (проверка R_D, R-D-04): правка без томов — пометки только у добавленного экспертом ───────────

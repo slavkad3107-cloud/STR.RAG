@@ -1673,6 +1673,31 @@ def api_log_tail(q, body):
 ROUTES_JSON["log_tail"] = api_log_tail
 
 
+def api_answers_backup(q, body):
+    """v0.63, D-18: есть ли из чего восстановить повреждённый файл ответов — для кнопки на вкладке ОТВЕТЫ."""
+    from pmoos.pipeline.block1_answers import answers_backup_info
+    p = str(q.get("project") or "").strip()
+    if not p:
+        raise ValueError("объект не выбран")
+    return answers_backup_info(p)
+
+
+def api_answers_restore(q, body):
+    """v0.63, D-18: восстановить answers.json из резервной копии (раньше — только вручную, с закрытием программы)."""
+    from pmoos.pipeline.block1_answers import restore_answers_backup
+    p = str(body.get("project") or "").strip()
+    if not p:
+        raise ValueError("объект не выбран")
+    r = restore_answers_backup(p)
+    _log(f"объект «{p}»: ответы восстановлены из резервной копии от {r['when']} (ответов: {r['count']}); "
+         f"повреждённый файл сохранён как {r['kept']}")
+    return dict(r, ok=True)
+
+
+ROUTES_JSON["answers_backup"] = api_answers_backup
+ROUTES_JSON["answers_restore"] = api_answers_restore
+
+
 def _no_proxy_opener():
     """D-10: запросы к СВОЕМУ 127.0.0.1 — мимо системного прокси. У пользователя включается
     NekoBox (ProxyServer=127.0.0.1:12338): через него самопроверка «не отвечала» никогда,

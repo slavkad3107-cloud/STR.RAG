@@ -616,10 +616,34 @@ function showScan(key, vi) {
 }
 
 /* ── ОТВЕТЫ ── */
+/* v0.63, D-18: повреждённый файл ответов восстанавливается кнопкой (раньше — только инструкцией «закройте программу и
+   замените файл»). Кнопка появляется, только когда answers.json не читается. */
+async function answersRestoreBox() {
+  let b;
+  try { b = await api("answers_backup", undefined, {project: P}); } catch (e) { return; }
+  if (!b.broken || !$("tab3")) return;
+  $("tab3").innerHTML += b.backup
+    ? `<div class="card"><button class="act" onclick="answersRestore()">♻ Восстановить из резервной копии от ${esc(b.when)} (ответов: ${b.count})</button>
+       <div class="msg">Вернётся состояние на предыдущее сохранение: последнее действие перед сбоем (правку, отметку, ответ)
+       возможно, придётся повторить. Повреждённый файл не удаляется — остаётся в папке объекта как «answers_повреждён_…json».</div></div>`
+    : `<div class="card msg">Резервной копии ответов нет или она тоже не читается — восстановить кнопкой нельзя.
+       Загрузите объект из его экспорта («📥 Загрузить») или сформируйте ответы заново.</div>`;
+}
+async function answersRestore() {
+  if (!confirm("Восстановить ответы из резервной копии?\n\nПовреждённый файл останется в папке объекта под другим именем.")) return;
+  const done = busyStart("ansRestore", "answersRestore(");
+  if (!done) return;
+  try {
+    const r = await api("answers_restore", {project: P});
+    toast(`Ответы восстановлены: ${r.count} (копия от ${r.when}). Проверьте последнее, что делали перед сбоем.`);
+    renderAnswers();
+  } catch (e) { err(e); }
+  finally { done(); }
+}
 async function renderAnswers() {
   let d;
   // v0.62, D-18: ошибка (например, повреждён answers.json) остаётся на вкладке, а не только во всплывающем
-  try { d = await api("answers"); } catch (e) { err(e); $("tab3").innerHTML = `<div class="card warn">⚠ ${esc(e.message)}</div>`; return; }
+  try { d = await api("answers"); } catch (e) { err(e); $("tab3").innerHTML = `<div class="card warn">⚠ ${esc(e.message)}</div>`; answersRestoreBox(); return; }
   const stRu = {proposed:"⚠ новый", accepted:"принят", edited:"правка", rejected:"отклонён"};
   const task = await api("ai_task").catch(() => ({value: ""}));
   const noAi = d.answers.filter(a => a.needs_ai || !(a.answer||"").trim()).length;

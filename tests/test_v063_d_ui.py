@@ -153,3 +153,39 @@ def test_p2_draft_table_and_uprza_api_not_cut(tmp_path):
     assert "0014 — 1.50 ПДК" in text                              # раньше — первые 10 превышений
     assert project_paths("УП")["out"].exists()
 
+
+
+# ─────────────────────────── D-18: кнопка «Восстановить из резервной копии» ───────────────────────────
+def test_d18_restore_button_on_answers_tab(tmp_path):
+    out = _run(tmp_path, """
+  P = "ОБ";
+  _fail.answers = "файл ответов answers.json повреждён (Expecting value)";
+  _replies.answers_backup = {broken: true, why: "x", backup: true, count: 5, when: "20.11.2026 10:00"};
+  await renderAnswers();
+  await new Promise(r => setTimeout(r, 20));
+  out.broken = _el("tab3").innerHTML;
+  delete _fail.answers;
+  _replies.answers = {answers: []};
+  _replies.answers_restore = {ok: true, count: 5, when: "20.11.2026 10:00", kept: "answers_повреждён_1.json"};
+  await answersRestore();
+  out.toast = _el("toast").textContent;
+  out.posted = _fetchLog.filter(u => u.includes("answers_restore")).length;
+  // копии нет — кнопки нет, есть объяснение
+  _fail.answers = "файл ответов answers.json повреждён";
+  _replies.answers_backup = {broken: true, backup: false, count: 0, when: ""};
+  await renderAnswers();
+  await new Promise(r => setTimeout(r, 20));
+  out.nobak = _el("tab3").innerHTML;
+  // другая ошибка (файл цел) — кнопки нет
+  _fail.answers = "не выбран объект";
+  _replies.answers_backup = {broken: false, backup: true, count: 5, when: "20.11.2026 10:00"};
+  await renderAnswers();
+  await new Promise(r => setTimeout(r, 20));
+  out.other = _el("tab3").innerHTML;
+""")
+    assert "повреждён" in out["broken"]
+    assert "Восстановить из резервной копии от 20.11.2026 10:00 (ответов: 5)" in out["broken"]   # раньше — только текст
+    assert "answersRestore()" in out["broken"]
+    assert out["posted"] == 1 and "Ответы восстановлены: 5" in out["toast"]
+    assert "answersRestore()" not in out["nobak"] and "Резервной копии ответов нет" in out["nobak"]
+    assert "answersRestore()" not in out["other"] and "Резервной копии" not in out["other"]
