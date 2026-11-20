@@ -9,6 +9,9 @@
 Возвращаемая единица — «страница» документа:
   {"loc": "стр. 12" | "лист 'Расчёт'" | "абз. 40", "text": "...", "is_table": bool}
 loc нужен для провенанса «Источник: файл, страница».
+Таблицы (v0.63): PDF — «стр. 12 (таблица)», DOCX — «абз. ~40 (таблица 3)» (абзац перед таблицей и её номер в документе);
+первая строка текста таблицы — её подпись («Таблица N …»), если она найдена над таблицей. Необязательное поле
+"header" — подпись и строки шапки таблицы: нарезка приклеивает их к продолжениям разрезанной таблицы.
 """
 from __future__ import annotations
 
@@ -460,20 +463,19 @@ _T_SPACE_RX = re.compile(r"\s+")
 def _join_lines(parts: list[str]) -> str:
     """Строки одной ячейки / подписи в одну: перенос «стро-» + «ительных» склеивается (как ue._dehyphen_join), число
     с порядком «7,3787000E-» + «09» — тоже (как ue._join_broken_exponents)."""
-    out = ""
+    out: list[str] = []
     for p in parts:
         p = (p or "").strip()
         if not p:
             continue
-        if not out:
-            out = p
-        elif _T_EXP_END_RX.search(out) and _T_DIGIT_START_RX.match(p):
-            out = out + p
-        elif _T_HYPH_END_RX.search(out) and _T_LOWER_START_RX.match(p):
-            out = out[:-1] + p
+        tail = out[-1][-40:] if out else ""
+        if tail and _T_EXP_END_RX.search(tail) and _T_DIGIT_START_RX.match(p):
+            out[-1] += p
+        elif tail and _T_HYPH_END_RX.search(tail) and _T_LOWER_START_RX.match(p):
+            out[-1] = out[-1][:-1] + p
         else:
-            out = out + " " + p
-    return _T_SPACE_RX.sub(" ", out).strip()
+            out.append(p)
+    return _T_SPACE_RX.sub(" ", " ".join(out)).strip()
 
 
 def _row_line(cells: list) -> str:
@@ -492,8 +494,8 @@ def _caption_of(recent: list[str]) -> str:
     for k in range(len(rec) - 1, -1, -1):
         if _T_CAPTION_RX.match(rec[k]):
             tail = rec[k:]
-            if any(len(x) > 300 for x in tail):
-                return ""
+            if len(tail[0]) > TABLE_CAPTION_MAX * 3 // 2 or any(len(x) > 300 for x in tail[1:]):
+                return ""          # абзац текста, начатый словами «Таблица N …», или текст между подписью и таблицей
             cap = _join_lines(tail)
             return cap if len(cap) <= TABLE_CAPTION_MAX else cap[:TABLE_CAPTION_MAX].rsplit(" ", 1)[0] + " …"
     return ""
