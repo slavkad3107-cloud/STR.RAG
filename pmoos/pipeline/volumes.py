@@ -172,7 +172,7 @@ def _best_window(was_n: str, text: str) -> str:
                 best, best_cov = win, cov
             if cov >= 0.999:
                 break
-    return best.strip()
+    return _trim_outer_lines(best.strip(), gw)      # v0.63: без чужих строк по краям (таблицы, штамп листа)
 
 
 def verify_was(was: str, hits: list[dict], threshold: float = 0.85) -> dict:
@@ -5040,3 +5040,62 @@ def sheet_note(project: str | None, file: str, page) -> str:
         return f" (лист {int(page) - off})"
     except Exception:  # noqa: BLE001
         return ""
+
+
+# ───────────── v0.63 (линза C, замечание итоговой проверки): «было» без чужих строк по краям ─────────────
+# _best_window берёт фрагмент «по предложениям», а предложение кончается только на «. », «; », «: ». В строках таблицы
+# (ячейка — строка, знаков препинания нет) «предложение» тянулось от последней точки выше до первой точки ниже: «было»
+# из двух ячеек после проверки становилось восемью строками — «и дата» (обрывок штампа «Подп. и дата»), подпись
+# таблицы, вся шапка, обе ячейки и соседняя третья. Такое «было» показывалось пользователю и шло в план правок: замена
+# по нему затёрла бы подпись и шапку таблицы (её останавливали только сторожа записи тома). Теперь крайние строки
+# фрагмента, в которых нет ни слова цитаты, отбрасываются — но только через «жёсткий» перевод строки (строка перед ним
+# короче 60 знаков или кончается знаком конца фразы): длинная строка сплошного текста продолжается на следующей, и
+# такое предложение остаётся целым, как раньше.
+WINDOW_WRAP_LINE = 60          # строка не короче — обычная строка сплошного текста (перенос по ширине страницы)
+
+
+def _hard_break(prev_line: str) -> bool:
+    s = (prev_line or "").strip()
+    return len(s) < WINDOW_WRAP_LINE or s[-1] in ".!?;:"
+
+
+def _trim_outer_lines(win: str, gw: set) -> str:
+    """Фрагмент-цитата без крайних строк, в которых нет слов цитаты (см. комментарий выше). gw — тройки слов цитаты."""
+    lines = win.split("\n")
+    n = len(lines)
+    if n < 2 or not gw:
+        return win
+
+    def cov(lo: int, hi: int) -> int:
+        return len(gw & _grams(normalize("\n".join(lines[lo:hi]))))
+
+    full = cov(0, n)
+    if not full:
+        return win
+    # сколько строк подряд с начала / с конца можно отбросить по «жёсткому» переводу строки
+    lo_max = 0
+    while lo_max < n - 1 and _hard_break(lines[lo_max]):
+        lo_max += 1
+    hi_min = n
+    while hi_min > 1 and _hard_break(lines[hi_min - 2]):
+        hi_min -= 1
+    # наибольший сдвиг начала, при котором покрытие цитаты не падает (покрытие по сдвигу не растёт — деление пополам)
+    a, b = 0, lo_max
+    while a < b:
+        m = (a + b + 1) // 2
+        if cov(m, n) == full:
+            a = m
+        else:
+            b = m - 1
+    lo = a
+    a, b = max(hi_min, lo + 1), n
+    while a < b:
+        m = (a + b) // 2
+        if cov(lo, m) == full:
+            b = m
+        else:
+            a = m + 1
+    hi = a
+    if (lo, hi) == (0, n) or cov(lo, hi) != full:
+        return win
+    return "\n".join(lines[lo:hi]).strip()
