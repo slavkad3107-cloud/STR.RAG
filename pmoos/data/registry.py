@@ -134,6 +134,15 @@ def save_registry(project: str, reg: dict) -> None:
     reg["updated_at"] = datetime.now().isoformat(timespec="seconds")
     tmp = p.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(reg, ensure_ascii=False, indent=2), encoding="utf-8")
+    # v0.63, D-09: в Windows замена падает PermissionError, если другой процесс в этот миг читает файл (интерфейс
+    # опрашивает реестр каждые 2,5 с, а пишет его и фоновая индексация) — повторы, как у answers.json
+    import time as _time
+    for _ in range(8):
+        try:
+            tmp.replace(p)
+            return
+        except PermissionError:
+            _time.sleep(0.15)
     tmp.replace(p)
 
 
@@ -312,8 +321,8 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
                 continue
 
     reg["scanned_chunks"] = seen
-    with _REG_LOCK:                             # v0.62, D-09: ввод эксперта за время сбора — поверх собранного
-        _keep_expert_values(project, inds)
+    with registry_lock(project):                # v0.62/v0.63, D-09: ввод эксперта за время сбора — поверх собранного;
+        _keep_expert_values(project, inds)      # замок общий для всех процессов (сервер и фоновая индексация)
         save_registry(project, reg)
     return reg
 
@@ -366,7 +375,7 @@ def render_source_page(project: str, file: str, loc: str) -> bytes | None:
 def set_value(project: str, key: str, value: str, *, unit: str = "",
               note: str = "") -> dict:
     """Ручной ввод/правка значения (ТЗ: «возможность внесения вручную»)."""
-    with _REG_LOCK:                             # v0.62, D-09: чтение-изменение-запись — под замком сбора
+    with registry_lock(project):                # v0.62/v0.63, D-09: чтение-изменение-запись — под общим замком
         reg = load_registry(project)
         rec = reg.setdefault("indicators", {}).setdefault(key, {})
         meta = _BY_KEY.get(key, {})
@@ -383,7 +392,7 @@ def set_value(project: str, key: str, value: str, *, unit: str = "",
 
 def choose_variant(project: str, key: str, value: str) -> dict:
     """Выбрать, какое из расходящихся значений считать верным."""
-    with _REG_LOCK:                             # v0.62, D-09
+    with registry_lock(project):                # v0.62/v0.63, D-09
         reg = load_registry(project)
         rec = reg.setdefault("indicators", {}).setdefault(key, {})
         for v in rec.get("variants", []):
@@ -423,13 +432,26 @@ def summary(project: str) -> dict:
 import threading as _threading
 
 _REG_LOCK = _threading.RLock()     # ручной ввод / выбор варианта / итог сбора — в процессе интерфейса по очереди
+REG_LOCK_TIMEOUT = 20.0            # с: сколько ждать общий замок реестра (сама запись — доли секунды)
+
+
+def registry_lock(project: str, timeout: "float | None" = None):
+    """v0.63, D-09 (остаток): замок на чтение-слияние-запись registry.json, общий для ВСЕХ процессов — интерфейса
+    (ручной ввод, выбор варианта, «Собрать показатели») и фоновой индексации (автосбор в её конце). Раньше между
+    процессами действовало только «перечитать перед записью», и значение, вписанное в ту же долю секунды, могло
+    пропасть. Замок — блокировка ОС на файле registry.json.lock: процесс умер — замок снят сам. Не взят за timeout
+    секунд — filelock.LockBusy с понятным текстом (значение не записано — повторить)."""
+    from ..core.filelock import file_lock
+    p = registry_path(project)
+    return file_lock(p.with_name(p.name + ".lock"), timeout=REG_LOCK_TIMEOUT if timeout is None else timeout,
+                     what="реестр показателей объекта")
 
 
 def _keep_expert_values(project: str, inds: dict) -> None:
     """Перед сохранением собранного: значения, которые эксперт вписал или выбрал (source manual/chosen) в файле
     реестра — в том числе ЗА ВРЕМЯ сбора (десятки секунд), — переносятся поверх собранного. Раньше сбор писал свою
-    копию, прочитанную в начале, и ручное значение молча пропадало. (Между процессами — индексация пишет реестр в своём
-    процессе — замок не действует, но перечитывание прямо перед записью сужает окно до долей секунды.)"""
+    копию, прочитанную в начале, и ручное значение молча пропадало. Вызывается под registry_lock — общим замком всех
+    процессов (v0.63): между этим чтением и записью никто другой реестр не меняет."""
     fresh = (load_registry(project).get("indicators") or {})
     for key, frec in fresh.items():
         if not isinstance(frec, dict) or frec.get("source") not in ("manual", "chosen"):
