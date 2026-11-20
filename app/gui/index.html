@@ -739,6 +739,7 @@ function forceBox(a) {
   const dis = a.status === "proposed" || !a.status;
   return `<div class="mut" style="margin-top:4px"><b>ПРОВЕРЕНО — ВНЕСТИ</b> (ваше решение: правка вносится в том при записи, даже если программа увела её вручную — чужой ПК, противоречие с другой правкой, косметика, подставленные значения; защиты структуры тома и запрет на заглушки «<…>»/«____»/«{…}» и служебный текст в «стало» остаются; в документах — «⚠ внесено по решению эксперта»):</div>` +
     (dis ? `<div class="warn">сначала примите ответ (кнопка «✅ Принять») — отметка «Проверено — внести» действует только у принятого или исправленного ответа</div>` : "") +
+    (a.unchecked_shall ? `<div class="warn">реквизиты «стало» проверены не полностью — по отметке правка не внесётся, только вручную</div>` : "") +
     toks.map(t => `<label style="display:inline-block;margin-right:12px"><input type="checkbox" data-force="${esc(t)}" ${forceOn(a, t) ? "checked" : ""}${dis ? " disabled" : ""}> внести в ${t === "*" ? "все тома" : "том " + esc(t)}</label>` +
                   (t === "*" ? "" : placeholderWarn(forcePlaceholders(a, t)))).join("") +
     (toks.length === 1 && toks[0] === "*" ? placeholderWarn(forcePlaceholders(a, "*")) : "");
@@ -898,6 +899,7 @@ function showAns(i) {
     ${bSoft(a).length ? `<div class="warn">⚠ Номер есть в источниках, но не подтверждена дата (или шифр) документа: ${esc(bSoft(a).join("; "))} — в томе неподтверждённая дата (шифр) будет заменена на «____ (уточнить)», в сдаточных — с пометкой; впишите по оригиналу документа.</div>` : ""}
     ${bHard(a.unsupported_entities_att).length ? `<div class="warn">⚠ В «что приложить» организации и реквизиты, которых нет в источниках (в сдаточные документы уйдут как «____ (уточнить)», в тексте, исправленном вручную, — с пометкой «[⚠ нет в источниках]»): ${esc(bHard(a.unsupported_entities_att).join("; "))}</div>` : ""}
     ${(a.stale_notes||[]).length ? `<div class="warn">${esc(a.stale_notes.join("; "))} (правку не блокирует)</div>` : ""}
+    ${a.unchecked_reqs ? `<div class="warn">⚠ Реквизиты проверены не полностью: в тексте слишком много номеров и записей — программа сверила с источниками не все. Проверьте по источникам${a.unchecked_shall ? "; «стало» с таким текстом в том вносится только вручную («Проверено — внести» не сработает)" : ""}.</div>` : ""}
     ${Object.keys(a.unsupported_numbers_side||{}).length ? `<div class="warn">⚠ Числа без источника ${a.unsupported_numbers_side.calc_task ? "в задании расчётчику: " + esc(a.unsupported_numbers_side.calc_task.join("; ")) : ""}${a.unsupported_numbers_side.correction ? " в описании правки: " + esc(a.unsupported_numbers_side.correction.join("; ")) : ""} — проверить по тому/изысканиям.</div>` : ""}
     ${a.calc_task ? `<div class="warn">📐 Задание расчётчику (ИИ расчёт не выполняет, числа в «стало» заменены полями): ${esc(a.calc_task.slice(0, 600))}</div>` : ""}
     ${(a.calc_numbers||[]).length ? `<div class="warn">⚠ В расчётном ответе ИИ подставил числа без расчёта: ${esc(a.calc_numbers.join("; "))} — правка в том не вносится.</div>` : ""}

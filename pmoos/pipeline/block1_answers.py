@@ -484,6 +484,15 @@ def _b_soft_join(reason: str, soft: list) -> str:
     return f"{reason}; {tail}" if reason else tail
 
 
+def _b_unchecked(a: dict) -> bool:
+    """v0.62, R_B (R-07): сторож реквизитов сверил «стало» не полностью (метка docx_writer.B_LONG_LABEL)."""
+    try:
+        from ..output.docx_writer import B_LONG_LABEL
+    except Exception:  # noqa: BLE001
+        return False
+    return B_LONG_LABEL in [str(x) for x in (a.get("unsupported_entities_shall") or [])]
+
+
 # диапазон пикетажа «км 35+200 – км 41+120» / «ПК 136+50 – 170+47,06»
 _PICKET_RANGE_RX = re.compile(
     r"(?:км|пк)\.?\s*\d{1,4}\s*\+\s*\d{1,3}(?:[.,]\d+)?\s*[–—-]\s*(?:(?:км|пк)\.?\s*)?\d{1,4}\s*\+\s*\d{1,3}(?:[.,]\d+)?",
@@ -828,6 +837,9 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
         _fs = []
     if _fs:
         return "убрать из «стало» посторонние символы (" + "; ".join(_fs[:2]) + ") — проверить текст"
+    if _b_unchecked(a):                    # v0.62, R_B (R-07): предел сторожа сработал — реквизиты проверены не все
+        return ("проверить реквизиты «стало» по источникам — программа сверила их не все (в тексте слишком много номеров "
+                "и записей); внести вручную")
     ph = _PLACEHOLDER_RX.search(shall)
     if ph:
         # v0.58b (Т13, п. 2–3): заглушка на месте значения тома и данные для неё в источниках — в самой причине

@@ -1246,6 +1246,7 @@ def _edit_block(a: dict) -> str:
     parts += t13_notes(a)
     parts += stale_notes(a)                     # v0.62, аудит B-09: норматив по справочнику программы заменён/отменён
     parts += foreign_notes(a)                   # v0.62, аудит B-12: посторонние символы в любом поле ответа
+    parts += unchecked_notes(a)                 # v0.62, R_B (R-07): реквизиты проверены не полностью
     cn = [str(x) for x in (a.get("_corr_notes") or [])]
     if cn and a.get("status") != "rejected":
         # v0.58, Т13в, п.2: то же, что в перечне корректировки и ТАБЛИЦЕ изменений
@@ -1621,6 +1622,20 @@ def stale_notes(a: dict) -> list[str]:
             if note not in seen:
                 seen.append(note)
     return [f"⚠ ПО СПРАВОЧНИКУ ПРОГРАММЫ: {n}" for n in seen[:4]]
+
+
+def unchecked_notes(a: dict) -> list[str]:
+    """v0.62, R_B (R-07): сторож сверил реквизиты ответа не полностью (сработал предел дорогих проверок на сбойном тексте
+    ИИ) — отдельной строкой: выдумка за пределом не названа, поэтому правка — только вручную."""
+    try:
+        from .docx_writer import B_LONG_LABEL
+    except Exception:  # noqa: BLE001
+        return []
+    if any(B_LONG_LABEL in [str(x) for x in (a.get(k) or [])]
+           for k in ("unsupported_entities", "unsupported_entities_shall", "unsupported_entities_att")):
+        return ["⚠ РЕКВИЗИТЫ ПРОВЕРЕНЫ НЕ ПОЛНОСТЬЮ: в тексте слишком много номеров и записей — программа сверила с "
+                "источниками не все; проверить по источникам, в том правка вносится только вручную"]
+    return []
 
 
 MARK_FOREIGN = "[⚠ посторонние символы — проверить]"

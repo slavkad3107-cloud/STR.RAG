@@ -7,7 +7,8 @@ R-02 «по справочнику программы … утратил сил�
 R-03 пометка B-09 у самого норматива во всех сдаточных (mark_text), в теле тома — нет.
 R-05 метка даты/шифра не вытесняет прежнюю причину «правка не завершена» и печатается в ней одной записью.
 R-06 U+FEFF (невидимый BOM) — не «арабское письмо».
-R-07 длинный сбойный ответ ИИ — проверка реквизитов в генерации ограничена; сбой строки — в журнал.
+R-07 длинный сбойный ответ ИИ — ограничены только дорогие проверки (короткие номера, записи, токены), не молча; сбой
+     строки генерации — в журнал (допроверка — test_v062_b_review2.py).
 _PK_AT_RX — то же множество совпадений без перебора на «1» + тысячи пробелов."""
 from __future__ import annotations
 
@@ -154,7 +155,7 @@ def test_r07_long_garbage_generation_limited(monkeypatch, capsys):
     t0 = time.time()
     out = G.mark_unsupported_requisites(text, "контекст", pages={("f.pdf", 1): ["x"]})
     assert time.time() - t0 < 10
-    assert "◈ ПРОВЕРИТЬ: реквизиты в части текста не проверены — текст слишком длинный" in out
+    assert out.endswith(G._B10_PARTIAL) and "◈ ПРОВЕРИТЬ: реквизиты в части текста не проверены" in out
     # сбой проверки строки — в журнал, не молча
     from pmoos.output import docx_writer as DW
 
@@ -179,7 +180,7 @@ def test_pk_at_rx_linear_and_same():
 
 
 def test_r07_long_answer_text_limited():
-    """Перепроверка ответа: сбойное «стало» длиннее 12 тыс. знаков — начало проверяется, остальное — пометка."""
+    """Перепроверка ответа: сбойное «стало» из тысяч записей — дорогие проверки ограничены, сработавший предел — пометка."""
     from pmoos.output import docx_writer as DW
     t = "\n".join(f"Письмо № {i}-{i % 97}/р от {1 + i % 28}.0{1 + i % 9}.20{10 + i % 15} ООО «Фирма{i}»" for i in range(3000))
     t0 = time.time()
@@ -189,17 +190,19 @@ def test_r07_long_answer_text_limited():
 
 
 def test_r07_limits_not_silent():
-    """Предел ссылок на текст — не молча: сущность-пометка; _new_refs (список новых ссылок) — как в main, без предела;
-    в генерации пометка сторожа строки переходит в общую пометку подраздела, а не в «реквизит «…» не найден»."""
+    """Обычная проверка нормативов — без предела (как в main): 15 неподтверждённых СП названы все, пометки «не проверены»
+    нет; предел дорогих проверок (короткие номера «№ N») — не молча: сущность-пометка; в генерации она переходит в общую
+    пометку подраздела, а не в «реквизит «…» не найден»."""
     from pmoos.output import docx_writer as DW
     from pmoos.pipeline import section_gen as G
     t = "Учтены: " + ", ".join(f"СП {100 + i}.13330.20{10 + i}" for i in range(15)) + "."
     assert len(DW._new_refs(t, "")) == 15
-    assert DW.B_LONG_LABEL in DW._novel_entities(t, "замечание")
-    out = G.mark_unsupported_requisites(t, "контекст", pages={("f.pdf", 1): ["x"]})
-    assert out.endswith(G._B10_PARTIAL) and "«реквизиты в части текста" not in out, out
-    few = "Учтены: " + ", ".join(f"СП {100 + i}.13330.20{10 + i}" for i in range(3)) + "."
-    assert DW.B_LONG_LABEL not in DW._novel_entities(few, "замечание")
+    ents = DW._novel_entities(t, "замечание")
+    assert len(ents) == 15 and DW.B_LONG_LABEL not in ents
+    many = "Учтены: " + "; ".join(f"справка № {1000 + i} от 0{1 + i % 9}.03.2021" for i in range(450)) + "."
+    assert DW.B_LONG_LABEL in DW._novel_entities(many, "замечание")
+    out = G.mark_unsupported_requisites(many, "контекст", pages={("f.pdf", 1): ["x"]})
+    assert out.endswith(G._B10_PARTIAL) and "«реквизиты в части текста" not in out, out[-300:]
 
 
 # ───────────── R-04 ─────────────
