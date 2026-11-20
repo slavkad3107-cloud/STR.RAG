@@ -3176,8 +3176,66 @@ _NORM_BEFORE_RX = re.compile(r"(?:пп|постановлен\w*|приказ\w*
                              r"гн|сн|рд|методик\w*|закон\w*|кодекс\w*)[^\n]{0,60}$", re.I)
 
 
-def unsupported_requisites(text: str, context: str) -> list[str]:
-    """Реквизиты в ответе, которых нет ни в одном фрагменте контекста."""
+_REQ_VOL_TOKS: dict = {}
+
+
+def requisite_pools(project: str, toks: "list | None" = None) -> tuple:
+    """v0.63 (B, п. 3): слова базы проекта (без томов ООС) и томов-адресатов (tok_norm) — для первичного детектора
+    реквизитов: настоящий реквизит из тома или из ИЭИ, которого нет во фрагментах поиска, — не выдумка. Тома — из
+    corr_sources (если загружены); слова тома — из памяти, пока текст тома тот же."""
+    out: list[str] = []
+    try:
+        pt = project_text_tokens(project)
+        if pt:
+            out.append(pt)
+        texts = volume_texts(project) if toks else {}
+        for t in toks or []:
+            txt = texts.get(str(t))
+            if not txt:
+                continue
+            hit = _REQ_VOL_TOKS.get((project, str(t)))
+            if hit is None or hit[0] is not txt:
+                hit = _REQ_VOL_TOKS[(project, str(t))] = (txt, tok_norm(txt))
+            out.append(hit[1])
+    except Exception as e:  # noqa: BLE001 — без пулов детектор работает как раньше (только по фрагментам)
+        print(f"[реквизиты] база проекта и тома для первичной проверки недоступны: {type(e).__name__}: {e}", flush=True)
+    return tuple(out)
+
+
+def _req_in_pools(tok: str, text: str, a: int, b: int, pools: tuple) -> bool:
+    """Реквизит tok (место text[a:b]) подтверждён базой проекта или томом-адресатом — по правилам сторожа перепроверки
+    (docx_writer): организация — название в кавычках по границам слов; «документ № N» — номер рядом с тем же типом
+    документа / «№» / датой; дата — одной записью «№ N от Д» со своим номером, без номера — сама дата."""
+    try:
+        from ..output import docx_writer as DW
+        if re.fullmatch(r"\d{2}\.\d{2}\.(?:19|20)\d{2}", tok):
+            p = DW._b_date_parts(tok)
+            if not p:
+                return False
+            forms = DW._b_date_forms(p)
+            for mr in DW._B_REC_RX.finditer(text, max(0, a - 90), min(len(text), b + 90)):
+                if mr.start() <= a and b <= mr.end():
+                    num = (mr.group("n1") or mr.group("n2") or "").rstrip(".-‐‑–/")
+                    num_t = DW._tok_norm(num).strip()
+                    return bool(num_t) and any(DW._b_pair_in(num_t, forms, pl) for pl in pools)
+            return any(DW._b_in_pools(f, pools) for f in forms)
+        name = re.search(r"[«\"]([^»\"]+)[»\"]", tok)
+        if name:
+            t = DW._tok_norm(name.group(1)).strip()
+            return bool(t) and any(DW._tok_near(pl, t) for pl in pools)
+        mn = re.search(r"(?:№|N)\s*\S", tok)
+        if mn:
+            return DW._ref_confirmed("№ " + tok[mn.end() - 1:], text, a + mn.start(), pools, requisite=True,
+                                     raws=tuple(DW._raw_of_tokens(pl) for pl in pools))
+    except Exception:  # noqa: BLE001 — сверка вторична: без неё реквизит остаётся названным, как раньше
+        return False
+    return False
+
+
+def unsupported_requisites(text: str, context: str, pools: tuple = ()) -> list[str]:
+    """Реквизиты в ответе, которых нет ни в одном фрагменте контекста. pools (v0.63) — слова базы проекта и
+    томов-адресатов (requisite_pools): реквизит, который подтверждают они, не называется."""
+    pools = tuple(p for p in (pools or ()) if p)
     ctx = normalize(context)
     ctx_digits = re.sub(r"\D", " ", ctx)
     out: list[str] = []
@@ -3200,6 +3258,8 @@ def unsupported_requisites(text: str, context: str) -> list[str]:
             name = re.search(r"[«\"]([^»\"]+)[»\"]", tok)
             if name and normalize(name.group(1)) in ctx:
                 continue
+            if pools and _req_in_pools(tok, text or "", m.start(), m.end(), pools):
+                continue                      # v0.63: есть в базе проекта или в томе-адресате — настоящий
             if tok not in out:
                 out.append(tok)
     return out

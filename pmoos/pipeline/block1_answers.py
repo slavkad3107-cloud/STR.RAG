@@ -2422,8 +2422,10 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                                   not _tag(h).startswith(_TAG_VOL)
                                   and (h.get("payload") or {}).get("file", "") not in _oos_files)) \
             + "\n" + passport
+        from .volumes import requisite_pools     # v0.63 (B, п. 3): и база проекта, и том-адресат — свидетели реквизита
         unsupported = unsupported_requisites(
-            " ".join([answer_text, data.get("edit_shall", ""), data.get("correction", "")]), _ctx_full)
+            " ".join([answer_text, data.get("edit_shall", ""), data.get("correction", "")]), _ctx_full,
+            requisite_pools(project, tv_by_idx.get(idx, [])))
         # ЧИСЛА В «СТАЛО» БЕЗ ИСТОЧНИКА и режим «нет данных» (тестировщик №2, рек. 1–2):
         # если ответ говорит «Требуется…»/не хватает данных, а в «стало» стоят
         # числа, которых нет ни во фрагментах, ни в паспорте, — это сочинённые
