@@ -137,7 +137,7 @@ def build_section_draft(project: str, target: str = "OOS",
         t2.style = "Table Grid"
         for i, h in enumerate(("Код ЗВ", "Вещество", "Макс. концентрация, доли ПДК")):
             t2.rows[0].cells[i].text = h
-        for r in uprza["rows"][:30]:
+        for r in uprza["rows"]:                 # v0.63: все вещества (раньше таблица молча обрывалась на 30-м)
             row = t2.add_row().cells
             row[0].text = r["code"]
             row[1].text = r["name"] or "—"
@@ -146,7 +146,7 @@ def build_section_draft(project: str, target: str = "OOS",
             pe = doc.add_paragraph(
                 "◈ ВНЕСТИ: обоснование по превышениям (>1 ПДК): " + ", ".join(
                     f"{r['code']} — {r['max_pdk']:.2f} ПДК"
-                    for r in uprza["exceedances"][:10]))
+                    for r in uprza["exceedances"]))   # v0.63: все превышения (раньше — первые 10 без пометки)
             pe.runs[0].font.color.rgb = RGBColor(0xB0, 0x30, 0x00)
 
     # ── привязка правок к главам: каждая правка попадает РОВНО в одну главу

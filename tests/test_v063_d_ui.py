@@ -1,0 +1,155 @@
+# -*- coding: utf-8 -*-
+"""v0.63, исполнитель D («тихие падения»): страница интерфейса. Проверка — настоящим JS страницы в node с заглушками
+браузера (без node — пропуск), как в test_v062_E_ui.py.
+
+П. 2 волны: карточка обрезала задание расчётчику на 600 знаках без пометки (и «было» ИИ — на 300)."""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+HTML = ROOT / "app" / "gui" / "index.html"
+
+_STUBS = r"""
+const _els = {};
+function _el(id) {
+  if (!_els[id]) _els[id] = {id, innerHTML: "", textContent: "", value: "", disabled: false, dataset: {}, hidden: false,
+    style: {}, classList: {toggle(){ return false; }, contains(){ return false; }, add(){}, remove(){}},
+    appendChild(){}, after(){}, click(){}, focus(){}, scrollIntoView(){}, addEventListener(){},
+    querySelectorAll(){ return []; }, querySelector(){ return null; }, isConnected: true};
+  return _els[id];
+}
+globalThis.document = {
+  getElementById: _el,
+  createElement: () => _el("tmp" + Math.random()),
+  querySelectorAll: () => [],
+  querySelector: () => null,
+  addEventListener(){},
+};
+globalThis.localStorage = {getItem: () => null, setItem(){}};
+globalThis.setInterval = () => 0;
+globalThis.confirm = () => true;
+globalThis.window = globalThis;
+globalThis._fetchLog = [];
+globalThis._replies = {};
+globalThis._fail = {};
+globalThis.fetch = async (url, opt) => {
+  _fetchLog.push(url + (opt && opt.body && typeof opt.body === "string" ? " " + opt.body : ""));
+  const name = /\/api\/([a-z_]+)/.exec(url)[1];
+  if (_fail[name] === "net") throw new TypeError("Failed to fetch");
+  if (_fail[name]) return {json: async () => ({error: _fail[name]})};
+  const r = _replies[name];
+  return {json: async () => (typeof r === "function" ? r(url, opt) : (r === undefined ? {} : r))};
+};
+_fail.meta = "заглушка: страница в проверке не загружается целиком";   // boot() останавливается сразу
+_replies.index_state = {status: "done", total_files: 0, done_files: 0, problems: [], duplicates: []};
+_replies.answers_state = {status: "done", total: 0, done: 0};
+_replies.registry = {rows: [], job: {}, scanned_chunks: 0};
+_replies.ai_state = {};
+_replies.ai_task = {value: ""};
+"""
+
+
+def _run(tmp_path: Path, check: str) -> dict:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node не установлен — проверка интерфейса на JS пропущена")
+    js = re.search(r"<script>\s*(.*?)\s*</script>", HTML.read_text(encoding="utf-8"), re.S).group(1)
+    f = tmp_path / "page.js"
+    body = "(async () => {\n  const out = {};\n  await new Promise(r => setTimeout(r, 30));\n" + check + \
+           "\n  console.log(JSON.stringify(out));\n})().catch(e => { console.error(e && e.stack || e); process.exit(1); });\n"
+    f.write_text(_STUBS + "\n" + js + "\n" + body, encoding="utf-8")
+    r = subprocess.run([node, str(f)], capture_output=True, timeout=60)
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")[:1500]
+    return json.loads(r.stdout.decode("utf-8").strip().splitlines()[-1])
+
+
+# ─────────────────────────── п. 2: карточка не обрезает текст молча ───────────────────────────
+def test_p2_calc_task_and_ai_was_shown_in_full(tmp_path):
+    task = "Пересчитать выбросы от сварочного поста. " * 30 + "ХВОСТ-ЗАДАНИЯ <b>"          # 1247 знаков
+    was = "В томе указано иное значение. " * 20 + "ХВОСТ-БЫЛО"                             # 610 знаков
+    out = _run(tmp_path, f"""
+  P = "ОБ";
+  const task = {json.dumps(task, ensure_ascii=False)}, was = {json.dumps(was, ensure_ascii=False)};
+  window._ans = [{{number: "7", remark: "з", answer: "о", status: "proposed", calc_task: task,
+                   edit_was_unverified: was, edit_was: "", edit_shall: "стало", sources: [],
+                   volume_edits: {{"6.1": {{edit_location: "п. 1", edit_was: "", edit_shall: "с", edit_was_unverified: was}}}},
+                   filled_values: [{{placeholder: "п".repeat(70), value: "з".repeat(80), how: "из «было»", source: "том 6.1", page: 5}}]}}];
+  showAns(0);
+  out.html = _el("ansDetail").innerHTML;
+  out.short = longText("короткий <текст>", 600);
+  out.long = longText("а".repeat(700), 600);
+  out.pair = longText("я".repeat(599) + "\\u{{1F600}}" + "хвост", 600);
+""")
+    html = out["html"]
+    assert "ХВОСТ-ЗАДАНИЯ &lt;b&gt;" in html                      # раньше текст обрывался на 600-м знаке без пометки
+    assert f"показать полностью (ещё {len(task) - 600} зн.)" in html
+    assert html.count("ХВОСТ-БЫЛО") == 2                          # общее «было» ИИ и «было» правки по тому
+    assert f"показать полностью (ещё {len(was) - 300} зн.)" in html
+    assert "п" * 50 + "…»" in html and "з" * 60 + "…»" in html     # выдержка подставленного значения — с «…»
+    assert out["short"] == "короткий &lt;текст&gt;"               # короткий текст — как был, без ссылки
+    assert out["long"].startswith("а" * 600 + "<span hidden>" + "а" * 100 + "</span>")
+    assert "ещё 100 зн." in out["long"]
+    assert "я" * 599 + "<span hidden>" in out["pair"] and "ещё 7 зн." in out["pair"]   # знак из двух половин не разрезан
+
+
+def test_p2_uprza_table_not_cut_and_load_failure_visible(tmp_path):
+    rows = [{"code": f"{i:04d}", "name": f"Вещество {i}", "max_pdk": 0.1} for i in range(1, 76)]
+    out = _run(tmp_path, f"""
+  P = "ОБ";
+  _replies.uprza = {{rows: {json.dumps(rows, ensure_ascii=False)}, exceedances: [], format_help: ""}};
+  await renderUprza();
+  out.html = _el("tab5").innerHTML;
+  _fail.uprza = "boom";
+  await renderUprza();
+  out.fail = _el("tab5").innerHTML;
+  delete _fail.uprza;
+  _replies.uprza_import = {{rows: 75, exceedances: new Array(10).fill({{code: "1", max_pdk: 2}}), exceedances_total: 14}};
+  _replies.uprza = {{rows: [], exceedances: []}};
+  await upUprza({{name: "r.csv"}});
+  out.toast = _el("toast").textContent;
+""")
+    assert "Вещество 75" in out["html"] and "Веществ в результатах: 75" in out["html"]   # раньше — первые 60 молча
+    assert "Результаты УПРЗА не прочитаны: boom" in out["fail"]           # раньше — «результаты не импортированы»
+    assert "превышений: 14" in out["toast"]                               # раньше — «превышений: 10»
+
+
+def test_p2_draft_table_and_uprza_api_not_cut(tmp_path):
+    import app.gui.server as S
+    from pmoos.output import uprza_import as U
+    from pmoos.paths import project_paths
+    rows = [{"code": f"{i:04d}", "name": f"Вещество {i}", "max_pdk": 1.5 if i <= 14 else 0.2} for i in range(1, 41)]
+    U.results_path("УП").write_text(json.dumps({"rows": rows, "exceedances": rows[:14], "file": "r.csv"},
+                                               ensure_ascii=False), encoding="utf-8")
+    src = tmp_path / "r.csv"
+    src.write_text("x", encoding="utf-8")
+    orig = U.import_uprza_results
+    try:
+        U.import_uprza_results = lambda project, path: {"rows": rows, "exceedances": rows[:14]}
+        r = S.api_uprza_import({"project": "УП", "name": "r.csv"}, b"x")
+    finally:
+        U.import_uprza_results = orig
+    assert r["rows"] == 40 and r["exceedances_total"] == 14
+    # повреждённый файл результатов — сообщение, а не «результаты не импортированы»
+    U.results_path("УП2").write_text('{"rows": [', encoding="utf-8")
+    d = S.api_uprza({"project": "УП2"}, {})
+    assert d["rows"] == [] and "повреждён" in d["load_error"]
+    assert "load_error" not in S.api_uprza({"project": "УП"}, {})
+    assert "load_error" not in S.api_uprza({"project": "Пусто"}, {})
+    # каркас раздела: все вещества и все превышения
+    from docx import Document
+    from pmoos.output.section_draft import build_section_draft
+    out = build_section_draft("УП", "OOS")
+    doc = Document(str(out))
+    cells = "\n".join(c.text for t in doc.tables for row in t.rows for c in row.cells)
+    text = "\n".join(p.text for p in doc.paragraphs)
+    assert "Вещество 40" in cells                                 # раньше таблица обрывалась на 30-м веществе
+    assert "0014 — 1.50 ПДК" in text                              # раньше — первые 10 превышений
+    assert project_paths("УП")["out"].exists()
+

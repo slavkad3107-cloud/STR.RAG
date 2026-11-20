@@ -1187,13 +1187,21 @@ def api_uprza_import(q, body_bytes):
     tmp.parent.mkdir(parents=True, exist_ok=True)
     tmp.write_bytes(body_bytes)
     r = import_uprza_results(q["project"], tmp)
-    return {"rows": len(r["rows"]), "exceedances": r["exceedances"][:10]}
+    # v0.63: число превышений — полное (раньше страница считала их по списку, обрезанному до 10)
+    return {"rows": len(r["rows"]), "exceedances": r["exceedances"][:10], "exceedances_total": len(r["exceedances"])}
 
 
 def api_uprza(q, body):
     from pmoos.output.uprza_import import IMPORT_FORMAT, load_uprza_results
     # v0.58: и формат файла импорта — справка вкладки УПРЗА (приёмки Т9–Т11: столбцы нигде не были описаны)
-    return dict(load_uprza_results(q["project"]) or {"rows": []}, format_help=IMPORT_FORMAT)
+    res = load_uprza_results(q["project"])
+    out = dict(res or {"rows": []}, format_help=IMPORT_FORMAT)
+    if res is None:                             # v0.63: файл результатов есть, но не читается — сказать, а не «не импортированы»
+        from pmoos.output.uprza_import import results_path
+        if results_path(q["project"]).exists():
+            out["load_error"] = ("файл результатов УПРЗА повреждён и не читается — импортируйте результаты заново "
+                                 "(кнопка выше)")
+    return out
 
 
 def api_open(q, body):
