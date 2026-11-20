@@ -266,3 +266,55 @@ def test_d17_poll_failure_banner_and_corr_list_error(tmp_path):
     assert "не обновляется: файл состояния повреждён" in out["err"]
     assert "Список загруженных томов не получен: нет доступа к папке" in out["exp"]   # раньше — «тома не загружены»
     assert "исходные тома не загружены" not in out["exp"]
+
+
+# ─────────────────────────── круг 2, R-D63-01: подтверждение потерь перед переиндексацией ───────────────────────────
+def test_reindex_confirmation_block_on_base_tab(tmp_path):
+    out = _run(tmp_path, """
+  P = "ОБ";
+  const asked = [];
+  globalThis.confirm = t => { asked.push(t); return true; };
+  const blk = {in_base: 2, in_uploads: 1, lost: ["Том 6.1.pdf", "папка\Том 6.2.pdf"], sig: "abcabcabcabc",
+               message: "В базе 2 документа, в загрузках 1 файл. После переиндексации из поиска пропадут 2: «Том 6.1.pdf», «Том 6.2.pdf»."};
+  _replies.index = (url, opt) => JSON.parse(opt.body).confirm_lost === "abcabcabcabc" ? {pid: 5} : {need_confirm: blk};
+  idxReindex();                                     // кнопка «♻ Переиндексировать заново»
+  await new Promise(r => setTimeout(r, 20));
+  out.firstConfirm = asked[0];
+  out.box = _el("reidxBox").innerHTML;
+  out.toast1 = _el("toast").textContent;
+  out.sent1 = _fetchLog.filter(u => u.includes("/api/index ")).map(u => u.slice(u.indexOf("{")));
+  reindexConfirm();                                 // второе, явное подтверждение — кнопка в блоке
+  await new Promise(r => setTimeout(r, 20));
+  out.sent2 = _fetchLog.filter(u => u.includes("/api/index ")).map(u => u.slice(u.indexOf("{")));
+  out.boxAfterConfirm = _el("reidxBox").innerHTML;
+  out.toast2 = _el("toast").textContent;
+  // отказ, записанный процессом индексации, приходит с опросом состояния; «Отмена» убирает его
+  _replies.index_state = {status: "paused", total_files: 1, done_files: 0, problems: [], duplicates: [], reindex_blocked: blk};
+  window._startupDone = true;
+  await pollStates();
+  out.fromPoll = _el("reidxBox").innerHTML;
+  _replies.index = {ok: true};
+  await reindexCancel();
+  out.afterCancel = _el("reidxBox").innerHTML;
+  out.cancelSent = _fetchLog.some(u => u.includes('"action":"reindex_cancel"'));
+  // большой перечень: все имена доступны в раскрывающемся списке
+  reindexAsk({lost: Array.from({length: 14}, (_, i) => "Том " + (i + 1) + ".pdf"), sig: "s", message: "…"});
+  out.big = _el("reidxBox").innerHTML;
+  // удаление объекта: данные поиска удаляются насовсем
+  _replies.project_delete = {ok: true, trashed: "x"};
+  _replies.meta = {projects: [], targets: [], target: "OOS"};
+  asked.length = 0;
+  try { await delProject(); } catch (e) {}
+  out.delConfirm = asked[0] || "";
+""")
+    assert "В поиске останутся только документы, файлы которых сейчас лежат в загрузках" in out["firstConfirm"]
+    assert "Переиндексация не начата — база не тронута" in out["box"] and "пропадут 2: «Том 6.1.pdf»" in out["box"]
+    assert "reindexConfirm()" in out["box"] and "reindexCancel()" in out["box"] and "пропадёт: 2" in out["box"]
+    assert "нужно подтверждение" in out["toast1"]
+    assert len(out["sent1"]) == 1 and "confirm_lost" not in out["sent1"][0]          # первый запрос — без подтверждения
+    assert len(out["sent2"]) == 2 and '"confirm_lost":"abcabcabcabc"' in out["sent2"][1]
+    assert out["boxAfterConfirm"] == "" and "Команда отправлена" in out["toast2"]
+    assert "reindexConfirm()" in out["fromPoll"]
+    assert out["afterCancel"] == "" and out["cancelSent"] is True
+    assert "Все документы, которые пропадут из поиска (14)" in out["big"] and "Том 14.pdf" in out["big"]
+    assert "НАСОВСЕМ" in out["delConfirm"] and "проиндексировать заново" in out["delConfirm"]

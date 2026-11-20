@@ -198,6 +198,7 @@ async function switchProject() {
   P = next; localStorage.setItem("strrag_prj", P);
   remarksPath = "";
   window._placeWarn = ""; window._placeMissing = {};                    // проверка R_D, R-D-06: предупреждения размещения — от прежнего объекта
+  window._reidx = null;                                                  // v0.63: отказ переиндексации — тоже от прежнего объекта
   await refreshHeader();
   showTab(0);
 }
@@ -243,14 +244,16 @@ async function reloadProjects(selectName) {
 }
 async function delProject() {
   if (!P) return toast("Объект не выбран.", true);
-  if (!confirm(`Удалить объект «${P}»?\nПапка объекта уйдёт в _trash (можно вернуть вручную), база поиска будет удалена.`)) return;
+  if (!confirm(`Удалить объект «${P}»?\n\nПапка объекта уйдёт в _trash (её можно вернуть вручную).\n` +
+      `Данные поиска (база объекта) удаляются НАСОВСЕМ: если вернуть папку из _trash, документы придётся загрузить и ` +
+      `проиндексировать заново — исходные файлы после индексации программа не хранит.`)) return;
   const victim = P;
   // опрос вкладок (каждые 2,5 с) пересоздавал папку удаляемого объекта —
   // на время удаления текущий объект снимаем
   P = ""; localStorage.removeItem("strrag_prj");
   try {
     const r = await api("project_delete", {name: victim, confirm: victim});
-    toast("Объект удалён" + (r.trashed ? " (копия в _trash)" : "") + (r.warning ? ". ⚠ " + r.warning : ""), !!r.warning);   // v0.62, D-14
+    toast("Объект удалён" + (r.trashed ? " (папка — в _trash" + (r.warning ? ")" : ", данные поиска удалены насовсем)") : "") + (r.warning ? ". ⚠ " + r.warning : ""), !!r.warning);   // v0.62, D-14
   } catch (e) { err(e); }
   await reloadProjects("");
 }
@@ -512,6 +515,7 @@ function renderIndex() {
     <button class="sec" onclick="idx('stop')">⏹ Стоп</button>
     <div class="bar"><i id="idxBar"></i></div>
     <div class="msg" id="idxMsg">—</div>
+    <div id="reidxBox">${reindexBlockHtml(window._reidx)}</div>
     <button class="sec" onclick="showLog('index', 'idxLog')" title="журнал индексации: ход и причина сбоя">📄 Журнал</button>
     <div id="idxLog"></div>
   </div>
@@ -520,11 +524,44 @@ function renderIndex() {
   </div>`;
   pollStates();
 }
-async function idx(action) {
-  const body = {project: P, action};
+async function idx(action, extra) {
+  const body = Object.assign({project: P, action}, extra || {});
   if ($("otSel") && (action === "start" || action === "reindex")) body.object_type = $("otSel").value;
-  try { await api("index", body); toast("Команда отправлена."); }
+  try {
+    const r = await api("index", body);
+    if (r && r.need_confirm) { reindexAsk(r.need_confirm); toast("Переиндексация не начата — нужно подтверждение (см. вкладку БАЗА).", true); return; }
+    if (action === "start" || action === "reindex") reindexAsk(null);
+    toast("Команда отправлена.");
+  }
   catch (e) { err(e); }
+}
+/* v0.63 (круг 2, R-D63-01): стирание базы теперь настоящее, а исходники после индексации программа удаляет. Если в
+   загрузках нет части документов базы, сервер базу не трогает и возвращает перечень — здесь он показывается, и
+   стирание идёт только после явного второго подтверждения (кнопка в этом блоке). Подтверждение — подпись именно этого
+   перечня, оно уходит одним запросом и нигде не запоминается. */
+function reindexBlockHtml(b) {
+  if (!b || !(b.lost || []).length) return "";
+  const names = b.lost.map(x => String(x).split(/[\\/]/).pop());
+  return `<div class="warn" style="border:1px solid var(--warn);border-radius:6px;padding:8px;margin:6px 0;font-weight:400">
+    <b>⚠ Переиндексация не начата — база не тронута.</b><br>${esc(b.message || "")}
+    ${names.length > 10 ? `<details><summary>Все документы, которые пропадут из поиска (${names.length})</summary>${names.map(esc).join("<br>")}</details>` : ""}
+    <div style="margin-top:6px">
+      <button class="sec" onclick="reindexCancel()">Отмена — оставить базу как есть</button>
+      <button class="act" onclick="reindexConfirm()">Эти документы больше не нужны — стереть базу и переиндексировать (пропадёт: ${names.length})</button>
+    </div></div>`;
+}
+function reindexAsk(b) {
+  window._reidx = (b && (b.lost || []).length) ? b : null;
+  if ($("reidxBox")) $("reidxBox").innerHTML = reindexBlockHtml(window._reidx);
+}
+function reindexConfirm() {
+  const b = window._reidx;
+  if (!b || !b.sig) return;
+  idx("reindex", {confirm_lost: b.sig});
+}
+async function reindexCancel() {
+  reindexAsk(null);
+  try { await api("index", {project: P, action: "reindex_cancel"}); } catch (e) { err(e); }
 }
 /* D-08: хвост журнала фонового процесса (причина сбоя раньше была только в файле) */
 async function showLog(kind, boxId) {
@@ -539,7 +576,10 @@ async function showLog(kind, boxId) {
   } catch (e) { err(e); }
 }
 function idxReindex() {
-  if (confirm("Стереть базу проекта и переиндексировать заново?\n" +
+  if (confirm("Стереть базу объекта и переиндексировать заново?\n\n" +
+      "В поиске останутся только документы, файлы которых сейчас лежат в загрузках (вкладка ЗАГРУЗКА): " +
+      "исходные файлы после индексации программа не хранит.\n" +
+      "Если каких-то документов базы в загрузках нет, программа покажет их список и спросит ещё раз.\n\n" +
       "Нужно после обновлений с починкой распознавания (битые тома ООС)."))
     idx("reindex");
 }
@@ -1706,6 +1746,7 @@ async function pollStates() {
       $("idxMsg").textContent = `[${s.status||"—"}] файлов ${dn}/${t}` +
         (s.current_file ? ` · сейчас: ${s.current_file}` : "") +
         (s.message ? `\n${s.message}` : "");
+      if (s.reindex_blocked && (!window._reidx || window._reidx.sig !== s.reindex_blocked.sig)) reindexAsk(s.reindex_blocked);
       const dups = s.duplicates || [];
       let dbox = $("idxDups");
       if (!dbox && $("idxMsg")) { dbox = document.createElement("div"); dbox.id = "idxDups"; $("idxMsg").after(dbox); }

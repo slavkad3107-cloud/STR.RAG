@@ -326,7 +326,7 @@ def _cleanup_sources(files: list, state: dict, cfg) -> str:
 
 
 def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | None = None,
-                 reindex: bool = False) -> dict:
+                 reindex: bool = False, confirm_lost: str = "") -> dict:
     """Синхронная индексация (вызывается в фоновом процессе или напрямую).
 
     Переиндексация безопасна: уже загруженные документы (по doc_sha) пропускаются,
@@ -410,6 +410,7 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
         "total_files": len(files), "done_files": 0,
         "current_file": "", "message": "Подготовка…",
     })
+    state.pop("reindex_blocked", None)          # v0.63 (круг 2): отказ прошлой переиндексации — не про этот запуск
     state.setdefault("files", {})
     state.setdefault("total_chunks", 0)
     state.setdefault("done_chunks", 0)
@@ -432,6 +433,11 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
         state["message"] = ("Нет файлов для индексации. Загрузите файлы проекта "
                             "в Модуле 1 (поддерживаются pdf/docx/xlsx/txt).")
         write_state(project, state)
+        return state
+
+    # v0.63 (круг 2, R-D63-01): стирание базы теперь настоящее, а исходники после индексации программа удаляет — перед
+    # стиранием сверяем документы базы с загрузками; нет части документов и нет явного подтверждения — база не трогается
+    if reindex and not _reindex_allowed(project, cfg, state, confirm_lost):
         return state
 
     # 2) Загрузка модели эмбеддингов и БД — в защите от ошибок (частая причина
@@ -469,6 +475,10 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
         _ = embedder.dim  # триггерим фактическую загрузку модели здесь, под try
         store = VectorStore(cfg, dim=embedder.dim)
         if reindex:
+            # повторная сверка тем же подключением: за время загрузки модели загрузки могли измениться
+            if not _reindex_allowed(project, cfg, state, confirm_lost, store=store):
+                store.close()
+                return state
             dropped = store.drop_collection(project)
             try:  # BM25-кэш от старой коллекции больше не валиден
                 (paths["root"] / "bm25_corpus.pkl").unlink(missing_ok=True)
@@ -704,7 +714,7 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
 
 
 def start_background(project: str, *, object_type: str | None = None,
-                     reindex: bool = False) -> int:
+                     reindex: bool = False, confirm_lost: str = "") -> int:
     """Запускает индексацию отдельным detached-процессом.
 
     Процесс продолжит работу даже если вкладка Streamlit закрыта. Для
@@ -755,6 +765,8 @@ def start_background(project: str, *, object_type: str | None = None,
         args += ["--object-type", object_type]
     if reindex:
         args += ["--reindex"]
+        if confirm_lost:                        # подтверждение — только этому запуску, нигде не сохраняется
+            args += ["--confirm-lost", str(confirm_lost)]
     logf.write(f"команда: {' '.join(args)}\nрабочая папка: {APP_ROOT}\n".encode("utf-8"))
     logf.flush()
     kwargs: dict[str, Any] = {"env": env, "cwd": str(APP_ROOT),
@@ -930,6 +942,9 @@ def _main() -> int:
     ap.add_argument("--reindex", action="store_true",
                     help="Переиндексация с нуля: удалить коллекцию и обработать всё заново "
                          "(нужно при смене режима чанкинга)")
+    ap.add_argument("--confirm-lost", default="",
+                    help="Подпись перечня документов базы, которых нет в загрузках и которые пропадут из поиска "
+                         "при --reindex (её печатает отказ переиндексации). Без подписи база не стирается")
     a = ap.parse_args()
     print(f"[indexer] процесс запущен, pid={os.getpid()}", flush=True)
     _start_heartbeat(a.project)  # «пульс» — сразу, ещё до тяжёлых импортов
@@ -937,7 +952,8 @@ def _main() -> int:
         if a.prefetch_models:
             prefetch_models(a.project)
         else:
-            run_indexing(a.project, object_type=a.object_type, reindex=a.reindex)
+            run_indexing(a.project, object_type=a.object_type, reindex=a.reindex,
+                         confirm_lost=a.confirm_lost)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         st = read_state(a.project)
@@ -946,6 +962,48 @@ def _main() -> int:
         write_state(a.project, st)
         return 1
     return 0
+
+
+# ─────────── v0.63 (круг 2, R-D63-01): сверка перед «♻ Переиндексировать заново» ───────────
+def _reindex_allowed(project: str, cfg, state: dict, confirm_lost: str, store=None) -> bool:
+    """True — базу объекта можно стирать: все её документы есть в загрузках либо перечень потерь подтверждён
+    (confirm_lost == подпись перечня). False — нельзя: база не тронута, в state записаны причина и перечень
+    (reindex_blocked), статус «paused» («▶ Индексировать» по-прежнему добавит новые файлы без стирания)."""
+    from . import reindex_guard as RG
+    own = store is None
+    try:
+        if own:
+            from .vectorstore import VectorStore
+            store = VectorStore(cfg, dim=1024)
+        try:
+            base = store.existing_files(project)
+        finally:
+            if own:
+                store.close()
+        blk = RG.check(project, base_files=base, state=state)
+    except Exception as e:  # noqa: BLE001 — сверка не удалась: не стирать
+        print(f"[indexer] переиндексация с нуля отменена — сверка не выполнена: {e}", flush=True)
+        state.pop("reindex_blocked", None)
+        state.update({"status": "paused", "pid": 0,
+                      "message": ("⚠ Переиндексация не начата, база не тронута: не удалось сверить документы базы с "
+                                  f"загрузками ({str(e)[:200]}). Повторите позже. «▶ Индексировать» добавит новые "
+                                  "файлы без стирания базы.")})
+        write_state(project, state)
+        return False
+    if blk["lost"] and str(confirm_lost or "") != blk["sig"]:
+        msg = RG.message(blk)
+        print(f"[indexer] переиндексация с нуля отменена: {msg} Подпись перечня для подтверждения "
+              f"(--confirm-lost): {blk['sig']}", flush=True)
+        state.update({"status": "paused", "pid": 0,
+                      "message": "⚠ Переиндексация не начата. " + msg,
+                      "reindex_blocked": {"in_base": blk["in_base"], "in_uploads": blk["in_uploads"],
+                                          "lost": blk["lost"], "sig": blk["sig"], "message": msg}})
+        write_state(project, state)
+        return False
+    if blk["lost"]:
+        print(f"[indexer] переиндексация с нуля: потеря {len(blk['lost'])} документов подтверждена пользователем "
+              f"({', '.join(blk['lost'][:10])})", flush=True)
+    return True
 
 
 # ─────────── v0.63, D-14: остатки базы удалённого объекта с тем же именем ───────────

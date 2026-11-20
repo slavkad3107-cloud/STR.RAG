@@ -227,9 +227,32 @@ def api_index(q, body):
             if (_JOBS.get(p) or {}).get("running"):
                 raise RuntimeError("идёт сбор показателей (десятки секунд) — "
                                    "запустите индексацию после его завершения")
+        confirm = ""
+        if action == "reindex":
+            # v0.63 (круг 2, R-D63-01): стирание базы теперь настоящее — сначала сверка документов базы с загрузками.
+            # Здесь — по реестру индексации (быстро, без открытия базы); по самой базе сверит процесс индексации.
+            from pmoos.index import reindex_guard as RG
+            confirm = str(body.get("confirm_lost") or "")
+            try:
+                blk = RG.check(p)
+            except RG.GuardError as e:
+                raise RuntimeError(f"Переиндексация не начата, база не тронута: {e}") from e
+            asked = str((indexer.read_state(p).get("reindex_blocked") or {}).get("sig") or "")
+            if blk["lost"] and not (confirm and confirm in (blk["sig"], asked)):
+                return {"need_confirm": dict(blk, message=RG.message(blk))}
+            if asked:                           # прежний отказ снят этим запуском — страница его больше не показывает
+                st = indexer.read_state(p)
+                st.pop("reindex_blocked", None)
+                indexer.write_state(p, st)
         pid = indexer.start_background(p, object_type=body.get("object_type") or _ot(p),
-                                       reindex=(action == "reindex"))
+                                       reindex=(action == "reindex"), confirm_lost=confirm)
         return {"pid": pid}
+    if action == "reindex_cancel":              # «Отмена» в окне подтверждения: убрать отказ из состояния
+        st = indexer.read_state(p)
+        if st.pop("reindex_blocked", None) is not None and st.get("status") != "running":
+            st["message"] = "Переиндексация отменена — база не изменена."
+            indexer.write_state(p, st)
+        return {"ok": True}
     if action == "pause":
         indexer.request_pause(p)
     elif action == "stop":
@@ -243,7 +266,7 @@ def api_index_state(q, body):
     from pmoos.index.indexer import log_path as _lp
     st = _stale_fix(read_state(p), lambda s: write_state(p, s), "Индексация", log=_lp(p))
     out = {k: st.get(k) for k in ("status", "message", "total_files", "done_files",
-                                  "total_chunks", "object_type", "current_file")}
+                                  "total_chunks", "object_type", "current_file", "reindex_blocked")}
     try:                                        # v0.62, D-07: файлы с ошибкой и без текста — на вкладку БАЗА
         from pmoos.index.indexer import problem_files
         out["problems"] = problem_files(st)

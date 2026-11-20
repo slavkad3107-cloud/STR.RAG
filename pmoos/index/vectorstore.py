@@ -270,6 +270,29 @@ class VectorStore:
             ]
             c.upsert(collection_name=name, points=batch)
 
+    def existing_files(self, project: str) -> set[str]:
+        """v0.63 (круг 2): относительные пути документов, чьи фрагменты лежат в базе объекта (поле file точек) — для
+        сверки перед «♻ Переиндексировать заново». Коллекции нет — пустое множество."""
+        c = self.client()
+        name = collection_name(project)
+        existing = {col.name for col in c.get_collections().collections}
+        if name not in existing:
+            return set()
+        files: set[str] = set()
+        offset = None
+        while True:
+            points, offset = c.scroll(
+                collection_name=name, with_payload=["file"],
+                with_vectors=False, limit=1000, offset=offset,
+            )
+            for p in points:
+                f = (p.payload or {}).get("file")
+                if f:
+                    files.add(str(f))
+            if offset is None:
+                break
+        return files
+
     def delete_by_file(self, project: str, file_rel: str) -> None:
         from qdrant_client.http import models as qm
         c = self.client()

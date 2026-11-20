@@ -296,7 +296,11 @@ def test_d14_reindex_from_scratch_really_erases_old_fragments(monkeypatch):
         assert _files_in_base("Заново") == {"Старая редакция.txt"}
         (up / "Старая редакция.txt").unlink(missing_ok=True)       # исходник после индексации программа убирает сама
         _put("Заново", "Новая редакция.txt", "Площадь участка по новой редакции 14,1 га. ")
+        # круг 2 (R-D63-01): прежней редакции в загрузках уже нет — стирание только после явного подтверждения перечня
         st = I.run_indexing("Заново", reindex=True)
+        V._close_all()
+        assert st["status"] == "paused" and _files_in_base("Заново") == {"Старая редакция.txt"}
+        st = I.run_indexing("Заново", reindex=True, confirm_lost=st["reindex_blocked"]["sig"])
         V._close_all()
         assert st["status"] == "done"
         assert _files_in_base("Заново") == {"Новая редакция.txt"}      # на v0.62: обе редакции
