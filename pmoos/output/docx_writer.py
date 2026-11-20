@@ -2051,6 +2051,12 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
                      if _entity_in(str(x), shall) and not _entity_in(str(x), was)]
         else:
             novel = _novel_index(shall, was, e["basis"], ix)   # v0.59c: общий с force-путём (_force_one)
+        if B_LONG_LABEL in novel or B_LONG_LABEL in (a.get("unsupported_entities_shall") or []):
+            # v0.62, R_B (R-07): предел сторожа сработал — реквизиты «стало» проверены не полностью: только вручную
+            e["suspect"] = True
+            e["hint"] = B_UNCHECKED_HINT
+            plan.append(e)
+            continue
         if novel:
             e["suspect"] = True
             # СТОРОЖ НОВИЗНЫ: сущности «стало», которых нет ни в «было», ни в замечании, ни в
@@ -2737,6 +2743,10 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
     ents = e.get("_ents")
     if ents is None:
         ents = _novel_index(shall, was, e.get("basis") or "", ix)
+    if B_LONG_LABEL in ents:
+        # v0.62, R_B (R-07): реквизиты проверены не полностью — выдумка за пределом сторожа не названа и не обезврежена,
+        # поэтому и по отметке эксперта в том не вносится
+        return fail("замена небезопасна", B_UNCHECKED_HINT)
     prep = prepare_force_shall(shall, was, ents, e.get("_reqs") or [])
     if prep["svc"]:
         return fail("замена небезопасна", "в «стало» служебная пометка (ссылка на поле ответа) вместо текста правки")
@@ -4100,17 +4110,190 @@ def _cmp_chars(t: str) -> str:
     return (t or "").translate(_CMP_CHARS)
 
 
+_NORM_KEY_MEMO: dict = {}
+
+
 def _norm_key_cmp(ident: str) -> str:
-    """volumes._norm_key по тексту с обычными пробелами и дефисами (см. _cmp_chars)."""
-    from ..pipeline.volumes import _norm_key
-    return _norm_key(_cmp_chars(ident))
+    """volumes._norm_key по тексту с обычными пробелами и дефисами (см. _cmp_chars). Результат — из памяти: справочник
+    (сотни записей) перебирается на каждую ссылку текста (R_B, R-07: тысячи ссылок сбойного ответа ИИ)."""
+    r = _NORM_KEY_MEMO.get(ident)
+    if r is None:
+        from ..pipeline.volumes import _norm_key
+        if len(_NORM_KEY_MEMO) > 20000:
+            _NORM_KEY_MEMO.clear()
+        r = _NORM_KEY_MEMO[ident] = _norm_key(_cmp_chars(ident))
+    return r
 
 
 def _tok_norm(t: str) -> str:
     """Слова через один пробел с пробелами по краям (строчные, ё→е, прочее — пробел), как
     volumes.tok_norm: «подстрока с пробелами по краям» = совпадение по границам слов."""
+    if t and len(t) >= _TOK_NORM_BIG:
+        hit = _TOK_NORM_MEMO.get(id(t))
+        if hit is not None and hit[0] is t:
+            return hit[1]
+        r = " " + re.sub(r"[^0-9a-zа-я]+", " ", t.lower().replace("ё", "е")).strip() + " "
+        if len(_TOK_NORM_MEMO) >= 4:
+            _TOK_NORM_MEMO.clear()
+        _TOK_NORM_MEMO[id(t)] = (t, r)
+        return r
     t = (t or "").lower().replace("ё", "е")
     return " " + re.sub(r"[^0-9a-zа-я]+", " ", t).strip() + " "
+
+
+# R_B (R-07, допроверка): фрагменты подраздела (контекст генерации, десятки тысяч знаков) нормализовались заново на каждую
+# строку текста ИИ — последние большие тексты из памяти (тот же объект строки — тот же результат)
+_TOK_NORM_BIG = 20000
+_TOK_NORM_MEMO: dict = {}
+# Слова большого пула (база проекта — 15 млн знаков): если хотя бы одного слова токена в пуле нет, то и токена по
+# границам слов в нём нет — точный быстрый отказ вместо поиска по всему пулу (8 мс на каждый промах)
+_BIG_POOL = 3000000
+_POOL_WORDS: dict = {}
+_RAW_PLAIN: dict = {}
+_RAW_ODD_RX = re.compile("[\u0130\u0131\u017f\u212a\u1c80-\u1c88]")
+
+
+def _pool_words(pool: str) -> "frozenset | None":
+    """Множество слов большого пула (из памяти по объекту строки); небольшой пул — None (поиск и так быстрый)."""
+    if len(pool) < _BIG_POOL:
+        return None
+    hit = _POOL_WORDS.get(id(pool))
+    if hit is not None and hit[0] is pool:
+        return hit[1]
+    ws: set = set()
+    n, i = len(pool), 0
+    while i < n:                              # кусками до границы слова — без списка из миллионов слов разом
+        j = min(n, i + 2000000)
+        if j < n:
+            k = pool.rfind(" ", i, j)
+            if k <= i:
+                k = pool.find(" ", j)
+            j = n if k < 0 else k + 1
+        ws.update(pool[i:j].split())
+        i = j
+    if len(_POOL_WORDS) >= 4:
+        _POOL_WORDS.clear()
+    _POOL_WORDS[id(pool)] = (pool, frozenset(ws))
+    return _POOL_WORDS[id(pool)][1]
+
+
+def _alnum_absent(num_part: str, raw: str) -> bool:
+    """R_B (R-07, допроверка): запись буквенно-цифрового номера («5-5/р», «12-47/9678а») ЗАВЕДОМО отсутствует в исходном
+    тексте raw — без поиска регулярным выражением (по базе проекта, 18 млн знаков, — 0,5 с на номер) и без его сборки.
+    Запись в тексте — её части (буквы / цифры) подряд: слитно либо через пробелы и один знак «-/.», по краям не буква и
+    не цифра (_alnum_record_rx). В словах того же текста (tok_norm: у базы проекта — пара из кэша volumes._PROJECT_KEYS, у
+    небольшого текста считаются здесь) это слова, склеенные из соседних частей; ни одной такой последовательности слов
+    нет — записи нет. False — «не знаю» (решает прежний поиск): большой текст не из кэша базы или в тексте есть редкие
+    знаки, которые re.I приравнивает к буквам иначе, чем lower() (K, ſ, ı, İ, ᲀ…)."""
+    ws = None
+    if len(raw) >= _BIG_POOL:
+        toks = ""
+        try:
+            from ..pipeline import volumes as _V
+            for _mt, rec in list(_V._PROJECT_KEYS.values()):
+                if rec.get("text") is raw:
+                    toks = rec.get("tokens") or ""
+        except Exception:  # noqa: BLE001
+            return False
+        ws = _pool_words(toks) if toks else None
+        if ws is None:
+            return False
+    else:
+        toks = _tok_norm(raw)                 # небольшой текст (замечание, фрагменты подраздела) — слова считаются сами
+    if len(raw) >= _TOK_NORM_BIG:
+        hit = _RAW_PLAIN.get(id(raw))
+        if hit is None or hit[0] is not raw:
+            if len(_RAW_PLAIN) >= 4:
+                _RAW_PLAIN.clear()
+            hit = _RAW_PLAIN[id(raw)] = (raw, _RAW_ODD_RX.search(raw) is None)
+        plain = hit[1]
+    else:
+        plain = _RAW_ODD_RX.search(raw) is None
+    chunks = [c.lower().replace("ё", "е") for c in re.findall(r"[A-Za-zА-Яа-яЁё]+|\d+", num_part)]
+    if not plain or not chunks or len(chunks) > 8:
+        return False
+    for mask in range(1 << (len(chunks) - 1)):          # какие соседние части слиты в одно слово
+        words, cur = [], chunks[0]
+        for i in range(1, len(chunks)):
+            if mask >> (i - 1) & 1:
+                cur += chunks[i]
+            else:
+                words.append(cur)
+                cur = chunks[i]
+        words.append(cur)
+        if (ws is None or all(w in ws for w in words)) and (" " + " ".join(words) + " ") in toks:
+            return False
+    return True
+
+
+_RAW_NO_POS: dict = {}
+_NO_POS_RX = re.compile(r"№|(?<![A-Za-zА-Яа-яЁё])[Nn]")
+
+
+def _raw_no_pos(raw: str) -> "list | None":
+    """R_B (R-07): места «№» и отдельной «N» в большом исходном тексте базы (из памяти по объекту строки) — с них только и
+    может начинаться короткая запись «№ П-1» (выражение _ref_confirmed: «(?:№|N)\\s*запись»); небольшой текст — None."""
+    if len(raw) < _BIG_POOL:
+        return None
+    hit = _RAW_NO_POS.get(id(raw))
+    if hit is None or hit[0] is not raw:
+        if len(_RAW_NO_POS) >= 2:
+            _RAW_NO_POS.clear()
+        hit = _RAW_NO_POS[id(raw)] = (raw, [m.start() for m in _NO_POS_RX.finditer(raw)])
+    return hit[1]
+
+
+def _alnum_anchor_hit(rx: "re.Pattern", num_part: str, raw: str) -> "bool | None":
+    """R_B (R-07): то же, что bool(rx.search(raw)) для записи _alnum_record_rx(num_part) без «№» впереди, но без прохода
+    выражением по всему тексту: в совпадении самая длинная цифровая часть записи стоит дословно — перебираются её
+    вхождения, начало записи отсчитывается от вхождения назад (между частями — пробелы и не больше одного знака «-/.»,
+    как в выражении), а решает rx.match с этого места. None — цифровая часть короче двух цифр (вхождений слишком много,
+    выгоды нет): искать выражением, как раньше."""
+    chunks = re.findall(r"[A-Za-zА-Яа-яЁё]+|\d+", num_part)
+    j = max((i for i, c in enumerate(chunks) if c.isdigit()), key=lambda i: len(chunks[i]), default=-1)
+    if j < 0 or len(chunks[j]) < 2:
+        return None
+    anchor = chunks[j]
+    p = raw.find(anchor)
+    while p >= 0:
+        i = p
+        for k in range(j - 1, -1, -1):
+            while i > 0 and raw[i - 1].isspace():
+                i -= 1
+            if i > 0 and raw[i - 1] in "-‑–—/.":
+                i -= 1
+            while i > 0 and raw[i - 1].isspace():
+                i -= 1
+            i -= len(chunks[k])
+            if i < 0:
+                break
+        if i >= 0 and rx.match(raw, i):
+            return True
+        p = raw.find(anchor, p + 1)
+    return False
+
+
+def _tok_near_any(pool: str, tok: str, conds: list, limit: int = 20000) -> bool:
+    """R_B (R-07): то же, что any(_tok_near(pool, tok, before, after, win_b, win_a) for … in conds), за ОДИН обход
+    вхождений tok (у частого числа их десятки тысяч, а условий — четыре): conds — [(before, after, win_b, win_a)]."""
+    if not pool or not tok or not conds:
+        return False
+    if len(pool) >= _BIG_POOL:
+        ws = _pool_words(pool)
+        if ws is not None and not all(w in ws for w in tok.split()):
+            return False
+    pat = " " + tok + " "
+    lp = len(pat)
+    i = pool.find(pat)
+    n = 0
+    while i >= 0 and n < limit:
+        for before, after, win_b, win_a in conds:
+            if (before is None or before.search(pool[max(0, i - win_b): i + 1])) and \
+                    (after is None or after.search(pool[i + lp - 1: i + lp + win_a])):
+                return True
+        i = pool.find(pat, i + 1)
+        n += 1
+    return False
 
 
 def _tok_near(pool: str, tok: str, before: "re.Pattern | None" = None, after: "re.Pattern | None" = None,
@@ -4119,6 +4302,10 @@ def _tok_near(pool: str, tok: str, before: "re.Pattern | None" = None, after: "r
     before/after — с таким контекстом до/после (окна в знаках)."""
     if not pool or not tok:
         return False
+    if len(pool) >= _BIG_POOL:
+        ws = _pool_words(pool)                # R_B (R-07): слова токена, которого нет в большом пуле, — сразу «нет»
+        if ws is not None and not all(w in ws for w in tok.split()):
+            return False
     pat = " " + tok + " "
     i = pool.find(pat)
     n = 0
@@ -4258,15 +4445,27 @@ def _ref_confirmed(ref: str, shall: str, pos: int, pools: tuple, requisite: bool
         # Т8, A13(1): буквенно-цифровой номер («Приказ … № М‑123») подтверждался случайным соседством слов базы
         # («на высоте 2 м 123 2 13») — нужна сама запись: по исходному тексту, а где его нет — по словам, но не
         # «единица после числа»
-        rx = _alnum_record_rx(num_part)
-        if len(re.sub(r"[^0-9A-Za-zА-Яа-яЁё]", "", num_part)) <= 4:
-            # короткая запись («П-1», «М-123»): в базе Опочки «П-1» находилась 232 раза — «п. 1», «Стадия П Лист 1»,
-            # «ПУЭ п.1.7.61» (Т8, проверка R5) — в исходном тексте нужен «№» перед ней
-            rx = re.compile(r"(?:№|(?<![A-Za-zА-Яа-яЁё])N)\s*" + rx.pattern, re.I)
+        # короткая запись («П-1», «М-123»): в базе Опочки «П-1» находилась 232 раза — «п. 1», «Стадия П Лист 1»,
+        # «ПУЭ п.1.7.61» (Т8, проверка R5) — в исходном тексте нужен «№» перед ней
+        short = len(re.sub(r"[^0-9A-Za-zА-Яа-яЁё]", "", num_part)) <= 4
+        rx = None             # R_B (R-07): выражение собирается, только если запись может быть в тексте (_alnum_absent)
         for i_, p in enumerate(pools):
             raw = raws[i_] if i_ < len(raws) else ""
             if raw:
-                if rx.search(raw):
+                if _alnum_absent(num_part, raw):
+                    continue
+                if rx is None:
+                    rx = _alnum_record_rx(num_part)
+                    if short:
+                        rx = re.compile(r"(?:№|(?<![A-Za-zА-Яа-яЁё])N)\s*" + rx.pattern, re.I)
+                cand = _raw_no_pos(raw) if short else None      # большой текст: только с мест «№»/«N» (то же, быстрее)
+                if cand is not None:
+                    hit = any(rx.match(raw, q) for q in cand)
+                else:
+                    hit = _alnum_anchor_hit(rx, num_part, raw) if not short and len(raw) >= _BIG_POOL else None
+                    if hit is None:
+                        hit = bool(rx.search(raw))
+                if hit:
                     return True
             elif _tok_near(p, th, before=_NOT_AFTER_NUM_RX, win_b=60):
                 return True
@@ -4286,13 +4485,15 @@ def _ref_confirmed(ref: str, shall: str, pos: int, pools: tuple, requisite: bool
             raw = raws[i_] if i_ < len(raws) else ""
             if raw and re.search(r"№\s*" + re.escape(w) + r"(?!\d)", raw):
                 return True
-            if rx_t is not None and (_tok_near(p, w, before=rx_t, win_b=40) or
-                                     _tok_near(p, w, after=re.compile(r"(?:^| )" + re.escape(stem_t)), win_a=40)):
-                return True
+            # R_B (R-07): четыре условия (тип до/после, дата до/после) — за один обход вхождений номера (_tok_near_any)
+            conds = []
+            if rx_t is not None:
+                conds += [(rx_t, None, 40, 60), (None, re.compile(r"(?:^| )" + re.escape(stem_t)), 100, 40)]
             if date_t:
                 d_rx = re.compile(" " + re.escape(date_t) + " ")
-                if _tok_near(p, w, before=d_rx, win_b=150) or _tok_near(p, w, after=d_rx, win_a=150):
-                    return True
+                conds += [(d_rx, None, 150, 60), (None, d_rx, 100, 150)]
+            if _tok_near_any(p, w, conds):
+                return True
         return False
     if requisite and len(words) >= 2 and all(w.isdigit() for w in words):
         # «справки № 7794/7795 от …» — каждый номер отдельно (четырёхзначный — с «№»/типом/датой рядом)
@@ -4311,10 +4512,11 @@ def _ref_confirmed(ref: str, shall: str, pos: int, pools: tuple, requisite: bool
         # перемешан («…данным 7794 угмс…»), тип рядом с номером не стоит. Подтверждает: номер рядом с ТОЙ ЖЕ
         # датой; четырёхзначный номер документа — только с «№», типом или датой рядом (Т8, A13(2)); номер из 5+
         # цифр и номер источника выбросов — по самому числу по границам слов
-        if date_t and near4(th):
+        _n4 = near4(th) if (date_t or (len(digits) == 4 and stem_t in _DOC_REQ_TYPES)) else False
+        if date_t and _n4:
             return True
         if len(digits) == 4 and stem_t in _DOC_REQ_TYPES:
-            if near4(th):
+            if _n4:
                 return True
         elif len(digits) >= 4 and stem_t not in _PLACE_TYPES and any(_tok_near(p, th) for p in pools):
             # номер источника выбросов (ИЗА № 5503) стоит в таблицах тома без «№» и типа — по самому числу, как раньше
@@ -4466,7 +4668,7 @@ def _raw_of_tokens(tokens: str) -> str:
 
 def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_key: str = "",
                     extra_tokens: str = "", known_volumes: "set | None" = None, volume_tokens: str = "",
-                    extra_text: str = "", volume_text: str = "") -> list[str]:
+                    extra_text: str = "", volume_text: str = "", budget: "_BBudget | None" = None) -> list[str]:
     """Сущности «стало», которых нет ни в «было»/замечании/источниках ответа, ни в остальной базе
     проекта (extra_key/extra_tokens — текст проекта без томов ООС): нормативы и статьи, НАЗВАНИЕ
     документа после номера, даты законов, организации и фирменные названия в кавычках, номера
@@ -4474,14 +4676,20 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
     Сам исправляемый том (ix) — НЕ источник: в нём та же ошибка, что и в «стало»; исключение —
     номера источников выбросов (volume_tokens): ИЗА, которые есть в приложении тома, реальны."""
     s = shall or ""
-    # v0.62, R_B (R-07): сбойный ответ ИИ в десятки тысяч знаков проверялся минутами — проверяется начало текста и не
-    # больше _B_MAX_REFS ссылок (записей и токенов — в _b_more/_b_tokens), дальше — одна сущность-пометка B_LONG_LABEL
-    # (на Опочке самое длинное «стало» — 2,3 тыс. знаков)
-    _cut = len(s) > _B_MAX_TEXT
-    if _cut:
-        s = s[:_B_MAX_TEXT]
-    base = _alnum_key(basis) + (extra_key or "")
-    pools = (_tok_norm(basis), extra_tokens or "")
+    # v0.62, R_B (R-07, допроверка): обычная проверка ссылок и нормативов (обозначения ГОСТ/СП/СанПиН…, статьи, даты законов,
+    # коды методик) — на любой длине, как в main; ограничены только дорогие проверки, каждая из которых ищет по всей базе
+    # проекта: номер документа «№ …», запись «№ … от …», название, организация, дата и код документа, токены B-01 — не больше
+    # _B_MAX_COSTLY разных на текст (_B_MAX_COSTLY_LONG — на длинный; budget — общий для строк подраздела генерации), повтор
+    # той же проверки — из памяти. Сработал предел — сущность-пометка B_LONG_LABEL: правка только вручную (обычный путь и
+    # «Проверено — внести»), в карточке и сдаточных — отдельная строка
+    budget = budget if budget is not None else _BBudget(chars=len(s))
+    _c = budget.ctx                         # нормализованный контекст — один на все строки подраздела генерации
+    if _c is not None and _c[0] is basis and _c[1] is extra_key:
+        base, _p0 = _c[2], _c[3]
+    else:
+        base, _p0 = _alnum_key(basis) + (extra_key or ""), _tok_norm(basis)
+        budget.ctx = (basis, extra_key, base, _p0)
+    pools = (_p0, extra_tokens or "")
     # реквизиты документов проекта и организации том цитирует — им он свидетель; нормативам — нет
     pools_req = pools + ((volume_tokens,) if volume_tokens else ())
     # исходный текст тех же источников (Т8, A13: «№ 4521», «М‑123» в нормализованном пуле не отличить от «4521»,
@@ -4489,36 +4697,45 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
     raws = (basis or "", extra_text or _raw_of_tokens(extra_tokens))
     raws_req = raws + ((volume_text or "",) if volume_tokens else ())
     out: list[str] = []
-    n_refs = 0
     for ref, pos in _new_refs_pos(s, basis):
         tm = list(_DOC_TYPE_RX.finditer(s[max(0, pos - 90): pos]))
         req = bool(tm) and tm[-1].group(1).lower() in _REQUISITE_TYPES
-        n_refs += 1
-        if n_refs > _B_MAX_REFS:
-            _cut = True                                     # R_B (R-07): дальше ссылки не сверяются — пометка
-            break
         if _conflict_label(ref):
             if not _label_confirmed(ref, pools):            # Т8, Б-Т8-5(б): реквизиты норматива не из справочника
                 out.append(ref)
-        elif not _ref_confirmed(ref, s, pos, pools_req if req else pools, requisite=req, raws=raws_req if req else raws):
+            continue
+        # R_B (R-07): результат зависит от ссылки и её окружения (90 знаков до, 60 после) — повтор из памяти; номер
+        # документа «№ …» — дорогая проверка (в счёт предела), обозначение норматива, статья — без предела
+        _k = ("ref", ref, req, s[max(0, pos - 90): pos], s[pos + len(ref): pos + len(ref) + 60])
+        _f = lambda: _ref_confirmed(ref, s, pos, pools_req if req else pools, requisite=req,   # noqa: E731
+                                    raws=raws_req if req else raws)
+        if (budget.costly(_k, _f) if _B_SHORTNUM_RX.match(ref) else budget.cached(_k, _f)) is False:
             out.append(ref)
     for m in _TITLE_AFTER_REF_RX.finditer(s):
         title = m.group(1).strip()
-        if _alnum_key(title)[:60] not in base and not _registry_title(title, m.group(0)):
+        if budget.costly(("title", m.group(0)), lambda: _alnum_key(title)[:60] in base
+                         or _registry_title(title, m.group(0))) is False:
             out.append(f"название документа «{title[:70]}»")
     for m in _DATE_LAW_RX.finditer(s):
-        if not any(_tok_near(p, _tok_norm(m.group(1)).strip()) for p in pools):
+        _t = _tok_norm(m.group(1)).strip()
+        if not budget.cached(("lawdate", _t), lambda: any(_tok_near(p, _t) for p in pools)):
             out.append(f"дата закона {m.group(1)}")
     org_spans: list[tuple[int, int]] = []
+    _org_at = bytearray(len(s) + 1)         # R_B (R-07): знак текста внутри найденной организации (вместо перебора org_spans)
+
+    def _in_req(t: str) -> "bool | None":
+        """Слова t есть в источниках, базе проекта или томе; None — предел дорогих проверок исчерпан (не проверено)."""
+        return budget.costly(("tok", t), lambda: any(_tok_near(p, t) for p in pools_req))
     for m in _ORG_RX.finditer(s):
         org = m.group(0).strip(" ,.;")
         org_spans.append((m.start(), m.end()))
+        _org_at[m.start(): m.end()] = b"\x01" * (m.end() - m.start())
         if "<" in org or "_" in org:
             continue
-        if len(_alnum_key(org)) >= 6 and not _org_confirmed(org, pools_req):
+        if len(_alnum_key(org)) >= 6 and budget.costly(("org", org), lambda: _org_confirmed(org, pools_req)) is False:
             out.append(org[:80])
     for m in _QNAME_RX.finditer(s):
-        if any(a <= m.start() < b for a, b in org_spans):
+        if _org_at[m.start()]:
             continue
         name = m.group(1).strip()
         if "_" in name or "<" in name or not _orgish(name, s[:m.start()]):
@@ -4527,32 +4744,34 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
         # v0.58 (Т11, №66): в томе-конверсии из PDF название бывает приклеено к слову перед ним («светильникВолна
         # LED-100») — это то же название, а не выдумка (_tok_glued_left; пул и его исходный текст — парами: pools_req и
         # raws_req собраны в одном порядке)
-        if t and not any(_tok_near(p, t) or _tok_glued_left(p, t, r) for p, r in zip(pools_req, raws_req)):
+        if t and budget.costly(("qname", t), lambda: any(_tok_near(p, t) or _tok_glued_left(p, t, r)
+                                                         for p, r in zip(pools_req, raws_req))) is False:
             _add(out, m.group(0))                          # «Полигон‑IV», «ЭкоТех»
     for m in _TOPO_ORG_RX.finditer(s):
         # Т8, A13(3а): «Псковский завод переработки асфальтобетонной крошки» (без кавычек и ООО)
-        if any(a <= m.start() < b for a, b in org_spans):
+        if _org_at[m.start()]:
             continue
         org = m.group(0).strip(" ,.;")
         org_spans.append((m.start(), m.end()))
-        if not _org_confirmed(org, pools_req):
+        _org_at[m.start(): m.end()] = b"\x01" * (m.end() - m.start())
+        if budget.costly(("org", org), lambda: _org_confirmed(org, pools_req)) is False:
             _add(out, org)
     for m in _ORG_NAME_RX.finditer(s):
         # Т8, A13(3б): «предприятию ЭкоТех», «лаборатории Эко‑Контроль» (имя без кавычек)
-        if any(a <= m.start(1) < b for a, b in org_spans):
+        if _org_at[m.start(1)]:
             continue
         name = m.group(1)
         t = _tok_norm(name).strip()
-        if t and not any(_tok_near(p, t) for p in pools_req):
+        if t and _in_req(t) is False:
             _add(out, name)
     for m in _LONGNUM_RX.finditer(s):
-        if not any(_tok_near(p, m.group(1)) for p in pools_req):
+        if _in_req(m.group(1)) is False:
             _add(out, m.group(1))                          # ГРРО № 9876543210
     for m in _DOCCODE_RX.finditer(s):
-        if not any(_tok_near(p, _tok_norm(m.group(1)).strip()) for p in pools_req):
+        if _in_req(_tok_norm(m.group(1)).strip()) is False:
             _add(out, m.group(1))                          # договор Д‑001
     for m in _DOCDATE_RX.finditer(s):
-        if not any(_tok_near(p, _tok_norm(m.group(1)).strip()) for p in pools_req):
+        if _in_req(_tok_norm(m.group(1)).strip()) is False:
             _add(out, m.group(1))                          # справка ЦГМС от 12.03.2025
     for m in _METH_CODE_RX.finditer(s):
         # Т8, Б-Т8-5(а): код методики/документа «заглавные буквы + год» («МРОПР-2006», «МРР-2017»): нет ни в
@@ -4562,7 +4781,7 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
         if code.split("-")[0].split("‑")[0].split("–")[0].upper() in _CODE_NOT_DOC:
             continue
         t = _tok_norm(code).strip()
-        if not _code_in_registry(t) and not any(_tok_near(p, t) for p in pools):
+        if not budget.cached(("meth", t), lambda: _code_in_registry(t) or any(_tok_near(p, t) for p in pools)):
             _add(out, code)
     for m in _KM_RANGE_RX.finditer(s):
         # Т8, Б-Т8-5: километраж/пикет участка — данные проекта: подтверждает база проекта или сам том (как реквизиты),
@@ -4570,8 +4789,7 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
         # «км 35+200 – км 41+120» — начало дороги реально, конец выдуман; ПК 2 по ТКР.АД — км 42+264,5 – 48+187)
         ends = [x.group(0) for x in _KM_RX.finditer(m.group(0))]
         ends += [] if len(ends) > 1 or not m.group(1) else [m.group(1)]
-        bad = [x for x in ends if not any(_tok_near(p, _tok_norm(("км " if x[:1].isdigit() else "") + x).strip())
-                                           for p in pools_req)]
+        bad = [x for x in ends if _in_req(_tok_norm(("км " if x[:1].isdigit() else "") + x).strip()) is False]
         if bad:
             _add(out, m.group(0).strip())
     if known_volumes:
@@ -4582,8 +4800,8 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
         for m in _VOLREF_RX.finditer(s):
             if not _volume_known(m.group(1), known_volumes) and not (named and _volume_known(m.group(1), named)):
                 out.append(m.group(0).strip())             # «Том 8» — в проекте такого нет
-    out = _b_more(s, pools, pools_req, out, raws_req)       # v0.62, аудит B: номер и дата одной записью, даты актов
-    if _cut:
+    out = _b_more(s, pools, pools_req, out, raws_req, budget=budget)   # v0.62, аудит B: номер и дата одной записью
+    if budget.hit:
         out.append(B_LONG_LABEL)
     return list(dict.fromkeys(out))
 
@@ -5600,11 +5818,19 @@ def _new_refs_pos(shall: str, basis: str) -> list[tuple[str, int]]:
     pools = (_tok_norm(basis),)
     out: list[tuple[str, int]] = []
     seen: set[str] = set()
+    done: set = set()
     for m in _REF_RX.finditer(shall or ""):
         ref = m.group(0).strip()
         digits = re.sub(r"[^0-9]", "", ref)
         if len(digits) < 2 or "_" in ref or ref in seen:
             continue
+        # R_B (R-07): та же ссылка с тем же окружением (110 знаков до, 60 после — всё, на что смотрят проверки ниже) уже
+        # разобрана — повтор ничего не добавляет (сбойный ответ ИИ: одна и та же ссылка тысячи раз)
+        _w0 = max(0, m.start() - 110)
+        _wk = (m.start() - _w0, m.end() - m.start(), (shall or "")[_w0: m.end() + 60])
+        if _wk in done:
+            continue
+        done.add(_wk)
         head = re.split(r"\s+от\s+", ref)[0]              # «№ 1043 от 31.05.2023» → «№ 1043»
         conf = _registry_conflict(shall or "", m.start(), m.start() + len(head), head) \
             if head.lstrip().startswith(("№", "N")) else None
@@ -7148,9 +7374,49 @@ _B_REC_RX = re.compile(
     _B_N + _B_WS + r"(?P<n1>" + _B_NUM + r")" + _B_WS + r"(?:," + _B_WS + r")?от" + _B_WS + r"(?P<d1>" + _B_DATE + r")|"
     r"(?<![А-Яа-яЁёA-Za-z])от" + _B_WS + r"(?P<d2>" + _B_DATE + r")" + _B_WS + r"(?:(?:г\.?|года)" + _B_WS + r")?(?:,"
     + _B_WS + r")?" + _B_N + _B_WS + r"(?P<n2>" + _B_NUM + r")", re.I)
-_B_MAX_RECS, _B_MAX_TOKS, _B_MAX_REFS = 12, 60, 12    # R_B (R-07): предел на текст (на Опочке — до 6 ссылок и 5 записей)
-_B_MAX_TEXT = 12000                                     # R_B (R-07): дальше 12 тыс. знаков текст не проверяется
-B_LONG_LABEL = "реквизиты в части текста не проверены — текст слишком длинный"     # сработал любой из пределов выше
+# R_B (R-07, допроверка): предел РАЗНЫХ дорогих проверок сторожа на текст (в генерации — на подраздел): 300, а в
+# длинном тексте (больше 20 тыс. знаков — у ответа это уже сбой ИИ) — 100. На Опочке: см. ИСПРАВЛЕНИЯ.md
+_B_MAX_COSTLY, _B_MAX_COSTLY_LONG, _B_LONG_CHARS = 300, 100, 20000
+B_LONG_LABEL = "реквизиты в части текста не проверены — в тексте слишком много номеров и записей"
+B_UNCHECKED_HINT = ("реквизиты «стало» проверены не полностью (в тексте слишком много номеров и записей) — проверить по "
+                    "источникам и внести вручную")
+_B_SHORTNUM_RX = re.compile(r"\s*(?:№|N(?=\s*\d))")
+
+
+class _BBudget:
+    """R_B (R-07): счётчик РАЗНЫХ дорогих проверок сторожа на один текст (в генерации — на подраздел): номер документа
+    «№ …», запись «№ … от …», название, организация, дата и код документа, токен B-01 — каждая ищет по всей базе проекта.
+    Повтор той же проверки — из памяти (memo) и в счёт не идёт; обозначения нормативов, статьи, даты законов и коды методик
+    считаются без предела (cached). hit — предел сработал: часть реквизитов текста не проверена."""
+    __slots__ = ("left", "hit", "memo", "ctx")
+
+    def __init__(self, n: "int | None" = None, chars: int = 0) -> None:
+        self.left = n if n is not None else (_B_MAX_COSTLY_LONG if chars > _B_LONG_CHARS else _B_MAX_COSTLY)
+        self.hit = False
+        self.memo: dict = {}
+        self.ctx = None
+
+    def take(self, n: int = 1) -> bool:
+        if self.left >= n:
+            self.left -= n
+            return True
+        self.hit = True
+        return False
+
+    def cached(self, key, fn) -> bool:
+        """Проверка без предела; результат той же проверки — из памяти."""
+        r = self.memo.get(key)
+        if r is None:
+            r = self.memo[key] = bool(fn())
+        return r
+
+    def costly(self, key, fn, cost: int = 1) -> "bool | None":
+        """Дорогая проверка: из памяти, иначе в счёт предела (cost — за сколько идёт); None — предел исчерпан."""
+        r = self.memo.get(key)
+        if r is None and self.take(cost):
+            r = self.memo[key] = bool(fn())
+        return r
+
 _B_HYPH_RX = re.compile(r"(?<=[0-9A-Za-zА-Яа-яЁё])[-‐‑–][ \t]*\n[ \t]*(?=[0-9A-Za-zА-Яа-яЁё])")
 _B_MON_GEN = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября",
               "декабря")
@@ -7269,7 +7535,8 @@ def _b_reg_items(num: str, dtype: str) -> list:
         return []
 
 
-def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple = ()) -> list:
+def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple = (),
+            budget: "_BBudget | None" = None) -> list:
     """Дополнительные сущности аудита B к списку сторожа новизны (_novel_entities): записи «номер + дата» (B-02, B-03),
     затем реквизиты, которых прежние правила не видели (B-01, _b_tokens)."""
     if not s:
@@ -7279,7 +7546,8 @@ def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple =
     _raw_t = tuple(_tok_norm(r) for r in (raws_req or ()) if r and len(r) < 200000)
     pools_a = pools + _raw_t[:2]
     pools_d = pools_req + _raw_t
-    out = _b_tokens(s, s2, pos, pools, pools_req, out)
+    budget = budget if budget is not None else _BBudget(chars=len(s))
+    out = _b_tokens(s, s2, pos, pools, pools_req, out, budget)
     out = _b_famtitles(s, pools_req, out)                  # B-08: «СП 51.13330.2011 «Строительная климатология»»
     out = _b_shifr(s, pools, pools_req, out)               # B-07: шифр документа = имя файла базы, а в документе другой
     if not re.search(r"от", s, re.I):
@@ -7288,13 +7556,11 @@ def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple =
     res = list(out)
     seen: set = set()
     for m in _B_REC_RX.finditer(s2):
-        # R_B (R-07): сбойный ответ ИИ с тысячами записей — не больше _B_MAX_RECS разных записей на текст, повторы — один раз
+        # R_B (R-07): сбойный ответ ИИ с тысячами записей — повторы один раз, разные — из общего счётчика дорогих проверок
         rk = (m.group("n1") or m.group("n2") or "", m.group("d1") or m.group("d2") or "")
         if rk in seen:
             continue
-        if len(seen) >= _B_MAX_RECS:
-            if B_LONG_LABEL not in res:
-                res.append(B_LONG_LABEL)
+        if not budget.take():
             break
         seen.add(rk)
         num = (m.group("n1") or m.group("n2") or "").rstrip(".-‐‑–/")
@@ -7374,6 +7640,12 @@ def _b_in_pools(tok: str, pools: tuple) -> bool:
             continue
         if _tok_near(pl, tok):
             return True
+        ws = _pool_words(pl)                  # R_B (R-07): в большом пуле нет слова «<последнее>г/года» — формы нет
+        if ws is not None:
+            parts = tok.split()
+            if parts and (not all(w in ws for w in parts[:-1]) or
+                          not (parts[-1] + "г" in ws or parts[-1] + "года" in ws)):
+                continue
         i = pl.find(" " + tok)
         n = 0
         while i >= 0 and n < 200:
@@ -7391,7 +7663,8 @@ def _b_reg_pool() -> str:
     return _REG_TOKENS.get("t") or ""
 
 
-def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: list) -> list:
+def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: list,
+              budget: "_BBudget | None" = None) -> list:
     """B-01: токены-реквизиты, которые не нашлись дословно ни в источниках, ни в базе, ни в томе, ни в справочнике."""
     res = list(out)
     covered = " " + " ".join(_tok_norm(x).strip() for x in res) + " "
@@ -7400,13 +7673,7 @@ def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: l
     def span(a: int, b: int) -> str:
         return s[pos[a]: pos[b - 1] + 1].strip()
 
-    budget = [_B_MAX_TOKS]                    # R_B (R-07): не больше _B_MAX_TOKS поисков токенов по пулам на текст
-
-    def spend(n: int = 1) -> bool:
-        budget[0] -= n
-        if budget[0] < 0 and B_LONG_LABEL not in res:
-            res.append(B_LONG_LABEL)
-        return budget[0] >= 0
+    budget = budget if budget is not None else _BBudget(chars=len(s))   # R_B (R-07): общий счётчик дорогих проверок
 
     def add(lab: str, tok: str) -> None:
         nonlocal covered
@@ -7424,41 +7691,44 @@ def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: l
         if _METH_CODE_RX.fullmatch(lab):
             continue                          # «МРР-2017» — прежняя проверка кода методики
         tok = _tok_norm(lab).strip()
-        if " " + tok + " " in covered or not spend():
+        if " " + tok + " " in covered:
             continue
-        if not _b_in_pools(tok, every):
+        if budget.costly(("b01e", tok), lambda: _b_in_pools(tok, every)) is False:
             add(lab, tok)
     for rx, grp in ((_B_KAD_RX, 0), (_B_FKKO_RX, "c"), (_B_SUBST_RX, "c")):
         for m in rx.finditer(s2):
             a, b = m.span(grp)
             lab = span(a, b)
             tok = _tok_norm(lab).strip()
-            if " " + tok + " " in covered or not spend():
+            if " " + tok + " " in covered:
                 continue
-            if not (_b_in_pools(tok, pools_req) or _b_in_pools(tok.replace(" ", ""), pools_req)):
+            if budget.costly(("b01q2", tok), lambda: _b_in_pools(tok, pools_req)
+                             or _b_in_pools(tok.replace(" ", ""), pools_req)) is False:
                 add(lab, tok)
     for m in _B_ORG_RX.finditer(s2):
         tok = _tok_norm(m.group("name")).strip()
-        if " " + tok + " " in covered or not spend():
+        if " " + tok + " " in covered:
             continue
-        if not _b_in_pools(tok, pools_req):
+        if budget.costly(("b01q", tok), lambda: _b_in_pools(tok, pools_req)) is False:
             add(span(m.start(), m.end()), tok)
     for m in _B_LAW1_RX.finditer(s2):
         tok = m.group("n") + " фз"
-        if " " + tok + " " in covered or not spend():
+        if " " + tok + " " in covered:
             continue
-        if not _b_in_pools(tok, pools + (_b_reg_pool(),)):
+        if not budget.cached(("b01l", tok), lambda: _b_in_pools(tok, pools + (_b_reg_pool(),))):   # закон — без предела
             add(span(m.start(), m.end()), tok)
     for w in _B_IDW_RX.finditer(s2):
         for m in _B_IDTOK_RX.finditer(s2, w.end(), min(len(s2), w.end() + 60)):
             tok = _tok_norm(m.group(0)).strip()
-            if len(re.sub(r"[^0-9a-zа-я]", "", tok)) < 5 or " " + tok + " " in covered or not spend():
+            if len(re.sub(r"[^0-9a-zа-я]", "", tok)) < 5 or " " + tok + " " in covered:
                 continue
-            if not _b_in_pools(tok, every):
+            if budget.costly(("b01e", tok), lambda: _b_in_pools(tok, every)) is False:
                 add(span(m.start(), m.end()), tok)
-    rec_spans = [m.span() for m in _B_REC_RX.finditer(s2)]
+    _rec_at = bytearray(len(s2) + 1)        # знак текста внутри записи «№ … от …»
+    for mr in _B_REC_RX.finditer(s2):
+        _rec_at[mr.start(): mr.end()] = b"\x01" * (mr.end() - mr.start())
     for m in _B_LONE_DATE_RX.finditer(s2):
-        if any(a <= m.start() < b for a, b in rec_spans):
+        if _rec_at[m.start()]:
             continue                          # дата записи «№ … от …» — проверка записи (_b_more)
         win = s2[max(0, m.start() - 80): m.start()]
         dws = list(_B_DOCW_RX.finditer(win))
@@ -7468,9 +7738,10 @@ def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: l
         if not p:
             continue
         forms = _b_date_forms(p)
-        if any(" " + f + " " in covered for f in forms) or not spend(len(forms)):
+        if any(" " + f + " " in covered for f in forms):
             continue
-        if not any(_b_in_pools(f, pools_req) for f in forms):
+        # дата без номера ищется в нескольких написаниях (словами, с нулями и без) — в счёт предела идёт за две
+        if budget.costly(("b01d", forms[0]), lambda: any(_b_in_pools(f, pools_req) for f in forms), 2) is False:
             add(span(m.start("d"), m.end("d")), forms[0])
     return res
 
@@ -7492,13 +7763,15 @@ _B_ORGANS = (
     ("главсанврач", r"главн\w+\s+государственн\w+\s+санитарн\w+\s+врач|роспотребнадзор"),
 )
 _B_ORGAN_RXS = [(k, re.compile(r"(?<![а-яё])(?:" + rx + r")", re.I)) for k, rx in _B_ORGANS]
-# R_B (R-02): орган перед номером для B-09 (stale_normatives) — сверх _B_ORGANS: региональные органы — не Правительство РФ
-# («постановление Правительства Псковской области № 913», «Администрации Себежского района № 17»; стоят первыми: при той
-# же позиции — этот ключ), «ПП РФ» — Правительство РФ, МЧС. Только здесь: в сверке справочника (B-08, _registry_conflict)
-# «ПП РФ № 881 от …» по-прежнему сверяет _known_actual.
+# R_B (R-02, допроверка): орган перед номером для B-09 (stale_normatives) — «Правительство» = Правительство РФ только с
+# «РФ / Российской Федерации / России» рядом (и «ПП РФ»); иначе — региональный орган («Правительства Санкт-Петербурга
+# № 274», «Правительства Москвы», «Правительства Псковской области»), как и «Администрация …», губернатор; МЧС — свой ключ.
+# Только здесь: в сверке справочника (B-08, _registry_conflict) «ПП РФ № 881 от …» по-прежнему сверяет _known_actual.
+_B_GOV_RF = r"(?:рф|российской\s+федерации|россии)(?![а-яё])"
 _B_ORGAN_RXS_B09 = [(k, re.compile(r"(?<![а-яё])(?:" + rx + r")", re.I)) for k, rx in (
-    (("регион", r"правительств\w*\s+[А-ЯЁ][а-яё]+(?:ской|ского|ском)\s+(?:област|кра|республик)|администраци|губернатор"),)
-    + _B_ORGANS + (("правительство", r"пп\s*рф(?![а-яё])"), ("мчс", r"мчс(?![а-яё])")))]
+    (("правительство", r"правительств[а-яё]*\s+" + _B_GOV_RF + r"|пп\s*рф(?![а-яё])"),
+     ("регион", r"правительств[а-яё]*(?![а-яё])(?!\s+" + _B_GOV_RF + r")|администраци|губернатор"))
+    + tuple(x for x in _B_ORGANS if x[0] != "правительство") + (("мчс", r"мчс(?![а-яё])"),))]
 _B_PARENT = {"росрыболовство": "минсельхоз", "росприроднадзор": "минприроды", "росгидромет": "минприроды"}
 
 
@@ -7667,24 +7940,59 @@ def _b_stale_note(it) -> str:
 
 def stale_normatives(text: str) -> list[tuple[str, str]]:
     """[(ссылка, как в тексте; «<запись справочника> заменён на … — проверить»)] — без повторов, в порядке текста."""
+    out: list[tuple[str, str]] = []
+    for _a, _b, ref, note in stale_normatives_at(text):
+        if all(n != note for _r, n in out):
+            out.append((ref, note))
+    return out
+
+
+# R_B (допроверка, п. 3): упоминание старого норматива как истории — «(ранее СНиП 2.07.01-89)», «взамен …», «вместо …»,
+# «бывш. …» перед ссылкой или «… (заменён …)», «…, утративший силу» после неё — не устаревшая ссылка текста
+_B_HIST_WORD_RX = re.compile(r"(?<![а-яё])(?:ранее|взамен|вместо|бывш[а-яё]*\.?)(?![а-яё])", re.I)
+_B_HIST_AFTER_RX = re.compile(r"\s*[(,–—-]?\s*(?:заменён|заменен|утратил|утративш|отменён|отменен|недействующ)", re.I)
+
+
+def _b_history(s: str, a: int, b: int) -> bool:
+    """Вхождение s[a:b] — упоминание-история: слово «ранее/взамен/вместо/бывш.» перед ним в той же части фразы (без
+    «;», «,», скобки-конца, кавычек и начала нового предложения между) или «заменён/утратил силу» сразу после."""
+    tail = s[max(0, a - 80): a]
+    ms = list(_B_HIST_WORD_RX.finditer(tail))
+    if ms and not re.search(r"[;,\n«»)]|\.\s+[А-ЯЁA-Z]", tail[ms[-1].end():]):
+        return True
+    return bool(_B_HIST_AFTER_RX.match(s, b))
+
+
+def stale_normatives_at(text: str) -> list[tuple[int, int, str, str]]:
+    """R_B (допроверка, п. 3–4): найденные вхождения [(начало, конец, ссылка, пометка)]: сначала стандарты и своды
+    правил по движку справочника — каждое вхождение обозначения ((-1, -1) — дословно в тексте не найдено), затем акты по
+    номеру — только вхождение, прошедшее сверку вида, органа, номера и даты («ответ Росприроднадзора № 274» рядом с
+    «постановлением Правительства РФ … № 274» пометки не получает). Упоминание-история (_b_history) не берётся."""
     if not text:
         return []
-    out: list[tuple[str, str]] = []
+    res: list[tuple[int, int, str, str]] = []
+    s = _cmp_chars(text)
     try:
         from ..normatives.engine import check_text, _registry, _canon, _key, _canon_index
         if not re.search(r"\d", text):
-            return out                         # без цифр ни обозначения, ни номера акта нет
+            return res                         # без цифр ни обозначения, ни номера акта нет
         reg = _registry()
         idx = _canon_index()
         for p in check_text(text).get("problems") or []:
             if p.get("status") not in ("replaced", "cancelled"):
                 continue
             it = reg.get(_key(p["ref"])) or idx.get(_canon(p["ref"]))
-            if it is not None:
-                out.append((p["ref"], _b_stale_note(it)))
+            if it is None:
+                continue
+            note = _b_stale_note(it)
+            rx = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё])" + re.escape(p["ref"]) + r"(?![0-9A-Za-zА-Яа-яЁё]|[./\-]\d)")
+            occ = list(rx.finditer(text))
+            if not occ:
+                res.append((-1, -1, p["ref"], note))
+                continue
+            res += [(m.start(), m.end(), p["ref"], note) for m in occ if not _b_history(s, m.start(), m.end())]
     except Exception:  # noqa: BLE001 — справочник недоступен: без пометок
-        return out
-    s = _cmp_chars(text)
+        return res
     for m in _B_ACTNUM_RX.finditer(s):
         num = m.group(1).rstrip(".-‐‑–/")
         before = s[max(0, m.start() - 150): m.start()]
@@ -7709,11 +8017,10 @@ def stale_normatives(text: str) -> list[tuple[str, str]]:
         mm_ = mb or ma
         date = _date_norm(_DATE_ANY_RX.match(mm_.group(1))) if mm_ else ""
         items = [it for it in items if not date or not str(it.get("date") or "") or str(it.get("date")) == date]
-        for it in items[:1]:
-            note = _b_stale_note(it)
-            if all(n != note for _r, n in out):
-                out.append((m.group(0), note))
-    return out
+        end = m.start(1) + len(num)
+        if items and not _b_history(s, m.start(), end):
+            res.append((m.start(), end, m.group(0), _b_stale_note(items[0])))
+    return res
 
 
 # B-12: посторонние письменности в тексте ИИ (Опочка №63: «СНиП 2.04.01-85* «بناء и реконструкция автомобильных дорог»»).

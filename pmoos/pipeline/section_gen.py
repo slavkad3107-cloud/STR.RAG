@@ -9323,8 +9323,7 @@ def mark_source_refs(results: list[dict], target: str = "OOS") -> int:
 # Ссылки ИИ на страницы «[файл, стр. N]» и уже стоящие пометки «◈ …» в проверку не идут.
 _B10_POOL: dict = {}
 _B10_MASK_RX = re.compile(r"\[[^\[\]\n]{0,400}\]")
-_B10_MAX_CHARS, _B10_MAX_LINE, _B10_MAX_SEC = 40000, 3000, 3.0     # R_B (R-07): предел на подраздел (Опочка: строка до 1,3 тыс.)
-_B10_PARTIAL = "◈ ПРОВЕРИТЬ: реквизиты в части текста не проверены — текст слишком длинный."
+_B10_PARTIAL = "◈ ПРОВЕРИТЬ: реквизиты в части текста не проверены — в тексте слишком много номеров и записей."
 _B10_HINT_RX = re.compile(r"\d|[«\"]|(?<![А-Яа-яЁё])(?:ООО|ОАО|ЗАО|ПАО|АО|ИП|ФГБУ|ФГУП|ГУП|МУП|ГБУ|Департамент|Управлени|Комитет|"
                           r"Министерств|Служб|Инспекци|[Оо]тдел|[А-ЯЁ][а-яё]*надзор|предприяти|лаборатори|завод|полигон)")
 
@@ -9350,15 +9349,17 @@ def mark_unsupported_requisites(text: str, context: str, *, pages: "dict | None"
     if not text or not (context or "").strip():
         return text
     try:
-        from ..output.docx_writer import B_LONG_LABEL, _novel_entities, b_label_split
+        from ..output.docx_writer import B_LONG_LABEL, _BBudget, _novel_entities, b_label_split
     except Exception:  # noqa: BLE001 — без сторожа: как раньше
         return text
     tok, key = _b10_pool(pages)
     out: list[str] = []
-    # R_B (R-07): сбойный ответ ИИ (десятки тысяч знаков кодов, дат, «АО …») — проверка ограничена: не больше
-    # _B10_MAX_CHARS знаков (из строки — не больше _B10_MAX_LINE) и _B10_MAX_SEC секунд на подраздел; остаток — одна пометка
-    # (на Опочке: до 21 тыс. знаков и ≈1 с на подраздел — предел не достигается)
-    t_start, checked, partial = time.monotonic(), 0, False
+    # R_B (R-07, допроверка): обычная проверка — каждой строки целиком; дорогие проверки (номера документов, записи,
+    # названия, токены) — общий счётчик РАЗНЫХ проверок на подраздел (сбойный ответ ИИ из тысяч кодов, дат, «АО …»);
+    # сработал — одна строка-пометка в конце. Без предела по времени: итог не зависит от скорости машины.
+    # Одинаковые строки (сбойный текст) проверяются один раз
+    budget, partial = _BBudget(chars=len(text)), False
+    same_line: dict = {}
     for line in text.split("\n"):
         core = line.split("◈")[0]
         if not core.strip() or "◈ ПРОВЕРИТЬ: реквизит" in line or line.strip() == _B10_PARTIAL or \
@@ -9369,19 +9370,15 @@ def mark_unsupported_requisites(text: str, context: str, *, pages: "dict | None"
         if not _B10_HINT_RX.search(core):
             out.append(line)                  # ни цифр, ни кавычек, ни имени организации — реквизита нет (быстро)
             continue
-        if partial or checked >= _B10_MAX_CHARS or time.monotonic() - t_start > _B10_MAX_SEC:
-            partial = True
-            out.append(line)
-            continue
-        if len(core) > _B10_MAX_LINE:
-            core, partial = core[:_B10_MAX_LINE], True
-        checked += len(core)
-        try:
-            ents = _novel_entities(core, context, extra_key=key, extra_tokens=tok)
-        except Exception as e:  # noqa: BLE001 — сбой проверки строки не роняет подраздел, но не молча
-            print(f"[gen] сторож реквизитов: строка не проверена — {type(e).__name__}: {e}", flush=True)
-            ents = []
-        if B_LONG_LABEL in ents:              # предел сторожа (ссылок/записей/токенов в строке) — общая пометка подраздела
+        ents = same_line.get(core)
+        if ents is None:
+            try:
+                ents = _novel_entities(core, context, extra_key=key, extra_tokens=tok, budget=budget)
+            except Exception as e:  # noqa: BLE001 — сбой проверки строки не роняет подраздел, но не молча
+                print(f"[gen] сторож реквизитов: строка не проверена — {type(e).__name__}: {e}", flush=True)
+                ents = []
+            same_line[core] = ents
+        if B_LONG_LABEL in ents:              # предел дорогих проверок подраздела — общая пометка в конце
             ents, partial = [e for e in ents if e != B_LONG_LABEL], True
         if ents:
             parts = []

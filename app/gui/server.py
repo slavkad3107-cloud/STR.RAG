@@ -530,9 +530,12 @@ def api_answers(q, body):
                "no_change": bool(a.get("no_change")),
                "answer_overclaims": bool(a.get("answer_overclaims")),
                "foreign_pk_values": a.get("foreign_pk_values") or [],
-               "unsupported_entities": a.get("unsupported_entities") or [],
+               "unsupported_entities": _wo_unchecked(a.get("unsupported_entities")),
                # интерфейс их показывает (карточка ответа), но сервер не отдавал — предупреждения молчали
-               "unsupported_entities_att": a.get("unsupported_entities_att") or [],
+               "unsupported_entities_att": _wo_unchecked(a.get("unsupported_entities_att")),
+               # v0.62, R_B (R-07): сторож сверил реквизиты не полностью — своя строка карточки, не «нет в источниках»
+               "unchecked_reqs": _unchecked_reqs(a),
+               "unchecked_shall": _unchecked_reqs({"unsupported_entities_shall": a.get("unsupported_entities_shall")}),
                # v0.62, R_B (R-03): нормативы, которые справочник программы числит заменёнными/отменёнными (мягко)
                "stale_notes": _stale_notes(a),
                "unsupported_numbers_side": a.get("unsupported_numbers_side") or {},
@@ -650,6 +653,24 @@ def _stale_notes(a: dict) -> list[str]:
         return stale_notes(a)
     except Exception:  # noqa: BLE001 — пометка вторична, карточка важнее
         return []
+
+def _unchecked_reqs(a: dict) -> bool:
+    """v0.62, R_B (R-07): реквизиты ответа проверены не полностью (сработал предел сторожа) — как в «Ответах»."""
+    try:
+        from pmoos.output.answers_table import unchecked_notes
+        return bool(unchecked_notes(a))
+    except Exception:  # noqa: BLE001 — пометка вторична, карточка важнее
+        return False
+
+
+def _wo_unchecked(ents) -> list:
+    """Список сущностей без служебной метки «реквизиты в части текста не проверены» (её показывает своя строка)."""
+    try:
+        from pmoos.output.docx_writer import B_LONG_LABEL
+    except Exception:  # noqa: BLE001
+        return list(ents or [])
+    return [x for x in (ents or []) if str(x) != B_LONG_LABEL]
+
 
 def api_corr_accept(q, body):
     """УЗЕЛ 1: «Принять место» — найденный программой абзац тома становится «было»."""
