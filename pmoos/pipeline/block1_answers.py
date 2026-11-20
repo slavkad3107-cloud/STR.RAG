@@ -3535,7 +3535,15 @@ def _backup_answers(p: Path) -> None:
     tmp = p.with_name(p.name + f".bak.{os.getpid()}.tmp")
     try:
         if p.exists():
-            json.loads(p.read_text(encoding="utf-8"))
+            cur = json.loads(p.read_text(encoding="utf-8"))
+            # круг 2 (R-D63-07): файл без единого ответа («{}», «null», пустой список) не затирает копию с ответами —
+            # иначе первое же сохранение после пропажи ответов уничтожало бы то, из чего их можно вернуть
+            if _answers_count(cur) == 0:
+                try:
+                    if _answers_count(json.loads(p.with_name(p.name + ".bak").read_text(encoding="utf-8"))) > 0:
+                        return
+                except Exception:  # noqa: BLE001 — копии нет или она не читается: обычный путь
+                    pass
             shutil.copy2(p, tmp)                # проверка R_D, R-D-05: через временный файл — прежняя копия цела
             os.replace(tmp, p.with_name(p.name + ".bak"))
     except Exception as e:  # noqa: BLE001
@@ -3562,24 +3570,39 @@ def _broken_answers_text(p: Path, e: Exception) -> str:
                 f"решения эксперта при этом пропадут")
 
 
+def _answers_count(d) -> int:
+    """Сколько ответов в прочитанном файле ответов (не словарь, нет списка — 0)."""
+    a = d.get("answers") if isinstance(d, dict) else None
+    return len(a) if isinstance(a, list) else 0
+
+
 def answers_backup_info(project: str) -> dict:
     """v0.63, D-18: состояние файла ответов для кнопки «Восстановить из резервной копии»: {"broken": answers.json не
-    читается, "why": почему, "backup": резервная копия есть и читается, "count": ответов в ней, "when": её время}."""
+    читается, "why": почему, "missing": файла нет, "empty": файл читается, но ответов в нём нет, "answers": сколько в
+    нём ответов, "backup": резервная копия есть и читается, "count": ответов в ней, "when": её время,
+    "restorable": восстановление имеет смысл}.
+    Круг 2 (R-D63-07): восстановить можно не только нечитаемый файл, но и пропавший или пустой («{}», «null», пустой
+    список) — если в резервной копии ответы есть."""
     p = project_paths(project)["answers"]
     bak = p.with_name(p.name + ".bak")
-    out = {"broken": False, "why": "", "backup": False, "count": 0, "when": ""}
-    if p.exists():
+    out = {"broken": False, "why": "", "missing": False, "empty": False, "answers": 0,
+           "backup": False, "count": 0, "when": "", "restorable": False}
+    if not p.exists():
+        out["missing"] = True
+    else:
         try:
-            json.loads(p.read_text(encoding="utf-8"))
+            out["answers"] = _answers_count(json.loads(p.read_text(encoding="utf-8")))
+            out["empty"] = out["answers"] == 0
         except ValueError as e:
             out["broken"], out["why"] = True, str(e)[:90]
     try:
         d = json.loads(bak.read_text(encoding="utf-8"))
         if isinstance(d, dict):
-            out.update(backup=True, count=len(d.get("answers") or []),
+            out.update(backup=True, count=_answers_count(d),
                        when=datetime.fromtimestamp(bak.stat().st_mtime).strftime("%d.%m.%Y %H:%M"))
     except Exception:  # noqa: BLE001 — копии нет или она не читается
         pass
+    out["restorable"] = bool(out["backup"] and (out["broken"] or ((out["missing"] or out["empty"]) and out["count"] > 0)))
     return out
 
 
@@ -3597,17 +3620,23 @@ def restore_answers_backup(project: str) -> dict:
         p = project_paths(project)["answers"]
         bak = p.with_name(p.name + ".bak")
         info = answers_backup_info(project)
-        if not info["broken"]:
-            raise ValueError("файл ответов читается — восстанавливать нечего (резервная копия не применена)")
+        if not (info["broken"] or info["missing"] or info["empty"]):
+            # круг 2 (R-D63-07): причина по делу (раньше «файл ответов читается» — и при пустом файле)
+            raise ValueError(f"в файле ответов есть ответы ({info['answers']}) — восстанавливать нечего: резервная "
+                             f"копия на одно сохранение старше и не применена")
         if not info["backup"]:
             raise ValueError("резервной копии answers.json.bak нет или она тоже не читается — восстановите ответы из "
                              "экспорта объекта или сформируйте заново")
-        kept = p.with_name(f"answers_повреждён_{datetime.now():%Y%m%d-%H%M%S}.json")
+        if not info["broken"] and info["count"] == 0:
+            raise ValueError("в резервной копии тоже нет ответов — восстанавливать нечего")
+        stamp = f"{datetime.now():%Y%m%d-%H%M%S}"
+        kept = p.with_name(f"answers_повреждён_{stamp}.json" if info["broken"] else f"answers_пустой_{stamp}.json")
         tmp = p.with_name(p.name + f".restore.{os.getpid()}.tmp")
         try:
             shutil.copy2(bak, tmp)
             json.loads(tmp.read_text(encoding="utf-8"))     # копия легла целиком
-            shutil.copy2(p, kept)                           # повреждённый файл — сохранить (вдруг пригодится)
+            if p.exists():
+                shutil.copy2(p, kept)                       # прежний файл — сохранить (вдруг пригодится)
             _replace_atomic(tmp, p)
         finally:
             try:
@@ -3623,7 +3652,8 @@ def restore_answers_backup(project: str) -> dict:
             write_answers_state(project, st)
     except Exception as e:  # noqa: BLE001
         print(f"[block1] состояние после восстановления ответов не обновлено: {e}", flush=True)
-    return {"count": info["count"], "when": info["when"], "kept": kept.name}
+    return {"count": info["count"], "when": info["when"], "kept": kept.name if kept.exists() else "",
+            "was": "broken" if info["broken"] else ("missing" if info["missing"] else "empty")}
 
 
 # ─────────── v0.62 (проверка R_D, R-D-04): правка без томов — пометки только у добавленного экспертом ───────────

@@ -1953,8 +1953,9 @@ def api_answers_restore(q, body):
     if not p:
         raise ValueError("объект не выбран")
     r = restore_answers_backup(p)
+    was = {"broken": "файл был повреждён", "missing": "файла ответов не было", "empty": "в файле не было ответов"}
     _log(f"объект «{p}»: ответы восстановлены из резервной копии от {r['when']} (ответов: {r['count']}); "
-         f"повреждённый файл сохранён как {r['kept']}")
+         f"{was.get(r.get('was'), '')}" + (f", прежний файл сохранён как {r['kept']}" if r.get("kept") else ""))
     return dict(r, ok=True)
 
 

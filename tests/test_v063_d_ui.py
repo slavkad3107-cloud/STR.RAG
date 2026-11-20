@@ -160,10 +160,10 @@ def test_d18_restore_button_on_answers_tab(tmp_path):
     out = _run(tmp_path, """
   P = "ОБ";
   _fail.answers = "файл ответов answers.json повреждён (Expecting value)";
-  _replies.answers_backup = {broken: true, why: "x", backup: true, count: 5, when: "20.11.2026 10:00"};
+  _replies.answers_backup = {broken: true, why: "x", backup: true, count: 5, when: "20.11.2026 10:00", restorable: true};
   await renderAnswers();
   await new Promise(r => setTimeout(r, 20));
-  out.broken = _el("tab3").innerHTML;
+  out.broken = _el("tab3").innerHTML + _el("ansRestore").innerHTML;
   delete _fail.answers;
   _replies.answers = {answers: []};
   _replies.answers_restore = {ok: true, count: 5, when: "20.11.2026 10:00", kept: "answers_повреждён_1.json"};
@@ -172,16 +172,16 @@ def test_d18_restore_button_on_answers_tab(tmp_path):
   out.posted = _fetchLog.filter(u => u.includes("answers_restore")).length;
   // копии нет — кнопки нет, есть объяснение
   _fail.answers = "файл ответов answers.json повреждён";
-  _replies.answers_backup = {broken: true, backup: false, count: 0, when: ""};
+  _replies.answers_backup = {broken: true, backup: false, count: 0, when: "", restorable: false};
   await renderAnswers();
   await new Promise(r => setTimeout(r, 20));
-  out.nobak = _el("tab3").innerHTML;
+  out.nobak = _el("tab3").innerHTML + _el("ansRestore").innerHTML;
   // другая ошибка (файл цел) — кнопки нет
   _fail.answers = "не выбран объект";
-  _replies.answers_backup = {broken: false, backup: true, count: 5, when: "20.11.2026 10:00"};
+  _replies.answers_backup = {broken: false, backup: true, count: 5, answers: 3, when: "20.11.2026 10:00", restorable: false};
   await renderAnswers();
   await new Promise(r => setTimeout(r, 20));
-  out.other = _el("tab3").innerHTML;
+  out.other = _el("tab3").innerHTML + _el("ansRestore").innerHTML;
 """)
     assert "повреждён" in out["broken"]
     assert "Восстановить из резервной копии от 20.11.2026 10:00 (ответов: 5)" in out["broken"]   # раньше — только текст
@@ -318,3 +318,36 @@ def test_reindex_confirmation_block_on_base_tab(tmp_path):
     assert out["afterCancel"] == "" and out["cancelSent"] is True
     assert "Все документы, которые пропадут из поиска (14)" in out["big"] and "Том 14.pdf" in out["big"]
     assert "НАСОВСЕМ" in out["delConfirm"] and "проиндексировать заново" in out["delConfirm"]
+
+
+# ─────────────────────────── круг 2, R-D63-07: кнопка при пропавшем или пустом файле ответов ───────────────────────────
+def test_r7_restore_offer_when_answers_are_gone_but_backup_has_them(tmp_path):
+    out = _run(tmp_path, """
+  P = "ОБ";
+  _replies.answers = {answers: []};
+  _replies.answers_backup = {broken: false, missing: true, empty: false, answers: 0, backup: true, count: 75,
+                             when: "20.11.2026 10:00", restorable: true};
+  await renderAnswers();
+  await new Promise(r => setTimeout(r, 20));
+  out.missing = _el("ansRestore").innerHTML;
+  _replies.answers_backup = {broken: false, missing: false, empty: true, answers: 0, backup: true, count: 75,
+                             when: "20.11.2026 10:00", restorable: true};
+  await renderAnswers();
+  await new Promise(r => setTimeout(r, 20));
+  out.empty = _el("ansRestore").innerHTML;
+  // новый объект: ответов нет и восстанавливать нечего — блока нет
+  _replies.answers_backup = {broken: false, missing: true, empty: false, answers: 0, backup: false, count: 0, when: "", restorable: false};
+  await renderAnswers();
+  await new Promise(r => setTimeout(r, 20));
+  out.fresh = _el("ansRestore").innerHTML;
+  // ответы есть — сервер о копии даже не спрашивается
+  _fetchLog.length = 0;
+  _replies.answers = {answers: [{number: "1", remark: "з", answer: "о", status: "accepted"}]};
+  await renderAnswers();
+  await new Promise(r => setTimeout(r, 20));
+  out.askedWhenFull = _fetchLog.some(u => u.includes("answers_backup"));
+""")
+    assert "Файла ответов нет, а в резервной копии от 20.11.2026 10:00 их 75" in out["missing"]
+    assert "answersRestore()" in out["missing"] and "(ответов: 75)" in out["missing"]
+    assert "В файле ответов нет ни одного ответа" in out["empty"] and "answers_пустой_" in out["empty"]
+    assert out["fresh"] == "" and out["askedWhenFull"] is False

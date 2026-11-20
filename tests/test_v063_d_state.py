@@ -777,3 +777,57 @@ def test_r6_registry_lock_file_held_by_another_program(monkeypatch):
     threading.Timer(0.5, lambda: held.__exit__(None, None, None)).start()
     R.set_value("Замок6", key, "3")                        # отпустили за время ожидания — запись проходит
     assert R.load_registry("Замок6")["indicators"][key]["value"] == "3"
+
+
+# ─────────────────────────── круг 2, R-D63-07: пропавший или пустой файл ответов ───────────────────────────
+def test_r7_missing_or_empty_answers_file_is_restored_from_backup():
+    import app.gui.server as S
+    from pmoos.pipeline import block1_answers as B
+    for i, damage in enumerate(("missing", "{}", "null", '{"answers": []}', "[]")):
+        prj = f"Д7-{i}"
+        p = _two_saves(prj)                                # в файле 2 ответа, в резервной копии — 1
+        if damage == "missing":
+            p.unlink()
+        else:
+            p.write_text(damage, encoding="utf-8")
+        info = S.api_answers_backup({"project": prj}, {})
+        assert info["restorable"] is True and info["broken"] is False and info["count"] == 1    # на f29a14b кнопки нет
+        assert info["missing"] is (damage == "missing") and info["empty"] is (damage != "missing")
+        r = S.api_answers_restore({}, {"project": prj})    # на f29a14b: «файл ответов читается — восстанавливать нечего»
+        assert r["ok"] and r["count"] == 1 and r["was"] == ("missing" if damage == "missing" else "empty")
+        assert [a["number"] for a in B.load_answers(prj)["answers"]] == ["1"]
+        if damage == "missing":
+            assert r["kept"] == ""
+        else:
+            assert r["kept"].startswith("answers_пустой_") and p.with_name(r["kept"]).read_text(encoding="utf-8") == damage
+    log = _server_log()
+    assert "файла ответов не было" in log and "в файле не было ответов" in log
+
+
+def test_r7_refusals_say_what_is_wrong_and_empty_file_does_not_wipe_backup():
+    import app.gui.server as S
+    from pmoos.pipeline import block1_answers as B
+    # в файле есть ответы — отказ по делу (а не «файл ответов читается»)
+    p = _two_saves("Д7-отказ")
+    with pytest.raises(ValueError) as ei:
+        S.api_answers_restore({}, {"project": "Д7-отказ"})
+    assert "в файле ответов есть ответы (2)" in str(ei.value) and "восстанавливать нечего" in str(ei.value)
+    assert S.api_answers_backup({"project": "Д7-отказ"}, {})["restorable"] is False
+    # и файл, и копия без ответов — восстанавливать нечего, кнопки нет
+    B._save("Д7-пусто", {"answers": []})
+    B._save("Д7-пусто", {"answers": []})
+    info = S.api_answers_backup({"project": "Д7-пусто"}, {})
+    assert info["empty"] is True and info["restorable"] is False
+    with pytest.raises(ValueError) as ei:
+        S.api_answers_restore({}, {"project": "Д7-пусто"})
+    assert "в резервной копии тоже нет ответов" in str(ei.value)
+    # объект без файла ответов и без копии — кнопки нет
+    assert S.api_answers_backup({"project": "Д7-новый"}, {})["restorable"] is False
+    # пустой файл не затирает копию с ответами: первое сохранение после пропажи ответов её сохраняет
+    p = _two_saves("Д7-копия")
+    bak = p.with_name("answers.json.bak")
+    p.write_text("{}", encoding="utf-8")
+    B._save("Д7-копия", {"answers": [{"number": "9", "answer": "новый прогон"}]})
+    assert [a["number"] for a in json.loads(bak.read_text(encoding="utf-8"))["answers"]] == ["1"]   # на f29a14b копия = «{}»
+    B._save("Д7-копия", {"answers": [{"number": "9", "answer": "новый прогон, правка"}]})
+    assert [a["number"] for a in json.loads(bak.read_text(encoding="utf-8"))["answers"]] == ["9"]   # дальше — как обычно
