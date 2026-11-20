@@ -865,7 +865,7 @@ class _PdfGridTables:
                 last_ok = None
                 continue
             unit: Page = {"loc": f"стр. {i} (таблица)", "text": "\n".join(([cap] if cap else []) + head + body_lines),
-                          "is_table": True}
+                          "is_table": True, "origin": "grid"}     # таблица повторяет текст своей страницы
             glue = _glue_header(cap, head)
             if glue:
                 unit["header"] = glue

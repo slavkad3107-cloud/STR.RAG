@@ -589,6 +589,8 @@ def _corpus_pages(project: str, corpus=None) -> dict:
     pages: dict = {}
     for t, pl in zip(texts, pls):
         pl = pl or {}
+        if pl.get("table_src") == "grid":
+            continue      # v0.63 (C-06): таблица по линиям сетки повторяет текст своей страницы — он уже в корпусе
         pages.setdefault((str(pl.get("file") or ""), _page_key(pl.get("loc"))), []).append(t or "")
     _CORPUS.clear()
     _CORPUS[project] = (key, pages)

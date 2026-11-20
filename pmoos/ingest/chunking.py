@@ -259,6 +259,10 @@ def build_chunks(*, project: str, file_rel: str, section_code: str,
                     "chunk_index": idx,
                 },
             }
+            if is_table and page.get("origin"):
+                # v0.63: таблица найдена по линиям сетки страницы PDF и повторяет её текст («grid») — потребители
+                # «текста страницы» (сверка значений генерации) такие куски не добавляют к тексту страницы
+                chunk["payload"]["table_src"] = str(page["origin"])
             if is_table and len(pieces) > 1:
                 # v0.63: как разрезана таблица — для склейки кусков (uprza_emissions.stitch_chunks): строки целые,
                 # шапка этого куска названа; у кусков прежних индексов этих полей нет — склейка работает по-старому

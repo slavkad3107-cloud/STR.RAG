@@ -248,6 +248,38 @@ def test_extract_pdf_adds_table_units_only_for_decoded_pages_and_keeps_text(tmp_
     assert [p for p in plain if p["is_table"]] == [p for p in pages if p["is_table"] and p["loc"] != "стр. 1 (таблица)"]
 
 
+def test_grid_table_chunks_are_marked_and_do_not_change_page_text(tmp_path, monkeypatch):
+    # таблица по линиям сетки повторяет текст своей страницы: её куски помечены (table_src = «grid») и в «текст
+    # страницы» для сверки значений генерации не добавляются — после переиндексации тома он тот же, что был
+    L = _fake_garbled(monkeypatch)
+    from pmoos.ingest.chunking import build_chunks
+    from pmoos.pipeline import section_gen as G
+    pages = L.extract_pdf(_doc(tmp_path, _first), ocr=False)
+    ch = build_chunks(project="X", file_rel="том.pdf", section_code="OOS", doc_sha="0", pages=pages)
+    tab = [c for c in ch if c["payload"]["is_table"]]
+    assert tab and all(c["payload"]["table_src"] == "grid" for c in tab)
+    assert all("table_src" not in c["payload"] for c in ch if not c["payload"]["is_table"])
+
+    class Corpus:
+        texts = [c["text"] for c in ch]
+        payloads = [c["payload"] for c in ch]
+    G._CORPUS.clear()
+    got = G._corpus_pages("X", Corpus())
+    assert got == {("том.pdf", "1"): [c["text"] for c in ch if not c["payload"]["is_table"]]}
+    # таблица pdfplumber (обычный шрифт) такой пометки не несёт и, как раньше, входит в текст страницы
+    plain = build_chunks(project="X", file_rel="том.pdf", section_code="OOS", doc_sha="0",
+                         pages=[{"loc": "стр. 2", "text": "Текст страницы два.", "is_table": False},
+                                {"loc": "стр. 2 (таблица)", "text": "Код | Наименование\n0301 | Азота диоксид", "is_table": True}])
+    assert all("table_src" not in c["payload"] for c in plain)
+    G._CORPUS.clear()
+
+    class Corpus2:
+        texts = [c["text"] for c in plain]
+        payloads = [c["payload"] for c in plain]
+    assert len(G._corpus_pages("X", Corpus2())[("том.pdf", "2")]) == 2
+    G._CORPUS.clear()
+
+
 def test_time_budget_stops_table_search_and_says_so(tmp_path, monkeypatch, capsys):
     L = _fake_garbled(monkeypatch)
     monkeypatch.setattr(L, "PDF_TABLE_BUDGET_S", -1.0)
