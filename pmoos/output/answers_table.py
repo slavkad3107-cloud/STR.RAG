@@ -205,7 +205,11 @@ def _ent_spans(t: str, e: str) -> list[tuple[int, int, int, str]]:
     if bl:
         # v0.62, аудит B: «№ 7794 от 04.12.2025 (дата не подтверждена)» — ищется сама запись, пометка — после неё
         rec = re.escape(bl[0])
-        rx = re.compile((rf"(?<![{_W}])" if bl[0][:1].isalnum() else "") + rec + (rf"(?![{_W}])" if bl[0][-1:].isalnum() else ""))
+        # R-F-04 (итоговая проверка): шифр, за которым сразу идёт расширение файла («116-25С-ИЭИ.pdf»), — имя файла, а не
+        # шифр в тексте (так считает и сторож, docx_writer._b_shifr): пометка имя файла не разрывает
+        ext = r"(?!\.[A-Za-z]{2,4}\b)" if bl[1].startswith("шифр") else ""
+        rx = re.compile((rf"(?<![{_W}])" if bl[0][:1].isalnum() else "") + rec + (rf"(?![{_W}])" if bl[0][-1:].isalnum() else "")
+                        + ext)
         return [(mm.start(), mm.end(), mm.end(), "b:" + bl[1]) for mm in rx.finditer(t)]
     m = re.match(r"название документа «(.+?)»?$", e)
     if m:
@@ -1635,21 +1639,32 @@ def _mark_foreign(t: str) -> str:
 
 def _mark_stale(t: str) -> str:
     """v0.62, R_B (R-03): после норматива, который справочник программы числит заменённым или отменённым, —
-    «[⚠ по справочнику программы заменён на … — проверить]» (замена — до первой скобки); повторно не ставится."""
+    «[⚠ по справочнику программы заменён на … — проверить]» (замена — до первой скобки); повторно не ставится. Только у
+    вхождения, которое нашла проверка (допроверка, п. 4: «ответ Росприроднадзора № 274» рядом с ПП РФ № 274 — без
+    пометки), упоминание-история («(ранее СНиП 2.07.01-89)») — без пометки."""
     try:
-        from .docx_writer import stale_normatives
+        from .docx_writer import stale_normatives_at
     except Exception:  # noqa: BLE001
         return t
     ins: list[tuple[int, str]] = []
-    for ref, note in stale_normatives(t or ""):
+    for _a, end, ref, note in stale_normatives_at(t or ""):
+        if end < 0:
+            continue
         what = note.split(" заменён", 1)[1] if " заменён" in note else note.split(" утратил силу", 1)[-1]
         verb = "заменён" if " заменён" in note else "утратил силу"
         what = re.split(r" \(| — проверить", what, 1)[0].strip(" ,;")
         mark = f"[⚠ по справочнику программы {verb}{(' ' + what) if verb == 'заменён' and what else ''} — проверить]"
-        rx = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё])" + re.escape(ref) + r"(?![0-9A-Za-zА-Яа-яЁё]|[./\-]\d)")
-        ins += [(m.end(), mark) for m in rx.finditer(t)]
+        ins.append((end, mark))
     for pos, mark in sorted(set(ins), reverse=True):
-        t = _put_mark(t, pos, mark)
+        # R-F-06 (итоговая проверка): у норматива уже стоит пометка («[⚠ нет в источниках]») — _put_mark вторую подряд не
+        # ставит, и «заменён по справочнику» терялось в ручном файле, PDF и перечне: причина дописывается в стоящую пометку
+        # через «;» («[⚠ нет в источниках; по справочнику программы заменён на … — проверить]»), повторно — нет
+        m = re.match(r" ?\[⚠ ([^\[\]]*)\]", t[pos: pos + 600])
+        if m is None:
+            t = _put_mark(t, pos, mark)
+        elif mark[3:-1] not in m.group(1):
+            j = pos + m.end() - 1
+            t = t[:j] + "; " + mark[3:-1] + t[j:]
     return t
 
 

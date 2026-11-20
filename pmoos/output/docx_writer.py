@@ -6848,13 +6848,15 @@ _B_ORGANS = (
     ("главсанврач", r"главн\w+\s+государственн\w+\s+санитарн\w+\s+врач|роспотребнадзор"),
 )
 _B_ORGAN_RXS = [(k, re.compile(r"(?<![а-яё])(?:" + rx + r")", re.I)) for k, rx in _B_ORGANS]
-# R_B (R-02): орган перед номером для B-09 (stale_normatives) — сверх _B_ORGANS: региональные органы — не Правительство РФ
-# («постановление Правительства Псковской области № 913», «Администрации Себежского района № 17»; стоят первыми: при той
-# же позиции — этот ключ), «ПП РФ» — Правительство РФ, МЧС. Только здесь: в сверке справочника (B-08, _registry_conflict)
-# «ПП РФ № 881 от …» по-прежнему сверяет _known_actual.
+# R_B (R-02, допроверка): орган перед номером для B-09 (stale_normatives) — «Правительство» = Правительство РФ только с
+# «РФ / Российской Федерации / России» рядом (и «ПП РФ»); иначе — региональный орган («Правительства Санкт-Петербурга
+# № 274», «Правительства Москвы», «Правительства Псковской области»), как и «Администрация …», губернатор; МЧС — свой ключ.
+# Только здесь: в сверке справочника (B-08, _registry_conflict) «ПП РФ № 881 от …» по-прежнему сверяет _known_actual.
+_B_GOV_RF = r"(?:рф|российской\s+федерации|россии)(?![а-яё])"
 _B_ORGAN_RXS_B09 = [(k, re.compile(r"(?<![а-яё])(?:" + rx + r")", re.I)) for k, rx in (
-    (("регион", r"правительств\w*\s+[А-ЯЁ][а-яё]+(?:ской|ского|ском)\s+(?:област|кра|республик)|администраци|губернатор"),)
-    + _B_ORGANS + (("правительство", r"пп\s*рф(?![а-яё])"), ("мчс", r"мчс(?![а-яё])")))]
+    (("правительство", r"правительств[а-яё]*\s+" + _B_GOV_RF + r"|пп\s*рф(?![а-яё])"),
+     ("регион", r"правительств[а-яё]*(?![а-яё])(?!\s+" + _B_GOV_RF + r")|администраци|губернатор"))
+    + tuple(x for x in _B_ORGANS if x[0] != "правительство") + (("мчс", r"мчс(?![а-яё])"),))]
 _B_PARENT = {"росрыболовство": "минсельхоз", "росприроднадзор": "минприроды", "росгидромет": "минприроды"}
 
 
@@ -7023,9 +7025,38 @@ def _b_stale_note(it) -> str:
 
 def stale_normatives(text: str) -> list[tuple[str, str]]:
     """[(ссылка, как в тексте; «<запись справочника> заменён на … — проверить»)] — без повторов, в порядке текста."""
+    out: list[tuple[str, str]] = []
+    for _a, _b, ref, note in stale_normatives_at(text):
+        if all(n != note for _r, n in out):
+            out.append((ref, note))
+    return out
+
+
+# R_B (допроверка, п. 3): упоминание старого норматива как истории — «(ранее СНиП 2.07.01-89)», «взамен …», «вместо …»,
+# «бывш. …» перед ссылкой или «… (заменён …)», «…, утративший силу» после неё — не устаревшая ссылка текста
+_B_HIST_WORD_RX = re.compile(r"(?<![а-яё])(?:ранее|взамен|вместо|бывш[а-яё]*\.?)(?![а-яё])", re.I)
+_B_HIST_AFTER_RX = re.compile(r"\s*[(,–—-]?\s*(?:заменён|заменен|утратил|утративш|отменён|отменен|недействующ)", re.I)
+
+
+def _b_history(s: str, a: int, b: int) -> bool:
+    """Вхождение s[a:b] — упоминание-история: слово «ранее/взамен/вместо/бывш.» перед ним в той же части фразы (без
+    «;», «,», скобки-конца, кавычек и начала нового предложения между) или «заменён/утратил силу» сразу после."""
+    tail = s[max(0, a - 80): a]
+    ms = list(_B_HIST_WORD_RX.finditer(tail))
+    if ms and not re.search(r"[;,\n«»)]|\.\s+[А-ЯЁA-Z]", tail[ms[-1].end():]):
+        return True
+    return bool(_B_HIST_AFTER_RX.match(s, b))
+
+
+def stale_normatives_at(text: str) -> list[tuple[int, int, str, str]]:
+    """R_B (допроверка, п. 3–4): найденные вхождения [(начало, конец, ссылка, пометка)]: сначала стандарты и своды
+    правил по движку справочника — каждое вхождение обозначения ((-1, -1) — дословно в тексте не найдено), затем акты по
+    номеру — только вхождение, прошедшее сверку вида, органа, номера и даты («ответ Росприроднадзора № 274» рядом с
+    «постановлением Правительства РФ … № 274» пометки не получает). Упоминание-история (_b_history) не берётся."""
     if not text:
         return []
-    out: list[tuple[str, str]] = []
+    res: list[tuple[int, int, str, str]] = []
+    s = _cmp_chars(text)
     try:
         from ..normatives.engine import check_text, _registry, _canon, _key, _canon_index
         if not re.search(r"\d", text):
@@ -7036,11 +7067,17 @@ def stale_normatives(text: str) -> list[tuple[str, str]]:
             if p.get("status") not in ("replaced", "cancelled"):
                 continue
             it = reg.get(_key(p["ref"])) or idx.get(_canon(p["ref"]))
-            if it is not None:
-                out.append((p["ref"], _b_stale_note(it)))
+            if it is None:
+                continue
+            note = _b_stale_note(it)
+            rx = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё])" + re.escape(p["ref"]) + r"(?![0-9A-Za-zА-Яа-яЁё]|[./\-]\d)")
+            occ = list(rx.finditer(text))
+            if not occ:
+                res.append((-1, -1, p["ref"], note))
+                continue
+            res += [(m.start(), m.end(), p["ref"], note) for m in occ if not _b_history(s, m.start(), m.end())]
     except Exception:  # noqa: BLE001 — справочник недоступен: без пометок
-        return out
-    s = _cmp_chars(text)
+        return res
     for m in _B_ACTNUM_RX.finditer(s):
         num = m.group(1).rstrip(".-‐‑–/")
         before = s[max(0, m.start() - 150): m.start()]
@@ -7065,11 +7102,10 @@ def stale_normatives(text: str) -> list[tuple[str, str]]:
         mm_ = mb or ma
         date = _date_norm(_DATE_ANY_RX.match(mm_.group(1))) if mm_ else ""
         items = [it for it in items if not date or not str(it.get("date") or "") or str(it.get("date")) == date]
-        for it in items[:1]:
-            note = _b_stale_note(it)
-            if all(n != note for _r, n in out):
-                out.append((m.group(0), note))
-    return out
+        end = m.start(1) + len(num)
+        if items and not _b_history(s, m.start(), end):
+            res.append((m.start(), end, m.group(0), _b_stale_note(items[0])))
+    return res
 
 
 # B-12: посторонние письменности в тексте ИИ (Опочка №63: «СНиП 2.04.01-85* «بناء и реконструкция автомобильных дорог»»).
