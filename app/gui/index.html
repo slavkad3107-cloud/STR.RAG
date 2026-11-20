@@ -95,7 +95,8 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 /* v0.63: длинный текст в карточке не обрезается молча. longText — начало и «… показать полностью (ещё N зн.)»
-   (по нажатию остаток раскрывается на месте); cutMark — короткая выдержка с «…», если текст обрезан. */
+   (по нажатию остаток раскрывается на месте). «Было» ИИ у правок по томам показывается целиком, выдержки
+   подставленных значений — с «…» (их функции прежние тесты запускают отдельно от страницы — без этого помощника). */
 function longText(s, n) {
   s = String(s ?? "");
   if (s.length <= n) return esc(s);
@@ -106,7 +107,6 @@ function longText(s, n) {
     `this.textContent=r.hidden?'… показать полностью (ещё ${more} зн.)':' ▲ свернуть';return false">` +
     `… показать полностью (ещё ${more} зн.)</a>`;
 }
-const cutMark = (s, n) => { s = String(s ?? ""); return s.length > n ? s.slice(0, n) + "…" : s; };
 
 async function api(name, body, q) {
   const qs = new URLSearchParams(Object.assign({}, q, name.match(/^(info|index_state|registry|answers|answers_state|uprza|corr_list|corr_report|versions|gen_state|missing_docs)$/) ? {project: P} : {})).toString();
@@ -872,7 +872,7 @@ function filledNote(list) {
     // стр. 101» / «из источника ответа: ПОС, стр. 12»
     const how = String(f.how || "").includes("было") ? "«было»" : "источника ответа";
     const src = String(f.source || "").replace(/\s+/g, " ").trim();
-    const s = (f.placeholder ? `«${cutMark(f.placeholder, 50)}» → ` : "") + `«${cutMark(v, 60)}» (из ${how}${src ? `: ${src}` : ""}${f.page ? `, стр. ${f.page}` : ""})`;
+    const s = (f.placeholder ? `«${String(f.placeholder).slice(0, 50)}${String(f.placeholder).length > 50 ? "…" : ""}» → ` : "") + `«${v.slice(0, 60)}${v.length > 60 ? "…" : ""}» (из ${how}${src ? `: ${src}` : ""}${f.page ? `, стр. ${f.page}` : ""})`;
     if (!seen.has(s)) { seen.add(s); out.push(s); }
   }
   return out.join("; ");
@@ -1184,7 +1184,7 @@ function veEditor(a) {
       `<summary><b>том ${esc(t)}</b> ${e.was_verified ? '<span class="badge g">было подтверждено</span>' : (e.edit_was_unverified ? '<span class="badge w">было не найдено</span>' : "")} <span class="mut">где: ${esc(ruSec(e.edit_location)||"—")}</span></summary>` +
       `<label>где: <input type="text" id="veLoc${i}" value="${esc(o.edit_location)}" style="width:100%"></label>` +
       `<label>было (дословно из тома ${esc(t)}): <textarea id="veWas${i}" rows="2" style="width:100%">${esc(o.edit_was)}</textarea></label>` +
-      (e.edit_was_unverified && !e.edit_was ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${longText(e.edit_was_unverified, 300)}» — впишите дословную цитату или оставьте пустым.</div>` : "") +
+      (e.edit_was_unverified && !e.edit_was ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${esc(String(e.edit_was_unverified))}» — впишите дословную цитату или оставьте пустым.</div>` : "") +
       `<label>стало (идёт в том ${esc(t)}): <textarea id="veShall${i}" rows="3" style="width:100%">${esc(o.edit_shall)}</textarea></label></details>`;
   }).join("");
 }
