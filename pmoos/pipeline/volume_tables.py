@@ -188,17 +188,31 @@ def _w_lines(units: list[tuple]) -> list[tuple[int | None, str]]:
     """Единицы тома (stitch_chunks) → строки (стр., текст) подряд, без штампов листа; таблица-единица PDF, которая
     повторяет текст своей страницы, пропускается (как в scan_document)."""
     text_pages = {u[0] for u in units if not u[2] and u[0] is not None}
-    lines: list[tuple[int | None, str]] = []
+    lines: list[tuple[int | None, str]] = _Lines()
     for u in units:
         page, text, is_table = u[0], u[1], u[2]
         if is_table and page is not None and page in text_pages:
             continue
         if is_table:            # отдельная таблица файла (DOCX/XLSX): ячейки «|» → строки
-            ls = ue._table_unit_lines(text)
+            # v0.63 (C-09): одинаковые соседние ячейки — повтор объединённой ячейки только у таблиц прежнего индекса
+            ls = ue._table_unit_lines(text, dedup=ue.merged_repeats(u[3] if len(u) > 3 else ""))
+            if ls and ue._DOCX_TABLE_LOC_RX.fullmatch(str(u[3] if len(u) > 3 else "")):
+                # v0.63 (C-09): таблица DOCX на своём месте — первая строка после её подписи начинает шапку
+                lines.table_starts.add(len(lines) + (1 if len(ls) > 1 and _W_CAP_RX.match(_w_norm(ls[0])) else 0))
         else:
             ls, _sheet = ue._strip_stamp((text or "").splitlines())
         lines += [(page, _w_norm(ln)) for ln in ls]
     return lines
+
+
+class _Lines(list):
+    """Строки тома подряд + table_starts: номера строк, с которых начинается шапка таблицы DOCX (после её подписи).
+    В тексте PDF подпись и шапка идут подряд, и разбор находит шапку по её первой строке («№», «N», «Код по ФККО»); у
+    таблицы Word ячейка шапки цельная («N п. п.»), и без этой границы шапка уходила в подпись — таблица не строилась."""
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.table_starts: set[int] = set()
 
 
 def _dec(s: str | None) -> Decimal | None:
@@ -296,6 +310,7 @@ def parse_waste_tables(units: list[tuple]) -> list[dict]:
     "label" (как в томе: «Итого 4-го класса опасности», «Итого:»), "class" («4» / «» — общий), "vals", "page"}."""
     lines = _w_lines(units)
     n = len(lines)
+    starts = getattr(lines, "table_starts", set())
     tables: list[dict] = []
     cur: dict | None = None
     phrase = ""
@@ -338,7 +353,8 @@ def parse_waste_tables(units: list[tuple]) -> list[dict]:
                     break
                 if _W_CAP_RX.match(t):
                     break
-                if not head and not re.match(r"^\s*№", t) and len(cap_parts) < 6 and not _W_HEAD_OK_RX.search(t):
+                if not head and not re.match(r"^\s*№", t) and len(cap_parts) < 6 and not _W_HEAD_OK_RX.search(t) \
+                        and j not in starts:
                     cap_parts.append(t)
                 else:
                     head.append(t)
@@ -520,6 +536,7 @@ def parse_fee_tables(units: list[tuple]) -> list[dict]:
     "period"} — итог как в томе (подпись склеена из строк)."""
     lines = _w_lines(units)
     n = len(lines)
+    starts = getattr(lines, "table_starts", set())
     tables: list[dict] = []
     units_tot = None                         # v0.62 (аудит, C-04): итоги платы тома (fee_totals) — по требованию
     i = 0
@@ -540,7 +557,7 @@ def parse_fee_tables(units: list[tuple]) -> list[dict]:
             if _W_CAP_RX.match(t) or _F_SECTION_RX.match(t) or _F_TOTAL_RX.match(t) or \
                     (_W_ROWNO_RX.match(t) and head and j + 1 < n and _W_NAME_START_RX.match(lines[j + 1][1].strip() or "x")):
                 break
-            if not head and len(cap_parts) < 8 and not re.match(r"^(?:N|№)$", t):
+            if not head and len(cap_parts) < 8 and not re.match(r"^(?:N|№)$", t) and j not in starts:
                 cap_parts.append(t)
             else:
                 head.append(t)

@@ -34,6 +34,19 @@ def _first_pages_text(path: Path, cfg, pages: int = 3) -> str:
                           lang=cfg.get("ocr.lang", "rus+eng"))
     except Exception:  # noqa: BLE001
         return ""
+    if any(p.get("is_table") for p in pg[:pages]):
+        # v0.63 (C-09): у DOCX таблицы стоят на своих местах между абзацами, и единицы текста возле них короче —
+        # берём начало документа, пока не наберётся прежний объём текста (три единицы по ~1500 знаков), вместе с
+        # таблицами титула (в них и стоят «ГИП», «Разработал»)
+        sel, n_text, chars = [], 0, 0
+        for p in pg[:pages * 6]:
+            sel.append(p)
+            if not p.get("is_table"):
+                n_text += 1
+                chars += len(p.get("text", ""))
+            if n_text >= pages and chars >= 1500 * pages:
+                break
+        return "\n".join(p.get("text", "") for p in sel)
     return "\n".join(p.get("text", "") for p in pg[:pages])
 
 
