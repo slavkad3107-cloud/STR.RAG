@@ -554,6 +554,9 @@ async function renderData() {
     ${conf ? `<span class="warn">⚠ Расхождения между разделами: ${conf} — выберите верное значение (кнопка «варианты»)</span>` : ""}
     <div class="msg" id="collMsg">${d.job && d.job.running ? "Идёт сбор…" :
       (d.scanned_chunks ? `Просмотрено фрагментов: ${d.scanned_chunks}` : "")}</div>
+    ${d.job && !d.job.running && d.job.error ? `<div class="warn">✗ Последний сбор показателей не удался: ${esc(d.job.error)} — значения ниже остались прежними. Причина подробно — «Журнал».</div>` : ""}
+    <button class="sec" onclick="showLog('server', 'collLog')" title="журнал программы: сбор показателей и причина сбоя">📄 Журнал</button>
+    <div id="collLog"></div>
     <table><thead><tr><th>Показатель</th><th>Значение</th><th>Ед.</th>
       <th>Откуда</th><th>Способ</th><th style="width:210px">Действия</th></tr></thead>
     <tbody>${d.rows.map(r => `
@@ -1348,6 +1351,8 @@ async function renderExport() {
       Куда встанет каждая правка — во вкладке ОТВЕТЫ («🔎 Проверить размещение правок»), там же правки редактируются.</div>
     <button class="act" onclick="corrWrite()" ${cv.volumes.length ? "" : "disabled"}>📝 Сформировать откорректированный раздел</button>
     <div id="corrBox" class="msg"></div>
+    <button class="sec" onclick="showLog('server', 'corrLog')" title="журнал программы: запись томов, что не записано и почему">📄 Журнал</button>
+    <div id="corrLog"></div>
     <div id="corrReport"></div>
   </div>
   <div class="card"><h3>🤖 ГЕНЕРАЦИЯ РАЗДЕЛА ИИ по исходным данным других разделов ПД</h3>
@@ -1370,6 +1375,8 @@ async function renderExport() {
     <button class="act" onclick="doExport('deliverables')" title="таблица ответов (docx и xlsx), таблица изменений и ведомость — заново, по текущим ответам и пометкам">📋 Все сдаточные документы заново</button>
     <button class="act" onclick="doExport('draft')">🏗 Каркас раздела из базы (docx)</button>
     <div class="msg" id="expMsg"></div>
+    <button class="sec" onclick="showLog('server', 'expLog')" title="журнал программы: выгрузка документов и причина сбоя">📄 Журнал</button>
+    <div id="expLog"></div>
   </div>`;
   document.querySelectorAll("[data-cdel]").forEach(b =>
     b.onclick = async () => {
@@ -1534,6 +1541,8 @@ async function renderUprza() {
     <button class="sec" onclick="$('uprInp').click()">📥 Импортировать результаты…</button>
     <input type="file" id="uprInp" hidden accept=".txt,.csv,.xlsx" onchange="upUprza(this.files[0])">
     <div class="msg" id="uprMsg">${d.file ? `загружено: ${esc(d.file)} · ${esc(d.imported_at||"")}` : ""}</div>
+    <button class="sec" onclick="showLog('server', 'uprLog')" title="журнал программы: выгрузка и импорт УПРЗА, причина сбоя">📄 Журнал</button>
+    <div id="uprLog"></div>
     ${exc ? `<div class="warn">⚠ ПРЕВЫШЕНИЯ (&gt;1 ПДК): ${d.exceedances.map(r =>
         `${esc(r.code)} ${esc(r.name||"")} — ${r.max_pdk.toFixed(2)}`).join(", ")}</div>` : ""}
     ${d.load_error ? `<div class="warn">⚠ ${esc(d.load_error)}</div>` : ""}

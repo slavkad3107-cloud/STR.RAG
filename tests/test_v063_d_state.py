@@ -74,3 +74,98 @@ def test_d18_restore_refused_without_backup_and_while_running():
     assert not list(p.parent.glob("answers_повреждён_*"))  # отказ — ничего не создано
     with pytest.raises(ValueError):
         S.api_answers_backup({}, {})                       # объект не выбран
+
+
+# ─────────────────────────── D-08: журнал программы (сбор показателей, выгрузка, запись томов) ───────────────────────────
+def _serve():
+    """Настоящий сервер интерфейса на свободном порту (каталог данных — песочница теста)."""
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    import app.gui.server as S
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    base = f"http://127.0.0.1:{srv.server_address[1]}/api/"
+
+    def call(name, body=None, **q):
+        import urllib.error
+        import urllib.parse
+        url = base + name + ("?" + urllib.parse.urlencode(q) if q else "")
+        req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode("utf-8"),
+                                     method="GET" if body is None else "POST")
+        try:
+            with opener.open(req, timeout=30) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return json.loads(e.read().decode("utf-8"))
+    return srv, call
+
+
+def _server_log() -> str:
+    from pmoos.paths import data_root
+    p = data_root() / "gui_server.log"
+    return p.read_text(encoding="utf-8") if p.exists() else ""
+
+
+def test_d08_request_errors_and_results_go_to_program_journal(monkeypatch):
+    import time
+    import app.gui.server as S
+    import pmoos.data.registry as R
+    from pmoos.projects import register_project
+    register_project("Ж")
+    monkeypatch.setattr(S, "_LAST_API_ERR", {"key": "", "t": 0.0})
+    srv, call = _serve()
+    try:
+        r = call("export", {"project": "Ж", "kind": "нет-такой"})
+        assert "неизвестная выгрузка" in r["error"]
+        call("export", {"project": "Ж", "kind": "нет-такой"})          # та же ошибка подряд — одна строка журнала
+        log = _server_log()
+        assert log.count("ОШИБКА · выгрузка · объект «Ж»: ValueError: неизвестная выгрузка") == 1   # раньше — ничего
+        assert datetime.now().strftime("%d.%m.%Y") in log               # с датой: журнал показывается в интерфейсе
+        # сбой сбора показателей: причина с местом в коде — в журнале; на странице остаётся job.error
+        def boom(project, cfg=None, **k):
+            raise OSError("диск недоступен")
+        monkeypatch.setattr(R, "extract_from_index", boom)
+        assert call("collect", {"project": "Ж"})["ok"] is True
+        for _ in range(100):
+            job = call("registry", project="Ж")["job"]
+            if not job.get("running"):
+                break
+            time.sleep(0.05)
+        assert "диск недоступен" in job["error"]
+        log = _server_log()
+        assert "сбор показателей · объект «Ж»: запущен" in log
+        assert "ОШИБКА · сбор показателей · объект «Ж»: OSError: диск недоступен | место: " in log
+        # кнопка «Журнал» вкладок ДАННЫЕ / ВЫГРУЗКА / УПРЗА — журнал программы
+        t = call("log_tail", project="Ж", kind="server", n=50)
+        assert t["exists"] and t["path"].endswith("gui_server.log")
+        assert any("диск недоступен" in ln for ln in t["lines"])
+        assert "неизвестный журнал" in call("log_tail", project="Ж", kind="чужой")["error"]
+        # длинный текст ошибки на странице обрезан с пометкой, в журнале — целиком
+        long = "причина " * 120 + "ХВОСТ"
+        monkeypatch.setitem(S.ROUTES_JSON, "export", lambda q, b: (_ for _ in ()).throw(RuntimeError(long)))
+        e = call("export", {"project": "Ж", "kind": "draft"})["error"]
+        assert "ХВОСТ" not in e and e.endswith("(полный текст — в журнале программы gui_server.log)")
+        assert "ХВОСТ" in _server_log()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_d08_action_results_logged():
+    import app.gui.server as S
+    S._log_api_ok("corr_write", {}, {"project": "Ж2"}, {
+        "names": ["6.1_КОРР.docx"], "failed": ["✗ том 6.3 не загружен — правки №5 не внесены"],
+        "report": {"report_error": "нет места на диске"}, "reverify_error": ""})
+    S._log_api_ok("export", {}, {"project": "Ж2", "kind": "deliverables"}, {
+        "paths": {"a": "C:/x/out/Ответы.docx"}, "not_updated": ["файл «Таблица.xlsx» открыт в другой программе"]})
+    S._log_api_ok("export", {}, {"project": "Ж2", "kind": "gaps"}, {"path": "C:/x/out/Ведомость.xlsx"})
+    S._log_api_ok("answers", {"project": "Ж2"}, None, {"answers": []})      # опросы и чтение не пишутся
+    S._log_api_ok("export", {}, None, None)                                 # журнал не роняет запрос
+    log = _server_log()
+    assert "запись откорректированного раздела · объект «Ж2»: готово частично — 6.1_КОРР.docx" in log
+    assert "НЕ ЗАПИСАНО: ✗ том 6.3 не загружен" in log and "перечень изменений: нет места на диске" in log
+    assert "выгрузка · объект «Ж2» (deliverables): готово частично — Ответы.docx · НЕ ОБНОВЛЕНЫ: файл «Таблица.xlsx»" in log
+    assert "выгрузка · объект «Ж2» (gaps): готово — Ведомость.xlsx" in log
+    assert "answers" not in log

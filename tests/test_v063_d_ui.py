@@ -189,3 +189,31 @@ def test_d18_restore_button_on_answers_tab(tmp_path):
     assert out["posted"] == 1 and "Ответы восстановлены: 5" in out["toast"]
     assert "answersRestore()" not in out["nobak"] and "Резервной копии ответов нет" in out["nobak"]
     assert "answersRestore()" not in out["other"] and "Резервной копии" not in out["other"]
+
+
+# ─────────────────────────── D-08: «Журнал» на вкладках ДАННЫЕ, ВЫГРУЗКА, УПРЗА ───────────────────────────
+def test_d08_journal_buttons_and_collect_error_stays(tmp_path):
+    out = _run(tmp_path, """
+  P = "ОБ";
+  _replies.registry = {rows: [], job: {running: false, error: "диск недоступен"}, scanned_chunks: 120};
+  await renderData();
+  out.data = _el("tab2").innerHTML;
+  _replies.corr_list = {volumes: []};
+  _replies.corr_report = {};
+  await renderExport();
+  out.exp = _el("tab4").innerHTML;
+  _replies.uprza = {rows: [], exceedances: []};
+  await renderUprza();
+  out.upr = _el("tab5").innerHTML;
+  _replies.log_tail = {path: "C:/д/gui_server.log", exists: true, lines: ["20.11.2026 10:00:00 ОШИБКА · сбор показателей: диск"]};
+  _fetchLog.length = 0;
+  await showLog("server", "collLog");
+  out.req = _fetchLog.join(" ");
+  out.box = _el("collLog").innerHTML;
+""")
+    assert "Последний сбор показателей не удался: диск недоступен" in out["data"]   # раньше — только всплывающее на 7 с
+    assert "showLog('server', 'collLog')" in out["data"]
+    assert "showLog('server', 'corrLog')" in out["exp"] and "showLog('server', 'expLog')" in out["exp"]
+    assert "showLog('gen', 'genLog')" in out["exp"]                                 # журнал генерации — как был
+    assert "showLog('server', 'uprLog')" in out["upr"]
+    assert "kind=server" in out["req"] and "ОШИБКА · сбор показателей: диск" in out["box"]

@@ -48,7 +48,7 @@ def _log(msg: str) -> None:
         from pmoos.paths import data_root
         with open(data_root() / "gui_server.log", "a", encoding="utf-8") as f:
             import datetime
-            f.write(f"{datetime.datetime.now():%H:%M:%S} {msg}\n")
+            f.write(f"{datetime.datetime.now():%d.%m.%Y %H:%M:%S} {msg}\n")
     except Exception:  # noqa: BLE001
         pass
 
@@ -281,8 +281,10 @@ def api_collect(q, body):
         try:
             from pmoos.data.registry import extract_from_index
             extract_from_index(p, _cfg())
+            _log(f"сбор показателей · объект «{p}»: выполнен")
         except Exception as e:  # noqa: BLE001
             err = str(e)[:300]
+            _log_api_error("collect", {"project": p}, None, e)      # v0.63, D-08: причина — в журнал программы
         with _JOBS_LOCK:
             _JOBS[p] = {"running": False, "error": err}
     threading.Thread(target=run, daemon=True).start()
@@ -1512,6 +1514,7 @@ class Handler(BaseHTTPRequestHandler):
         if not name.startswith("api/"):
             return self._send(404, "text/plain", b"not found")
         name = name[4:]
+        body = None
         try:
             # эндпоинты с проектом в query: пустой проект → понятная ошибка,
             # а не молчаливый «фантомный» проект (найдено ревью)
@@ -1531,7 +1534,9 @@ class Handler(BaseHTTPRequestHandler):
                 if n > 3_000_000_000:
                     raise ValueError("файл слишком большой")
                 raw = self.rfile.read(n) if n else b""
-                return self._json(ROUTES_RAW[name](q, raw))
+                res = ROUTES_RAW[name](q, raw)
+                _log_api_ok(name, q, None, res)
+                return self._json(res)
             if name in ROUTES_JSON:
                 body = {}
                 if method == "POST":
@@ -1549,10 +1554,13 @@ class Handler(BaseHTTPRequestHandler):
                                 continue
                         else:
                             raise
-                return self._json(ROUTES_JSON[name](q, body))
+                res = ROUTES_JSON[name](q, body)
+                _log_api_ok(name, q, body, res)
+                return self._json(res)
             return self._json({"error": f"нет эндпоинта {name}"}, 404)
         except Exception as e:  # noqa: BLE001 — ошибка уходит в интерфейс
-            return self._json({"error": str(e)[:400]}, 500)
+            _log_api_error(name, q, body, e)        # v0.63, D-08: и в журнал программы (раньше — только на страницу)
+            return self._json({"error": _err_text(e)}, 500)
 
     def do_GET(self):
         self._route("GET")
@@ -1659,10 +1667,13 @@ def api_log_tail(q, body):
     if not p:
         raise ValueError("объект не выбран")
     kind = str(q.get("kind") or "")
-    if kind not in _LOG_KINDS:
+    if kind == "server":                        # v0.63, D-08: журнал программы — сбор показателей, выгрузка, запись томов
+        path = Path(_log_file())
+    elif kind not in _LOG_KINDS:
         raise ValueError(f"неизвестный журнал: {kind}")
-    mod, fn = _LOG_KINDS[kind]
-    path = Path(getattr(importlib.import_module(mod), fn)(p))
+    else:
+        mod, fn = _LOG_KINDS[kind]
+        path = Path(getattr(importlib.import_module(mod), fn)(p))
     try:
         n = min(max(int(q.get("n") or 80), 1), 400)
     except ValueError:
@@ -1671,6 +1682,99 @@ def api_log_tail(q, body):
 
 
 ROUTES_JSON["log_tail"] = api_log_tail
+
+# ─────────── v0.63, D-08: журнал программы для действий без своего фонового процесса ───────────
+# Сбор показателей, выгрузка сдаточных, запись откорректированных томов, импорт УПРЗА идут в процессе сервера: своего
+# журнала у них нет, причина сбоя была только во всплывающем сообщении. Теперь ошибка любого запроса и итог этих
+# действий пишутся в gui_server.log, а кнопка «Журнал» на вкладках ДАННЫЕ, ВЫГРУЗКА, УПРЗА показывает его хвост.
+_LOG_ACTIONS = {"export": "выгрузка", "corr_write": "запись откорректированного раздела",
+                "corr_preview": "проверка размещения правок", "collect": "сбор показателей",
+                "uprza_import": "импорт результатов УПРЗА", "corr_upload": "загрузка тома для корректировки"}
+_LAST_API_ERR = {"key": "", "t": 0.0}
+_ERR_LIMIT = 400
+
+
+def _err_text(e: Exception) -> str:
+    """Текст ошибки для страницы: длинный обрезается С ПОМЕТКОЙ (раньше — молча на 400-м знаке)."""
+    s = str(e)
+    return s if len(s) <= _ERR_LIMIT else s[:_ERR_LIMIT] + "… (полный текст — в журнале программы gui_server.log)"
+
+
+def _api_project(q, body) -> str:
+    try:
+        return str((q or {}).get("project") or (body.get("project") if isinstance(body, dict) else "") or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _names(v) -> str:
+    """Имена файлов из пути / списка / словаря путей — для строки журнала."""
+    if isinstance(v, dict):
+        v = list(v.values())
+    if isinstance(v, (str, Path)):
+        v = [v]
+    out = []
+    for x in v or []:
+        if isinstance(x, (list, tuple)):
+            out += [Path(str(y)).name for y in x]
+        else:
+            out.append(Path(str(x)).name)
+    return ", ".join(out)
+
+
+def _log_api_ok(name: str, q, body, res) -> None:
+    """Итог действия — строкой в журнал программы (только действия из _LOG_ACTIONS; опросы состояния не пишутся)."""
+    try:
+        if name not in _LOG_ACTIONS or not isinstance(res, dict):
+            return
+        p = _api_project(q, body)
+        head = _LOG_ACTIONS[name] + (f" · объект «{p}»" if p else "")
+        if name == "export":
+            kind = str((body or {}).get("kind") or "")
+            nu = res.get("not_updated") or []
+            _log(f"{head} ({kind}): " + ("готово частично" if nu else "готово") + " — "
+                 + (_names(res.get("path") or res.get("paths")) or "—")
+                 + (" · НЕ ОБНОВЛЕНЫ: " + "; ".join(map(str, nu)) if nu else ""))
+        elif name == "corr_write":
+            bad = [str(x) for x in (res.get("failed") or [])]
+            rep_err = str((res.get("report") or {}).get("report_error") or "")
+            _log(f"{head}: " + ("готово частично" if bad or rep_err or res.get("reverify_error") else "готово")
+                 + " — " + (", ".join(res.get("names") or []) or "тома не записаны")
+                 + (" · НЕ ЗАПИСАНО: " + "; ".join(bad) if bad else "")
+                 + (f" · перечень изменений: {rep_err}" if rep_err else "")
+                 + (f" · перепроверка не выполнена: {res.get('reverify_error')}" if res.get("reverify_error") else ""))
+        elif name == "collect":
+            _log(f"{head}: " + ("запущен" if res.get("ok") else str(res.get("error") or "не запущен")))
+        elif name == "uprza_import":
+            _log(f"{head}: веществ {res.get('rows')}, превышений {res.get('exceedances_total')}")
+        elif name == "corr_preview":
+            rv = res.get("reverify") or {}
+            if rv.get("error"):
+                _log(f"{head}: перепроверка не выполнена: {rv['error']}")
+    except Exception:  # noqa: BLE001 — журнал не должен ронять запрос
+        pass
+
+
+def _log_api_error(name: str, q, body, e: Exception) -> None:
+    """Ошибка запроса — в журнал программы: что делали, объект, полный текст; у неожиданных ошибок — место в коде.
+    Одна и та же ошибка опроса (страница спрашивает состояние каждые 2,5 с) пишется не чаще раза в минуту."""
+    try:
+        import time
+        import traceback
+        p = _api_project(q, body)
+        key = f"{name}|{p}|{type(e).__name__}|{e}"
+        now = time.monotonic()
+        if key == _LAST_API_ERR["key"] and now - _LAST_API_ERR["t"] < 60:
+            return
+        _LAST_API_ERR.update(key=key, t=now)
+        where = ""
+        if not isinstance(e, (ValueError, RuntimeError, FileNotFoundError)):
+            fr = traceback.extract_tb(e.__traceback__)[-3:]
+            where = " | место: " + " ← ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in reversed(fr))
+        _log(f"ОШИБКА · {_LOG_ACTIONS.get(name, name)}" + (f" · объект «{p}»" if p else "")
+             + f": {type(e).__name__}: {str(e)[:2000]}" + where)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def api_answers_backup(q, body):
