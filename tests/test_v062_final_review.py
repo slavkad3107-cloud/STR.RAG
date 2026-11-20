@@ -63,3 +63,18 @@ def test_rf09_no_raw_json_after_rebuild():
     js = _page_js()
     assert "JSON.stringify(r.paths)" not in js
     assert "window._placeMissing = {};" in js
+
+
+def test_rb3_history_mention_rule():
+    """R_B (3-я проверка): «Актуализированная редакция СНиП …» в названии свода правил — история, не устаревшая ссылка;
+    «Вместо СП … применён СП 42.13330.2016», «Ранее расчёт был выполнен по СП 42.13330.2016» — ссылка текста, помечается."""
+    refs = lambda s: [r for r, _ in DW.stale_normatives(s)]
+    assert not any("23-03-2003" in r for r in
+                   refs("СП 51.13330.2011 «Защита от шума. Актуализированная редакция СНиП 23-03-2003»"))
+    assert any("42.13330.2016" in r for r in refs("Вместо СП 42.13330.2011 применён СП 42.13330.2016."))
+    assert any("42.13330.2016" in r for r in refs("Ранее расчёт был выполнен по СП 42.13330.2016."))
+    assert not any("2.07.01-89" in r for r in refs("по СП 42.13330.2026 (ранее СНиП 2.07.01-89)"))
+
+
+def test_rb3_one_budget_for_long_texts():
+    assert DW._B_MAX_COSTLY_LONG == DW._B_MAX_COSTLY == 300
