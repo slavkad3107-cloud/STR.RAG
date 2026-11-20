@@ -1465,12 +1465,28 @@ def _fvol_reason(a: dict, shall: str, tok: str) -> str:
 ADDR_CHECK_FAILED = "проверка адреса не выполнена"     # v0.62 (R-A-10): сбой проверки адреса — правка вручную
 
 
+def _pref_reason(a: dict, shall: str, tok: str) -> str:
+    """v0.63 (A-13, п. 3): причина «в «стало» ссылка на страницу не подтверждена» для правки в том tok (перепроверка:
+    volumes.page_refs_unconfirmed → поле ответа page_refs_unconfirmed); поля нет или ссылки в «стало» нет — «».
+    Сбой проверки — правка вручную с причиной (как у адреса: защита не снимается молча)."""
+    if not a.get("page_refs_unconfirmed"):
+        return ""
+    try:
+        from ..pipeline.volumes import page_refs_in_shall, page_refs_text
+        recs = page_refs_in_shall(a, shall, tok)
+        return ("в «стало» " + page_refs_text(a, recs) + ": проверьте ссылку и внесите вручную") if recs else ""
+    except Exception as e:  # noqa: BLE001
+        print(f"[m5] №{a.get('number')}: ссылки «стало» на страницы не проверены ({tok}): {e}", flush=True)
+        return f"{ADDR_CHECK_FAILED}: ссылки на страницы не проверены ({str(e)[:120]}) — проверьте и внесите вручную"
+
+
 def _struct_to_hint(e: dict, demote: bool = False) -> None:
     """v0.62: дополнительные причины строки — A-04 «адрес правки не сходится с томом» (struct_why) и A-03 «в «стало»
     ссылка на другой том ООС» (fvol_why). demote=True (до отметок эксперта): замена/вставка с такой причиной не вносится
     сама — строка уходит вручную с этой причиной (по отметке «Проверено — внести» _force_rows вернёт её, причина — в
     предупреждении). demote=False (конец плана): у ручной строки причина дописывается — во всех документах."""
-    for key, tail in (("struct_why", "проверьте адрес по тому и внесите вручную"), ("fvol_why", "")):
+    for key, tail in (("struct_why", "проверьте адрес по тому и внесите вручную"), ("fvol_why", ""),
+                      ("pref_why", "")):          # v0.63 (A-13): ссылка на страницу в «стало» не подтверждена
         sw = e.get(key) or ""
         if not sw:
             continue
@@ -1923,6 +1939,8 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         e["struct_why"] = "" if e["place_accepted"] else _struct_reason(a, vol_token)
         # v0.62 (A-03): в «стало» ссылка на другой том ООС — в обычном пути только вручную (отметка эксперта — его решение)
         e["fvol_why"] = _fvol_reason(a, shall, vol_token)
+        # v0.63 (A-13, п. 3): в «стало» ссылка ИИ «том X, стр. N», которую страница не подтверждает, — тоже вручную
+        e["pref_why"] = _pref_reason(a, shall, vol_token)
         # признак выдумки — сразу, до ранних выходов: от него зависит резерв приложений (Т8: ранний выход по
         # «заявлению о сделанном» снимал признак, и в «_РУЧНЫЕ_ПРАВКИ» появлялись заготовки приложений №15/№37)
         e["suspect"] = bool(a.get("unsupported_requisites")) or any(
@@ -2713,9 +2731,10 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
     lw = (e.get("loc_why") or "").split(" — в том автоматически")[0]
     sw = e.get("struct_why") or ""                    # v0.62 (A-04): адрес не сходится с томом — в предупреждение
     fw = e.get("fvol_why") or ""                      # v0.62 (A-03): ссылка на другой том ООС в «стало» — тоже
+    pw = e.get("pref_why") or ""                      # v0.63 (A-13): ссылка на страницу не подтверждена — тоже
     warn = _forced_warn_text("; ".join(x for x in (
         hint0, lw if lw and lw not in hint0 else "", sw if sw and sw not in hint0 else "",
-        fw if fw and fw not in hint0 else "",
+        fw if fw and fw not in hint0 else "", pw if pw and pw not in hint0 else "",
         _filled_hint(e["filled"], forced=True) if e.get("filled") and not e.get("filled_reviewed")
         and not _has_reason(hint0, FILLED_REASON) else "")
         if x))
@@ -3571,7 +3590,9 @@ def _mark_src(a: dict, was: str, tok: str = "") -> dict:
             # v0.62 (A-03): ссылка на другой том ООС — пометка у неё в ручном файле, перечне и PDF
             "foreign_volume_refs": [str(x) for x in (a.get("foreign_volume_refs") or []) if str(x) != str(tok)],
             # R-A-07: ПК томов по титулам не известен — мягкая пометка «проверить ссылку» (правка не уходит в ручные)
-            "foreign_volume_soft": [str(x) for x in (a.get("foreign_volume_soft") or []) if str(x) != str(tok)]}
+            "foreign_volume_soft": [str(x) for x in (a.get("foreign_volume_soft") or []) if str(x) != str(tok)],
+            # v0.63 (A-13, п. 3): ссылка ИИ «том X, стр. N» не подтверждена — пометка у неё в ручном файле, перечне, PDF
+            "page_refs_unconfirmed": [dict(r) for r in (a.get("page_refs_unconfirmed") or []) if isinstance(r, dict)]}
 
 
 def _marked(text: str, e: dict, numbers: bool = True) -> str:
@@ -6500,7 +6521,7 @@ def _answers_key(answers: list[dict]) -> tuple:
         # v0.59: решение эксперта «Проверено — внести» и значения, подставленные программой, — только если они есть
         # (отпечаток ответов без них прежний: перечень прошлой версии не считается устаревшим)
         for f in ("force_apply", "filled_values", "filled_values_volume", "_filled", "location_struct",
-                  "foreign_volume_refs", "foreign_volume_soft"):
+                  "foreign_volume_refs", "foreign_volume_soft", "page_refs_unconfirmed"):
             if a.get(f):
                 h.update(f"{f}=".encode() + json.dumps(a.get(f), ensure_ascii=False, sort_keys=True,
                                                        default=str).encode("utf-8", "replace"))
