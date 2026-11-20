@@ -459,3 +459,19 @@ def test_stale_running_state_with_foreign_process_under_same_pid(monkeypatch):
     assert st["status"] == "running"                       # пульс свежий — командную строку не спрашиваем
     S._stale_fix({"status": "running", "pid": 4322, "heartbeat": old}, written.append, "Поиск ответов")
     assert len(asked) == n                                 # и не чаще раза в минуту на процесс
+
+
+# ─────────────────────────── шаблон номера тома в имени файла — линейное время ───────────────────────────
+def test_explicit_volume_regex_is_linear_and_finds_the_same():
+    import re
+    import time
+    from pmoos.output.docx_writer import _EXPLICIT_VOL_RX as RX
+    old = re.compile(r"том[аеу]?\s*№?\s*(\d+(?:\.\d+)+)")            # шаблон v0.62
+    samples = ["раздел пд №6_оос_том 6.1", "тома №6.2 (корр)", "том№ 6.1.2", "том  №  6.3_изм", "том6.1", "тому 5.1.1.2",
+               "том № 6", "томат 6.1", "том №№ 6.1", "оос том", "том 6.1 том 6.2", "том	№  6.3"]
+    for t in samples:
+        assert [m.group(1) for m in RX.finditer(t)] == [m.group(1) for m in old.finditer(t)], t
+    evil = ("том" + " " * 3000) * 20 + "конец"                        # 60 тыс. знаков, номера нет
+    t0 = time.perf_counter()
+    assert RX.search(evil) is None
+    assert time.perf_counter() - t0 < 0.5                              # шаблон v0.62 — несколько секунд

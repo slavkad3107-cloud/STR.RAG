@@ -7099,7 +7099,9 @@ def _all_target_tokens(data: dict) -> set[str]:
             for t in (a.get("target_volumes") or []) if str(t).strip()}
 
 
-_EXPLICIT_VOL_RX = re.compile(r"том[аеу]?\s*№?\s*(\d+(?:\.\d+)+)")
+# v0.63: «\s*№?\s*» при «том» + тысячи пробелов без номера перебирал разбиения пробелов (квадратичное время) —
+# второй \s* теперь только после знака «№»; находит то же самое
+_EXPLICIT_VOL_RX = re.compile(r"том[аеу]?\s*(?:№\s*)?(\d+(?:\.\d+)+)")
 
 
 def _file_volume_token(src, known: set) -> str:
