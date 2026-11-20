@@ -336,11 +336,22 @@ def _deep_merge(base: dict, over: dict) -> dict:
     return out
 
 
+class ConfigUnreadable(RuntimeError):
+    """config.yaml есть, но не прочитан — сохранять поверх него нельзя (пропали бы остальные настройки)."""
+
+
+class ConfigSaveError(RuntimeError):
+    """config.yaml не удалось заменить (файл занят другой программой)."""
+
+
 class Config:
     """Лёгкая обёртка над dict с точечным доступом get('ai.providers')."""
 
     def __init__(self, data: dict[str, Any]):
         self.data = data
+        # v0.63 (круг 2, R-D63-03): причина, по которой config.yaml НЕ прочитан (тогда в data — настройки по
+        # умолчанию). Пусто — файл прочитан или его нет. С непустой причиной save() в файл настроек отказывает.
+        self.unread = ""
 
     # точечный доступ: cfg.get("retrieval.top_k", 8)
     def get(self, dotted: str, default: Any = None) -> Any:
@@ -405,6 +416,13 @@ class Config:
         return provider in ("ollama", "ollama_cloud", "ovh") or bool(self.api_key(provider))
 
     def save(self, path: Path | None = None) -> None:
+        if path is None and getattr(self, "unread", ""):
+            # v0.63 (круг 2, R-D63-03): файл не прочитан — в памяти настройки по умолчанию; записать их значило бы
+            # молча стереть всё, что настроил пользователь (раздел, хранение исходников, модели)
+            raise ConfigUnreadable(
+                f"настройки не сохранены: файл config.yaml не прочитан ({self.unread}), и запись поверх него стёрла бы "
+                f"остальные настройки. Повторите через несколько секунд; если повторяется — исправьте или удалите файл "
+                f"{data_root() / 'config.yaml'} (без него программа создаст новый с настройками по умолчанию)")
         path = path or (data_root() / "config.yaml")
         # ключи в config.yaml не сохраняем (они в .env) — чистим перед записью
         clean = deepcopy(self.data)
@@ -420,7 +438,19 @@ class Config:
                 yaml.safe_dump(clean, allow_unicode=True, sort_keys=False),
                 encoding="utf-8",
             )
-            os.replace(tmp, path)
+            # круг 2 (R-D63-06): config.yaml в этот миг читает другой поток или процесс — Windows не даёт заменить
+            # открытый файл; повторы, как у registry.json и answers.json, и понятный отказ вместо «[WinError 5]»
+            import time as _time
+            for _i in range(10):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except PermissionError as e:
+                    if _i == 9:
+                        raise ConfigSaveError(
+                            "настройки не сохранены: файл config.yaml занят другой программой (открыт в редакторе "
+                            "или проверяется антивирусом) — закройте его и повторите") from e
+                    _time.sleep(0.15)
         finally:
             if tmp.exists():
                 try:
@@ -437,12 +467,61 @@ def load_config() -> Config:
     """Грузим config.yaml из каталога данных, мёржим с дефолтами."""
     path = config_path()
     user: dict[str, Any] = {}
+    unread = ""
     if path.exists():
+        # v0.63 (круг 2, R-D63-03): раньше любая ошибка чтения молча давала настройки по умолчанию — и они же потом
+        # сохранялись поверх файла. В миг замены файла Windows отвечает читателю отказом, а прежние версии программы
+        # писали файл не через временный (читатель мог застать его пустым или обрезанным) — поэтому чтение с повторами.
+        import time
+        last: Exception | None = None
         try:
-            user = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except Exception:
-            user = {}
-    return Config(_deep_merge(DEFAULT_CONFIG, user))
+            _sig = (path.stat().st_mtime_ns, path.stat().st_size)
+        except OSError:
+            _sig = None
+        # тот же (не менявшийся) нечитаемый файл — без повторов: иначе каждый запрос страницы ждал бы их заново
+        tries = 1 if _sig is not None and _UNREAD_SIG.get(str(path)) == _sig else 6
+        for attempt in range(tries):
+            try:
+                raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+                if raw is None:
+                    if attempt < 3:             # пустой файл: возможно, его как раз переписывают — перечитать
+                        time.sleep(0.1)
+                        continue
+                    raw = {}                    # действительно пустой — как раньше: настройки по умолчанию
+                if not isinstance(raw, dict):
+                    raise ValueError("в файле не словарь настроек")
+                user, last = raw, None
+                break
+            except Exception as e:  # noqa: BLE001 — занят, обрезан или испорчен
+                last = e
+                time.sleep(0.1)
+        if last is not None:
+            unread = f"{type(last).__name__}: {' '.join(str(last).split())[:120]}"
+            _warn_unread(path, unread)
+            if _sig is not None:
+                _UNREAD_SIG[str(path)] = _sig
+        else:
+            _UNREAD_SIG.pop(str(path), None)
+    cfg = Config(_deep_merge(DEFAULT_CONFIG, user))
+    cfg.unread = unread
+    return cfg
+
+
+_UNREAD_WARNED: set = set()
+_UNREAD_SIG: dict = {}             # путь → (время изменения, размер) файла, который не удалось прочитать
+
+
+def _warn_unread(path: Path, why: str) -> None:
+    """Один раз на процесс и причину: настройки не прочитаны — работа идёт с настройками по умолчанию."""
+    key = (str(path), why)
+    if key in _UNREAD_WARNED:
+        return
+    _UNREAD_WARNED.add(key)
+    try:
+        print(f"[config] файл настроек {path} не прочитан ({why}) — использую настройки по умолчанию; сохранение "
+              f"настроек отключено, пока файл не будет исправлен или удалён", flush=True)
+    except Exception:  # noqa: BLE001 — нет консоли
+        pass
 
 
 def write_env_key(provider_or_var: str, value: str) -> Path:

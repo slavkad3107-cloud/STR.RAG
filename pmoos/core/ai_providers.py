@@ -434,13 +434,19 @@ def chat(cfg: Config, messages: list[Message], *, module: str | None = None,
                         # затирал то, что пользователь изменил за время работы (раздел, провайдер, модели)
                         from ..config import load_config as _load_config
                         _fresh = _load_config()
-                        if _fresh.get(_key) == _old:
+                        # круг 2 (R-D63-03): файл в этот миг не прочитался — в _fresh настройки по умолчанию; не
+                        # записывать (save() сам откажет), находка останется в памяти этого процесса
+                        if _fresh.unread:
+                            print(f"[ai] модель роли {role} у '{provider}': {alt} — в config.yaml не записана "
+                                  f"(файл сейчас не читается: {_fresh.unread})", flush=True)
+                        elif _fresh.get(_key) == _old:
                             _fresh.set(_key, alt)
                             _fresh.save()
-                        print(f"[ai] модель роли {role} у '{provider}' обновлена: {alt}",
+                            print(f"[ai] модель роли {role} у '{provider}' обновлена: {alt}",
+                                  flush=True)
+                    except Exception as _e:  # noqa: BLE001
+                        print(f"[ai] модель роли {role} у '{provider}': {alt} — в config.yaml не записана ({_e})",
                               flush=True)
-                    except Exception:  # noqa: BLE001
-                        pass
                 # v0.62, D-16: ответил запасной — это видно в ответе (ai_model, ai_fallback)
                 _CALL_INFO.info = dict(last_call_info(), fallback=True, primary=provider,
                                        reason=str(first_err)[:200])

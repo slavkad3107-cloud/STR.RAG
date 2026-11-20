@@ -1,0 +1,155 @@
+# -*- coding: utf-8 -*-
+"""v0.63, исполнитель D, круг 2 (замечания проверки R-D63-03 и R-D63-06): настройки по умолчанию поверх config.yaml.
+
+Опыт проверяющего: в миг фоновой записи «проверенная модель сработала» чтение config.yaml один раз ответило
+PermissionError (так Windows отвечает читателю в миг замены файла) — load_config молча отдал настройки по умолчанию,
+и они сохранились: из файла пропали `target_section: IEI` и `storage.keep_sources: true`."""
+from __future__ import annotations
+
+import os
+import pathlib
+
+import pytest
+
+
+def _user_config():
+    from pmoos.config import load_config, config_path
+    cfg = load_config()
+    cfg.set("target_section", "IEI")
+    cfg.set("storage.keep_sources", True)
+    cfg.set("ai.providers.groq.answer", "osnovnaya-model")
+    cfg.set("ai.fallback_provider", "")
+    cfg.save()
+    return config_path()
+
+
+def _fail_reads(monkeypatch, times: int, exc=None, text=None):
+    """Чтение config.yaml первые `times` раз отвечает отказом (или подменным текстом), затем — как обычно."""
+    real = pathlib.Path.read_text
+    left = {"n": times}
+
+    def read(self, *a, **k):
+        if self.name == "config.yaml" and left["n"] > 0:
+            left["n"] -= 1
+            if text is not None:
+                return text
+            raise exc or PermissionError(13, "Процесс не может получить доступ к файлу")
+        return real(self, *a, **k)
+    monkeypatch.setattr(pathlib.Path, "read_text", read)
+    return left
+
+
+def _model_found_in_background(monkeypatch, cfg):
+    """Фоновый процесс: основная модель не ответила, запасная сработала → запись находки в config.yaml."""
+    from pmoos.core import ai_providers as AI
+    import pmoos.core.health as H
+    monkeypatch.setenv("GROQ_API_KEY", "FAKE-NOT-REAL")
+    monkeypatch.setattr(H, "read_health", lambda: {"groq": {"best_model": "zapasnaya-model"}})
+    monkeypatch.setattr(H, "fallback_order", lambda cfg: [])
+
+    def fake(base_url, key, model, *a, **k):
+        if model == "osnovnaya-model":
+            raise AI.LLMError("404 model not found")
+        return '{"answer": "ok"}'
+    monkeypatch.setattr(AI, "_openai_like", fake)
+    AI.batch_chat(cfg, [[{"role": "user", "content": "вопрос"}]], provider="groq", role="answer", json_mode=True,
+                  use_cache=False)
+
+
+def test_r3_one_failed_read_does_not_replace_settings_with_defaults(monkeypatch):
+    from pmoos.config import load_config
+    _user_config()
+    cfg = load_config()                                    # копия настроек фонового процесса
+    _fail_reads(monkeypatch, 1)                            # в миг записи находки файл один раз не прочитался
+    _model_found_in_background(monkeypatch, cfg)
+    disk = load_config()
+    assert disk.get("target_section") == "IEI" and disk.get("storage.keep_sources") is True   # на f29a14b: OOS и False
+    assert disk.get("ai.providers.groq.answer") == "zapasnaya-model" and not disk.unread      # находка записана
+
+
+def test_r3_unreadable_file_is_never_overwritten(monkeypatch, capsys):
+    import app.gui.server as S
+    from pmoos.config import load_config, ConfigUnreadable
+    path = _user_config()
+    before = path.read_bytes()
+    cfg = load_config()
+    left = _fail_reads(monkeypatch, 10 ** 6)               # файл не читается совсем (держит другая программа)
+    _model_found_in_background(monkeypatch, cfg)
+    assert path.read_bytes() == before                     # ничего не записано
+    assert cfg.get("ai.providers.groq.answer") == "zapasnaya-model"       # в памяти процесса находка есть
+    assert "в config.yaml не записана" in capsys.readouterr().out
+    # все места «прочитать — изменить — сохранить» в интерфейсе: отказ с понятным текстом, файл цел
+    for call in (lambda: S.api_target({}, {"code": "OOS"}),
+                 lambda: S.api_ai_task({}, {"value": "всегда указывай пункт норматива"})):
+        with pytest.raises(ConfigUnreadable) as ei:
+            call()
+        msg = str(ei.value)
+        assert "настройки не сохранены" in msg and "config.yaml не прочитан" in msg and "удалите файл" in msg
+    assert path.read_bytes() == before
+    got = load_config()
+    assert got.unread and got.get("target_section", "OOS") == "OOS"       # работа идёт с настройками по умолчанию
+    left["n"] = 0                                          # файл освободился — всё работает как обычно
+    S.api_target({}, {"code": "OCENKA"})
+    disk = load_config()
+    assert disk.get("target_section") == "OCENKA" and disk.get("storage.keep_sources") is True and not disk.unread
+
+
+def test_r3_broken_or_strange_yaml_and_empty_file(monkeypatch):
+    from pmoos.config import load_config, config_path, ConfigUnreadable
+    path = _user_config()
+    for bad in ("target_section: [IEI, \n  storage: {", "- это\n- список\n", "просто строка"):
+        path.write_text(bad, encoding="utf-8")
+        cfg = load_config()
+        assert cfg.unread and cfg.get("target_section", "OOS") == "OOS"   # настройки по умолчанию, но с пометкой
+        cfg.set("target_section", "IEI")
+        with pytest.raises(ConfigUnreadable):
+            cfg.save()
+        assert path.read_text(encoding="utf-8") == bad                    # испорченный файл не затёрт умолчаниями
+        other = path.with_name("копия.yaml")
+        cfg.save(other)                                                   # запись в ДРУГОЙ файл не запрещена
+        assert other.exists()
+    # файл на миг пуст (прежние версии писали его не через временный) — перечитывается
+    _user_config_text = "target_section: IEI\nstorage:\n  keep_sources: true\n"
+    path.write_text(_user_config_text, encoding="utf-8")
+    _fail_reads(monkeypatch, 2, text="")
+    cfg = load_config()
+    assert not cfg.unread and cfg.get("target_section") == "IEI" and cfg.get("storage.keep_sources") is True
+    # действительно пустой файл и отсутствующий файл — настройки по умолчанию, сохранять можно
+    path.write_text("", encoding="utf-8")
+    cfg = load_config()
+    assert not cfg.unread and cfg.get("target_section", "OOS") == "OOS"
+    cfg.save()
+    path.unlink()
+    cfg = load_config()
+    assert not cfg.unread
+    cfg.set("target_section", "IEI")
+    cfg.save()
+    assert load_config().get("target_section") == "IEI" and config_path().exists()
+
+
+def test_r6_config_save_retries_and_reports_busy_file_in_plain_words(monkeypatch):
+    from pmoos.config import load_config, ConfigSaveError
+    path = _user_config()
+    cfg = load_config()
+    real = os.replace
+    left = {"n": 3}
+
+    def busy(src, dst, *a, **k):                            # config.yaml в этот миг читает другой поток / процесс
+        if str(dst).endswith("config.yaml") and left["n"] > 0:
+            left["n"] -= 1
+            raise PermissionError(5, "Отказано в доступе", str(src), 5, str(dst))
+        return real(src, dst, *a, **k)
+    monkeypatch.setattr(os, "replace", busy)
+    cfg.set("target_section", "OCENKA")
+    cfg.save()                                              # на f29a14b: «[WinError 5] Отказано в доступе: '…tmp' -> '…'»
+    assert load_config().get("target_section") == "OCENKA" and left["n"] == 0
+    left["n"] = 10 ** 6                                     # занят надолго — отказ простыми словами, файл цел
+    cfg.set("target_section", "IEI")
+    with pytest.raises(ConfigSaveError) as ei:
+        cfg.save()
+    msg = str(ei.value)
+    assert "настройки не сохранены" in msg and "занят другой программой" in msg
+    assert "WinError" not in msg and "Errno" not in msg and ".tmp" not in msg
+    left["n"] = 0
+    assert load_config().get("target_section") == "OCENKA"
+    assert not list(path.parent.glob("config.yaml.*.tmp"))
