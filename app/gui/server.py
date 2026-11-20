@@ -46,11 +46,40 @@ def _log(msg: str) -> None:
         pass
     try:
         from pmoos.paths import data_root
-        with open(data_root() / "gui_server.log", "a", encoding="utf-8") as f:
+        p = data_root() / "gui_server.log"
+        _rotate_log(p)
+        with open(p, "a", encoding="utf-8") as f:
             import datetime
-            f.write(f"{datetime.datetime.now():%d.%m.%Y %H:%M:%S} {msg}\n")
+            f.write(f"{datetime.datetime.now():%d.%m.%Y %H:%M:%S} {_mask_secrets(str(msg))}\n")
     except Exception:  # noqa: BLE001
         pass
+
+
+# v0.63 (круг 2, R-D63-05): журнал программы ограничен. Больше _LOG_MAX байт — файл становится gui_server.log.1
+# (одна прежняя копия, старая затирается), запись продолжается в новый.
+_LOG_MAX = 2_000_000
+
+
+def _rotate_log(p) -> None:
+    import os
+    try:
+        if os.path.getsize(p) > _LOG_MAX:
+            os.replace(p, str(p) + ".1")
+    except OSError:                             # журнала ещё нет или прежняя копия занята — пишем дальше как есть
+        pass
+
+
+def _mask_secrets(text: str) -> str:
+    """Ключи и токены (значения переменных окружения с KEY / TOKEN / SECRET / PASSWORD в имени) в тексте журнала
+    заменяются на «***»: поставщик ИИ может вернуть ключ в тексте своей ошибки."""
+    import os
+    try:
+        for k, v in os.environ.items():
+            if len(v) >= 8 and v in text and any(t in k.upper() for t in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
+                text = text.replace(v, "***")
+    except Exception:  # noqa: BLE001
+        pass
+    return text
 
 # фоновые задачи в процессе сервера (сбор показателей): project → {running, error}
 _JOBS: dict[str, dict] = {}
@@ -1806,6 +1835,11 @@ _LOG_ACTIONS = {"export": "выгрузка", "corr_write": "запись отк
                 "corr_preview": "проверка размещения правок", "collect": "сбор показателей",
                 "uprza_import": "импорт результатов УПРЗА", "corr_upload": "загрузка тома для корректировки"}
 _LAST_API_ERR = {"key": "", "t": 0.0}
+_ERR_POLL_SEC, _ERR_ACT_SEC = 600, 5
+# запросы, которые страница повторяет сама (опрос состояния и перерисовка вкладок)
+_POLL_NAMES = {"meta", "info", "index_state", "answers_state", "gen_state", "ai_state", "registry", "answers",
+               "missing_docs", "corr_list", "corr_report", "versions", "uprza", "health", "log_tail", "answers_backup",
+               "ai_options", "ai_task"}
 _ERR_LIMIT = 600                    # было 400: сообщение о повреждённом файле ответов с путём папки не помещалось
 
 
@@ -1879,15 +1913,26 @@ def _log_api_error(name: str, q, body, e: Exception) -> None:
         p = _api_project(q, body)
         key = f"{name}|{p}|{type(e).__name__}|{e}"
         now = time.monotonic()
-        if key == _LAST_API_ERR["key"] and now - _LAST_API_ERR["t"] < 60:
+        # круг 2 (R-D63-05): время и счётчик повторов — по КАЖДОЙ ошибке (раньше помнилась одна последняя: две
+        # чередующиеся ошибки опроса давали 2 880 строк в час). Опрос состояния — не чаще раза в 10 минут на ошибку,
+        # действие пользователя — не чаще раза в 5 секунд; при следующей записи — сколько раз повторилась
+        seen = _LAST_API_ERR.setdefault("seen", {})
+        rec = seen.get(key)
+        if rec and now - rec[0] < (_ERR_POLL_SEC if name in _POLL_NAMES else _ERR_ACT_SEC):
+            rec[1] += 1
             return
+        repeats = rec[1] if rec else 0
+        if len(seen) > 200:
+            seen.clear()
+        seen[key] = [now, 0]
         _LAST_API_ERR.update(key=key, t=now)
         where = ""
         if not isinstance(e, (ValueError, RuntimeError, FileNotFoundError)):
             fr = traceback.extract_tb(e.__traceback__)[-3:]
             where = " | место: " + " ← ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in reversed(fr))
         _log(f"ОШИБКА · {_LOG_ACTIONS.get(name, name)}" + (f" · объект «{p}»" if p else "")
-             + f": {type(e).__name__}: {str(e)[:2000]}" + where)
+             + f": {type(e).__name__}: {str(e)[:2000]}" + where
+             + (f" (с прошлой записи повторилась ещё {repeats} раз)" if repeats else ""))
     except Exception:  # noqa: BLE001
         pass
 

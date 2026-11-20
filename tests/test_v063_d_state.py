@@ -696,3 +696,84 @@ def test_r4_busy_file_during_reindex_gives_plain_reason_and_keeps_base(monkeypat
         if fh is not None:
             fh.close()
         V._close_all()
+
+
+# ─────────────────────────── круг 2, R-D63-05: журнал программы ограничен ───────────────────────────
+def test_r5_alternating_poll_errors_are_counted_not_repeated(monkeypatch):
+    import time
+    import app.gui.server as S
+    monkeypatch.setattr(S, "_LAST_API_ERR", {"key": "", "t": 0.0})
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["t"])
+    e1, e2 = ValueError("файл состояния индексации повреждён"), ValueError("файл состояния ответов повреждён")
+    for _ in range(200):                                   # 200 циклов опроса: две ошибки чередуются
+        S._log_api_error("index_state", {"project": "Ж5"}, None, e1)
+        S._log_api_error("answers_state", {"project": "Ж5"}, None, e2)
+        clock["t"] += 2.5
+    lines = [ln for ln in _server_log().splitlines() if "ОШИБКА" in ln]
+    assert len(lines) == 2                                 # на f29a14b: 400 строк
+    clock["t"] += 600
+    S._log_api_error("index_state", {"project": "Ж5"}, None, e1)
+    last = _server_log().splitlines()[-1]
+    assert "состояния индексации повреждён" in last and "повторилась ещё 199 раз" in last
+    # действие пользователя — не опрос: повтор через 6 секунд записывается отдельной строкой, двойное нажатие — нет
+    e3 = RuntimeError("файл «Ответы.docx» открыт в другой программе")
+    S._log_api_error("export", {}, {"project": "Ж5"}, e3)
+    S._log_api_error("export", {}, {"project": "Ж5"}, e3)
+    clock["t"] += 6
+    S._log_api_error("export", {}, {"project": "Ж5"}, e3)
+    assert _server_log().count("ОШИБКА · выгрузка · объект «Ж5»") == 2
+    # другой объект — другая ошибка
+    S._log_api_error("index_state", {"project": "Другой"}, None, e1)
+    assert "объект «Другой»" in _server_log().splitlines()[-1]
+
+
+def test_r5_journal_is_rotated_with_one_previous_copy_and_keys_are_masked(monkeypatch):
+    import app.gui.server as S
+    from pmoos.paths import data_root
+    monkeypatch.setattr(S, "_LOG_MAX", 2000)
+    log = data_root() / "gui_server.log"
+    for i in range(60):
+        S._log(f"строка журнала номер {i:03d} " + "х" * 60)
+    assert log.stat().st_size <= 2000 + 400                # файл не растёт без предела (на f29a14b — растёт)
+    old = data_root() / "gui_server.log.1"
+    assert old.exists() and sorted(p.name for p in data_root().glob("gui_server.log*")) == ["gui_server.log", "gui_server.log.1"]
+    both = old.read_text(encoding="utf-8") + log.read_text(encoding="utf-8")
+    assert "номер 059" in log.read_text(encoding="utf-8") and "номер 05" in both
+    # ключ из текста ошибки поставщика ИИ в журнал не попадает
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_ТестовыйКлюч1234567890")
+    monkeypatch.setenv("ОБЫЧНАЯ_ПЕРЕМЕННАЯ", "обычное-значение-без-секрета")
+    monkeypatch.setattr(S, "_LAST_API_ERR", {"key": "", "t": 0.0})
+    S._log_api_error("ai_probe", {}, {}, RuntimeError(
+        "401 Unauthorized: Invalid API Key gsk_ТестовыйКлюч1234567890 (обычное-значение-без-секрета)"))
+    tail = log.read_text(encoding="utf-8").splitlines()[-1]
+    assert "gsk_ТестовыйКлюч1234567890" not in tail and "Invalid API Key ***" in tail
+    assert "обычное-значение-без-секрета" in tail
+
+
+# ─────────────────────────── круг 2, R-D63-06: файл-замок реестра держит другая программа ───────────────────────────
+@pytest.mark.skipif(__import__("os").name != "nt", reason="отказ в доступе к открытому файлу — поведение Windows")
+def test_r6_registry_lock_file_held_by_another_program(monkeypatch):
+    import threading
+    import time
+    import pmoos.data.registry as R
+    from pmoos.core.filelock import LockBusy
+    key = R.INDICATORS[0]["key"]
+    R.set_value("Замок6", key, "1")
+    lock = R.registry_path("Замок6").with_name("registry.json.lock")
+    assert lock.exists()
+    monkeypatch.setattr(R, "REG_LOCK_TIMEOUT", 0.6)
+    with _Held(lock):                                      # антивирус / синхронизация держат файл-замок открытым
+        t0 = time.monotonic()
+        with pytest.raises(LockBusy) as ei:                # на f29a14b: сразу PermissionError «[Errno 13] Permission denied…»
+            R.set_value("Замок6", key, "2")
+        msg = str(ei.value)
+        assert time.monotonic() - t0 >= 0.5 and "держит открытым другая программа" in msg and "registry.json.lock" in msg
+        assert "Errno" not in msg and "Permission" not in msg
+    assert R.load_registry("Замок6")["indicators"][key]["value"] == "1"
+    monkeypatch.setattr(R, "REG_LOCK_TIMEOUT", 10.0)
+    held = _Held(lock)
+    held.__enter__()
+    threading.Timer(0.5, lambda: held.__exit__(None, None, None)).start()
+    R.set_value("Замок6", key, "3")                        # отпустили за время ожидания — запись проходит
+    assert R.load_registry("Замок6")["indicators"][key]["value"] == "3"

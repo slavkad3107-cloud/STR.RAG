@@ -84,7 +84,20 @@ def file_lock(lock_path: "str | Path", *, timeout: float = 15.0, poll: float = 0
     try:
         if st["depth"] == 0:
             lp.parent.mkdir(parents=True, exist_ok=True)
-            fh = open(lp, "a+b")
+            # круг 2 (R-D63-06): файл-замок может держать открытым посторонняя программа (антивирус, синхронизация,
+            # просмотр) — раньше это давало сразу «[Errno 13] Permission denied: '…registry.json.lock'»
+            while True:
+                try:
+                    fh = open(lp, "a+b")
+                    break
+                except OSError as e:
+                    if time.monotonic() >= t_end:
+                        raise LockBusy(
+                            f"{what}: служебный файл «{lp.name}» держит открытым другая программа (антивирус, "
+                            f"синхронизация или просмотр файла) — за {float(timeout):g} с он не освободился. "
+                            f"Подождите и повторите; если повторяется — закройте программу, которая его держит"
+                        ) from e
+                    time.sleep(poll)
             try:
                 while not _try_os_lock(fh):
                     if time.monotonic() >= t_end:
