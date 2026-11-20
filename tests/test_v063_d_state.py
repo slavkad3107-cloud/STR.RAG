@@ -475,3 +475,30 @@ def test_explicit_volume_regex_is_linear_and_finds_the_same():
     t0 = time.perf_counter()
     assert RX.search(evil) is None
     assert time.perf_counter() - t0 < 0.5                              # шаблон v0.62 — несколько секунд
+
+
+def test_d14_live_collection_of_case_variant_name_is_never_purged(monkeypatch):
+    """Windows не различает регистр букв в именах папок: папка живой коллекции «ОПОЧКА» не должна считаться остатком
+    объекта «Опочка» и тем более удаляться (страховка к новому удалению папок в v0.63)."""
+    import pmoos.index.vectorstore as V
+    from pmoos.config import load_config
+    from pmoos.paths import qdrant_dir
+    from pmoos.projects import collection_listed, drop_leftover_collection, leftover_flag
+    I = _index_env(monkeypatch)
+    try:
+        _put("ОПОЧКА", "Том.txt", "Протяжённость участка 5,92 км. ")
+        I.run_indexing("ОПОЧКА")
+        V._close_all()
+        live = qdrant_dir() / "collection" / V.collection_name("ОПОЧКА")
+        assert (live / "storage.sqlite").exists() and collection_listed("ОПОЧКА")
+        assert collection_listed("Опочка") is False            # папка есть (регистр не различается), но она живого объекта
+        assert drop_leftover_collection("Опочка") == "" and not leftover_flag("Опочка").exists()
+        store = V.VectorStore(load_config(), dim=8)
+        try:
+            assert store.drop_collection("Опочка") is False     # не «удалена» и не тронута
+        finally:
+            store.close()
+        assert (live / "storage.sqlite").exists()
+        assert _files_in_base("ОПОЧКА") == {"Том.txt"}
+    finally:
+        V._close_all()

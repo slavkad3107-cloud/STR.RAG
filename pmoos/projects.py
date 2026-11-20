@@ -201,16 +201,22 @@ def collection_listed(name: str) -> bool:
     """Есть ли коллекция объекта во встроенной базе — по её списку (qdrant/meta.json), без открытия базы."""
     from .index.vectorstore import collection_name
     from .paths import qdrant_dir
+    cn = collection_name(name)
     try:
         meta = json.loads((qdrant_dir() / "meta.json").read_text(encoding="utf-8"))
-        if collection_name(name) in (meta.get("collections") or {}):
+        cols = meta.get("collections") or {}
+        if cn in cols:
             return True
+        # живая коллекция объекта, имя которого отличается только регистром букв: её папка (Windows регистр в именах
+        # папок не различает) — не «остаток» этого объекта
+        if any(str(c).casefold() == cn.casefold() for c in cols):
+            return False
     except Exception:  # noqa: BLE001 — базы нет или не читается
         pass
     # v0.63, D-14: коллекции в списке нет, а папка с её данными осталась (так «удаляли» версии до 0.63: Windows не давал
     # стереть открытый файл) — при создании коллекции с тем же именем эти данные вернулись бы
     try:
-        return (qdrant_dir() / "collection" / collection_name(name) / "storage.sqlite").exists()
+        return (qdrant_dir() / "collection" / cn / "storage.sqlite").exists()
     except OSError:
         return False
 
