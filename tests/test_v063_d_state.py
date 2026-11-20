@@ -502,3 +502,17 @@ def test_d14_live_collection_of_case_variant_name_is_never_purged(monkeypatch):
         assert _files_in_base("ОПОЧКА") == {"Том.txt"}
     finally:
         V._close_all()
+
+
+def test_d18_broken_answers_message_reaches_page_uncut():
+    """Сообщение о повреждённом файле ответов (с путём папки объекта) доходит до страницы целиком: при пределе
+    400 знаков конец инструкции («…замените answers.json файлом answers.json.bak») обрезался."""
+    import app.gui.server as S
+    from pmoos.pipeline import block1_answers as B
+    p = _two_saves("ОПОЧКА-ПРОВЕРКА-ОБЪЕКТ-С-ДЛИННЫМ-ИМЕНЕМ")
+    p.write_text('{"answers": [{"number": "1", "answer": "обрыв', encoding="utf-8")
+    with pytest.raises(B.AnswersFileBroken) as ei:
+        B.load_answers("ОПОЧКА-ПРОВЕРКА-ОБЪЕКТ-С-ДЛИННЫМ-ИМЕНЕМ")
+    assert len(str(ei.value)) > 400
+    shown = S._err_text(ei.value)
+    assert shown == str(ei.value) and shown.endswith("файлом answers.json.bak)")
