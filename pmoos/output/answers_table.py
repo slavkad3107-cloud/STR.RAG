@@ -208,6 +208,10 @@ def _ent_spans(t: str, e: str) -> list[tuple[int, int, int, str]]:
         # R-F-04 (итоговая проверка): шифр, за которым сразу идёт расширение файла («116-25С-ИЭИ.pdf»), — имя файла, а не
         # шифр в тексте (так считает и сторож, docx_writer._b_shifr): пометка имя файла не разрывает
         ext = r"(?!\.[A-Za-z]{2,4}\b)" if bl[1].startswith("шифр") else ""
+        # v0.63 (B, п. 1а): метка номера без даты («№ пр-05-6132 (… у другого органа …)») — не у того же номера в записи
+        # с датой («… № пр-05-6132 от 08.12.2025»): та запись проверена отдельно
+        if bl[1].startswith("номер есть в источниках") and " от " not in bl[0]:
+            ext = r"(?!,?\s*от\s*\d)"
         rx = re.compile((rf"(?<![{_W}])" if bl[0][:1].isalnum() else "") + rec + (rf"(?![{_W}])" if bl[0][-1:].isalnum() else "")
                         + ext)
         return [(mm.start(), mm.end(), mm.end(), "b:" + bl[1]) for mm in rx.finditer(t)]
@@ -308,10 +312,37 @@ def _mark_unconfirmed(body: str, a: dict) -> str:
                 except Exception as e:  # noqa: BLE001 — без заглушки: только пометка
                     print(f"[сдаточные] заглушка на неподтверждённой дате не поставлена (осталась пометка): "
                           f"{str(e)[:200]}", flush=True)
+            if note.startswith("название акта не совпадает"):
+                # v0.63 (B, п. 1б): тот же акт назван сторожем и целиком («Приказ … от Д № N» — нет в источниках, Опочка
+                # №75): метка названия занимает его место (она длиннее), и «нет в источниках» терялось — одна пометка с
+                # обеими причинами, после всей ссылки
+                pe = _plain_end(t, ents, _s, _e)
+                if pe is not None and pe > p:    # «приказ … № N от Д»: пометка — после даты, а не между номером и датой
+                    mm = re.match(r" ?\[⚠ ([^\[\]]*)\]", t[pe: pe + 600])
+                    if mm is not None:           # пометка там уже стоит (повторная разметка) — причина дописывается один раз
+                        if note not in mm.group(1):
+                            j = pe + mm.end() - 1
+                            t = t[:j] + "; " + note + t[j:]
+                        continue
+                    p = pe
+                if pe is not None:
+                    note = "нет в источниках; " + note
             t = _put_mark(t, p, f"[⚠ {note}]")
             continue
         t = _put_mark(t, p, MARK_ENT)           # с конца: места пометок впереди не сдвигаются
     return t
+
+
+def _plain_end(t: str, ents: list[str], s: int, e: int) -> int | None:
+    """Место пометки обычной сущности (ссылка, реквизит — не метка детектора), которая накрывает кусок [s, e) текста."""
+    for x in ents:
+        if _b_label(x) or x.startswith(("название документа", "дата закона")):
+            continue
+        for v in _variants(x):
+            for s2, e2, p2, _k in _ent_spans(t, v):
+                if s2 < e and s < e2:
+                    return p2
+    return None
 
 
 def _b_label(e: str):

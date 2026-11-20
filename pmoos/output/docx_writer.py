@@ -5063,6 +5063,9 @@ def _defuse_requisites(shall: str, novel: list[str]) -> tuple[str, list[str], li
     for ent in novel:
         e = ent.strip()
         bl = b_label_split(e)
+        if bl and bl[1].startswith("название акта не совпадает"):
+            remaining.append(e)               # v0.63 (B, п. 1б): номер акта заглушкой не заменяется — вручную с причиной
+            continue
         if bl:
             # v0.62, B-02/B-03: дата документа/акта не подтверждена — заглушка только на дате («№ 7794 от ____ (уточнить)»)
             t2 = b_defuse_label(t, bl)
@@ -7384,7 +7387,10 @@ def _whole_was_reason(ix: "_Index", was: str, long_only: bool = False) -> str:
 # «от Д № N», между ними — только «от», «г.», «года», «исх.»); иначе сущность «<запись> (дата не подтверждена)»: заглушка
 # только на дате, номер остаётся. B-02: у акта (приказ, постановление…) дата — из справочника; если в справочнике у записи
 # этого номера даты нет (или она другая), а пары «номер + дата» нет и в источниках — «(дата акта не подтверждена)».
-_B_LABEL_RX = re.compile(r"^(.*\S) \((дата не подтверждена|дата акта не подтверждена|шифр документа не подтверждён[^()]*)\)$",
+_B_LABEL_RX = re.compile(r"^(.*\S) \((дата не подтверждена|дата акта не подтверждена(?:; название акта не совпадает[^()]*)?"
+                         r"|шифр документа не подтверждён[^()]*"
+                         # v0.63 (B, п. 1): настоящий номер у другого органа; верный номер акта с чужим названием
+                         r"|номер есть в источниках, но у другого органа[^()]*|название акта не совпадает[^()]*)\)$",
                          re.S)
 _B_WS = r"[ \t  \n]*"
 _B_DATE = (r"(?:\d{1,2}" + _B_WS + r"\." + _B_WS + r"\d{1,2}" + _B_WS + r"\." + _B_WS + r"(?:19|20)?\d{2}(?!\d)(?![.,]\d)|"
@@ -7464,6 +7470,9 @@ def b_defuse_label(t: str, bl: "tuple[str, str]") -> "str | None":
     """Все вхождения записи метки в тексте t (по границам) → с заглушкой (b_defuse_record); None — записи в тексте нет."""
     rec, note = bl
     rx = _bounded_rx(rec)
+    if note.startswith("номер есть в источниках") and " от " not in rec:
+        # v0.63 (B, п. 1а): номер без даты — не тот же номер в записи с датой (она проверена отдельно)
+        rx = re.compile(rx.pattern + r"(?!,?\s*от\s*\d)")
     if not rx.search(t or ""):
         return None
     return rx.sub(lambda m: b_defuse_record(m.group(0), note), t)
@@ -7516,26 +7525,7 @@ def _b_pair_in(num_t: str, forms: list[str], pool: str, limit: int = 3000) -> bo
     """В пуле слов (_tok_norm) номер и дата — одной записью: «N от Д», «от Д [г.|года] N» — со словом «от» (номер,
     за которым просто стоит дата, — это соседние графы таблицы-скана: в ИЭИ Опочки «№ 7795⏎04.12.2025»). Окна у
     каждого вхождения номера — линейно по длине пула."""
-    if not pool or not num_t:
-        return False
-    alt = "|".join(re.escape(f) for f in forms)
-    # «от» бывает приклеено к дате или к номеру («№7⏎от14.11.2023г.» — 70 мест в базе Опочки: доп. соглашение № 7)
-    rx_after = re.compile(r"(?:(?:исх|вх) )?от ?(?:" + alt + r")(?:г|года)?(?= |$)")
-    # между датой и номером бывает «за», «исх.», «рег.», «вх.» («На Ваш запрос от 22.08.2022 исх. № 2387», том 3.5.1)
-    rx_before = re.compile(r"(?:^| )от ?(?:" + alt + r")(?:г|года)? (?:(?:г|года|n|за|исх|рег|вх) ){0,3}$")
-    for pat, glued in ((" " + num_t + " ", False), (" " + num_t + "от", True)):
-        i = pool.find(pat)
-        n = 0
-        while i >= 0 and n < limit:
-            j = i + len(pat)
-            if glued:
-                if re.match(r" ?(?:" + alt + r")(?:г|года)?(?= |$)", pool[j: j + 40]):
-                    return True
-            elif rx_after.match(pool, j) or rx_before.search(pool[max(0, i - 60): i + 1]):
-                return True
-            i = pool.find(pat, i + 1)
-            n += 1
-    return False
+    return bool(_b_pair_pos(num_t, forms, pool, limit))    # v0.63: обход вхождений — общий с _b63_other_organ (правила те же)
 
 
 def _b_reg_items(num: str, dtype: str) -> list:
@@ -7558,6 +7548,433 @@ def _b_reg_items(num: str, dtype: str) -> list:
         return []
 
 
+# ─────────── v0.63, аудит B: три вида выдумки, которые сторож не называл (пробы 5a, 7c, 11i) ───────────
+# (а) Настоящий номер письма/справки, приписанный другому органу: «письмо Управления С-З МТУ Росавиации № пр-05-6132 от
+#     08.12.2025» — запись в базе есть, но рядом с ней стоит «Министерство природных ресурсов и экологии Псковской
+#     области». Орган, названный перед записью в тексте ИИ, должен найтись рядом с той же записью в источнике (±300
+#     знаков, любое её вхождение): по основам слов названия, по семейству (Минприроды = МПР = Министерство природных
+#     ресурсов; ЦГМС = УГМС = Росгидромет…), а если отличительных слов нет — по названию места («Себежского»). Не
+#     нашёлся, а у записи в источнике назван другой орган — сущность «<запись> (номер есть в источниках, но у другого
+#     органа: <орган из источника>)». Орган в тексте не назван или у записи в источнике органа не видно — не судим.
+# (б) Верный номер акта с чужим предметом: «Методические рекомендации по нормированию образования отходов (приказ
+#     Минприроды России № 273)» — в справочнике приказ № 273 — «Методы расчётов рассеивания выбросов…». Название
+#     документа, привязанное к акту («<Название> (… приказ … № N)», «<Название>, утверждённая приказом … № N», «приказом
+#     … № N утверждена <Название>»), сверяется с названием записи справочника: ни одного общего значимого слова либо
+#     другой вид документа («Методика» против «Порядка») при малом совпадении — сущность «№ N (название акта не
+#     совпадает: в справочнике — «…»)». Акта в справочнике нет или название в тексте слишком короткое — не судим.
+# (в) Методика без кода: «Методика расчёта выбросов от неорганизованных источников в промышленности строительных
+#     материалов» в кавычках — названия нет ни в замечании и источниках ответа, ни в базе проекта, ни в томе, ни в
+#     справочнике (слова названия подряд, с пропуском до двух слов; допускаются другой падеж и пропущенное слово) —
+#     сущность «название документа «…»» (пометка «[⚠ нет в источниках]»).
+_B63_ORG_RX = re.compile(
+    r"(?:ООО|ОАО|ЗАО|ПАО|АО|ФГБУ|ФГАУ|ФГБНУ|ФБУ|ФБУЗ|ФГУП|ГУП|МУП|ГБУ|ГКУ|НИИ)[ \t]*[«\"][^»\"\n]{2,80}[»\"]"
+    r"|(?<![А-Яа-яЁё])(?:Министерств|Комитет|Управлени|Департамент|Администраци|Инспекци)[а-яё]*"
+    r"(?:[ \t]+(?!от[ \t])[А-Яа-яЁё][А-Яа-яЁё\-‑]*){0,8}"
+    r"|(?<![А-Яа-яЁё])Федеральн[а-яё]+[ \t]+(?:агентств|служб)[а-яё]*(?:[ \t]+(?!от[ \t])[А-Яа-яЁё][А-Яа-яЁё\-‑]*){0,8}"
+    r"|(?<![А-Яа-яЁё])(?:Мин(?:природы|сельхоз|стро|транс|здрав|культуры|экономразвития|промторг|энерго)[а-яё]*|МПР"
+    r"|Рос(?:природнадзор|потребнадзор|технадзор|сельхознадзор|рыболовств|гидромет|недр|водресурс|лесхоз|авиаци|реестр"
+    r"|имуществ|стандарт|автодор|морречфлот)[а-яё]*|Госком[а-яё]+)(?![А-Яа-яЁё])"
+    r"|(?<![А-Яа-яЁёA-Za-z])(?:ЦГМС|УГМС|БВУ|МТУ|МЧС)(?![А-Яа-яЁёA-Za-z])")
+_B63_ORG_FORMS = frozenset("ооо оао зао пао ао фгбу фгау фгбну фбу фбуз фгуп гуп муп гбу гку нии".split())
+# слова без отличительной силы (первые пять букв): вид органа, уровень, общие слова названий
+_B63_ORG_STOP = frozenset("минис комит управ депар админ инспе агент служб федер росси облас район округ город муниц "
+                          "посел респу госуд терри межре главн север запад южног восто охран объек окруж среды сфере "
+                          "защит надзо".split())
+_B63_TOPO_RX = re.compile(r"(?:ск|цк)(?:ого|ой|ий|ая|ое|ому|им|ую|их|ими|ом|ие)$")
+_B63_FAM = tuple((k, re.compile(rx)) for k, rx in (
+    ("минприроды", r"минприроды|(?<![а-я])мпр(?![а-я])|министерств[а-я]* природных ресурсов"),
+    ("росрыболовство", r"росрыболовств|агентств[а-я]* по рыболовству|рыбвод"),
+    ("гидромет", r"росгидромет|цгмс|угмс|гидрометеоролог|гидромет"),
+    ("росавиация", r"росавиац|воздушного транспорта|(?<![а-я])мту(?![а-я])"),
+    ("водресурсы", r"росводресурс|агентств[а-я]* водных ресурсов|(?<![а-я])бву(?![а-я])|бассейнов[а-я]* водн[а-я]* управлени"),
+    ("недра", r"роснедр|недропользовани|севзапнедр"),
+    ("росприроднадзор", r"росприроднадзор|надзору в сфере природопользования"),
+    ("роспотребнадзор", r"роспотребнадзор|защиты прав потребителей|гигиены и эпидемиологии|цгиэ|(?<![а-я])фбуз(?![а-я])"),
+    ("окн", r"культурного наследия|(?<![а-я])окн(?![а-я])"),
+    ("ветеринария", r"ветеринар"),
+    ("мчс", r"(?<![а-я])мчс(?![а-я])|чрезвычайным ситуациям"),
+    ("лес", r"рослесхоз|лесного хозяйства|лесничеств|лесхоз"),
+    ("минсельхоз", r"минсельхоз|сельского хозяйства"),
+    ("минстрой", r"минстро|министерств[а-я]* строительства"),
+    ("минтранс", r"минтранс|министерств[а-я]* транспорта"),
+    ("минкультуры", r"минкультуры|министерств[а-я]* культуры"),
+    ("росреестр", r"росреестр|кадастров[а-я]* палат"),
+    ("ростехнадзор", r"ростехнадзор|технологическому и атомному надзору"),
+    ("автодор", r"росавтодор|упрдор|автодор"),
+    ("минпромторг", r"минпромторг|промышленности и торговли"),
+    ("минздрав", r"минздрав|министерств[а-я]* здравоохранения"),
+))
+# орган рядом с записью в источнике (слова пула: строчные, без знаков) — для подписи пометки
+_B63_SRC_ORG_RX = re.compile(
+    r"(?<![а-я])(?:(?:федеральн[а-я]+ )?(?:министерств|комитет|управлени|департамент|администраци|агентств|служб|инспекци)[а-я]*"
+    r"(?: (?!от |n |г |о |об |на |для |по данным )[а-я][а-я]*){1,8}"
+    r"|росгидромет|[а-я]+ цгмс|[а-я]+ [а-я]+ бву|[а-я]+ бву"
+    r"|рос(?:природнадзор|потребнадзор|рыболовств|авиаци|недр|водресурс|реестр|технадзор)[а-я]*"
+    r"|минприроды(?: россии| рф)?|мпр(?: россии| рф)?)")
+
+
+_B63_OTHERDOC_RX = re.compile(r"(?<![А-Яа-яЁё])(?:договор|контракт|соглашени|протокол|лицензи|паспорт|свидетельств|разрешени"
+                              r"|сертификат|акт(?:а|у|ом|е|ы|ов|ам|ами|ах)?(?![А-Яа-яЁё]))", re.I)
+
+
+def _b63_org_stems(before: str) -> "tuple[set, set, set]":
+    """Орган(ы), названные перед записью в тексте ИИ (в пределах фразы): (отличительные основы слов, названия мест,
+    семейства). Пусто — орган не назван."""
+    seg = re.split(r"(?<=[.;!?])[ \t]+(?=[А-ЯЁA-Z«\"(])|\n", before or "")[-1]
+    mo = list(_B63_ORG_RX.finditer(seg))
+    # между органом и записью назван документ другого рода («Администрация … по договору № 12 от …», «ООО «Х» по
+    # лицензии № …») — запись не письмо этого органа: в источнике она стоит у сторон договора, сверять орган не с чем
+    if not mo or _B63_OTHERDOC_RX.search(seg[mo[-1].end():]):
+        return set(), set(), set()
+    ms = [m.group(0) for m in mo]
+    txt = " ".join(ms)
+    abbr = {x.lower() for x in re.findall(r"(?<![А-Яа-яЁё])[А-ЯЁ]{2,6}(?![а-яё])", txt)}
+    prim: set = set()
+    sec: set = set()
+    for w in _tok_norm(txt).split():
+        if w.isdigit() or w in _B63_ORG_FORMS or (len(w) < 5 and w not in abbr):
+            continue
+        st = w[:5]
+        if st in _B63_ORG_STOP:
+            continue
+        (sec if _B63_TOPO_RX.search(w) and w not in abbr else prim).add(st)
+    tn = _tok_norm(txt)
+    return prim, sec, {k for k, rx in _B63_FAM if rx.search(tn)}
+
+
+def _b_pair_pos(num_t: str, forms: list[str], pool: str, limit: int = 3000, many: int = 0) -> list[int]:
+    """Места записи «номер + дата» в пуле слов (правила — в _b_pair_in): первое (many = 0) или до many мест."""
+    res: list[int] = []
+    if not pool or not num_t:
+        return res
+    alt = "|".join(re.escape(f) for f in forms)
+    # «от» бывает приклеено к дате или к номеру («№7⏎от14.11.2023г.» — 70 мест в базе Опочки: доп. соглашение № 7)
+    rx_after = re.compile(r"(?:(?:исх|вх) )?от ?(?:" + alt + r")(?:г|года)?(?= |$)")
+    # между датой и номером бывает «за», «исх.», «рег.», «вх.» («На Ваш запрос от 22.08.2022 исх. № 2387», том 3.5.1)
+    rx_before = re.compile(r"(?:^| )от ?(?:" + alt + r")(?:г|года)? (?:(?:г|года|n|за|исх|рег|вх) ){0,3}$")
+    for pat, glued in ((" " + num_t + " ", False), (" " + num_t + "от", True)):
+        i = pool.find(pat)
+        n = 0
+        while i >= 0 and n < limit:
+            j = i + len(pat)
+            if glued:
+                ok = bool(re.match(r" ?(?:" + alt + r")(?:г|года)?(?= |$)", pool[j: j + 40]))
+            else:
+                ok = bool(rx_after.match(pool, j) or rx_before.search(pool[max(0, i - 60): i + 1]))
+            if ok:
+                res.append(i)
+                if len(res) >= max(1, many):
+                    return res
+            i = pool.find(pat, i + 1)
+            n += 1
+    return res
+
+
+def _b63_num_pos(num_t: str, pool: str, many: int) -> list[int]:
+    """До many мест номера (слова по границам) в пуле слов."""
+    res: list[int] = []
+    pat = " " + num_t + " "
+    i = pool.find(pat) if pool and num_t else -1
+    while i >= 0 and len(res) < many:
+        res.append(i)
+        i = pool.find(pat, i + 1)
+    return res
+
+
+_B63_MANY = 12        # мест записи в одном пуле, по которым судим об органе; больше — запись расхожая, не судим
+
+
+def _b63_other_organ(before: str, num_t: str, forms: "list[str] | None", pools: tuple) -> str:
+    """(а) Запись «номер + дата» (forms = None — номер без даты) в источниках есть. Орган, названный перед ней в тексте
+    ИИ (before), рядом с записью в источнике не назван, а назван другой → этот другой орган (словами пула); иначе «»
+    (орган в тексте не назван, совпадает, у записи в источнике органа не видно или запись расхожая)."""
+    prim, sec, fam = _b63_org_stems(before)
+    if not (prim or sec or fam):
+        return ""
+    wins: list[tuple[str, str]] = []
+    for pl in pools:
+        if not pl:
+            continue
+        ps = _b_pair_pos(num_t, forms, pl, many=_B63_MANY + 1) if forms is not None else _b63_num_pos(num_t, pl, _B63_MANY + 1)
+        if len(ps) > _B63_MANY:
+            return ""                         # запись встречается слишком часто — все места не просмотреть: не судим
+        for i in ps:
+            wins.append((pl[max(0, i - 300): i + 1], pl[i: i + len(num_t) + 160]))
+    if not wins:
+        return ""
+    fam_rx = [rx for k, rx in _B63_FAM if k in fam]
+    for wb, wa in wins:
+        w = wb + wa
+        if any((" " + st) in w for st in (prim or (() if fam else sec))) or any(rx.search(w) for rx in fam_rx):
+            return ""                         # тот же орган (основа слова названия или то же семейство)
+    for wb, wa in wins:
+        ms = list(_B63_SRC_ORG_RX.finditer(wb))
+        m = ms[-1] if ms else _B63_SRC_ORG_RX.search(wa)
+        if m:
+            return re.sub(r"[()«»\"]", "", m.group(0)).strip()[:100]
+    return ""
+
+
+# (б) название документа, привязанное к акту
+_B63_NAME_HEAD = (r"(?:(?:Временн|Отраслев|Типов|Унифицированн)[а-яё]+[ \t]+)?(?:Методик[а-яё]*|Методическ[а-яё]+[ \t]+(?:рекомендаци"
+                  r"|указани|пособи)[а-яё]+|Рекомендаци[а-яё]+|Руководств[а-яё]+|Инструкци[а-яё]+|Правил[а-яё]*|Порядк[а-яё]*"
+                  r"|Порядок|Положени[а-яё]+|Критери[а-яё]+|Перечн[а-яё]+|Перечень)")
+_B63_NAME_HEAD_RX = re.compile(r"(?<![А-Яа-яЁё])" + _B63_NAME_HEAD + r"(?![а-яё])", re.I)
+_B63_UTV_RX = re.compile(r",?[ \t]*(?:утв\.|утвержд[её]нн[а-яё]+)[ \t]", re.I)
+_B63_NAME_AFTER_RX = re.compile(
+    r"\s*(?:от\s+\d{1,2}[.\s][\w.]{1,12}\s*\d{2,4}\s*(?:г\.?|года)?\s*)?(?:\([^()\n]{0,60}\)\s*)?"
+    r"(?:утвержден[аыо]?\s+|Об\s+утверждении\s+)(" + _B63_NAME_HEAD + r"[^.;:()«»\"\n]{8,200})", re.I)
+_B63_NAME_STOP = frozenset("утвер метод реком указа прави поряд полож крите переч инстр руков требо расче опред разра устан "
+                           "прове росси федер приме также котор далее време отрас типов унифи пособ".split())
+_B63_KINDS = (("методы", r"метод(?:ы|ов|ам|ами|ах)(?![а-я])"), ("рекомендации", r"рекомендаци"), ("указания", r"указани"),
+              ("пособие", r"пособи"), ("методика", r"методик"), ("руководство", r"руководств"), ("инструкция", r"инструкци"),
+              ("правила", r"правил"), ("порядок", r"поряд(?:ок|к)"), ("положение", r"положени"), ("критерии", r"критери"),
+              ("перечень", r"переч(?:ень|н)"), ("нормативы", r"норматив"), ("требования", r"требовани"))
+
+
+def _b63_stems(text: str) -> set:
+    return {w[:5] for w in _tok_norm(text).split() if len(w) >= 5 and not w.isdigit() and w[:5] not in _B63_NAME_STOP}
+
+
+def _b63_kind(text: str) -> str:
+    """Вид документа по первым словам названия («Об утверждении Порядка…» → порядок; «О ставках платы…» → «»)."""
+    t = re.sub(r"^\s*об утверждении\s+", "", (text or "").lower().replace("ё", "е"))[:60]
+    best, pos = "", 61
+    for k, rx in _B63_KINDS:
+        m = re.search(r"(?<![а-я])" + rx, t)
+        if m and m.start() < pos and m.start() <= 25:
+            best, pos = k, m.start()
+    return best
+
+
+def _b63_title_differs(name: str, title: str) -> bool:
+    """Название из текста и название записи справочника — о разном: значимых слов в названии из текста не меньше двух и
+    ни одно не встречается в названии справочника, либо вид документа другой, а общих слов меньше половины."""
+    dn, dt = _b63_stems(name), _b63_stems(title)
+    if len(dn) < 2 or not dt:
+        return False
+    ov = len(dn & dt)
+    if ov == 0:
+        return True
+    kn, kt = _b63_kind(name), _b63_kind(title)
+    return bool(kn and kt and kn != kt and ov / len(dn) < 0.5)
+
+
+def _b63_name_before(before: str) -> str:
+    """«<Название> (… приказ … № N)» или «<Название>, утверждённая приказом … № N» → название (от слова «Методика /
+    Рекомендации / Правила / Порядок…» до связки, без знаков конца фразы внутри) или «»."""
+    region = ""
+    i_par = before.rfind("(")
+    if i_par >= 0 and ")" not in before[i_par:]:
+        region = before[:i_par]
+    else:
+        mu = None
+        for mu in _B63_UTV_RX.finditer(before):
+            pass
+        if mu is not None and not re.search(r"[;()\n]|\.[ \t]+[А-ЯЁ]", before[mu.end():]):
+            region = before[:mu.start()]
+    hs = list(_B63_NAME_HEAD_RX.finditer(region))
+    if not hs:
+        return ""
+    name = region[hs[-1].start():].strip(" ,\t")
+    if name[-1:] in ("»", '"') and region[max(0, hs[-1].start() - 1): hs[-1].start()] in ("«", '"'):
+        name = name[:-1].strip()              # название в кавычках: «Методике …», утверждённой приказом … № N
+    if re.search(r"[.;:()«»\"\n]", name) or not 12 <= len(name) <= 240:
+        return ""
+    return name
+
+
+# название акта в кавычках сразу после номера (и даты): «приказ … № N [от Д] «Об утверждении …»»
+_B63_NAME_QUOTED_RX = re.compile(
+    r"[ \t]*(?:от[ \t]+\d{1,2}[.\s][\w.]{1,12}[ \t]*\d{2,4}[ \t]*(?:г\.?|года)?[ \t]*)?,?[ \t]*[«\"]([^«»\"\n]{12,300})[»\"]", re.I)
+
+
+def _b63_item_num(it) -> str:
+    """Номер записи справочника: «Приказ Минприроды России № 273» → «273», «Федеральный закон № 52-ФЗ «О животном
+    мире»» → «52фз» (без знаков — для сравнения с номером из текста)."""
+    m = re.match(r"\s*([0-9a-zа-яё/\-‐‑–]+)", str(it.get("id") or "").lower().rsplit("№", 1)[-1])
+    return re.sub(r"[\W_]", "", m.group(1)) if m else ""
+
+
+def _b63_title_mismatches(s: str) -> list[tuple[int, int, str, str]]:
+    """(б) → [(начало «№», конец номера, название из текста, название из справочника)] — акты, у которых название,
+    привязанное к ним в тексте, не совпадает с названием ни одной подходящей записи справочника."""
+    res: list[tuple[int, int, str, str]] = []
+    if not s or "№" not in s and "N" not in s:
+        return res
+    t = _cmp_chars(s)
+    for m in _B_ACTNUM_RX.finditer(t):
+        num = m.group(1).rstrip(".-‐‑–/")
+        before = t[max(0, m.start() - 330): m.start()]
+        if not _norm_type_before(before[-150:]):
+            continue
+        name = _b63_name_before(before)
+        if not name:
+            ma = _B63_NAME_AFTER_RX.match(t, m.end(), min(len(t), m.end() + 320))
+            name = ma.group(1).strip(" ,") if ma else ""
+        if not name:
+            mq = _B63_NAME_QUOTED_RX.match(t, m.end(), min(len(t), m.end() + 420))
+            name = mq.group(1).strip() if mq else ""
+        if not name:
+            continue
+        okey = _b_organ_key(before[-120:])
+        nk = re.sub(r"[\W_]", "", num.lower())
+        items = [it for it in _b_reg_items(num, _doc_type_of(before[-150:] + " № " + num))
+                 if str(it.get("title") or "").strip() and _b_organ_ok(okey, it) and nk == _b63_item_num(it)]
+        # тот же ли это акт: номера актов повторяются каждый год («№ 52-ФЗ» 1995 г. «О животном мире» и 1999 г. «О санитарно-
+        # эпидемиологическом благополучии населения» — оба настоящие). Дата в тексте другого года, чем у записи
+        # справочника, — другой акт (дату и номер сверяют свои проверки); закон без даты — не судим
+        d = _b_act_date(before, t[m.end(): m.end() + 40])
+        law = bool(re.fullmatch(r"\d{1,3}[-‐‑–]?ФЗ", num, re.I))
+        items = [it for it in items
+                 if (d[-4:] == str(it.get("date"))[-4:] if d and it.get("date") else not law)]
+        if items and all(_b63_title_differs(name, str(it.get("title"))) for it in items):
+            res.append((m.start(), m.start(1) + len(num), name, str(items[0].get("title"))))
+    return res
+
+
+def _b63_title_note(title: str) -> str:
+    tt = re.sub(r"\s+", " ", re.sub(r"[()«»\"]", "", title)).strip()
+    tt = tt if len(tt) <= 110 else tt[:110].rsplit(" ", 1)[0] + "…"
+    return f"название акта не совпадает: в справочнике — «{tt}»"
+
+
+def _b63_titles_into(s: str, tm: list, res: list) -> list:
+    """(б) Сущности «название акта не совпадает» — в список; у записи, уже названной «дата акта не подтверждена», — одной
+    меткой с обеими причинами (у одной записи в тексте стоит одна пометка)."""
+    out = list(res)
+    for a, b, _name, title in tm:
+        rec = s[a:b].strip()
+        num_t = _tok_norm(rec).strip()
+        note = _b63_title_note(title)
+        merged = False
+        for i, x in enumerate(out):
+            bl = b_label_split(x)
+            if bl and bl[1].startswith("дата акта не подтверждена") and (" " + num_t + " ") in _tok_norm(bl[0]):
+                if bl[1] == "дата акта не подтверждена":
+                    out[i] = f"{bl[0]} (дата акта не подтверждена; {note})"
+                merged = True
+                break
+        if not merged and f"{rec} ({note})" not in out:
+            out.append(f"{rec} ({note})")
+    return out
+
+
+# (в) названная методика / рекомендации / руководство (в кавычках), которых нет в источниках
+_B63_MTITLE_RX = re.compile(
+    r"[«\"]((?:(?:Временн|Отраслев|Типов|Унифицированн)[а-яё]+[ \t]+)?(?:Методик[а-яё]*|Методическ[а-яё]+[ \t]+(?:рекомендаци"
+    r"|указани|пособи)[а-яё]+|Рекомендаци[а-яё]+|Руководств[а-яё]+|Инструкци[а-яё]+|Пособи[а-яё]+)[ \t][^«»\"\n]{12,240})[»\"]",
+    re.I)
+_B63_MHEAD = frozenset("време отрас типов унифи метод реком указа пособ руков инстр".split())
+
+
+_B63_SCAN_FAST, _B63_SCAN_EXTRA = 1500, 120000
+
+
+def _b63_title_known(content: list[str], span: int, pools: tuple, budget: "_BBudget") -> bool:
+    """Название (значимые слова по порядку) есть в одном из пулов слов: вокруг вхождения одного из трёх самых длинных
+    слов названия не меньше 70 % соседних пар слов названия стоят в том же порядке (между ними — до двух слов; окончания
+    слов не сравниваются — другой падеж и пропущенное слово допускаются).
+    Сначала первые 1500 мест каждого слова; слово встречается чаще (в базе дорожного проекта «строительных» — десятки
+    тысяч раз) — досматриваются остальные места из общего на текст запаса (120 тыс. мест). Запас исчерпан (сбойный
+    текст с сотнями названий) — названия НЕ считаются выдуманными: выставляется budget.hit («реквизиты в части текста не
+    проверены», правка — только вручную), ложной пометки из-за предела нет."""
+    stems = [w[:max(5, len(w) - 3)] for w in content]
+    pairs = [re.compile(" " + re.escape(a) + r"[0-9a-zа-я]*(?: [0-9a-zа-я]+){0,2} " + re.escape(b))
+             for a, b in zip(stems, stems[1:])]
+    need = max(2, int(0.7 * len(pairs) + 0.999))
+    ancs = [" " + x for x in sorted(set(stems), key=len, reverse=True)[:3]]
+
+    def scan(pl: str, pat: str, i: int, limit: int) -> "tuple[bool, int, int]":
+        n = 0
+        while i >= 0 and n < limit:
+            w = pl[max(0, i - span): i + span]
+            if sum(1 for rx in pairs if rx.search(w)) >= need:
+                return True, i, n
+            i = pl.find(pat, i + 1)
+            n += 1
+        return False, i, n
+
+    rest: list = []
+    for pl in pools:
+        if not pl:
+            continue
+        for pat in ancs:
+            ok, i, _n = scan(pl, pat, pl.find(pat), _B63_SCAN_FAST)
+            if ok:
+                return True
+            if i >= 0:
+                rest.append((pl, pat, i))
+    for pl, pat, i in rest:
+        left = budget.memo.get("_b63_scan", _B63_SCAN_EXTRA)
+        ok, i, n = scan(pl, pat, i, left)
+        budget.memo["_b63_scan"] = left - n
+        if ok:
+            return True
+        if i >= 0:
+            budget.hit = True                 # всех мест не просмотреть — не судим, текст проверен не полностью
+            return True
+    return False
+
+
+def _b63_method_titles(s: str, pools: tuple, out: list, budget: "_BBudget") -> list:
+    """(в) Названия методик / рекомендаций / руководств в кавычках, которых нет ни в одном из пулов (замечание и
+    источники, база проекта, том, справочник), → «название документа «…»»."""
+    res = list(out)
+    for m in _B63_MTITLE_RX.finditer(s or ""):
+        title = m.group(1).strip()
+        words = _tok_norm(title).split()
+        k = 0
+        while k < len(words) and k < 3 and words[k][:5] in _B63_MHEAD:
+            k += 1
+        content = [w for w in words[k:] if len(w) >= 4 and not w.isdigit()]
+        lab = f"название документа «{title[:70]}»"
+        if len(content) < 3 or lab in res:
+            continue
+        if budget.memo.get("_b63_scan", 1) <= 0:
+            budget.hit = True                 # запас досмотра исчерпан (сбойный текст): остальные названия не проверяются,
+            break                             # текст помечается «реквизиты в части текста не проверены» — правка вручную
+        span = len(" ".join(words)) + 80
+        if budget.costly(("mtitle", " ".join(content)), lambda: _b63_title_known(content, span, pools, budget)) is False:
+            res.append(lab)
+    return res
+
+
+_B63_DOCNUM_RX = re.compile(_B_N + _B_WS + r"(" + _B_NUM + r")")      # «№ пр-05-6132», «№ 13227/СЗМТУ» — как в записи с датой
+
+
+def _b63_bare_numbers(s: str, s2: str, pos: list, res: list, rec_spans: list, pools_d: tuple, budget: "_BBudget") -> list:
+    """(а) Номер документа проекта БЕЗ даты («письмо Росавиации № пр-05-6132»), который в источниках есть: тот же вопрос
+    об органе, что у записи с датой. Только отличимые номера (от 5 знаков, с буквой или составные «60/01/179»): короткий
+    номер из одних цифр стоит в базе у многих документов. Номер акта и номер, уже названный сторожем, не берутся."""
+    out = list(res)
+    covered = " " + " ".join(_tok_norm(x).strip() for x in out) + " "
+    seen: set = set()
+    for m in _B63_DOCNUM_RX.finditer(s2):
+        if any(a <= m.start() < b for a, b in rec_spans):
+            continue                             # запись с датой — проверена выше
+        num = m.group(1).rstrip(".-‐‑–/")
+        if len(re.sub(r"[\W_]", "", num)) < 5 or not re.search(r"\d", num) \
+                or not re.search(r"[A-Za-zА-Яа-яЁё]|\d[/\-‐‑–]\d", num) or re.fullmatch(r"\d{1,3}[-‐‑–]?ФЗ", num, re.I):
+            continue
+        before = s2[max(0, m.start() - 170): m.start()]
+        num_t = _tok_norm(num).strip()
+        if not num_t or num_t in seen or " " + num_t + " " in covered or _norm_type_before(before[-90:]):
+            continue
+        if not any(_b63_org_stems(before)):
+            continue                             # орган перед номером не назван — сверять нечего
+        if not budget.take():
+            break
+        seen.add(num_t)
+        org = _b63_other_organ(before, num_t, None, pools_d)
+        if org:
+            rec = s[pos[m.start()]: pos[m.start(1) + len(num) - 1] + 1].strip()
+            lab = f"{rec} (номер есть в источниках, но у другого органа: {org})"
+            if lab not in out:
+                out.append(lab)
+    return out
+
+
 def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple = (),
             budget: "_BBudget | None" = None) -> list:
     """Дополнительные сущности аудита B к списку сторожа новизны (_novel_entities): записи «номер + дата» (B-02, B-03),
@@ -7573,12 +7990,17 @@ def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple =
     out = _b_tokens(s, s2, pos, pools, pools_req, out, budget)
     out = _b_famtitles(s, pools_req, out)                  # B-08: «СП 51.13330.2011 «Строительная климатология»»
     out = _b_shifr(s, pools, pools_req, out)               # B-07: шифр документа = имя файла базы, а в документе другой
+    # v0.63 (B, п. 1в): методика / рекомендации в кавычках, которых нет в источниках, базе, томе и справочнике
+    out = _b63_method_titles(s, pools_req + _raw_t + (_b_reg_pool(),), out, budget)
+    _tm = _b63_title_mismatches(s)                         # v0.63 (B, п. 1б): верный номер акта с чужим названием
     if not re.search(r"от", s, re.I):
-        return out
+        return _b63_titles_into(s, _tm, _b63_bare_numbers(s, s2, pos, out, [], pools_d, budget))
     covered = " " + " ".join(_tok_norm(x).strip() for x in out) + " "
     res = list(out)
     seen: set = set()
+    rec_spans: list = []                      # места записей «номер + дата» — номера без даты проверяются после них
     for m in _B_REC_RX.finditer(s2):
+        rec_spans.append((m.start(), m.end()))
         # R_B (R-07): сбойный ответ ИИ с тысячами записей — повторы один раз, разные — из общего счётчика дорогих проверок
         rk = (m.group("n1") or m.group("n2") or "", m.group("d1") or m.group("d2") or "")
         if rk in seen:
@@ -7596,7 +8018,15 @@ def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple =
         num_t = _tok_norm(num).strip()
         forms = _b_date_forms(p)
         if " " + num_t + " " in covered:
-            continue                         # номер записи уже назван сторожем
+            # номер записи уже назван сторожем. v0.63 (B, п. 1): номер документа проекта из коротких групп цифр при записи
+            # «от Д № N» («письмо от 09.12.2025 № 60/01/179» — так в ИЭИ Опочки) сторож называл, хотя запись «номер + дата»
+            # целиком стоит в источниках: такая запись — настоящая, отдельная сущность «№ N» снимается
+            _bare = [x for x in res if _tok_norm(x).strip() == num_t and x.lstrip().startswith(("№", "N"))]
+            if not _bare or _norm_type_before(s2[max(0, m.start() - 90): m.start()]) \
+                    or not any(_b_pair_in(num_t, forms, pl) for pl in pools_d):
+                continue
+            res = [x for x in res if x not in _bare]
+            covered = " " + " ".join(_tok_norm(x).strip() for x in res) + " "
         date_cov = any(" " + f + " " in covered for f in forms)
         end = m.start("n2") + len(num) if m.group("n2") else m.end()     # без точки конца фразы после номера
         rec = s[pos[m.start()]: pos[end - 1] + 1].strip()
@@ -7613,19 +8043,24 @@ def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple =
         else:
             # ДОКУМЕНТ ПРОЕКТА (письмо, справка, ответ…): пара — в источниках, базе проекта или томе
             if any(_b_pair_in(num_t, forms, pl) for pl in pools_d):
-                continue
-            if not _ref_confirmed("№ " + num, s2, m.start(), pools_req, requisite=True, raws=raws_req):
+                # v0.63 (B, п. 1а): запись настоящая — но у того ли органа, который назван перед ней в тексте
+                _org = _b63_other_organ(s2[max(0, m.start() - 170): m.start()], num_t, forms, pools_d)
+                if not _org:
+                    continue
+                lab = f"{rec} (номер есть в источниках, но у другого органа: {_org})"
+            elif not _ref_confirmed("№ " + num, s2, m.start(), pools_req, requisite=True, raws=raws_req):
                 lab = rec                     # и номера нигде нет — выдуман весь реквизит
             else:
                 lab = f"{rec} (дата не подтверждена)"
-        if lab != rec and date_cov:
+        if lab != rec and date_cov and "у другого органа" not in lab:
             continue                         # дата уже названа сторожем — заглушка на ней и так
         if lab == rec:
             res = [x for x in res if x not in rec]     # дата/часть записи — внутри целой записи
         if lab not in res:
             res.append(lab)
             covered += num_t + " "
-    return res
+    # v0.63 (B, п. 1а): номер документа проекта без даты — тот же вопрос об органе
+    return _b63_titles_into(s, _tm, _b63_bare_numbers(s, s2, pos, res, rec_spans, pools_d, budget))
 
 
 # B-01: реквизиты, которых прежние правила не видели — общий подход вместо перечня форматов: похожий на реквизит токен
