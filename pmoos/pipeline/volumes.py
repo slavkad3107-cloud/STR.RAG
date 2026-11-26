@@ -5156,6 +5156,63 @@ def _pref_span(s: str, m) -> tuple[int, int]:
     return m.start(), m.end()
 
 
+# Круг 3 (допроверка R_A, п. 1): «…составит 63,08 т. Места накопления показаны в томе 6.1 (стр. 95).» — точку после «т»,
+# «км», «чел» _split_sentences концом предложения не считает (сокращение), и число уходило к ссылке СЛЕДУЮЩЕГО
+# предложения: ложная пометка у верной ссылки, а неверную ссылку второго предложения «подтверждала» страница первой.
+# Для сверки ссылок «число + единица.» перед словом с заглавной буквы — конец предложения. Не конец: дальше скобка («48
+# чел. (Раздел ПД №5_ПОС1_том 5.1.3.pdf, стр. 100)»), сама ссылка («63,08 т. Том 6.2, стр. 81», «…т. См. том 6.2, стр.
+# 81») или год («в 2024 г. Минприроды…»). Цена: ссылка следующего предложения, относящаяся к числу по смыслу («…63,08 т.
+# Данные приведены в томе 6.2 (стр. 81).»), не сверяется — пропуск вместо ложной пометки.
+_PREF_UNIT_END_RX = re.compile(
+    r"(?:(?<=\d)|(?<=\d[ \t\u00a0])|(?<=/)|(?<=кв\.)|(?<=кв\.[ \t\u00a0])|(?<=куб\.)|(?<=куб\.[ \t\u00a0])|(?<=тыс\.)|"
+    r"(?<=тыс\.[ \t\u00a0])|(?<=млн\.)|(?<=млн\.[ \t\u00a0]))"
+    r"(?P<u>т|г|м|км|см|чел|шт|ед|сут|ч|мин|сек|мес|руб)\.[ \t\u00a0]+(?=[А-ЯЁ]{1,6}(?:[а-яё]|[ \t\u00a0][а-яё0-9«]))")
+_PREF_YEAR_END_RX = re.compile(r"(?:19|20)\d{2}[ \t\u00a0]?$")
+_PREF_LEAD_RX = re.compile(r"(?:[Сс]м\.[ \t\u00a0]{0,2})?")
+# Круг 3 (п. 2): последняя часть имени файла перед «том» — «…ТКР.АД_», «…БТИ_»
+_PREF_STEM_RX = re.compile(r"[^\s()\[\],;«»\"_]{1,60}_$")
+
+
+def _pref_sents(line: str) -> list[str]:
+    """Предложения строки для сверки ссылок на страницы: _split_sentences и ещё граница после «число + единица.»."""
+    from .section_gen import _split_sentences
+    out: list[str] = []
+    for sent in _split_sentences(line):
+        if ". " not in sent and ".\u00a0" not in sent and ".\t" not in sent:
+            out.append(sent)
+            continue
+        quotes = [(q.start(), q.end()) for q in re.finditer(r"«[^«»\n]{0,600}»", sent)]
+        start = 0
+        for m in _PREF_UNIT_END_RX.finditer(sent):
+            if any(a < m.start() < b for a, b in quotes):
+                continue
+            if m.group("u") == "г" and _PREF_YEAR_END_RX.search(sent[max(0, m.start() - 6): m.start()]):
+                continue                                  # «в 2024 г. Минприроды…» — год, не граммы
+            nxt = sent[m.end(): m.end() + 240]
+            nxt = nxt[_PREF_LEAD_RX.match(nxt).end():]
+            rm = next(iter(_pref_find(nxt)), None)
+            if rm is not None and _pref_span(nxt, rm)[0] == 0:
+                continue                                  # дальше — сама ссылка: «63,08 т. Том 6.2, стр. 81»
+            out.append(sent[start: m.end()].rstrip())
+            start = m.end()
+        if start < len(sent):
+            out.append(sent[start:])
+    return out
+
+
+def _pref_named(clause: str, m, files: list[str]) -> list[str] | None:
+    """Ссылка — имя файла с началом («…ТКР.АД_том 3.1.2.pdf»): файлы базы с ТАКИМ именем (последняя часть имени перед «том»
+    совпадает); None — начала имени в тексте нет («том 3.1.2.pdf, стр. 22»). Пустой список — назван файл, которого в базе
+    нет («Справка БТИ_том 6.1.pdf»): с томом 6.1 базы такая ссылка не сверяется."""
+    if not m.group("ext") or clause[max(0, m.start() - 1): m.start()] != "_":
+        return None
+    sm = _PREF_STEM_RX.search(clause[max(0, m.start() - 61): m.start()])
+    if not sm:
+        return None
+    key = sm.group(0).lower() + "том"
+    return [f for f in files if key in f.lower()]
+
+
 def _pref_pages(first: str, tail: str) -> list[int]:
     ps = [int(first)]
     for sep, x in re.findall(r"(,|и|[-–—])[ \t ]{0,2}(\d{1,4})", tail or ""):
@@ -5267,8 +5324,7 @@ def page_refs_unconfirmed(project: str | None, a: dict, trace: list | None = Non
     if not pages:
         return []
     from bisect import bisect_right
-    from .section_gen import (_Ctx, _DERIVED_RX, _GNUM_T, _GUNIT_RX, _gcanon, _gmask, _norm_chars, _sig_digits,
-                              _split_sentences)
+    from .section_gen import _Ctx, _DERIVED_RX, _GNUM_T, _GUNIT_RX, _gcanon, _gmask, _norm_chars, _sig_digits
     vf = rec.get("_pref_files")
     if vf is None:
         vf = {}
@@ -5319,7 +5375,7 @@ def page_refs_unconfirmed(project: str | None, a: dict, trace: list | None = Non
         for line in text.split("\n"):
             if not _PREF_RX.search(line):
                 continue
-            for sent in _split_sentences(line):
+            for sent in _pref_sents(line):                # круг 3: «…63,08 т. Места…» — два предложения
                 items: list[dict] = []                    # ссылки предложения
                 for clause in sent.split(";"):
                     refs = _pref_find(clause)
@@ -5356,13 +5412,21 @@ def page_refs_unconfirmed(project: str | None, a: dict, trace: list | None = Non
                     for ri, m in enumerate(refs):
                         ps = _pref_pages(m.group("pg"), m.group("tail"))
                         files = vf.get(m.group("vol")) or []
-                        if m.group("ext") and len(files) > 1:   # имя файла названо целиком — тот самый файл
+                        skip = "" if aligned else "не проверяется: запись ссылок в предложении неоднозначна"
+                        # Круг 3 (допроверка R_A, п. 2): имя файла названо с началом («…ТКР.АД_том 3.1.2.pdf») — сверяется
+                        # файл базы с таким именем; файла с таким именем в базе нет («Справка БТИ_том 6.1.pdf») — с томом
+                        # 6.1 базы ссылка не сверяется (и числа соседних ссылок её страницами не подтверждаются)
+                        named = _pref_named(clause, m, files) if files else None
+                        if named is not None and not named:
+                            skip, files = skip or "не проверяется: файла с таким именем в базе нет", []
+                        elif named:
+                            files = named
+                        elif m.group("ext") and len(files) > 1:   # имя файла без начала, но целиком — тот самый файл
                             files = [f for f in files if clause[:m.end("ext")].endswith(f)] or files
                         part.append({"field": field, "m": m, "clause": clause, "claim": claim, "derived": derived,
                                      "vol": m.group("vol"), "pages": ps, "files": files,
                                      "near": {q for p in ps for q in (p - 1, p, p + 1) if q > 0},
-                                     "own": [], "extra": [], "group": [],
-                                     "skip": "" if aligned else "не проверяется: запись ссылок в предложении неоднозначна"})
+                                     "own": [], "extra": [], "group": [], "skip": skip})
                     # ссылки подряд («том 6.2 (стр. 81-82) и том 6.3 (стр. 79)», «…стр. 80, том 6.2, стр. 76») — группа с
                     # общими числами: между ними нет ни чисел, ни слов длиннее трёх букв (кроме «также»)
                     gi = 0
