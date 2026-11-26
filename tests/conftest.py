@@ -16,12 +16,20 @@ if str(_ROOT) not in sys.path:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_data_dir(tmp_path_factory, monkeypatch):
+def _isolate_data_dir(tmp_path_factory):
     """PMOOS_DATA_DIR → своя временная папка на каждый тест.
-    Тест может переопределить её своим monkeypatch.setenv — это нормально."""
+    Тест может переопределить её своим monkeypatch.setenv — это нормально.
+
+    v0.63 (круг 3): подмена ставится СВОИМ MonkeyPatch, а не общим monkeypatch теста. Раньше вызов monkeypatch.undo()
+    в теле теста снимал и её — остаток теста работал с настоящим каталогом данных пользователя (так в нём появлялись
+    пустые папки «БЕЗ», «Д18б», а 26.11.2026 — объект «Пусто2» с коллекцией в настоящей базе)."""
     d = tmp_path_factory.mktemp("pmoos-data")
-    monkeypatch.setenv("PMOOS_DATA_DIR", str(d))
-    yield d
+    mp = pytest.MonkeyPatch()
+    mp.setenv("PMOOS_DATA_DIR", str(d))
+    try:
+        yield d
+    finally:
+        mp.undo()
 
 
 # v0.62 (A-10, доработка по проверке R_A): пусковой комплекс тома берётся из его ТИТУЛА (volumes.pk_scheme — по кэшу
