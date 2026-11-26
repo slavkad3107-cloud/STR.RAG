@@ -9341,9 +9341,44 @@ def mark_source_refs(results: list[dict], target: str = "OOS") -> int:
 _AITAB_CAP_RX = re.compile(r"^[\s#*_]*Таблица[ \t]+(?:№[ \t]*)?(\d+(?:\.\d+)*)(.*)$")
 _AITAB_REF_RX = re.compile(r"(?<![А-Яа-яЁё])(?:[Тт]абл(?:\.|иц[а-яё]{0,3}))[ \t]*(?:№[ \t]*)?(\d+(?:\.\d+)*)"
                            r"((?:[ \t]{0,3}(?:,|и|[-–—])[ \t]{0,3}\d+(?:\.\d+)*)*)")
-_AITAB_LEAD_RX = re.compile(r"^(.{3,200}?)[,\s]+(?:представлен[аыо]?|приведен[аыо]?|привод[ия]тся|указан[аыо]?|"
+# Круг 2 (проверка R_A, R3-09): повтор «[,\s]» ограничен — на строке из тысяч пробелов или запятых шаблон перебирал
+# 200 начал × всю длину (0,9–1,9 с на 40 тыс. знаков); строка-кандидат в название длиннее AITAB_LINE_MAX не разбирается
+_AITAB_LEAD_RX = re.compile(r"^(.{3,200}?)[,\s]{1,6}(?:представлен[аыо]?|приведен[аыо]?|привод[ия]тся|указан[аыо]?|"
                             r"дан[аыо]?|сведен[аыо]?|показан[аыо]?|отражен[аыо]?|содерж[иа]тся)[ \t]+(?:ниже[ \t]+)?"
                             r"в[ \t]+(?:следующей[ \t]+)?табл", re.I)
+AITAB_LINE_MAX = 400                      # название — последнее предложение строки перед таблицей; длиннее — не название
+# Круг 2 (R3-01): ссылка на таблицу ДРУГОГО документа — номер не переписывается. Документ назван сразу ЗА номером
+# («по таблице 1 СанПиН 1.2.3685-21», «табл. 1 ГОСТ 17.4.3.02-85», «таблице 1 Приложения 3 к Методике», «таблицу 1
+# приложения Б», «таблице 1 (СП 131.13330.2020)») или прямо ПЕРЕД ссылкой («СанПиН 1.2.3685-21, таблица 1», «ГОСТ
+# 17.4.3.02-85 (табл. 1)», «приложение Б, таблица 1», «согласно Методике расчёта выбросов (см. табл. 1)»). В сомнении
+# ссылка остаётся как была: прежний номер в тексте виден, а чужой номер, переписанный молча, — нет.
+_AITAB_FOREIGN_UP_RX = re.compile(r"[ \t\u00a0]{1,3}\(?[A-ZА-ЯЁ]")
+_AITAB_DOC_WORDS = (r"приложени|раздел|подраздел|глав[ыеау](?![а-яё])|том(?:а|е|у|ов)?(?![а-яё])|книг|част[иь](?![а-яё])|"
+                    r"методик|методическ|пособи|справочник|отч[её]т|правил|свод|норм|документ|инструкц|рекомендац|"
+                    r"указани|перечн|приказ|постановлени|распоряжени|регламент|стандарт|закон|санитарн")
+_AITAB_FOREIGN_LOW_RX = re.compile(r"[ \t\u00a0]{0,3}\(?[ \t\u00a0]{0,2}(?:" + _AITAB_DOC_WORDS + r"|к[ \t\u00a0])", re.I)
+_AITAB_FOREIGN_BEFORE_RX = re.compile(
+    r"(?<![А-Яа-яЁёA-Za-z])(?:СанПиН|ГОСТ|СНиП|СП|ГН|РД|ОДМ|ОДН|ВСН|МУ|МР|МДС|ПНД[ \t\u00a0]?Ф|ФЗ|"
+    r"(?i:приложени[а-яё]{0,3}|методик[а-яё]{0,3}|приказ[а-яё]{0,3}|постановлени[а-яё]{0,3}|распоряжени[а-яё]{0,3}|"
+    r"пособи[а-яё]{0,2}|справочник[а-яё]{0,2}|отч[её]т[а-яё]{0,2}|том[а-яё]{0,2}))(?![А-Яа-яЁёA-Za-z])"
+    r"(?:[ \t\u00a0]{1,2}[0-9A-Za-zА-Яа-яЁё«»\"№.*\-–/]{1,30}){0,6}"          # обозначение и название: до 6 слов
+    r"[ \t\u00a0]{0,2}[,(:][ \t\u00a0]{0,3}(?:см\.[ \t\u00a0]{0,3})?$")
+# Круг 2 (R3-02): число перечня после «таблица N» — не номер таблицы, если за ним единица измерения или счётное слово
+# («в таблице 1 и 2 раза выше фона», «таблицы 1, 2 пробы из пяти», «табл. 2 – 3 вещества», «в таблице 2, 5 % проб») либо
+# это целая часть дроби («табл. 1, 2,5 мг/л»); после слова в единственном числе («в таблице 1 и 2 колодца») — если за
+# числом идёт слово, кроме слов самой отсылки («в таблице 1 и 2 приведены»)
+_AITAB_COUNT_RX = re.compile(
+    r"[ \t\u00a0]{0,3}(?:%|‰|°|раз(?:а|ах)?(?![а-яё])|из[ \t\u00a0]{1,3}(?:\d|[а-яё])|проб|образц|вещест|источник|"
+    r"точ(?:ек|к[аиу])(?![а-яё])|класс|вариант|случа|скважин|створ|участ(?:ок|к)|площад|пост(?:а|ов)?(?![а-яё])|пункт|этап|"
+    r"показател|компонент|ингредиент|наименовани|вид(?:а|ов)?(?![а-яё])|тип(?:а|ов)?(?![а-яё])|групп|категори|"
+    r"ряд(?:а|ов)?(?![а-яё])|строк|столбц|граф(?![а-яё]{0,2}к)|позици|значени|превышени|измерени|замер|анализ|исследовани|"
+    r"объект|сооружени|водоток|водн|ручь|мост|труб|выпуск|год(?:а|ов)?(?![а-яё])|лет(?![а-яё])|дн(?:я|ей)(?![а-яё]))", re.I)
+_AITAB_FOLLOW_RX = re.compile(r"[ \t\u00a0]{1,3}(?:приведен|представлен|указан|показан|дан[аыо]?(?![а-яё])|сведен|отражен|"
+                              r"содерж|привод|настоящ|данн|и(?![а-яё])|а(?![а-яё])|также|соответственно|выше|ниже)", re.I)
+_AITAB_SINGULAR = ("таблица", "таблице", "таблицу", "таблицей", "таблицею")
+# Круг 2 (R3-08): таблица программы узнаётся по словам её подписи (volume_tables.caption, роза ветров — _wd_*), а не по «[»
+_AITAB_PROG_WORDS = ("Выбросы загрязняющих веществ, ", "Отходы, ", "Плата за размещение отходов, ",
+                     "Повторяемость направлений ветра и штилей, %")
 # слово-сказуемое («предусмотрено», «составляет», «приведены») или отсылка («ниже», «следующие») — строка не название
 _AITAB_VERB_RX = re.compile(r"(?<![а-яё])[а-яё]{3,}(?:ется|ются|ится|ятся|ет|ют|ит|ят|ена|ено|ены|ен|ана|ано|аны|ан|"
                             r"ала|али|ало|ал|ила|или|ило|ил|лся|лась|лись)(?![а-яё])|следующ|(?<![а-яё])ниже(?![а-яё])|"
@@ -9426,22 +9461,40 @@ def _aitab_caption(line: str) -> tuple[str, str] | None:
     if not rest:
         return m.group(1), ""
     if rest[0] in "—–-.:":
-        return m.group(1), _aitab_clean_name(rest.lstrip("—–-.: \t"))
-    if rest[0].isupper() or rest[0] in "«\"(":
-        return m.group(1), _aitab_clean_name(rest)
-    return None
+        body = rest.lstrip("—–-.: \t")
+    elif rest[0].isupper() or rest[0] in "«\"(":
+        body = rest
+    else:
+        return None
+    # Круг 2 (R3-03): строка подписи заменяется целиком — её слова не теряются и тогда, когда на название они не похожи
+    # (длиннее AITAB_NAME_MAX, «pH», одни цифры): остаются как были, без ссылок «[…]» (они дописываются в конец подписи)
+    return m.group(1), (_aitab_clean_name(body) or
+                        re.sub(r"\s+", " ", _REF_STRIP_RX.sub(" ", body)).strip(" \t*_#:.;,—–-"))
+
+
+def _aitab_keep(line: str) -> str:
+    """Круг 2 (R3-03): то, что при замене строки подписи ИИ остаётся в её конце, — ссылки на источник «[файл, стр. N]» и
+    пометка «◈ ПРОВЕРИТЬ: …» (сторожа ставят её раньше этого шага)."""
+    cut = (line or "").find("◈")
+    core, mark = (line or "", "") if cut < 0 else (line[:cut], line[cut:].strip().rstrip("*_").rstrip())
+    return " ".join(_REF_STRIP_RX.findall(core) + ([mark] if mark else []))
 
 
 def _aitab_name_before(line: str) -> str:
     """Название таблицы из строки перед ней (слова ИИ, без выдумки) или «»."""
-    core = _REF_STRIP_RX.sub(" ", (line or "").split("◈")[0])
+    src = (line or "").split("◈")[0]
+    cut = len(src) > 4 * AITAB_LINE_MAX                   # R3-09: название — в конце строки; длинная строка — её хвост
+    core = _REF_STRIP_RX.sub(" ", src[-4 * AITAB_LINE_MAX:] if cut else src)
     core = re.sub(r"\s+", " ", core).strip()
     if not core or core.count("|") >= 2:
         return ""
     if not core.endswith(":"):
-        h = _heading_of(line.split("◈")[0])              # заголовок прямо над таблицей
+        h = None if cut else _heading_of(src)             # заголовок прямо над таблицей
         return _aitab_clean_name(h[1]) if h is not None else ""
-    last = _split_sentences(core)[-1].rstrip(": ").strip()
+    sents = _split_sentences(core)
+    last = sents[-1].rstrip(": ").strip()
+    if len(last) > AITAB_LINE_MAX or (cut and len(sents) == 1):
+        return ""                                         # предложение длиннее названия (или его начало срезано)
     last = re.sub(r"^\s*(?:[—\-–•*]|\d{1,2}[.)])\s*", "", last)
     m = _AITAB_LEAD_RX.match(last)
     if m:
@@ -9459,11 +9512,25 @@ def _aitab_fix_refs(line: str, old2new: dict[str, str]) -> tuple[str, list[str]]
     masked = _REF_STRIP_RX.sub(lambda m: " " * len(m.group(0)), core)
     out, pos, hit = [], 0, []
     for m in _AITAB_REF_RX.finditer(masked):
-        if _srcref_qualified(masked, m.start(), m.end()):
-            continue
         seg = core[m.start():m.end()]
         nums = [(x.start(), x.end(), x.group(0)) for x in re.finditer(r"\d+(?:\.\d+)*", seg)]
         nums = [x for x in nums if x[0] >= m.start(1) - m.start()]
+        # Круг 2 (R3-02): перечень обрывается на числе, которое номером таблицы не является (см. _AITAB_COUNT_RX)
+        single = seg[:m.start(1) - m.start()].strip(" \t\u00a0№").lower() in _AITAB_SINGULAR
+        for idx in range(1, len(nums)):
+            a, b = nums[idx][0], nums[idx][1]
+            sep, nxt = seg[nums[idx - 1][1]:a], masked[m.start() + b: m.start() + b + 24]
+            if _AITAB_COUNT_RX.match(nxt) or _GUNIT_RX.match(nxt[:16]) or \
+                    (re.match(r",\d", nxt) and sep != ",") or \
+                    (single and re.match(r"[ \t\u00a0]{1,3}[а-яё]", nxt) and not _AITAB_FOLLOW_RX.match(nxt)):
+                nums = nums[:idx]
+                break
+        end = m.start() + nums[-1][1]                     # конец последнего НОМЕРА (а не числа за перечнем)
+        # R3-01: при ссылке назван документ (тома / к … / СанПиН, ГОСТ, приложение … — за номером или прямо перед ссылкой)
+        if _srcref_qualified(masked, m.start(), end) or _AITAB_FOREIGN_UP_RX.match(masked, end) or \
+                _AITAB_FOREIGN_LOW_RX.match(masked, end) or \
+                _AITAB_FOREIGN_BEFORE_RX.search(masked[max(0, m.start() - 200): m.start()]):
+            continue
         new_seg, p2, k = [], 0, []
         for idx, (a, b, num) in enumerate(nums):
             rng = (idx > 0 and re.fullmatch(r"\s*[-–—]\s*", seg[nums[idx - 1][1]:a])) or \
@@ -9489,6 +9556,11 @@ def number_ai_tables(results: list[dict], target: str = "OOS") -> list[dict]:
         prog_all |= {str(t.get("num") or "") for t in (r.get("vtables") or []) if isinstance(t, dict)}
     taken |= prog_all
     done: list[dict] = []
+    # Круг 2 (R3-05): номера подписей во всех подразделах до правок — чтобы ссылку на «свой» номер подраздела («таблица
+    # 2.4.2» из 2.5) исправить и в других подразделах, только когда этот номер больше нигде подписью не был
+    caps_of: dict[int, set[str]] = {}
+    for r in results or []:
+        caps_of[id(r)] = {cm.group(1) for ln in (r.get("text") or "").split("\n") for cm in [_AITAB_CAP_RX.match(ln)] if cm}
     for r in results or []:
         text = r.get("text") or ""
         if r.get("placeholder") or text.count("|") < 2:
@@ -9502,16 +9574,32 @@ def number_ai_tables(results: list[dict], target: str = "OOS") -> list[dict]:
         if not blocks:
             continue
         prog = {str(t.get("num") or "") for t in (r.get("vtables") or []) if isinstance(t, dict)}
-        items = []          # (начало таблицы, строка подписи над ней | None, прежний номер, название, подпись под ней | None)
-        k_prog = 0
-        for bi, (i, _j) in enumerate(blocks):
+        # Круг 2 (R3-08): какая подпись — подпись таблицы ПРОГРАММЫ. Номер программы (vtables) носит одна подпись: та, чьи
+        # слова — слова подписи программы (_AITAB_PROG_WORDS); нет такой — с «[источник]»; нет и её — первая с этим
+        # номером (подпись программы без «[» больше не получает новый номер; подпись ИИ с тем же номером — получает).
+        # Сведений о таблицах программы у подраздела нет (vtables пуст) — только подпись со словами программы и « — по ».
+        cap_above: dict[int, int] = {}
+        prog_cand: dict[str, list[tuple[int, int]]] = {}
+        for i, _j in blocks:
             p = i - 1
             while p >= 0 and not lines[p].strip():
                 p -= 1
+            cap_above[i] = p
+            cm = _SRCREF_CAP_RX.match(lines[p]) if p >= 0 else None
+            if not cm:
+                continue
+            body = lines[p][cm.end():].lstrip()
+            score = 2 if body.startswith(_AITAB_PROG_WORDS) else (1 if "[" in lines[p] else 0)
+            if cm.group(1) in prog or (score == 2 and cm.group(1).startswith(n + ".") and " — по " in lines[p]):
+                prog_cand.setdefault(cm.group(1), []).append((-score, p))
+        prog_lines = {min(v)[1] for v in prog_cand.values()}
+        items = []          # (начало таблицы, строка подписи над ней | None, прежний номер, название, подпись под ней | None)
+        k_prog = 0
+        for bi, (i, _j) in enumerate(blocks):
+            p = cap_above[i]
             before = lines[p] if p >= 0 else ""
             cm = _SRCREF_CAP_RX.match(before)
-            if cm and (cm.group(1) in prog or (cm.group(1).startswith(n + ".") and " — по " in before)) \
-                    and "[" in before:
+            if cm and p in prog_lines:
                 if cm.group(1).startswith(n + ".") and cm.group(1)[len(n) + 1:].isdigit():
                     k_prog = max(k_prog, int(cm.group(1)[len(n) + 1:]))
                 continue                                  # таблица программы — не трогаем
@@ -9547,9 +9635,11 @@ def number_ai_tables(results: list[dict], target: str = "OOS") -> list[dict]:
             while f"{n}.{k}" in taken:
                 k += 1
             plan.append((i, p, old, name, f"{n}.{k}", q))
-        new_nums = {x[4] for x in plan}
+        # Круг 2 (R3-05): карта «прежний номер → новый» — полная. Замена идёт за ОДИН проход по исходной строке
+        # (_aitab_fix_refs), поэтому сдвиг 2.4.1→2.4.2, 2.4.2→2.4.3 выполняется верно, а цепной замены 1→2→3 нет; раньше
+        # ссылка на номер, который есть среди новых, не переписывалась и начинала указывать на соседнюю таблицу
         old2new = {old: num for _i, _p, old, _name, num, _q in plan
-                   if old and old != num and old_seen.get(old) == 1 and old not in prog_all and old not in new_nums}
+                   if old and old != num and old_seen.get(old) == 1 and old not in prog_all}
         changed = False
         cap_lines = {x for _i, p, _o, _nm, _num, q in plan for x in (p, q) if x is not None}
         nrefs: dict[str, int] = {}
@@ -9564,8 +9654,34 @@ def number_ai_tables(results: list[dict], target: str = "OOS") -> list[dict]:
                     for x in hit:
                         nrefs[x] = nrefs.get(x, 0) + 1
                     changed = True
+            # ссылки из ДРУГИХ подразделов — только на номер схемы этого подраздела («n.k»), которого подписью нигде
+            # больше не было: такой номер однозначно называл таблицу этого подраздела
+            cross = {old: num for old, num in old2new.items()
+                     if old.startswith(n + ".") and old[len(n) + 1:].isdigit()
+                     and not any(old in caps_of[id(o)] for o in results if o is not r)}
+            for o in (results if cross else []):
+                otext = o.get("text") or ""
+                if o is r or o.get("placeholder") or not any(x in otext for x in cross):
+                    continue
+                olines = otext.split("\n")
+                ohit = False
+                for li, line in enumerate(olines):
+                    if line.count("|") >= 2 or not line.strip() or line.lstrip().startswith(("◈", "Источники:")) or \
+                            _AITAB_CAP_RX.match(line):
+                        continue
+                    new, hit = _aitab_fix_refs(line, cross)
+                    if hit:
+                        olines[li] = new
+                        ohit = True
+                        for x in hit:
+                            nrefs[x] = nrefs.get(x, 0) + 1
+                if ohit:
+                    o["text"] = "\n".join(olines)
         for i, p, old, name, num, q in sorted(plan, key=lambda x: -x[0]):
             cap_new = f"Таблица {num} — {name}" if name else f"Таблица {num}"
+            keep = _aitab_keep(raw[q] if q is not None else (raw[p] if p is not None else ""))
+            if keep:                                      # R3-03: «[файл, стр. N]» и «◈ ПРОВЕРИТЬ: …» прежней подписи
+                cap_new += " " + keep
             if q is not None:                             # подпись стояла под таблицей — переносится над неё
                 was = raw.pop(q).strip()
                 if 0 < q < len(raw) and not raw[q - 1].strip() and not raw[q].strip():
