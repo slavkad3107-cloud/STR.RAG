@@ -5100,15 +5100,50 @@ def sheet_note(project: str | None, file: str, page) -> str:
 #     названо в причине;
 #   · нет ни чисел, ни фраз — пометка.
 # Страницы нет в базе (скан без текста, тома нет в проекте) — не проверяется. Поля эксперта и приставка программы в
-# ответе не проверяются. Пометка «[⚠ на стр. N тома X не найдено]» — в документах и карточке (answers_table._mark_pref), в
-# том не идёт; «стало» с такой ссылкой в том само не вносится (docx_writer._pref_reason).
+# ответе не проверяются. Пометка «[⚠ значение 63,08 т на стр. 81–82 тома 6.2 не найдено — сверить]» — в документах и
+# карточке (answers_table._mark_pref), в том не идёт; «стало» с такой ссылкой в том само не вносится
+# (docx_writer._pref_reason).
+#
+# Круг 2 (проверка R_A):
+#   · R3-04 — чьё число. «Свои» числа ссылки: когда числа стоят ПЕРЕД ссылками («63,08 т (том 6.1, стр. 80) и 53,29 т
+#     (том 6.2, стр. 76)») — числа между предыдущей ссылкой и этой; когда предложение начинается со ссылки, а числа идут
+#     ЗА ссылками («По тому 6.1 (стр. 80) … 63,08 т, по тому 6.2 (стр. 76) — 53,29 т», «том 3.1.1, стр. 24 — 7,3 км, том
+#     3.1.2, стр. 22 — 5,92 км») — числа от этой ссылки до следующей; ссылки подряд без чисел между ними («В том 6.2 (стр.
+#     81-82) и том 6.3 (стр. 79) указаны … 63,08 т и 16,0 т соответственно») делят общие числа. Отрезок, где числа есть,
+#     но все непроверяемые («5 мин»), чужими числами не подменяется. И главное: «не найдено» — только число, которого нет
+#     на страницах НИ ОДНОЙ ссылки того же предложения; у ссылок с общими числами — ещё и только когда страницы всех
+#     ссылок этой части предложения есть в базе.
+#   · R3-06 — число на странице, разбитое пробелом или переносом строки («63 ,08», «63, 08», «63,⏎08»), считается
+#     найденным: запись числа (от 3 цифр) сверяется со страницей и без пробелов.
+#   · R3-10 — пометка называет, ЧТО не найдено: значения (до трёх) из «своих», которых нет ни на одной странице.
+#   · R3-11 — итог поиска «в другом месте базы» запоминается: сто одинаковых неподтверждённых ссылок — один поиск.
 PAGE_REF_FIELD = "page_refs_unconfirmed"
 _PREF_RX = re.compile(
-    r"(?<![А-Яа-яЁёA-Za-z_])[Тт]ом[аеу]?[ \t ]*(?:№[ \t ]*)?(\d{1,3}(?:\.\d{1,3})*)[ \t ]*(?:[,(][ \t ]*)?"
-    r"(?:стр\.|с\.|страниц[аеы]?)[ \t ]*(\d{1,4})"
-    r"((?:[ \t ]{0,2}(?:,|и|[-–—])[ \t ]{0,2}\d{1,4}(?![\d.]|,\d|[ \t ]{0,2}[А-Яа-яЁёA-Za-z%°]))*)\)?")
+    r"(?<![А-Яа-яЁёA-Za-z_])[Тт]ом[аеу]?[ \t\u00a0]*(?:№[ \t\u00a0]*)?(?P<vol>\d{1,3}(?:\.\d{1,3})*)"
+    r"[ \t\u00a0]*(?:[,(][ \t\u00a0]*)?"
+    r"(?:стр\.|с\.|страниц[аеы]?)[ \t\u00a0]*(?P<pg>\d{1,4})"
+    r"(?P<tail>(?:[ \t\u00a0]{0,2}(?:,|и|[-–—])[ \t\u00a0]{0,2}\d{1,4}(?![\d.]|,\d|[ \t\u00a0]{0,2}[А-Яа-яЁёA-Za-z%°]))*)\)?")
 _PREF_MIN_PAGE_TEXT = 200                 # меньше — страницы в базе нет (скан без текста): не проверяется
+_PREF_OTHERS_MAX = 24                     # со сколькими страницами других ссылок предложения сверяется число (ближайшие)
 _PREF_WORD_RX = re.compile(r"[а-яёa-z]{5,}")
+
+
+_PREF_GLUE_RX = re.compile(r"[A-Za-zА-Яа-яЁё]{4,}|\d")
+
+
+def _pref_glued(between: str) -> bool:
+    """Между двумя ссылками — только связка (« и », «, », «, а также в »): ссылки стоят подряд и делят общие числа."""
+    return len(between) <= 40 and not _PREF_GLUE_RX.search(between.replace("также", ""))
+
+
+def _pref_find(s: str) -> list:
+    """Ссылки «том X, стр. N» строки."""
+    return list(_PREF_RX.finditer(s))
+
+
+def _pref_span(s: str, m) -> tuple[int, int]:
+    """Место ссылки в строке."""
+    return m.start(), m.end()
 
 
 def _pref_pages(first: str, tail: str) -> list[int]:
@@ -5178,10 +5213,18 @@ def _pref_elsewhere(rec: dict, files: list[str], near: set[int], nums: list[tupl
     stems = _sig_words(claim)
     if len(stems) < 2:
         return ""
+    # Круг 2 (R3-11): сбойный ответ повторяет одну ссылку сотни раз — поиск по всей базе один раз на (страницы, числа, слова)
+    memo = rec.setdefault("_pref_else", {})
+    mkey = (tuple(files), tuple(sorted(near)), tuple((x[1], x[3]) for x in strong[:3]), tuple(sorted(stems)))
+    if mkey in memo:
+        return memo[mkey]
+    if len(memo) > 2000:
+        memo.clear()
     pages = rec.get("pages") or {}
     keys = [k for k in pages if isinstance(k[1], int) and not (k[0] in files and k[1] in near)]
     anchor = min(near) + 1 if near else 0
     keys.sort(key=lambda k: (k[0] not in files, abs(k[1] - anchor) if k[0] in files else 0, k[0], k[1]))
+    where = ""
     for raw, c, _fam, lbl in strong[:3]:
         rx = _value_rx(c, "")
         probe = c.split(".")[0][-3:]                      # быстрый отбор страниц: последние цифры целой части
@@ -5192,21 +5235,28 @@ def _pref_elsewhere(rec: dict, files: list[str], near: set[int], nums: list[tupl
             for m in rx.finditer(t):
                 if len(stems & _sig_words(t[max(0, m.start() - 200): m.end() + 200])) >= 2:
                     tok = volume_token(f)
-                    return f"{lbl} — {'том ' + tok if tok else f}, стр. {p}"
-    return ""
+                    where = f"{lbl} — {'том ' + tok if tok else f}, стр. {p}"
+                    break
+            if where:
+                break
+        if where:
+            break
+    memo[mkey] = where
+    return where
 
 
 def page_refs_unconfirmed(project: str | None, a: dict, trace: list | None = None) -> list[dict]:
     """Ссылки ИИ «том X, стр. N» в текстах ответа, которые страница (±1) не подтверждает (см. выше):
-    [{vol, pages, field, ref — ссылка как в тексте, after — текст за ней (для места пометки), nums — числа предложения,
-    where — где число стоит на самом деле или «»}]. Нет проекта / кэша страниц — [].
-    trace — журнал для проверки: по записи на каждую ссылку {field, vol, pages, clause, nums, found, status}."""
+    [{vol, pages, field, ref — ссылка как в тексте, after — текст за ней (для места пометки), nums — значения, которых нет
+    ни на одной странице ссылок предложения, where — где значение стоит на самом деле или «»}]. Нет проекта / кэша
+    страниц — []. trace — журнал для проверки: по записи на каждую ссылку {field, vol, pages, clause, nums, found, status}."""
     if not project:
         return []
     rec = _project_corpus(project)
     pages = rec.get("pages") or {}
     if not pages:
         return []
+    from bisect import bisect_right
     from .section_gen import (_Ctx, _DERIVED_RX, _GNUM_T, _GUNIT_RX, _gcanon, _gmask, _norm_chars, _sig_digits,
                               _split_sentences)
     vf = rec.get("_pref_files")
@@ -5217,15 +5267,42 @@ def page_refs_unconfirmed(project: str | None, a: dict, trace: list | None = Non
             if t:
                 vf.setdefault(t, []).append(f)
         rec["_pref_files"] = vf
-    ctxs = rec.setdefault("_pref_ctx", {})
+    ctxs = rec.setdefault("_pref_pctx", {})
+    on_memo: dict[tuple, bool] = {}
+    ph_memo: dict[tuple, bool] = {}
     out: list[dict] = []
     seen: set[tuple] = set()
 
-    def note(field, m, clause, nums, status, found=()):
+    def note(it, status, nums=(), found=()):
         if trace is not None:
-            trace.append({"field": field, "vol": m.group(1), "pages": _pref_pages(m.group(2), m.group(3)),
-                          "clause": clause.strip(), "nums": [x[3] for x in nums], "found": list(found),
-                          "status": status})
+            trace.append({"field": it["field"], "vol": it["vol"], "pages": it["pages"], "clause": it["clause"].strip(),
+                          "nums": [x[3] for x in nums], "found": list(found), "status": status})
+
+    def page_ctx(it):
+        """(ключ, [текст страниц ±1, числа страниц | None — страниц нет в базе, текст без пробелов | None])."""
+        key = (tuple(it["files"]), tuple(sorted(it["near"])))
+        if key not in ctxs:
+            if len(ctxs) > 400:
+                ctxs.clear()
+            txt = " … ".join(_pref_page_text(rec, f, q) for f in it["files"] for q in sorted(it["near"]))
+            ctxs[key] = [txt, _Ctx(txt) if len(txt.strip()) >= _PREF_MIN_PAGE_TEXT else None, None]
+        return key, ctxs[key]
+
+    def on(key, pc, x) -> bool:
+        """Число x есть на страницах pc: как у сторожа чисел (запись, округление, пересчёт единиц) или — R3-06 — записью
+        без пробелов («63 ,08», «63,⏎08» на странице; от 3 цифр): в сомнении ссылка не помечается."""
+        raw_n, c, fam, _lbl = x
+        mk = (key, raw_n, fam)
+        if mk not in on_memo:
+            txt, ctx, _sq = pc
+            ok = ctx is not None and bool(c in ctx.nums or ctx._rounded(c, None) or (fam and ctx.converted(c, fam)))
+            r0 = re.sub(r"\s+", "", raw_n)
+            if not ok and ctx is not None and len(re.sub(r"\D", "", r0)) >= 3:
+                if pc[2] is None:
+                    pc[2] = re.sub(r"\s+", "", txt)
+                ok = r0 in pc[2] or r0.replace(",", ".") in pc[2] or r0.replace(".", ",") in pc[2]
+            on_memo[mk] = ok
+        return on_memo[mk]
     for field, text in _fvol_texts(a):
         if _expert_field(a, field) or ("стр" not in text and "с." not in text):
             continue
@@ -5233,78 +5310,118 @@ def page_refs_unconfirmed(project: str | None, a: dict, trace: list | None = Non
             if not _PREF_RX.search(line):
                 continue
             for sent in _split_sentences(line):
+                items: list[dict] = []                    # ссылки предложения
                 for clause in sent.split(";"):
-                    refs = list(_PREF_RX.finditer(clause))
+                    refs = _pref_find(clause)
                     if not refs:
                         continue
                     cn = _norm_chars(clause)
-                    refs_n = list(_PREF_RX.finditer(cn))
+                    refs_n = _pref_find(cn)
+                    aligned = len(refs_n) == len(refs)
                     claim = cn
                     for rm in reversed(refs_n):           # ссылки — пробелами той же длины: места чисел сохраняются
-                        claim = claim[:rm.start()] + " " * (rm.end() - rm.start()) + claim[rm.end():]
+                        s0, e0 = _pref_span(cn, rm)
+                        claim = claim[:s0] + " " * (e0 - s0) + claim[e0:]
                     derived = bool(_DERIVED_RX.search(claim))
                     cm = _gmask(claim)
-                    all_nums: list[tuple] = []            # (место, запись, канон, единица, подпись)
+                    k = len(refs)
+                    # числа части предложения по отрезкам: 0 — до первой ссылки, i — между ссылками i-1 и i, k — за
+                    # последней; в отрезке — каждое число (None — непроверяемое: одна значащая цифра, год)
+                    segs: list[list] = [[] for _ in range(k + 1)]
+                    bounds = [rm.start() for rm in refs_n] if aligned else []
                     for nm in _GNUM_T.finditer(cm):
                         raw = nm.group(0)
                         c = _gcanon(raw)
-                        if _sig_digits(raw) < 2 or re.fullmatch(r"(?:19|20)\d{2}", c):
-                            continue
-                        um = _GUNIT_RX.match(cm[nm.end(): nm.end() + 16])
-                        fam = um.lastgroup if um else None
-                        if fam or _sig_digits(raw) >= 3:
-                            all_nums.append((nm.start(), raw, c, fam,
-                                             (raw + (" " + um.group(0).strip() if um else "")).strip()))
-                    aligned = len(refs_n) == len(refs)
-                    tail = [x[1:] for x in all_nums if aligned and x[0] >= refs_n[-1].end()]
-                    for ri, m in enumerate(refs):
-                        # числа ссылки — перед ней (после предыдущей ссылки): «82 чел. (том 5.1.1.1, стр. 93), 7,3 км (том
-                        # 3.1.1, стр. 24)»; ссылка в начале («В том 6.2 (стр. 81-82) … указаны … 63,08 т») — числа за
-                        # последней ссылкой; у ссылки без своих чисел проверять нечего
+                        chk = None
+                        if _sig_digits(raw) >= 2 and not re.fullmatch(r"(?:19|20)\d{2}", c):
+                            um = _GUNIT_RX.match(cm[nm.end(): nm.end() + 16])
+                            fam = um.lastgroup if um else None
+                            if fam or _sig_digits(raw) >= 3:
+                                chk = (raw, c, fam, (raw + (" " + um.group(0).strip() if um else "")).strip())
                         if aligned:
-                            lo = refs_n[ri - 1].end() if ri else 0
-                            nums = [x[1:] for x in all_nums if lo <= x[0] < refs_n[ri].start()] or tail
-                        else:
-                            nums = [x[1:] for x in all_nums]
-                        if not nums:
-                            note(field, m, clause, nums, "не проверяется: при ссылке нет чисел (с единицей или от 3 "
-                                                         "значащих цифр)")
-                            continue
-                        if derived:                       # оценка / сумма — числа на странице дословно не будет
-                            note(field, m, clause, nums, "не проверяется: оценка или сумма («около», «всего», «итого»)")
-                            continue
-                        tok, ps = m.group(1), _pref_pages(m.group(2), m.group(3))
-                        files = vf.get(tok) or []
-                        near = {q for p in ps for q in (p - 1, p, p + 1) if q > 0}
-                        key = (tuple(files), tuple(sorted(near)))
-                        if key not in ctxs:
-                            if len(ctxs) > 400:
-                                ctxs.clear()
-                            txt = " … ".join(_pref_page_text(rec, f, q) for f in files for q in sorted(near))
-                            ctxs[key] = (txt, _Ctx(txt) if len(txt.strip()) >= _PREF_MIN_PAGE_TEXT else None)
-                        txt, ctx = ctxs[key]
-                        if ctx is None:                   # страницы нет в базе — проверить нечем
-                            note(field, m, clause, nums, "не проверяется: страницы нет в базе (том не в проекте / скан)")
-                            continue
-                        found = [lbl for _raw, c, fam, lbl in nums
-                                 if c in ctx.nums or ctx._rounded(c, None) or (fam and ctx.converted(c, fam))]
-                        if found:                         # число при ссылке на странице есть
-                            note(field, m, clause, nums, "подтверждена: число на странице ±1", found)
-                            continue
-                        where = _pref_elsewhere(rec, files, near, nums, claim)
-                        if not where and _pref_phrase_on(claim, txt):
-                            note(field, m, clause, nums, "не помечена: чисел на странице ±1 нет, но фраза предложения "
-                                                         "на ней есть")
-                            continue                      # страница та: фраза предложения на ней есть
-                        note(field, m, clause, nums, "ПОМЕЧЕНА" + (f": {where}" if where else ""))
-                        ref = m.group(0).strip()
-                        k2 = (field, tok, tuple(ps), ref)
-                        if k2 in seen:
-                            continue
-                        seen.add(k2)
-                        out.append({"vol": tok, "pages": ps, "field": field, "ref": ref,
-                                    "after": clause[m.end(): m.end() + 30],
-                                    "nums": [x[3] for x in nums][:6], "where": where})
+                            segs[bisect_right(bounds, nm.start())].append(chk)
+                    # числа стоят ЗА ссылками: до первой ссылки чисел нет, за последней — есть (R3-04)
+                    after_style = aligned and not segs[0] and bool(segs[k])
+                    part: list[dict] = []
+                    for ri, m in enumerate(refs):
+                        ps = _pref_pages(m.group("pg"), m.group("tail"))
+                        files = vf.get(m.group("vol")) or []
+                        part.append({"field": field, "m": m, "clause": clause, "claim": claim, "derived": derived,
+                                     "vol": m.group("vol"), "pages": ps, "files": files,
+                                     "near": {q for p in ps for q in (p - 1, p, p + 1) if q > 0},
+                                     "own": [], "extra": [], "group": [],
+                                     "skip": "" if aligned else "не проверяется: запись ссылок в предложении неоднозначна"})
+                    # ссылки подряд («том 6.2 (стр. 81-82) и том 6.3 (стр. 79)», «…стр. 80, том 6.2, стр. 76») — группа с
+                    # общими числами: между ними нет ни чисел, ни слов длиннее трёх букв (кроме «также»)
+                    gi = 0
+                    while aligned and gi < k:
+                        gj = gi
+                        while gj + 1 < k and not segs[gj + 1] and \
+                                _pref_glued(cn[refs_n[gj].end(): _pref_span(cn, refs_n[gj + 1])[0]]):
+                            gj += 1
+                        group = part[gi: gj + 1]
+                        if after_style:                   # «По тому 6.1 (стр. 80) … 63,08 т, по тому 6.2 (стр. 76) — 53,29 т»
+                            cand, extra = segs[gj + 1], []
+                        elif segs[gi]:                    # «63,08 т (том 6.1, стр. 80) и 53,29 т (том 6.2, стр. 76)»
+                            cand = segs[gi]               # числа за последней ссылкой её подтвердят, но не опровергнут
+                            extra = [x for x in segs[k] if x] if gj == k - 1 else []
+                        else:                             # своих чисел нет; за последней ссылкой — ничьи: её
+                            cand, extra = (segs[k] if gj == k - 1 else []), []
+                        for it in group:
+                            it["own"], it["extra"], it["group"] = [x for x in cand if x], extra, group
+                        gi = gj + 1
+                    items += part
+                for idx, it in enumerate(items):
+                    m, nums = it["m"], it["own"]
+                    if it["skip"]:
+                        note(it, it["skip"])
+                        continue
+                    if not nums:
+                        note(it, "не проверяется: при ссылке нет чисел (с единицей или от 3 значащих цифр)")
+                        continue
+                    if it["derived"]:                     # оценка / сумма — числа на странице дословно не будет
+                        note(it, "не проверяется: оценка или сумма («около», «всего», «итого»)", nums)
+                        continue
+                    key, pc = page_ctx(it)
+                    if pc[1] is None:                     # страницы нет в базе — проверить нечем
+                        note(it, "не проверяется: страницы нет в базе (том не в проекте / скан)", nums)
+                        continue
+                    found = list(dict.fromkeys(x[3] for x in nums + it["extra"] if on(key, pc, x)))
+                    if found:                             # число при ссылке на странице есть
+                        note(it, "подтверждена: число на странице ±1", nums, found)
+                        continue
+                    # R3-04: «не найдено» — только число, которого нет на страницах НИ ОДНОЙ ссылки предложения (ближайшие
+                    # по тексту ссылки — первыми; не больше _PREF_OTHERS_MAX разных страниц)
+                    others: dict[tuple, list] = {}
+                    for d in range(1, min(len(items), 4 * _PREF_OTHERS_MAX) + 1):
+                        for j in (idx - d, idx + d):
+                            if 0 <= j < len(items) and len(others) < _PREF_OTHERS_MAX:
+                                k2, pc2 = page_ctx(items[j])
+                                if k2 != key and pc2[1] is not None:
+                                    others.setdefault(k2, pc2)
+                    rest = [x for x in nums if not any(on(k2, pc2, x) for k2, pc2 in others.items())]
+                    if not rest:
+                        note(it, "не помечена: числа стоят на страницах других ссылок предложения", nums)
+                        continue
+                    if len(it["group"]) > 1 and (len(it["group"]) > _PREF_OTHERS_MAX or
+                                                 any(page_ctx(o)[1][1] is None for o in it["group"])):
+                        note(it, "не помечена: числа общие для нескольких ссылок, страниц одной из них нет в базе", nums)
+                        continue
+                    where = _pref_elsewhere(rec, it["files"], it["near"], rest, it["claim"])
+                    if not where and (key, it["claim"]) not in ph_memo:
+                        ph_memo[(key, it["claim"])] = _pref_phrase_on(it["claim"], pc[0])
+                    if not where and ph_memo[(key, it["claim"])]:
+                        note(it, "не помечена: чисел на странице ±1 нет, но фраза предложения на ней есть", nums)
+                        continue                          # страница та: фраза предложения на ней есть
+                    note(it, "ПОМЕЧЕНА" + (f": {where}" if where else ""), rest)
+                    ref = m.group(0).strip()
+                    k3 = (it["field"], it["vol"], tuple(it["pages"]), ref)
+                    if k3 in seen:
+                        continue
+                    seen.add(k3)
+                    out.append({"vol": it["vol"], "pages": it["pages"], "field": it["field"], "ref": ref,
+                                "after": it["clause"][m.end(): m.end() + 30],
+                                "nums": list(dict.fromkeys(x[3] for x in rest))[:6], "where": where})
     return out
 
 
@@ -5312,9 +5429,22 @@ def page_ref_label(r: dict) -> str:
     return f"том {r.get('vol')}, стр. {_pref_pages_txt(r.get('pages') or [])}"
 
 
+def _pref_values(r: dict, limit: int = 3) -> list[str]:
+    """Значения записи, которых на странице нет (без скобок — пометка сама в квадратных скобках)."""
+    vals = [re.sub(r"[\[\]\n]", " ", str(x)).strip() for x in (r.get("nums") or [])]
+    return [v for v in dict.fromkeys(vals) if v][:limit]
+
+
 def page_ref_mark(r: dict) -> str:
-    """Пометка у ссылки в тексте: «[⚠ на стр. 81–82 тома 6.2 не найдено]»."""
-    return f"[⚠ на стр. {_pref_pages_txt(r.get('pages') or [])} тома {r.get('vol')} не найдено]"
+    """Пометка у ссылки в тексте — называет, что не найдено (R3-10): «[⚠ значение 63,08 т на стр. 81–82 тома 6.2 не
+    найдено — сверить]», «[⚠ значения 63,08 т, 70,08 м³ на стр. 81–82 тома 6.2 не найдены — сверить]»."""
+    where = f"на стр. {_pref_pages_txt(r.get('pages') or [])} тома {r.get('vol')}"
+    vals = _pref_values(r)
+    if not vals:
+        return f"[⚠ {where} не найдено — сверить]"
+    if len(vals) == 1:
+        return f"[⚠ значение {vals[0]} {where} не найдено — сверить]"
+    return f"[⚠ значения {', '.join(vals)} {where} не найдены — сверить]"
 
 
 def page_refs_text(a: dict, recs: list[dict] | None = None) -> str:
@@ -5324,9 +5454,11 @@ def page_refs_text(a: dict, recs: list[dict] | None = None) -> str:
         return ""
     parts = []
     for r in recs:
-        s = f"{page_ref_label(r)} — на этих страницах нет чисел предложения ({'; '.join(r.get('nums') or [])})"
+        vals = _pref_values(r, 6)
+        what = ("значения " + vals[0] if len(vals) == 1 else "значений " + ", ".join(vals)) if vals else "чисел предложения"
+        s = f"{page_ref_label(r)} — {what} на этих страницах (и соседних) нет"
         if r.get("where"):
-            s += f"; {r['where']}"
+            s += f"; по базе {r['where']}"
         if s not in parts:
             parts.append(s)
     return "ссылка на страницу не подтверждена: " + "; ".join(parts)

@@ -51,6 +51,7 @@ def proj(tmp_path, monkeypatch):
     getattr(V, "use_project", lambda p: None)(None)
 
 
+MARK3 = "[⚠ значения 63,08 т, 70,08 м³ на стр. 81–82 тома 6.2 не найдены — сверить]"   # круг 2 (R3-10)
 S3 = ("В том 6.2 (стр. 81-82) и том 6.3 (стр. 79) указаны объемы отходов корчевания пней (1 52 110 02 21 5) в количестве "
       "63,08 т (70,08 м³) и 16,0 т (9,6 м³) соответственно.")
 
@@ -70,7 +71,8 @@ def test_opochka_3_value_of_another_volume_is_marked(proj):
     got = V.page_refs_unconfirmed(proj, _a())
     assert [(r["vol"], r["pages"], r["field"], r["ref"]) for r in got] == [("6.2", [81, 82], "answer", "том 6.2 (стр. 81-82)")]
     assert got[0]["where"] == "63,08 т — том 6.1, стр. 80" and "63,08 т" in got[0]["nums"]
-    assert V.page_ref_mark(got[0]) == "[⚠ на стр. 81–82 тома 6.2 не найдено]"
+    assert got[0]["nums"] == ["63,08 т", "70,08 м³"]            # числа тома 6.3 (16,0; 9,6) к этой ссылке не относятся
+    assert V.page_ref_mark(got[0]) == MARK3
     txt = V.page_refs_text({V.PAGE_REF_FIELD: got})
     assert txt.startswith("ссылка на страницу не подтверждена: том 6.2, стр. 81–82") and "том 6.1, стр. 80" in txt
 
@@ -112,7 +114,7 @@ def test_nothing_of_sentence_on_page_is_marked(proj):
     a = _a(answer="Расход битума составляет 4521,7 т (том 3.1.1, стр. 40, 41).")
     got = V.page_refs_unconfirmed(proj, a)
     assert [(r["vol"], r["pages"], r["where"]) for r in got] == [("3.1.1", [40, 41], "")]
-    assert V.page_ref_mark(got[0]) == "[⚠ на стр. 40–41 тома 3.1.1 не найдено]"
+    assert V.page_ref_mark(got[0]) == "[⚠ значение 4521,7 т на стр. 40–41 тома 3.1.1 не найдено — сверить]"
 
 
 def test_expert_fields_and_program_prefix_are_not_checked(proj):
@@ -137,15 +139,15 @@ def test_reflag_sets_and_clears_field_and_marks_everywhere(proj):
     V._reflag(proj, [a], texts)
     assert [r["vol"] for r in a[V.PAGE_REF_FIELD]] == ["6.2"]
     marked = AT.mark_text(a["answer"], a)
-    assert "том 6.2 (стр. 81-82) [⚠ на стр. 81–82 тома 6.2 не найдено] и том 6.3" in marked
+    assert "том 6.2 (стр. 81-82) " + MARK3 + " и том 6.3" in marked
     # вместе с пометкой «другой том» (A-03), которая встаёт внутрь ссылки: «том 6.3 [⚠ другой том ООС] (стр. 79)»
     b = dict(a, foreign_volume_refs=["6.2", "6.3"], target_volumes=["6.1"])
     mb = AT.mark_text(b["answer"], b)
-    assert "том 6.2 [⚠ другой том ООС] (стр. 81-82) [⚠ на стр. 81–82 тома 6.2 не найдено] и том 6.3 [⚠" in mb
+    assert "том 6.2 [⚠ другой том ООС] (стр. 81-82) " + MARK3 + " и том 6.3 [⚠" in mb
     assert AT.mark_text(mb, b) == mb
-    assert marked.count("[⚠ на стр.") == 1 and AT.mark_text(marked, a) == marked        # один раз, повторно не ставится
+    assert marked.count("[⚠ значени") == 1 and AT.mark_text(marked, a) == marked        # один раз, повторно не ставится
     assert "ссылка на страницу не подтверждена: том 6.2, стр. 81–82" in AT.review_flags(a)
-    assert "[⚠ на стр. N тома X не найдено]" in AT.LEGEND
+    assert AT.MARK_PREF_SAMPLE == "[⚠ значение … на стр. N тома X не найдено — сверить]" and AT.MARK_PREF_SAMPLE in AT.LEGEND
     assert S._page_refs_text(a).startswith("ссылка на страницу не подтверждена: том 6.2, стр. 81–82")
     html = (__import__("pathlib").Path(S.__file__).parent / "index.html").read_text(encoding="utf-8")
     assert "a.page_refs_text" in html
@@ -154,7 +156,7 @@ def test_reflag_sets_and_clears_field_and_marks_everywhere(proj):
     assert json.dumps(a, ensure_ascii=False, sort_keys=True) == snap                      # повторная перепроверка — то же
     a["answer"] = "В томе 6.2 (стр. 76) указаны объёмы отходов корчевания пней в количестве 53,29 т (59,212 м³)."
     V._reflag(proj, [a], texts)
-    assert V.PAGE_REF_FIELD not in a and "[⚠ на стр." not in AT.mark_text(a["answer"], a)
+    assert V.PAGE_REF_FIELD not in a and "[⚠ значени" not in AT.mark_text(a["answer"], a)
 
 
 def test_mark_goes_to_the_checked_occurrence_only():
@@ -164,7 +166,7 @@ def test_mark_goes_to_the_checked_occurrence_only():
     r = {"vol": "6.2", "pages": [81, 82], "field": "answer", "ref": "том 6.2 (стр. 81-82)",
          "after": " и том 6.3 (стр. 79) указаны о", "nums": ["63,08 т"], "where": ""}
     a = {"page_refs_unconfirmed": [r]}
-    mark = "[⚠ на стр. 81–82 тома 6.2 не найдено]"
+    mark = "[⚠ значение 63,08 т на стр. 81–82 тома 6.2 не найдено — сверить]"
     t = "В том 6.2 (стр. 81-82) и том 6.3 (стр. 79) указаны объемы. Кроме того, том 6.2 (стр. 81-82) описывает площадки."
     m = AT._mark_pref(t, a)
     assert m == t.replace("В том 6.2 (стр. 81-82)", "В том 6.2 (стр. 81-82) " + mark, 1) and m.count(mark) == 1
@@ -192,7 +194,7 @@ def test_shall_with_unconfirmed_page_ref_goes_manual_not_into_volume(proj):
     DW._struct_to_hint(e, demote=True)
     assert e["mode"] == "manual" and e["hint"] == why
     ms = DW._mark_src(a, "", "6.2")
-    assert "[⚠ на стр. 81 тома 6.2 не найдено]" in DW._marked(shall, {"mark_src": ms})
+    assert "[⚠ значение 63,08 т на стр. 81 тома 6.2 не найдено — сверить]" in DW._marked(shall, {"mark_src": ms})
     assert "⚠" not in shall                                                              # сам текст правки не меняется
 
 
