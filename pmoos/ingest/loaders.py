@@ -9,7 +9,8 @@
 Возвращаемая единица — «страница» документа:
   {"loc": "стр. 12" | "лист 'Расчёт'" | "абз. 40", "text": "...", "is_table": bool}
 loc нужен для провенанса «Источник: файл, страница».
-Таблицы (v0.63): PDF — «стр. 12 (таблица)», DOCX — «абз. ~40 (таблица 3)» (абзац перед таблицей и её номер в документе);
+Таблицы (v0.63): PDF — «стр. 12 (таблица)», DOCX — «абз. ~40 (таблица 3)» (абзац перед таблицей и её номер в документе;
+вложенная в ячейку таблица — «таблица 3.1»);
 первая строка текста таблицы — её подпись («Таблица N …»), если она найдена над таблицей. Необязательное поле
 "header" — подпись и строки шапки таблицы: нарезка приклеивает их к продолжениям разрезанной таблицы.
 """
@@ -283,24 +284,48 @@ def extract_docx(path: Path) -> list[Page]:
     таблицей, K — номер таблицы в документе. Первая строка единицы-таблицы — её подпись («Таблица 3.4. Перечень …»),
     если она стоит в коротких абзацах прямо над таблицей (до шести). Объединённая ячейка даёт текст один раз (на остальных местах —
     пустые ячейки, графы не съезжают). До v0.63 все таблицы шли после всего текста с местом «таблица K» и без подписи —
-    программа не могла связать таблицу тома DOCX с её названием и периодом; такой индекс читается, как раньше."""
+    программа не могла связать таблицу тома DOCX с её названием и периодом; такой индекс читается, как раньше.
+
+    Круг 2 (R63C-02): текст абзаца и ячейки собирается своим обходом (_docx_par_text) — с результатами полей (номер
+    подписи, вставленной командой Word «Вставить название»), вставками режима исправлений, гиперссылками; удалённый в
+    режиме исправлений текст не читается. Абзацы и таблицы внутри элементов управления содержимым читаются на своих
+    местах. Большая таблица, вложенная в ячейку другой (таблица-«подложка»), — отдельная единица «таблица K.M»."""
     try:
         import docx  # python-docx
     except Exception as e:  # pragma: no cover
         raise RuntimeError("Не установлен python-docx") from e
-    from docx.oxml.ns import qn
-    from docx.text.paragraph import Paragraph
     d = docx.Document(str(path))
     pages: list[Page] = []
     buf: list[str] = []
     recent: list[str] = []      # последние непустые абзацы перед таблицей (подпись)
     para_idx = 0
     ti = 0
-    w_p, w_tbl = qn("w:p"), qn("w:tbl")
-    for el in d.element.body.iterchildren():
-        if el.tag == w_p:
+    n_tab = n_cap = 0
+    # текст абзацев — один раз; None — таблица. Подписи под таблицами (а не над) — свойство документа в целом
+    blocks = [(el, _docx_par_text(el).strip() if el.tag == _W_P else None) for el in _docx_blocks(d.element.body)]
+    texts = [t for _el, t in blocks]
+    below = _docx_captions_below(texts)
+
+    def emit(rows: list[list], n_head: int, cap: str, num: str) -> bool:
+        nonlocal n_tab, n_cap
+        lines = [_row_line(r) for r in rows]
+        keep = [k for k, ln in enumerate(lines) if ln.strip()]
+        if not keep:
+            return False
+        head = [lines[k] for k in keep if k < n_head]
+        unit: Page = {"loc": f"абз. ~{max(para_idx, 1)} (таблица {num})",
+                      "text": "\n".join(([cap] if cap else []) + [lines[k] for k in keep]), "is_table": True}
+        glue = _glue_header(cap, head)
+        if glue:
+            unit["header"] = glue
+        pages.append(unit)
+        n_tab += 1
+        n_cap += 1 if cap else 0
+        return True
+
+    for bi, (el, t) in enumerate(blocks):
+        if t is not None:
             para_idx += 1
-            t = (Paragraph(el, d).text or "").strip()
             if t:
                 buf.append(t)
                 recent = (recent + [t])[-6:]
@@ -308,28 +333,28 @@ def extract_docx(path: Path) -> list[Page]:
             if sum(len(x) for x in buf) > 1500:
                 pages.append({"loc": f"абз. ~{para_idx}", "text": "\n".join(buf), "is_table": False})
                 buf = []
-        elif el.tag == w_tbl:
+        else:
             ti += 1
-            rows, n_head = _docx_table_rows(el)
-            lines = [_row_line(r) for r in rows]
-            keep = [k for k, ln in enumerate(lines) if ln.strip()]
-            if not keep:
+            nested: list[dict] = []
+            rows, n_head = _docx_table_rows(el, nested)
+            if not any(_row_line(r).strip() for r in rows) and not nested:
                 recent = []
                 continue
             if buf:             # текст до таблицы — отдельной единицей: таблица встаёт на своё место
                 pages.append({"loc": f"абз. ~{para_idx}", "text": "\n".join(buf), "is_table": False})
                 buf = []
-            cap = _caption_of(recent)
-            head = [lines[k] for k in keep if k < n_head]
-            unit: Page = {"loc": f"абз. ~{max(para_idx, 1)} (таблица {ti})",
-                          "text": "\n".join(([cap] if cap else []) + [lines[k] for k in keep]), "is_table": True}
-            glue = _glue_header(cap, head)
-            if glue:
-                unit["header"] = glue
-            pages.append(unit)
+            cap = _docx_caption_under(texts, bi) if below else _caption_of(recent)
+            own = emit(rows, n_head, cap, str(ti))
+            for m, nt in enumerate(nested, start=1):
+                # подпись вложенной таблицы — из абзацев её ячейки над ней; у таблицы-«подложки» без своего текста —
+                # подпись, стоящая над подложкой
+                emit(nt["rows"], nt["head"], _caption_of(nt["recent"]) or ("" if own else cap), f"{ti}.{m}")
             recent = []
     if buf:
         pages.append({"loc": f"абз. ~{para_idx}", "text": "\n".join(buf), "is_table": False})
+    if n_tab:
+        print(f"[loaders] {path.name}: таблиц Word {n_tab}, из них с подписью «Таблица N» "
+              f"{'под таблицей (так оформлен документ)' if below else 'над таблицей'} — {n_cap}", flush=True)
     return pages
 
 
@@ -451,6 +476,7 @@ TABLE_CAPTION_MAX = 400            # предел длины подписи, к�
 TABLE_GLUE_CAPTION_MAX = 200       # … и в шапке, приклеиваемой к продолжениям разрезанной таблицы
 TABLE_GLUE_MAX = 600               # предел длины всей приклейки (подпись + строки шапки)
 _T_CAPTION_RX = re.compile(r"^\s*(?:Таблица\s*(?:№\s*)?\d|(?:Продолжение|Окончание)\s+таблицы\s*(?:№\s*)?\d)", re.I)
+_T_BARE_CAPTION_RX = re.compile(r"\s*Таблица\s*(?:№\s*)?\d+(?:\.\d+)*\s*[.:–—-]?\s*", re.I)   # подпись из одного номера
 _T_NUMLIKE_RX = re.compile(r"[\d\s.,;:%+\-–—/()]*")
 _T_LETTER_RX = re.compile(r"[^\W\d_]")
 _T_HYPH_END_RX = re.compile(r"[А-Яа-яЁёA-Za-z]-$")
@@ -521,62 +547,181 @@ def _glue_header(cap: str, head_lines: list[str]) -> str:
     return glue if len(glue) <= TABLE_GLUE_MAX else ""
 
 
+def _docx_captions_below(texts: list) -> bool:
+    """Подписи таблиц в документе стоят ПОД таблицами? texts — блоки документа по порядку: текст абзаца, None —
+    таблица. Голоса: подпись «Таблица N …» не сразу после таблицы, а таблица — в пределах шести блоков за ней — «над»;
+    подпись сразу после таблицы, а следующей таблицы рядом нет — «под». Подпись между двумя таблицами голоса не даёт.
+    «Под» — только при перевесе (обычный том — «над»; одна подпись без таблицы после неё, например к таблице-рисунку,
+    порядок не меняет)."""
+    seq = [t for t in texts if t is None or t]
+    n = len(seq)
+    nxt = [n + 10] * n                       # ближайшая таблица после блока
+    last = n + 10
+    for k in range(n - 1, -1, -1):
+        nxt[k] = last
+        if seq[k] is None:
+            last = k
+    above = under = 0
+    for k, t in enumerate(seq):
+        if t is None or len(t) > TABLE_CAPTION_MAX * 3 // 2 or not _T_CAPTION_RX.match(t):
+            continue
+        after_table = k > 0 and seq[k - 1] is None
+        near = nxt[k] - k <= 6
+        if near and not after_table:
+            above += 1
+        elif after_table and not near:
+            under += 1
+    return under > above
+
+
+def _docx_caption_under(texts: list, k: int) -> str:
+    """Подпись под таблицей (блок k): первый непустой абзац после неё, если это «Таблица N …»; у подписи из одного
+    номера («Таблица 5.10.») название — следующий короткий абзац."""
+    for j in range(k + 1, min(len(texts), k + 4)):
+        if texts[j] is None:
+            return ""
+        if texts[j]:
+            cap = texts[j]
+            if _T_BARE_CAPTION_RX.fullmatch(cap):
+                nx = next((t for t in texts[j + 1:j + 3] if t is None or t), None)
+                if nx and len(nx) <= TABLE_CAPTION_MAX * 3 // 2 and not _T_CAPTION_RX.match(nx):
+                    cap = cap.rstrip() + " " + nx
+            return _caption_of([cap])
+    return ""
+
+
 # ───────────── v0.63 (C-09): таблица DOCX ─────────────
-def _docx_cell_text(tc) -> str:
-    """Текст ячейки: её абзацы через пробел (перевод строки внутри ячейки рвал бы строку таблицы); вложенная таблица —
-    следом, её строки через «; », ячейки через « / » (раньше вложенные таблицы не читались вовсе)."""
-    from docx.oxml.ns import qn
-    from docx.text.paragraph import Paragraph
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_W_P, _W_TBL, _W_TR, _W_TC, _W_SDT = _W + "p", _W + "tbl", _W + "tr", _W + "tc", _W + "sdt"
+_W_VAL = _W + "val"
+# что не входит в видимый текст абзаца: свойства (в w:pPr/w:tabs лежат описания позиций табуляции — не знаки),
+# удалённое в режиме исправлений, надписи и рамки (это другие абзацы), запасная копия mc:Fallback, коды полей
+_DOCX_SKIP = frozenset({_W + "pPr", _W + "rPr", _W + "txbxContent", _W + "del", _W + "moveFrom", _W + "instrText",
+                        _W + "delText", _W + "delInstrText", _W + "fldData",
+                        "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"})
+
+
+def _docx_par_text(p) -> str:
+    """Видимый текст абзаца Word (элемент w:p) — как его видит читатель документа с принятыми исправлениями.
+    Берётся: текст прогонов; РЕЗУЛЬТАТЫ ПОЛЕЙ — простых (w:fldSimple) и составных (w:fldChar: текст между «separate» и
+    «end»; код поля w:instrText не берётся) — номер подписи «Таблица N», вставленной командой «Вставить название»,
+    лежит в поле SEQ, и python-docx его не отдаёт: подпись читалась «Таблица  – Перечень…» и подписью не признавалась;
+    вставки режима исправлений (w:ins, w:moveTo), гиперссылки, w:smartTag, строчные элементы управления; табуляция,
+    перевод строки, неразрывный дефис. Не берётся: удалённое в режиме исправлений (w:del, w:moveFrom), мягкий перенос,
+    текст надписей и рамок (w:txbxContent), запасная копия mc:Fallback. Обход без рекурсии, за один проход."""
+    w_t, w_tab, w_br, w_cr, w_nbh, w_type = _W + "t", _W + "tab", _W + "br", _W + "cr", _W + "noBreakHyphen", _W + "type"
+    out: list[str] = []
+    stack = [iter(p)]
+    while stack:
+        for ch in stack[-1]:
+            tag = ch.tag
+            if not isinstance(tag, str) or tag in _DOCX_SKIP:
+                continue
+            if tag == w_t:
+                out.append(ch.text or "")
+            elif tag == w_tab:
+                out.append("\t")
+            elif tag == w_cr or (tag == w_br and ch.get(w_type) in (None, "textWrapping")):
+                out.append("\n")
+            elif tag == w_nbh:
+                out.append("-")
+            elif len(ch):
+                stack.append(iter(ch))
+                break
+        else:
+            stack.pop()
+    return "".join(out)
+
+
+def _docx_blocks(parent, inner: str = ""):
+    """Абзацы и таблицы (или строки / ячейки таблицы — inner = «tr» / «tc») в порядке документа: элементы управления
+    содержимым (w:sdt → w:sdtContent) и w:customXml раскрываются — раньше таблица или абзац внутри них не читались."""
+    want = (_W + inner,) if inner else (_W_P, _W_TBL)
+    stack = [iter(parent)]
+    while stack:
+        for el in stack[-1]:
+            tag = el.tag
+            if tag in want:
+                yield el
+            elif tag == _W_SDT:
+                c = el.find(_W + "sdtContent")
+                if c is not None:
+                    stack.append(iter(c))
+                    break
+            elif tag == _W + "customXml":
+                stack.append(iter(el))
+                break
+        else:
+            stack.pop()
+
+
+def _docx_cell_text(tc, nested: list | None = None) -> str:
+    """Текст ячейки: её абзацы через пробел (перевод строки внутри ячейки рвал бы строку таблицы). Вложенная таблица:
+    маленькая (одна строка или одна графа) — следом в ту же ячейку, строки через «; », ячейки через « / »; большая
+    (от двух строк и двух граф; nested задан) — отдельной записью в nested: это таблица-«подложка», и её содержимое —
+    настоящая таблица тома (в одной ячейке 57 строк «Перечня» пропадали для разбора)."""
     parts: list[str] = []
-    for ch in tc.iterchildren():
-        if ch.tag == qn("w:p"):
+    recent: list[str] = []
+    for ch in _docx_blocks(tc):
+        if ch.tag == _W_P:
             # перевод строки внутри абзаца ячейки (w:br) — тоже граница строки: «7,3787000E-» ⏎ «09»
-            parts += [x for x in (_T_SPACE_RX.sub(" ", s).strip() for s in (Paragraph(ch, None).text or "").split("\n")) if x]
-        elif ch.tag == qn("w:tbl"):
-            rows, _n = _docx_table_rows(ch)
+            lines = [x for x in (_T_SPACE_RX.sub(" ", s).strip() for s in _docx_par_text(ch).split("\n")) if x]
+            parts += lines
+            recent = (recent + lines)[-6:]
+        else:
+            pos = len(nested) if nested is not None else 0
+            rows, n_head = _docx_table_rows(ch, nested)
+            filled = [r for r in rows if any((c or "").strip() for c in r)]
+            if nested is not None and len(filled) >= 2 and any(sum(1 for c in r if (c or "").strip()) >= 2 for r in filled):
+                nested.insert(pos, {"rows": rows, "head": n_head, "recent": list(recent)})
+                recent = []
+                continue
             inner = "; ".join(" / ".join(c for c in (x or "" for x in r) if c.strip()) for r in rows)
             if inner.strip(" ;"):
                 parts.append(inner.strip(" ;"))
     return _join_lines(parts)
 
 
-def _docx_table_rows(tbl) -> tuple[list[list], int]:
+def _docx_table_rows(tbl, nested: list | None = None) -> tuple[list[list], int]:
     """Таблица Word (элемент w:tbl) → (строки [ячейка | None, …], число строк шапки). Ячейка, объединённая по
     горизонтали (gridSpan), даёт текст один раз и None на остальных местах; продолжение объединения по вертикали
-    (vMerge) — None. Шапка — строки с признаком «повторять как заголовок» либо первая строка с её объединёнными по
-    вертикали продолжениями, если в них только названия граф (_header_like); иначе 0 (шапку ищет chunking.table_header)."""
-    from docx.oxml.ns import qn
-    w_tr, w_tc, w_val = qn("w:tr"), qn("w:tc"), qn("w:val")
+    (vMerge) — None. Строка, удалённая в режиме исправлений, не читается. Шапка — строки с признаком «повторять как
+    заголовок» либо первая строка с её объединёнными по вертикали продолжениями, если в них только названия граф
+    (_header_like); иначе 0 (шапку ищет chunking.table_header). nested — куда складывать большие вложенные таблицы."""
     rows: list[list] = []
     marked = 0                 # строк подряд с начала с признаком w:tblHeader
     span_end = 0               # до какой строки тянутся ячейки первой строки, объединённые по вертикали
     open_cols: set[int] = set()
-    for ri, tr in enumerate(tbl.iterchildren(w_tr)):
+    ri = -1
+    for tr in _docx_blocks(tbl, "tr"):
+        tr_pr = tr.find(_W + "trPr")
+        if tr_pr is not None and tr_pr.find(_W + "del") is not None:
+            continue           # строка удалена в режиме исправлений
+        ri += 1
         row: list = []
-        tr_pr = tr.find(qn("w:trPr"))
         if tr_pr is not None:
-            gb = tr_pr.find(qn("w:gridBefore"))
-            if gb is not None and str(gb.get(w_val) or "").isdigit():
-                row += [None] * int(gb.get(w_val))
-            if tr_pr.find(qn("w:tblHeader")) is not None and marked == ri:
+            gb = tr_pr.find(_W + "gridBefore")
+            if gb is not None and str(gb.get(_W_VAL) or "").isdigit():
+                row += [None] * min(int(gb.get(_W_VAL)), 64)
+            if tr_pr.find(_W + "tblHeader") is not None and marked == ri:
                 marked = ri + 1
         cont_cols: set[int] = set()
-        for tc in tr.iterchildren(w_tc):
+        for tc in _docx_blocks(tr, "tc"):
             span, vm = 1, None
-            tc_pr = tc.find(qn("w:tcPr"))
+            tc_pr = tc.find(_W + "tcPr")
             if tc_pr is not None:
-                gs = tc_pr.find(qn("w:gridSpan"))
-                if gs is not None and str(gs.get(w_val) or "").isdigit():
-                    span = max(1, int(gs.get(w_val)))
-                v = tc_pr.find(qn("w:vMerge"))
+                gs = tc_pr.find(_W + "gridSpan")
+                if gs is not None and str(gs.get(_W_VAL) or "").isdigit():
+                    span = max(1, min(int(gs.get(_W_VAL)), 64))
+                v = tc_pr.find(_W + "vMerge")
                 if v is not None:
-                    vm = str(v.get(w_val) or "continue")
+                    vm = str(v.get(_W_VAL) or "continue")
             col = len(row)
             if vm == "continue":
                 row += [None] * span
                 cont_cols.add(col)
             else:
-                row += [_docx_cell_text(tc)] + [None] * (span - 1)
+                row += [_docx_cell_text(tc, nested)] + [None] * (span - 1)
                 if vm == "restart" and ri == 0:
                     open_cols.add(col)
         if ri > 0 and open_cols:

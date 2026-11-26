@@ -667,7 +667,7 @@ _TABLE_SEP_RX = re.compile(r"\s*\|\s*")
 
 
 _OLD_DOCX_TABLE_LOC_RX = re.compile(r"\s*таблица\s+\d+\s*", re.I)                    # загрузчик до v0.63: «таблица 13»
-_DOCX_TABLE_LOC_RX = re.compile(r"\s*абз\.\s*~?\s*\d+\s*\(таблица\s+\d+\)\s*", re.I)   # v0.63: «абз. ~492 (таблица 13)»
+_DOCX_TABLE_LOC_RX = re.compile(r"\s*абз\.\s*~?\s*\d+\s*\(таблица\s+\d+(?:\.\d+){0,3}\)\s*", re.I)   # v0.63: «абз. ~492 (таблица 13)», вложенная — «(таблица 13.1)»
 
 
 def merged_repeats(loc: str) -> bool:

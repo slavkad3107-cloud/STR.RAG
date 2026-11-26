@@ -205,6 +205,12 @@ def _w_lines(units: list[tuple]) -> list[tuple[int | None, str]]:
     return lines
 
 
+def _cap_rest(s: str) -> str:
+    """Название таблицы после «Таблица N»: без тире / двоеточия, которыми номер отделён в подписи одним абзацем
+    («Таблица 5.10 – Перечень отходов…» — так подпись выглядит в томе из Word)."""
+    return (s or "").strip().lstrip("–—-:").strip()
+
+
 class _Lines(list):
     """Строки тома подряд + table_starts: номера строк, с которых начинается шапка таблицы DOCX (после её подписи).
     В тексте PDF подпись и шапка идут подряд, и разбор находит шапку по её первой строке («№», «N», «Код по ФККО»); у
@@ -338,7 +344,7 @@ def parse_waste_tables(units: list[tuple]) -> list[dict]:
                 i += 1
                 continue
             # подпись таблицы и шапка до первой строки «1» с наименованием или итога
-            cap_parts = [mcap.group(2)] if mcap.group(2).strip() else []
+            cap_parts = [_cap_rest(mcap.group(2))] if _cap_rest(mcap.group(2)) else []
             head: list[str] = []
             j = i + 1
             while j < n and j <= i + 40:
@@ -351,8 +357,8 @@ def parse_waste_tables(units: list[tuple]) -> list[dict]:
                     break
                 if is_total(t) and head:
                     break
-                if _W_CAP_RX.match(t):
-                    break
+                if _W_CAP_RX.match(t) or (j in starts and (i + 1) not in starts):
+                    break                   # v0.63: таблица Word без своей подписи чужую (из текста выше) не берёт
                 if not head and not re.match(r"^\s*№", t) and len(cap_parts) < 6 and not _W_HEAD_OK_RX.search(t) \
                         and j not in starts:
                     cap_parts.append(t)
@@ -546,7 +552,7 @@ def parse_fee_tables(units: list[tuple]) -> list[dict]:
         if not mcap:
             i += 1
             continue
-        cap_parts = [mcap.group(2)] if mcap.group(2).strip() else []
+        cap_parts = [_cap_rest(mcap.group(2))] if _cap_rest(mcap.group(2)) else []
         head: list[str] = []
         j = i + 1
         while j < n and j <= i + 60:
@@ -555,7 +561,8 @@ def parse_fee_tables(units: list[tuple]) -> list[dict]:
                 j += 1
                 continue
             if _W_CAP_RX.match(t) or _F_SECTION_RX.match(t) or _F_TOTAL_RX.match(t) or \
-                    (_W_ROWNO_RX.match(t) and head and j + 1 < n and _W_NAME_START_RX.match(lines[j + 1][1].strip() or "x")):
+                    (_W_ROWNO_RX.match(t) and head and j + 1 < n and _W_NAME_START_RX.match(lines[j + 1][1].strip() or "x")) \
+                    or (j in starts and (i + 1) not in starts):        # v0.63: чужая подпись из текста выше
                 break
             if not head and len(cap_parts) < 8 and not re.match(r"^(?:N|№)$", t) and j not in starts:
                 cap_parts.append(t)
@@ -806,7 +813,8 @@ class VolumeTables:
 
     def __init__(self, pk_file: dict[str, str], emis: dict | None = None, waste: dict | None = None,
                  error: str = "", cap_pages: dict | None = None, fee: dict | None = None,
-                 fee_tot: dict | None = None):
+                 fee_tot: dict | None = None, notes: dict | None = None):
+        self.notes = notes or {}             # v0.63: {(вид, ПК): почему таблицы тома DOCX не собрались} — пользователю
         self.pk_file = dict(sorted(pk_file.items()))
         self.emis = emis or {}
         self.waste = waste or {}
@@ -854,10 +862,54 @@ def collect(project: str, pk_file: dict[str, str], corpus: Any = None,
             fee = fee_tables(chunks, pk_file, by_file)
         except Exception:  # noqa: BLE001 — таблица платы не разобралась: у ИИ останется своя с честной пометкой
             fee = {}
-        return VolumeTables(pk_file, emission_tables(chunks, pk_file), waste_tables(chunks, pk_file, by_file),
-                            cap_pages=cap, fee=fee, fee_tot=ftot)
+        emis, waste = emission_tables(chunks, pk_file), waste_tables(chunks, pk_file, by_file)
+        try:
+            notes = docx_notes(by_file, pk_file, emis, waste, fee)
+        except Exception:  # noqa: BLE001 — пояснение вторично
+            notes = {}
+        return VolumeTables(pk_file, emis, waste, cap_pages=cap, fee=fee, fee_tot=ftot, notes=notes)
     except Exception as e:  # noqa: BLE001
         return VolumeTables(pk_file, error=str(e)[:200])
+
+
+# ───────────── v0.63 (круг 2, R63C-02): том DOCX — таблицы есть, а программа их не собрала ─────────────
+_DOCX_NO_CAPTION = ("у таблицы должна быть подпись «Таблица N …» текстом, прямо над таблицей (или под ней, если так "
+                    "оформлен весь том); подпись картинкой, подпись далеко от таблицы и таблица без подписи не читаются — "
+                    "поправьте подпись в томе и загрузите том заново либо перенесите таблицу вручную")
+
+
+def docx_notes(by_file: dict, pk_file: dict[str, str], emis: dict, waste: dict, fee: dict) -> dict[tuple[str, str], str]:
+    """{(вид, ПК): пояснение} для томов DOCX нового индекса: в томе есть таблицы с графами таблицы отходов («Код по
+    ФККО» + количество) или платы («ставка» + «плата»), а таблица программы этого вида не собрана; таблица выбросов
+    собрана, но без номера таблицы тома. Раньше такой том молча оставался без таблиц программы."""
+    out: dict[tuple[str, str], str] = {}
+
+    def n_of(tabs: dict, pk: str) -> int:
+        return sum(len(ts) for (p, _per), ts in (tabs or {}).items() if p == pk)
+
+    for pk, f in pk_file.items():
+        tabs = [u for u in (by_file.get(f) or []) if u[2] and len(u) > 3 and ue._DOCX_TABLE_LOC_RX.fullmatch(str(u[3] or ""))]
+        if not tabs:
+            continue
+        w_like, f_like = [], []
+        for u in tabs:
+            head = " ".join((u[1] or "").splitlines()[:4])[:1200]
+            if _F_HEAD_OK_RX.search(head) and _F_HEAD_PAY_RX.search(head):
+                f_like.append(str(u[3]))
+            elif _W_HEAD_OK_RX.search(head) and _W_QTY_RX.search(head) and not _W_HEAD_BAD_RX.search(head):
+                w_like.append(str(u[3]))
+        if w_like and not n_of(waste, pk):
+            out[("waste", pk)] = (f"в томе DOCX есть таблицы с графой «Код по ФККО» ({', '.join(w_like[:3])}"
+                                  f"{' …' if len(w_like) > 3 else ''}), но таблицу отходов программа не собрала: "
+                                  + _DOCX_NO_CAPTION)
+        if f_like and not n_of(fee, pk):
+            out[("fee", pk)] = (f"в томе DOCX есть таблица со ставками платы ({', '.join(f_like[:3])}), но таблицу платы "
+                                "программа не собрала: " + _DOCX_NO_CAPTION)
+        no_num = [t for (p, _per), ts in (emis or {}).items() if p == pk for t in ts if not t.get("table_no")]
+        if no_num:
+            out[("emis", pk)] = (f"у таблицы выбросов тома DOCX не найдена подпись «Таблица N …» (таблиц: "
+                                 f"{len(no_num)}) — номер таблицы тома в подписи таблицы программы не указан")
+    return out
 
 
 # ─────────────────────────── markdown ───────────────────────────
