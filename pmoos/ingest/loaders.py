@@ -203,6 +203,7 @@ def extract_pdf(path: Path, *, ocr: bool = True, min_text_chars: int = 200,
                     print(f"[loaders] рендер стр. {i} в {path.name}: {e}", flush=True)
     finally:
         doc.close()
+    grid_tables.finish()
 
     if ocr_jobs:
         import os as _os
@@ -272,9 +273,12 @@ def extract_pdf(path: Path, *, ocr: bool = True, min_text_chars: int = 200,
     for i in sorted(grid_tables.units):     # pdfplumber недоступен / сорвался — таблицы сетки всё равно в индекс
         pages.extend(grid_tables.units[i])
     if grid_tables.stat["pages"]:
-        print(f"[loaders] {path.name}: страниц с восстановленной кодировкой шрифта {grid_tables.stat['pages']}, таблиц по "
-              f"линиям сетки {grid_tables.stat['tables']}" + (f" (без шапки — не взято: {grid_tables.stat['no_header']})"
-                                                             if grid_tables.stat["no_header"] else ""), flush=True)
+        st = grid_tables.stat
+        skipped = [f"{what}: {st[k]}" for k, what in (("no_header", "без шапки — не взято"),
+                                                       ("no_title", "без подписи и текста над таблицей — не взято"),
+                                                       ("limit", "страниц сверх предела линий или времени")) if st[k]]
+        print(f"[loaders] {path.name}: страниц с восстановленной кодировкой шрифта {st['pages']}, таблиц по "
+              f"линиям сетки {st['tables']}" + (f" ({'; '.join(skipped)})" if skipped else ""), flush=True)
     return pages
 
 
@@ -748,7 +752,84 @@ def _docx_table_rows(tbl, nested: list | None = None) -> tuple[list[list], int]:
 # таблицы предыдущей страницы с той же сеткой граф). Текст страницы не меняется никогда.
 PDF_TABLE_MAX_DRAWINGS = 20000     # страница-чертёж (десятки тысяч линий): сетку таблиц не ищем
 PDF_TABLE_BUDGET_S = 900.0         # предел времени поиска таблиц на один файл; дальше страницы — без таблиц сетки
+# круг 2 (R63C-05): время поиска растёт не от числа фигур, а от числа ячеек (сетка 200×40 — полминуты, 300×60 — не
+# дождаться) и отрезков (штриховка из 15 000 линий — больше минуты). Страница оценивается ДО поиска; у томов Опочки
+# наибольшее — 1 324 отрезка и 1 862 «ячейки». Между PDF_TABLE_WATCH пределов и пределом поиск идёт под часовым.
+PDF_TABLE_MAX_SEGMENTS = 5000      # отрезков сетки (горизонтальных и вертикальных) на странице
+PDF_TABLE_MAX_CELLS = 5000         # оценка числа ячеек: уровней горизонтальных линий × вертикальных
+PDF_TABLE_WATCH = 0.4              # доля предела, с которой поиск идёт с пределом времени на страницу
+PDF_TABLE_PAGE_S = 20.0            # предел времени поиска таблиц на одной странице, с
+PDF_TITLE_MAX = 200                # предел длины текста над таблицей, который ставится её названием
 _PDF_EDGE_WORD_RX = re.compile(r"^(?:\d{1,4}|\.+)$")            # номер листа и точки рамки — не текст над/под таблицей
+_PDF_WORD3_RX = re.compile(r"[^\W\d_]{3}")                      # слово из трёх букв — «осмысленный текст»
+_PDF_DIGITS_RX = re.compile(r"\d+")
+
+
+def _pdf_norm_line(s: str) -> str:
+    """Строка для сравнения между страницами: без регистра, числа — «#» («Лист 12» и «Лист 13» — одна строка)."""
+    return _T_SPACE_RX.sub(" ", _PDF_DIGITS_RX.sub("#", (s or "").lower())).strip()
+
+
+def _pdf_grid_cost(page) -> tuple[int, int, int]:
+    """Цена поиска таблиц на странице ДО поиска: (контуров, отрезков сетки, оценка числа ячеек). Отрезок — линия или
+    сторона прямоугольника по горизонтали / вертикали; оценка ячеек — число разных уровней горизонтальных линий на
+    число разных вертикальных (пункт страницы). Один проход по фигурам страницы."""
+    draws = page.get_cdrawings()
+    nseg = 0
+    ys: set[int] = set()
+    xs: set[int] = set()
+    for d in draws:
+        for it in d.get("items") or ():
+            k = it[0]
+            if k == "l":
+                (x0, y0), (x1, y1) = it[1], it[2]
+                if abs(y0 - y1) <= 1.0:
+                    if abs(x0 - x1) > 1.0:
+                        nseg += 1
+                        ys.add(round(y0))
+                elif abs(x0 - x1) <= 1.0:
+                    nseg += 1
+                    xs.add(round(x0))
+            elif k == "re":
+                x0, y0, x1, y1 = it[1][0], it[1][1], it[1][2], it[1][3]
+                if abs(y1 - y0) <= 2.0:
+                    nseg += 1
+                    ys.add(round(y0))
+                elif abs(x1 - x0) <= 2.0:
+                    nseg += 1
+                    xs.add(round(x0))
+                else:
+                    nseg += 4
+                    ys.update((round(y0), round(y1)))
+                    xs.update((round(x0), round(x1)))
+            elif k == "qu":
+                nseg += 4
+    return len(draws), nseg, len(ys) * len(xs)
+
+
+class _PdfTableTimeout(BaseException):
+    """Поиск таблиц на странице идёт дольше предела (BaseException — чтобы его не проглотил «except Exception»
+    внутри библиотеки)."""
+
+
+def _with_deadline(fn, seconds: float):
+    """fn() с пределом времени: часовой (sys.setprofile — на вызовах и возвратах функций Python этого потока)
+    прерывает счёт исключением _PdfTableTimeout. Поиск таблиц PyMuPDF написан на Python, поэтому прерывается; цена
+    часового — примерно вдвое медленнее, поэтому он ставится только на тяжёлые страницы."""
+    import sys as _sys
+    import time as _time
+    end = _time.perf_counter() + seconds
+
+    def watch(frame, event, arg):
+        if _time.perf_counter() > end:
+            raise _PdfTableTimeout()
+
+    old = _sys.getprofile()
+    _sys.setprofile(watch)
+    try:
+        return fn()
+    finally:
+        _sys.setprofile(old)
 
 
 def _pdf_word_lines(ws: list) -> list[list]:
@@ -804,12 +885,18 @@ def _pdf_text_lines(ws: list, decode) -> list[tuple[float, float, str]]:
             for ln in _pdf_word_lines(ws)]
 
 
-def pdf_page_tables(page, decode=None, why: list | None = None) -> list[dict]:
+def pdf_page_tables(page, decode=None, why: list | None = None, info: dict | None = None) -> list[dict]:
     """Таблицы страницы PDF (fitz.Page) по линиям сетки, сверху вниз: [{"rows": [[текст | None, …], …] (None — место
     объединённой ячейки), "ncol", "head" (строк шапки; 0 — шапки нет), "caption", "bbox", "xs" (границы граф),
     "first" / "last" (над / под таблицей на странице нет текста), "cells" (строка, графа, рамка ячейки)}]. Рамка листа, штамп и ненадёжные таблицы не
     возвращаются (см. комментарий выше); страница с поворотом, сбой библиотеки → []. why — список, куда дописываются
-    причины отказа (для проверок): (причина, рамка таблицы)."""
+    причины отказа (для проверок): (причина, рамка таблицы).
+
+    Круг 2 (R63C-01): "title" — текст прямо над таблицей без подписи «Таблица N» (до двух строк, до PDF_TITLE_MAX
+    знаков; строки без слов и строка штампа названием не считаются); "title_top" — ключ названия, если оно — первые
+    строки страницы (так выглядит колонтитул; решает _PdfGridTables.finish); "above" — рамка таблицы прямо над этой,
+    если между ними нет текста. info — словарь, куда пишутся сведения о странице: "top" (ключи первых строк),
+    "after" (строки под последней таблицей страницы — там подпись таблицы, начатой или стоящей на следующей)."""
     decode = decode or (lambda s: s)
 
     def no(reason: str, bb=None) -> None:
@@ -822,7 +909,7 @@ def pdf_page_tables(page, decode=None, why: list | None = None) -> list[dict]:
             return []
         found = page.find_tables()
         tabs = list(getattr(found, "tables", None) or [])
-        if not tabs:
+        if not tabs and info is None:
             return []
         words = [w for w in (page.get_text("words") or []) if str(w[4]).strip()]
         pw, ph = float(page.rect.width), float(page.rect.height)
@@ -857,7 +944,9 @@ def pdf_page_tables(page, decode=None, why: list | None = None) -> list[dict]:
         return r[0] - eps <= cx <= r[2] + eps and r[1] - eps <= cy <= r[3] + eps
 
     body_words = [w for w in words if inside(w, body, 0.0)]
-    free = [w for w in body_words if not any(inside(w, c[0]) for c in cand)]
+    # текст вне таблиц; сетка почти во всю страницу (рамка листа, слившаяся с таблицами) текста не закрывает
+    small = [c for c in cand if (c[0][2] - c[0][0]) * (c[0][3] - c[0][1]) < 0.8 * pw * ph]
+    free = [w for w in body_words if not any(inside(w, c[0]) for c in small)]
     out: list[dict] = []
     for bb, nrow, ncol, cells in sorted(cand, key=lambda c: c[0][1]):
         if nrow < 2 or ncol < 2 or any(ci >= ncol or ri >= nrow for ri, ci, _r in cells):
@@ -896,6 +985,11 @@ def pdf_page_tables(page, decode=None, why: list | None = None) -> list[dict]:
         if any(len(_STAMP_WORD_RX.findall(ln)) >= 2 for ln in lines):
             no("строка штампа", bb)
             continue                           # строка штампа («Изм | Кол.уч | Лист | № док. | Подп. | Дата»)
+        filled = [sum(1 for c in r if (c or "").strip()) for r in rows]
+        if sum(1 for f in filled if f == 1) >= 4 and sum(1 for f in filled if f == 1) > sum(1 for f in filled if f >= 2):
+            # круг 2 (R63C-06): блок формул с пояснением в рамке — строки текста, а не таблица
+            no("строки сплошного текста: больше половины строк — из одной ячейки", bb)
+            continue
         # шапка: строки, которые перекрывает самая высокая ячейка первой строки (объединение по вертикали);
         # строка-название во всю ширину над шапкой входит в шапку
         tops: dict[int, float] = {}
@@ -917,11 +1011,15 @@ def pdf_page_tables(page, decode=None, why: list | None = None) -> list[dict]:
         n_head = min(n_head, h0 + 3, nrow - 1)
         if n_head <= h0 or not _header_like(rows[h0:n_head]):
             n_head = 0
+        if any(_PDF_HEAD_SPILL_RX.match(c or "") for r in rows[h0 + 1:n_head] for c in r):
+            # круг 2 (R63C-06): нижняя ячейка шапки начата скобкой с единицей из верхней («(м) Y») — шапка искажена
+            no("текст ячейки шапки перешёл в строку ниже", bb)
+            continue
         above = [w for w in body_words if center(w)[1] < bb[1] and not inside(w, bb)
                  and not _PDF_EDGE_WORD_RX.match(decode(str(w[4])))]
         below = [w for w in body_words if center(w)[1] > bb[3] and not inside(w, bb)
                  and not _PDF_EDGE_WORD_RX.match(decode(str(w[4])))]
-        prev_bottom = max((c[0][3] for c in cand if c[0][3] <= bb[1] + 1.0), default=body[1])
+        prev_bottom = max((c[0][3] for c in small if c[0][3] <= bb[1] + 1.0), default=body[1])
         cap_lines = _pdf_text_lines([w for w in free if prev_bottom < center(w)[1] < bb[1]], decode)
         near: list[str] = []
         edge = bb[1]
@@ -933,21 +1031,125 @@ def pdf_page_tables(page, decode=None, why: list | None = None) -> list[dict]:
             if _T_CAPTION_RX.match(txt):
                 break
         cap = ""
-        if near and _T_CAPTION_RX.match(near[0]) and len(near) <= 6:
-            cap = _join_lines(near)
+        if near and _T_CAPTION_RX.match(near[0]):
+            cap = _join_lines(near[:6])
             if len(cap) > TABLE_CAPTION_MAX:
                 cap = cap[:TABLE_CAPTION_MAX].rsplit(" ", 1)[0] + " …"
+        # круг 2 (R63C-01): подписи «Таблица N» нет — название стоит строкой прямо над таблицей (отчёт УПРЗА:
+        # «Вещество: 0301 Азота диоксид (…)»); без него таблица значений уходила в базу без названия вещества
+        title = title_top = ""
+        above_tab = None
+        has_tab_above = any(c[0][3] <= bb[1] + 1.0 for c in small)
+        if not cap:
+            tight: list[str] = []              # строки вплотную над таблицей (межстрочный просвет — как внутри абзаца)
+            edge = None
+            for y0, y1, txt in reversed(cap_lines[-8:]):
+                if (bb[1] - y1 > 2.2 * max(8.0, y1 - y0)) if edge is None else (edge - y1 > 0.6 * (y1 - y0)):
+                    break
+                tight.insert(0, txt)
+                edge = y0
+            tl = [t for t in tight if _PDF_WORD3_RX.search(t)]
+            cand_title = _join_lines(tl[-2:])
+            if cand_title and len(_STAMP_WORD_RX.findall(cand_title)) < 2:
+                title = cand_title
+                if len(title) > PDF_TITLE_MAX:         # длинный абзац над таблицей: его конец, ближний к таблице
+                    title = "… " + title[-PDF_TITLE_MAX:].split(" ", 1)[-1]
+                elif len(tl) > 2:
+                    title = "… " + title
+                if len(tl) > 2 and title[-1:] in ".;":
+                    # над таблицей — конец перечня (условные обозначения): название — отдельная строка над ним
+                    title = _pdf_heading_above(cap_lines[-24:], bb[1]) or title
+                if not has_tab_above and len(tight) == len(cap_lines) <= 2:
+                    title_top = _pdf_norm_line(_join_lines(tight))    # первые строки страницы — не колонтитул ли
+            elif not cap_lines and has_tab_above:
+                above_tab = max((c[0] for c in small if c[0][3] <= bb[1] + 1.0), key=lambda b: b[3])
         xs: list[float] = []                   # границы граф (значения ближе 1,5 пункта — одна граница)
         for x in sorted({r[0] for _ri, _ci, r in cells} | {r[2] for _ri, _ci, r in cells}):
             if not xs or x - xs[-1] > 1.5:
                 xs.append(round(x, 1))
         out.append({"rows": rows, "ncol": ncol, "head": n_head, "caption": cap, "bbox": bb, "xs": xs,
-                    "first": not above, "last": not below, "cells": cells})
+                    "first": not above, "last": not below, "cells": cells, "title": title, "title_top": title_top,
+                    "above": above_tab})
+    if info is not None:
+        fl = [t for _y0, _y1, t in _pdf_text_lines(free, decode) if not _PDF_EDGE_WORD_RX.match(t.strip())]
+        info["top"] = [_pdf_norm_line(_join_lines(fl[:k])) for k in (1, 2) if len(fl) >= k]
+        # строки под последней выданной таблицей (вместе с текстом отброшенных сеток — так выглядит начало таблицы,
+        # от которого на странице осталась одна шапка): (текст, вплотную ли к строке выше); штамп листа снят
+        last_bottom = max((t["bbox"][3] for t in out), default=body[1])
+        after: list[tuple[str, bool]] = []
+        edge = None
+        for y0, y1, t in _pdf_text_lines([w for w in body_words if center(w)[1] > last_bottom], decode):
+            if _PDF_EDGE_WORD_RX.match(t.strip()):
+                continue
+            after.append((t, edge is not None and y0 - edge <= 0.6 * (y1 - y0)))
+            edge = y1
+        while after and len(after[-1][0]) <= 60 and _STAMP_WORD_RX.search(after[-1][0]):
+            after.pop()
+        info["after"] = after[-80:]
     return out
 
 
 def _same_grid(a: list, b: list, tol: float = 2.0) -> bool:
     return len(a) == len(b) and all(abs(x - y) <= tol for x, y in zip(a, b))
+
+
+_PDF_TITLE_MARK = "Над таблицей: "
+_PDF_HEAD_SPILL_RX = re.compile(r"\([^()|]{1,10}\)\s+\S")
+
+
+def _pdf_heading_above(lines: list, top: float) -> str:
+    """Ближайшая к таблице отдельно стоящая строка-заголовок в блоке текста над ней: lines — строки (верх, низ, текст)
+    сверху вниз, top — верх таблицы. Заголовок — короткая строка со словами, без точки / запятой в конце, отделённая
+    просветом от строки ниже (и от строки выше, если та есть); блок кончается на большом разрыве."""
+    from .chunking import _STAMP_WORD_RX
+    edge = top
+    for k in range(len(lines) - 1, -1, -1):
+        y0, y1, txt = lines[k]
+        h = max(8.0, y1 - y0)
+        if edge - y1 > 2.2 * h:
+            return ""
+        alone = edge - y1 > 0.6 * (y1 - y0) and (k == 0 or y0 - lines[k - 1][1] > 0.6 * (y1 - y0))
+        t = txt.strip()
+        if alone and k < len(lines) - 1 and len(t) <= 100 and t[-1:] not in ".;," and _PDF_WORD3_RX.search(t) \
+                and len(_STAMP_WORD_RX.findall(t)) < 2:
+            return t
+        edge = y0
+    return ""
+_PDF_WORD4_RX = re.compile(r"[^\W\d_]{4,}")
+
+
+def _pdf_prev_caption(after: list, head: list[str]) -> tuple[str, bool]:
+    """Подпись первой таблицы страницы, оставшаяся на предыдущей: after — строки предыдущей страницы под её последней
+    таблицей [(текст, вплотную ли к строке выше)], head — строки шапки таблицы. → (подпись, начата ли таблица на
+    предыдущей странице).
+    Подпись «Таблица N …» — последняя на странице; её строки идут вплотную одна к другой — до строки, начатой
+    первым словом ячейки шапки (у подписи из одного номера название — следующая строка, с какого бы слова она ни
+    начиналась). За подписью ничего нет — таблица целиком на следующей странице. За подписью текст, в котором
+    есть слова шапки (не меньше 60 % и не меньше двух), — таблица начата там (её сетка не найдена или слита с
+    рамкой листа), здесь её продолжение с повтором шапки. Иначе подпись — не этой таблицы."""
+    after = [(a, False) if isinstance(a, str) else a for a in after]
+    k = next((j for j in range(len(after) - 1, -1, -1) if _T_CAPTION_RX.match(after[j][0])), -1)
+    if k < 0:
+        return "", False
+    cells = [c.strip() for ln in head for c in ln.split(" | ") if c.strip()]
+    firsts = {c.split()[0].lower() for c in cells}
+    cap = [after[k][0]]
+    for ln, tight in after[k + 1:k + 9]:
+        w = [x for x in ln.split() if any(ch.isalnum() for ch in x) or x == "№"]
+        bare_title = len(cap) == 1 and bool(_T_BARE_CAPTION_RX.fullmatch(cap[0]))
+        if not w or not tight or len(ln) > 300 or (w[0].lower() in firsts and not bare_title):
+            break
+        cap.append(ln)
+    rest = [a[0] for a in after[k + len(cap):]]
+    cap = cap[:6]
+    if not rest:
+        return _caption_of(cap), False
+    words = {w for c in cells for w in _PDF_WORD4_RX.findall(c.lower())}
+    if len(words) >= 2:
+        text = " ".join(rest[:40]).lower()
+        if sum(1 for w in words if w in text) >= max(2.0, 0.6 * len(words)):
+            return _caption_of(cap), True
+    return "", False
 
 
 class _PdfGridTables:
@@ -960,7 +1162,9 @@ class _PdfGridTables:
         self.spent = 0.0
         self.off = False
         self.carry: dict | None = None
-        self.stat = {"pages": 0, "tables": 0, "no_header": 0}
+        self.stat = {"pages": 0, "tables": 0, "no_header": 0, "no_title": 0, "limit": 0}
+        self.tops: dict[str, list[int]] = {}    # ключ первых строк страницы → страницы (колонтитул)
+        self.after: tuple[int, list] | None = None          # строки под последней таблицей предыдущей страницы
 
     def add(self, page, i: int) -> None:
         if self.off:
@@ -973,25 +1177,44 @@ class _PdfGridTables:
                 getattr(fitz, "no_recommend_layout", lambda: None)()   # без совета библиотеки в журнале индексации
             except Exception:  # noqa: BLE001
                 pass
-            heavy = False
+            info: dict = {}
             try:
-                heavy = len(page.get_cdrawings()) > PDF_TABLE_MAX_DRAWINGS
+                npath, nseg, ncell = _pdf_grid_cost(page)
             except Exception:  # noqa: BLE001
-                heavy = False
-            tabs = [] if heavy else pdf_page_tables(page, decode_garbled_text)
+                npath = nseg = ncell = 0
+            if npath > PDF_TABLE_MAX_DRAWINGS or nseg > PDF_TABLE_MAX_SEGMENTS or ncell > PDF_TABLE_MAX_CELLS:
+                # круг 2 (R63C-05): страница-чертёж / огромная сетка — таблицы не ищем, страница остаётся текстом
+                self._limit(i, f"линий сетки {nseg}, ячеек по оценке {ncell}, фигур {npath}")
+                tabs = []
+            elif nseg > PDF_TABLE_WATCH * PDF_TABLE_MAX_SEGMENTS or ncell > PDF_TABLE_WATCH * PDF_TABLE_MAX_CELLS:
+                try:
+                    tabs = _with_deadline(lambda: pdf_page_tables(page, decode_garbled_text, None, info), PDF_TABLE_PAGE_S)
+                except _PdfTableTimeout:
+                    self._limit(i, f"поиск шёл дольше {PDF_TABLE_PAGE_S:g} с")
+                    tabs, info = [], {}
+            else:
+                tabs = pdf_page_tables(page, decode_garbled_text, None, info)
         except Exception as e:  # noqa: BLE001
             print(f"[loaders] таблицы стр. {i} в {self.name}: {type(e).__name__}: {str(e)[:160]}", flush=True)
-            tabs = []
+            tabs, info = [], {}
         self.stat["pages"] += 1
+        for key in info.get("top") or ():
+            if key:
+                self.tops.setdefault(key, []).append(i)
         prev = self.carry if (self.carry and self.carry["page"] == i - 1) else None
+        prev_after = self.after[1] if (self.after and self.after[0] == i - 1) else []
         self.carry = None
+        self.after = (i, list(info.get("after") or []))
         got: list[Page] = []
         last_ok: dict | None = None
+        caps: dict[tuple, tuple] = {}           # рамка выданной таблицы → (её название, корень, ключ колонтитула)
         for k, t in enumerate(tabs):
             lines = [_row_line(r) for r in t["rows"]]
             head = [ln for ln in lines[:t["head"]] if ln.strip()]
             cap, start = t["caption"], i
-            cont = bool(prev and k == 0 and t["first"] and t["ncol"] == prev["ncol"] and _same_grid(t["xs"], prev["xs"]))
+            # продолжение таблицы предыдущей страницы: та же сетка граф или (круг 2) та же шапка при том же числе граф
+            cont = bool(prev and k == 0 and t["first"] and t["ncol"] == prev["ncol"]
+                        and ((prev["sure"] and _same_grid(t["xs"], prev["xs"])) or (head and head == prev["head"])))
             body_lines = [ln for ln in lines[t["head"]:] if ln.strip()]
             if cont and head != prev["head"]:
                 # продолжение без повтора шапки: «шапкой» показалась первая строка данных из одних слов
@@ -1002,30 +1225,86 @@ class _PdfGridTables:
                     last_ok = None
                     continue                   # шапки нет и это не продолжение — таблицу не выдаём
                 head = list(prev["head"])
+            root, top = (i, k), ""
             if cont:
-                start = prev["start"]
+                start, root, top = prev["start"], prev["root"], prev["top"]
                 if not cap:
-                    cap = f"Продолжение таблицы (начало на стр. {start})" + (f": {prev['caption']}" if prev["caption"] else "")
+                    pc = prev["caption"]
+                    pc = pc[len(_PDF_TITLE_MARK):] if pc.startswith(_PDF_TITLE_MARK) else pc
+                    cap = f"Продолжение таблицы (начало на стр. {start})" + (f": {pc}" if pc else "")
             if not body_lines:
                 last_ok = None
                 continue
-            unit: Page = {"loc": f"стр. {i} (таблица)", "text": "\n".join(([cap] if cap else []) + head + body_lines),
-                          "is_table": True, "origin": "grid"}     # таблица повторяет текст своей страницы
+            if not cap:
+                # круг 2 (R63C-01): подписи «Таблица N» нет — название из текста прямо над таблицей; у таблицы сразу
+                # под другой — название верхней; у первой таблицы страницы — подпись в конце предыдущей страницы
+                if t.get("title"):
+                    cap, top = _PDF_TITLE_MARK + t["title"], t.get("title_top") or ""
+                elif t.get("above") in caps:
+                    cap, root, top = caps[t["above"]]
+                elif k == 0 and t["first"]:
+                    cap, began = _pdf_prev_caption(prev_after, head)
+                    if cap and began:
+                        start = i - 1
+                        cap = f"Продолжение таблицы (начало на стр. {start}): {cap}"
+            if not cap:
+                self.stat["no_title"] += 1
+                last_ok = None
+                continue                       # ни подписи, ни текста над таблицей — страница остаётся текстом
+            unit: Page = {"loc": f"стр. {i} (таблица)", "text": "\n".join([cap] + head + body_lines),
+                          "is_table": True, "origin": "grid",      # таблица повторяет текст своей страницы
+                          "_root": root, "_top": top}
             glue = _glue_header(cap, head)
             if glue:
                 unit["header"] = glue
             got.append(unit)
+            caps[t["bbox"]] = (cap, root, top)
             self.stat["tables"] += 1
-            last_ok = {"page": i, "ncol": t["ncol"], "xs": t["xs"], "head": head, "start": start,
-                       "caption": (prev["caption"] if cont and not t["caption"] else t["caption"]), "last": t["last"]}
+            last_ok = {"page": i, "ncol": t["ncol"], "xs": t["xs"], "head": head, "start": start, "root": root, "top": top,
+                       "caption": (prev["caption"] if cont and not t["caption"] else cap), "last": t["last"]}
             if k < len(tabs) - 1:
                 last_ok = None
         if got:
             self.units[i] = got
-        if last_ok and last_ok["last"]:
-            self.carry = last_ok
+        # таблица может продолжиться на следующей странице: под ней нет текста; или (круг 2) под ней не больше трёх
+        # строк без подписи — оборванная страницей строка таблицы (нижней линии у сетки нет): тогда продолжением
+        # считается только таблица с той же шапкой
+        under = [a[0] for a in (info.get("after") or [])]
+        if last_ok and (last_ok["last"] or (len(under) <= 3 and not any(_T_CAPTION_RX.match(u) for u in under))):
+            self.carry = dict(last_ok, sure=bool(last_ok["last"]))
         self.spent += _time.perf_counter() - t0
         if self.spent > PDF_TABLE_BUDGET_S:
             self.off = True
             print(f"[loaders] {self.name}: поиск таблиц по линиям остановлен на стр. {i} — занял больше "
                   f"{int(PDF_TABLE_BUDGET_S // 60)} мин; дальше страницы индексируются как раньше, только текстом", flush=True)
+
+    def _limit(self, i: int, what: str) -> None:
+        self.stat["limit"] += 1
+        if self.stat["limit"] <= 5:
+            print(f"[loaders] {self.name}: стр. {i} — таблицы по линиям не искались ({what}); страница индексируется "
+                  "текстом" + ("; дальше такие страницы — без строки в журнале" if self.stat["limit"] == 5 else ""),
+                  flush=True)
+
+    def finish(self) -> None:
+        """После всех страниц: название, которое оказалось колонтитулом (те же первые строки на трёх страницах
+        подряд или на трети страниц), — не название: такие таблицы и их продолжения убираются. Служебные поля
+        единиц снимаются."""
+        def running(key: str) -> bool:
+            pp = sorted(set(self.tops.get(key) or []))
+            if len(pp) >= 3 and len(pp) >= 0.3 * self.stat["pages"]:
+                return True
+            return any(pp[j + 2] - pp[j] == 2 for j in range(len(pp) - 2))
+
+        bad = {u["_root"] for us in self.units.values() for u in us if u.get("_top") and running(u["_top"])}
+        for i in list(self.units):
+            keep = [u for u in self.units[i] if u.get("_root") not in bad]
+            gone = len(self.units[i]) - len(keep)
+            self.stat["tables"] -= gone
+            self.stat["no_title"] += gone
+            for u in keep:
+                u.pop("_root", None)
+                u.pop("_top", None)
+            if keep:
+                self.units[i] = keep
+            else:
+                del self.units[i]
