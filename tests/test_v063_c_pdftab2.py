@@ -462,3 +462,33 @@ def test_r2_header_cell_started_with_text_of_the_cell_above(tmp_path, cell, ok):
     assert ("текст ячейки шапки перешёл в строку ниже" in [r for r, _bb in why]) is (not ok)
     if ok:
         assert tabs[0]["head"] == 2 and tabs[0]["rows"][1][2] == cell
+
+
+# ───────────── таблица сетки повторяет текст страницы: «текст страниц» перепроверки тот же ─────────────
+def test_r2_grid_table_chunks_do_not_enter_page_text_of_reverify():
+    # Опочка №49 на заново нарезанном томе: подпись «Таблица 5.3» таблицы сетки стр. 74 (взята с конца стр. 73)
+    # давала «таблица 5.3 … стоит на стр. 73, 74» вместо «стр. 73» — кусок таблицы сетки попадал в текст страницы
+    import json, pickle
+    from pmoos.paths import project_paths
+    from pmoos.pipeline import volumes as V
+    paths = project_paths("ПроектСетка")
+    paths["root"].mkdir(parents=True, exist_ok=True)
+    vol, other = "Раздел ПД №6_ООС_том 6.2.pdf", "Раздел ПД №3_ТКР_том 3.1.pdf"
+    paths["index_state"].write_text(json.dumps({"files": {vol: {"status": "done", "section": "OOS"},
+                                                          other: {"status": "done", "section": "TKR"}}}), encoding="utf-8")
+    rows = [(vol, "стр. 73", "Текст страницы. Таблица 5.3. Отходы, образующиеся при реконструкции", {}),
+            (vol, "стр. 74", "материалов и изделий отход Семена газонных трав 0,1215", {}),
+            (vol, "стр. 74 (таблица)", "Таблица 5.3. Отходы, образующиеся при реконструкции\nматериалов | отход\nСемена | 0,1215",
+             {"is_table": True, "table_src": "grid"}),
+            (vol, "стр. 150 (таблица)", "Код | Наименование\n0301 | Азота диоксид", {"is_table": True}),     # pdfplumber — как раньше
+            (other, "стр. 5", "Расход битума 12,5 т", {}),
+            (other, "стр. 5 (таблица)", "Материал | Расход\nБитум | 99,9 т", {"is_table": True, "table_src": "grid"})]
+    with open(paths["root"] / "bm25_corpus.pkl", "wb") as f:
+        pickle.dump({"count": len(rows), "ids": [str(k) for k in range(len(rows))], "texts": [r[2] for r in rows],
+                     "payloads": [dict(r[3], file=r[0], loc=r[1]) for r in rows], "tokens": None}, f)
+    V._PROJECT_KEYS.clear()
+    rec = V._project_corpus("ПроектСетка")
+    assert rec["pages"][(vol, 74)] == ["материалов и изделий отход Семена газонных трав 0,1215"]
+    assert len(rec["pages"][(vol, 73)]) == 1 and len(rec["pages"][(vol, 150)]) == 1 and len(rec["pages"][(other, 5)]) == 1
+    assert "12,5" in rec["text"] and "99,9" not in rec["text"]            # текст проекта (без томов ООС) — тоже без неё
+    V._PROJECT_KEYS.clear()

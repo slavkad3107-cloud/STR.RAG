@@ -369,8 +369,10 @@ def _project_corpus(project: str) -> dict:
         # тома самого раздела (неисправленные ООС) — НЕ источник подтверждения: в них могут
         # быть те же ошибки, что и в «стало» (аудит Opus 25.09: «ст. 87» подтверждалась томом)
         oos_files = set(oos_volumes(project, "OOS").values())
+        # v0.63: таблица по линиям сетки (table_src = «grid») повторяет текст своей страницы — в текст проекта и
+        # страниц не входит: после переиндексации тома он тот же, что был
         kept_ = [(t or "", (pl or {}).get("file") or "") for t, pl in zip(data.get("texts") or [], data.get("payloads") or [])
-                 if (pl or {}).get("file") not in oos_files]
+                 if (pl or {}).get("file") not in oos_files and (pl or {}).get("table_src") != "grid"]
         texts_ = [t for t, _f in kept_]
         text = decode_garbled(" ".join(texts_))           # декодер посимвольный — смещения сохраняются
         # начало каждого фрагмента и его пусковой комплекс — чтобы число подтверждалось документами
@@ -390,7 +392,7 @@ def _project_corpus(project: str) -> dict:
             if pg is None:
                 mm = re.search(r"\d+", str(pl.get("loc") or ""))
                 pg = int(mm.group(0)) if mm else None
-            if pl.get("file") and isinstance(pg, int):
+            if pl.get("file") and isinstance(pg, int) and pl.get("table_src") != "grid":
                 pages.setdefault((pl["file"], pg), []).append(decode_garbled(t or ""))
         rec["pages"] = pages
     except Exception:  # noqa: BLE001
