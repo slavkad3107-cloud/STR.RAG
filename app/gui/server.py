@@ -472,6 +472,31 @@ def _card_texts(project: str) -> "dict | None":
     return None
 
 
+def _page_refs_text(a: dict) -> str:
+    """v0.63 (A-13, п. 3): «ссылка на страницу не подтверждена: том 6.2, стр. 81–82 — …» для карточки; сбой — «»."""
+    if not a.get("page_refs_unconfirmed"):
+        return ""
+    try:
+        from pmoos.pipeline.volumes import page_refs_text
+        return page_refs_text(a)
+    except Exception as e:  # noqa: BLE001
+        _log(f"[answers] №{a.get('number')}: ссылки на страницы: {e}")
+        return ""
+
+
+def _page_refs_marks(a: dict) -> str:
+    """Круг 2 (R3-10): пометки, которые стоят у этих ссылок в документах, — теми же словами для карточки («[⚠ значение
+    63,08 т на стр. 81–82 тома 6.2 не найдено — сверить]»); сбой — «»."""
+    if not a.get("page_refs_unconfirmed"):
+        return ""
+    try:
+        from pmoos.pipeline.volumes import page_ref_mark
+        return "; ".join(dict.fromkeys(page_ref_mark(r) for r in a["page_refs_unconfirmed"] if isinstance(r, dict)))
+    except Exception as e:  # noqa: BLE001
+        _log(f"[answers] №{a.get('number')}: пометки ссылок на страницы: {e}")
+        return ""
+
+
 def _location_struct_text(a: dict) -> str:
     """v0.62 (R-A-12): причина «адрес правки не сходится с томом» одной строкой (volumes.location_struct_text: по томам
     без повторов); сбой — «»."""
@@ -525,6 +550,9 @@ def api_answers(q, body):
                # известен — мягкая пометка (foreign_volume_soft, правка не уходит в ручные)
                "foreign_volume_refs": a.get("foreign_volume_refs") or [],
                "foreign_volume_soft": a.get("foreign_volume_soft") or [],
+               # v0.63 (A-13, п. 3): ссылки ИИ «том X, стр. N», которые страница не подтверждает, — причина одной строкой
+               "page_refs_text": _page_refs_text(a),
+               "page_refs_marks": _page_refs_marks(a),   # круг 2 (R3-10): пометка в документах — теми же словами
                "unsupported_numbers": a.get("unsupported_numbers") or [],
                "shall_unverified": bool(a.get("shall_unverified")),
                "no_change": bool(a.get("no_change")),

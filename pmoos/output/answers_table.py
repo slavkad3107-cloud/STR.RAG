@@ -580,6 +580,11 @@ def _mark_numbers(text: str, a: dict) -> str:
         return text
     t = _nz(text)
     masked = _blank_end_dots(_mask_not_values(t))
+    # v0.63, круг 2 (R3-10): пометка страницы «[⚠ значение 63,08 т на стр. … не найдено — сверить]» сама называет число —
+    # это не значение текста: внутри неё числа не помечаются (иначе пометка вставала бы внутрь пометки)
+    if "[⚠ значени" in t and len(masked) == len(t):
+        for mm in _PREF_MARK_RX.finditer(t):
+            masked = masked[:mm.start()] + " " * (mm.end() - mm.start()) + masked[mm.end():]
     # число с подписью и пикет — у самого значения, по подписи (Т9-А): «служащих — 2 [⚠ …],», не «в 2 [⚠ …] смены»
     spots = _bound_spots(t, masked, a) if bound else []
     was = " \n ".join([str(a.get("edit_was") or "")] + [str(ed.get("edit_was") or "") for ed in
@@ -626,7 +631,20 @@ def mark_text(text: str, a: dict, *, numbers: bool = True) -> str:
     """Пометки сдаточного текста: выдумки (C1) и неподтверждённые/расчётные числа (C2). Т9: код ФККО после
     «№» — не номер документа (fkko_not_number). v0.58b (Т13): реквизит тома, заменённый неподтверждённым, и значение
     параметра ИЗА, которого нет в строке ИЗА тома, — своими пометками (_mark_t13)."""
+    # v0.63, круг 2 (R3-10): уже стоящая пометка страницы (повторный вызов) называет число — на время пометок, которые
+    # ищут в тексте значения и реквизиты, она заменяется знаком-заглушкой, чтобы пометка не встала внутрь пометки
+    held: list[str] = []
+
+    def _hold(mm) -> str:
+        held.append(mm.group(0))
+        return "\x00" + chr(0xE000 + len(held) - 1) + "\x00"
+    if text and "[⚠ значени" in text and text.count("[⚠ значени") < 6000:
+        text = _PREF_MARK_RX.sub(_hold, text)
     t = _mark_filled(_mark_t13(_mark_unconfirmed(fkko_not_number(text), a), a), a)
+    if held:
+        t = re.sub("\x00([-])\x00", lambda mm: held[min(ord(mm.group(1)) - 0xE000, len(held) - 1)], t)
+    t = _mark_pref(t, a)                         # v0.63 (A-13): ссылка «том X, стр. N» не подтверждена страницей —
+    #                                              до пометки тома: та встаёт внутрь ссылки («том 6.2 [⚠ …] (стр. 81)»)
     t = _mark_fvol(t, a)                         # v0.62 (A-03): ссылка на другой том ООС
     t = _mark_foreign(t)                        # v0.62, аудит B-12: посторонние письменности в тексте ИИ
     t = _mark_stale(t)                          # v0.62, R_B (R-03): норматив заменён/отменён по справочнику программы
@@ -662,6 +680,51 @@ def _mark_fvol(t: str, a: dict) -> str:
                 continue
             if nm.group(0) in refs or nm.group(0) in soft:
                 ins[base + nm.end()] = MARK_FVOL if nm.group(0) in refs else MARK_FVOL_SOFT
+    for pos in sorted(ins, reverse=True):
+        if not t[pos:].startswith(" " + ins[pos]):
+            t = t[:pos] + " " + ins[pos] + t[pos:]
+    return t
+
+
+MARK_PREF_SAMPLE = "[⚠ значение … на стр. N тома X не найдено — сверить]"   # круг 2 (R3-10): пометка называет значение
+_PREF_MARK_RX = re.compile(r"\[⚠ значени[ея] [^\[\]\n]{0,400}\]")
+
+
+def _pref_label(r: dict) -> str:
+    try:
+        from ..pipeline.volumes import page_ref_brief
+        return page_ref_brief(r)                 # круг 2 (R3-10): и в строке состояния названо, что не найдено
+    except Exception:  # noqa: BLE001
+        return f"том {r.get('vol')}, стр. {', '.join(str(p) for p in (r.get('pages') or []))}"
+
+
+def _mark_pref(t: str, a: dict) -> str:
+    """v0.63 (A-13, п. 3): «В том 6.2 (стр. 81-82) [⚠ значение 63,08 т на стр. 81–82 тома 6.2 не найдено — сверить] …» —
+    после ссылки ИИ на страницу, которую страница не подтверждает (перепроверка: volumes.page_refs_unconfirmed → поле ответа
+    page_refs_unconfirmed). Поля нет — текст как есть; внутри уже стоящих пометок не ставится; повторно не ставится."""
+    recs = [r for r in (a.get("page_refs_unconfirmed") or []) if isinstance(r, dict) and r.get("ref")]
+    if not t or not recs:
+        return t
+    try:
+        from ..pipeline.volumes import page_ref_mark
+    except Exception:  # noqa: BLE001
+        return t
+    ins: dict[int, str] = {}
+    marks = [(mm.start(), mm.end()) for mm in _STANDING_MARK_RX.finditer(t)]
+    for r in recs:
+        ref, after = str(r["ref"]), str(r.get("after") or "")
+        hits, pos = [], t.find(ref)
+        while pos >= 0 and len(hits) < 20:
+            if not any(s <= pos < e for s, e in marks):
+                hits.append(pos)
+            pos = t.find(ref, pos + len(ref))
+        # место — по тексту ЗА ссылкой (без пометок, которые уже встали рядом); та же ссылка в другом предложении, где
+        # она не проверялась, не помечается; текст за ссылкой изменён — помечается, если ссылка в тексте одна
+        want = re.sub(r"\s+", " ", after).strip()[:15]
+        exact = [p for p in hits if want and re.sub(r"\s+", " ", _STANDING_MARK_RX.sub(
+            "", t[p + len(ref): p + len(ref) + 300])).strip().startswith(want)]
+        for p in exact or (hits if not want or len(hits) == 1 else []):
+            ins[p + len(ref)] = page_ref_mark(r)
     for pos in sorted(ins, reverse=True):
         if not t[pos:].startswith(" " + ins[pos]):
             t = t[:pos] + " " + ins[pos] + t[pos:]
@@ -1183,6 +1246,9 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
         out.append("адрес правки не сходится с томом")   # v0.62 (A-04): пункта/таблицы нет, таблица/«было» вне пункта
     if a.get("foreign_volume_refs"):
         out.append("ссылка на другой том ООС: " + ", ".join(f"том {x}" for x in a["foreign_volume_refs"]))   # A-03
+    if a.get("page_refs_unconfirmed"):           # v0.63 (A-13): ссылка ИИ «том X, стр. N» страницей не подтверждена
+        out.append("ссылка на страницу не подтверждена: " + "; ".join(dict.fromkeys(
+            _pref_label(r) for r in a["page_refs_unconfirmed"] if isinstance(r, dict))))
     # R-A-07: ссылка на том с неизвестным ПК (foreign_volume_soft) — подсказка у ссылки в тексте («[? другой том —
     # проверить ссылку]») и в карточке, а НЕ пометка проверки: правка вносится обычным порядком, «Принять все» ответ
     # принимает (перепроверка R_A)
@@ -1433,6 +1499,8 @@ LEGEND = ("Пометки: «⚠НЕ ПРОВЕРЕН» — ответ не пр
           f"которого нет в источниках; «{MARK_IZA}» — значение параметра источника выбросов расходится с томом; "
           f"«{MARK_FVOL}» — ссылка на том ООС, к которому замечание не относится (проверить); "
           f"«{MARK_FVOL_SOFT}» — ссылка на другой том ООС, пусковой комплекс томов по титулам не определён; "
+          f"«{MARK_PREF_SAMPLE}» — значения, названного в ответе при ссылке на страницу тома, на этой странице "
+          "(и соседних) нет; "
           "«стр. N» — номер страницы PDF-файла по порядку, а не номер листа в штампе (они могут отличаться); "
           "«⚠ ЗАГЛУШКА ВМЕСТО ЗНАЧЕНИЯ ИЗ ТОМА» / «⚠ ДАННЫЕ ЕСТЬ В ИСТОЧНИКАХ ОТВЕТА» — «стало» затирает значение тома / "
           "значение для заглушки найдено; «[◈ подставлено из … — проверить]» / «◈ ПОДСТАВЛЕНО ПРОГРАММОЙ» — значение "
