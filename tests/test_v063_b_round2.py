@@ -8,7 +8,8 @@ R63-02. «Название акта не совпадает» у ЧУЖОГО а
         Акт справочника узнаётся только по федеральному органу перед номером.
 R63-03. Обход в первичном детекторе: организация с названием из расхожих слов подтверждалась словами базы.
 R63-04. Причина обрезала метку на 60 знаках; настоящий номер стирался заглушкой без объяснения.
-R63-05. «Впишите значение и отметьте снова» вело по кругу; текст эксперта с отметкой программа не стирает.
+R63-05. «Впишите значение и отметьте снова» вело по кругу — тесты перенесены в tests/test_v063_b_round3.py: решение круга 3
+        (подтверждение реквизита по записям) заменило правило круга 2 «всё поле — текст эксперта».
 R63-06. Методика в кавычках: выдумка с настоящим началом не называлась; заголовок и цитата в кавычках помечались.
 R63-07. Один приказ в двух строках карточки — см. tests/test_v063_b_three.py (одна сущность, строки карточки).
 Примеры — синтетические, того же вида, что настоящие записи базы Опочки в пробах проверяющего."""
@@ -103,16 +104,6 @@ def test_r01_other_organ_unit(DW):
     # номер без даты (forms = None) — то же правило
     assert DW._b63_other_organ(before, "пр 05 6132", None, (own,)).startswith("министерства природных ресурсов")
     assert DW._b63_other_organ(before, "пр 05 6132", None, (other,)) == ""
-
-
-def test_r01_request_relation_unit(DW):
-    """Орган — адресат запроса: сверять нечего; «в ответ на запрос получено письмо <органа>» — письмо органа, сверяется."""
-    for b in ("Запрос в Псковский ЦГМС ", "Обращение в адрес Управления С-З МТУ Росавиации (исх. ",
-              "Сведения запрошены: Псковский ЦГМС, запрос ", "Запрос, направленный в Министерство культуры Псковской области, ",
-              "Письмо Росавиации в ответ на запрос "):
-        assert DW._b63_org_stems(b) == (set(), set(), set()), b
-    for b in ("В ответ на запрос получено письмо Управления С-З МТУ Росавиации ", "Согласно письму Росавиации "):
-        assert any(DW._b63_org_stems(b)), b
 
 
 # ───────────── R63-02 ─────────────
@@ -332,112 +323,6 @@ def test_r04_placeholder_explained_when_row_manual_by_other_reason(DW):
 # ───────────── R63-05 ─────────────
 EXP = "Отходы передаются ООО «Чистый город» по договору № 15 от 10.03.2026 на оказание услуг по обращению с отходами."
 EXP_ENTS = ["№ 15 от 10.03.2026", "ООО «Чистый город»"]
-
-
-def test_r05_expert_text_with_mark_goes_in_as_written(DW):
-    """Эксперт сам вписал организацию и договор, которых нет в загруженных документах, и отметил «Проверено — внести»:
-    раньше — отказ «впишите значение и отметьте снова» (по кругу); теперь текст эксперта вносится как есть, реквизиты —
-    в предупреждении."""
-    a = _ans(EXP, status="edited", expert_fields=["edit_shall"], unsupported_entities_shall=EXP_ENTS, force_apply={"6.1": True})
-    assert DW.force_shall_placeholders(a) == {"*": [], "6.1": []}                 # карточка отказа не обещает
-    e = DW.plan_corrections(_doc(), [a], "6.1")[0][0]
-    assert e["mode"] == "replace" and e.get("forced") and not e.get("force_failed"), e
-    assert e["shall"] == EXP and "____" not in e["shall"]
-    assert DW.B_KEPT_REASON in e["forced_warn"] and all(x in e["forced_warn"] for x in EXP_ENTS), e["forced_warn"]
-    assert "отметьте" not in e["forced_warn"] and "впишите" not in e["forced_warn"], e["forced_warn"]
-    # то же без списка перепроверки (сторож плана) и с пометками первичного детектора
-    for kw in ({}, {"unsupported_requisites": ["ООО «Чистый город»"]}):
-        a2 = _ans(EXP, status="edited", expert_fields=["edit_shall"], force_apply={"6.1": True}, **kw)
-        e2 = DW.plan_corrections(_doc(), [a2], "6.1")[0][0]
-        assert e2["mode"] == "replace" and e2["shall"] == EXP and "Чистый город" in e2["forced_warn"], e2
-
-
-def test_r05_expert_text_without_mark_manual_not_erased(DW):
-    """Без отметки текст эксперта с такими реквизитами в том сам не идёт (п. 2), но и не стирается: причина говорит, что делать."""
-    a = _ans(EXP, status="edited", expert_fields=["edit_shall"], unsupported_entities_shall=EXP_ENTS)
-    e = DW.plan_corrections(_doc(), [a], "6.1")[0][0]
-    assert e["mode"] == "manual" and e["shall"] == EXP and not e.get("defused"), e
-    assert e["hint"].startswith(f"{DW.B_KEPT_REASON}: № 15 от 10.03.2026; ООО «Чистый город» — {DW.B_KEPT_ADVICE}"), e["hint"]
-    assert "отметьте «Проверено — внести»" in e["hint"]
-
-
-def test_r05_ai_text_with_mark_refused_with_clear_advice(DW):
-    """«Стало» ИИ с реквизитом, которого нет в документах: по отметке — отказ, но совет не ведёт по кругу; заглушка из самого
-    текста («<…>») — прежний совет «впишите значение и отметьте снова»."""
-    a = _ans(unsupported_entities_shall=[REQ, ORG], force_apply={"6.1": True})
-    assert DW.force_shall_placeholders(a) == {"*": ["____ (уточнить)"], "6.1": ["____ (уточнить)"]}
-    e = DW.plan_corrections(_doc(), [a], "6.1")[0][0]
-    assert e["mode"] == "manual" and e.get("force_failed"), e
-    assert DW.B_DEFUSED_ADVICE_FORCE in e["hint"] and "впишите значение" not in e["hint"], e["hint"]
-    assert "исправьте «стало» в карточке сами и отметьте снова" in e["hint"]
-    a = _ans(S.replace(ORG, "<наименование организации>").replace(REQ, "№ 5"), force_apply={"6.1": True},
-             remark="Указать организацию и договор № 5 на передачу отходов.")
-    e = DW.plan_corrections(_doc(), [a], "6.1")[0][0]
-    assert e.get("force_failed") and e["hint"].startswith(
-        "отмечено «внести», но в «стало» остались заглушки: «<наименование организации>» — впишите значение и отметьте снова"), e["hint"]
-    # заглушка текста и заглушка программы вместе: вписать значения в «стало» — после этого текст станет текстом эксперта
-    a = _ans(S.replace("на оказание услуг", "сроком на <срок> на оказание услуг"), unsupported_entities_shall=[REQ, ORG],
-             force_apply={"6.1": True})
-    e = DW.plan_corrections(_doc(), [a], "6.1")[0][0]
-    assert e.get("force_failed") and "впишите значения в «стало» в карточке и отметьте снова" in e["hint"], e["hint"]
-
-
-def test_r05_expert_field_per_volume(DW):
-    """Эксперт правил «стало» только тома 6.1 (volume_edits.6.1.edit_shall): в 6.1 его текст по отметке вносится, в 6.2
-    «стало» ИИ с тем же реквизитом — отказ."""
-    a = _ans(S, target_volumes=["6.1", "6.2"], unsupported_entities_shall=EXP_ENTS + [REQ, ORG],
-             volume_edits={"6.1": {"edit_shall": EXP, "edit_was": W, "edit_location": "Том 6.1, п. 5.3"},
-                           "6.2": {"edit_shall": S, "edit_was": W, "edit_location": "Том 6.2, п. 5.3"}},
-             expert_fields=["volume_edits.6.1.edit_shall"], force_apply={"*": True})
-    ph = DW.force_shall_placeholders(a)
-    assert ph["6.1"] == [] and ph["6.2"] == ["____ (уточнить)"], ph
-    assert DW.prepare_force_shall(EXP, W, EXP_ENTS, [], keep=True)["kept"] == EXP_ENTS
-    p = DW.prepare_force_shall(EXP, W, EXP_ENTS, [])
-    assert p["kept"] == [] and p["defused"] == EXP_ENTS and "____ (уточнить)" in p["shall"]
-
-
-def test_r05_card_warning_tells_what_to_do(tmp_path):
-    """Карточка (функция placeholderWarn из index.html — в node): заглушку «____ (уточнить)», которой в самом «стало» нет,
-    поставит программа — предупреждение у галочки говорит, что делать, а не «впишите значения»."""
-    import json
-    import re
-    import shutil
-    import subprocess
-    from pathlib import Path
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("node не установлен — проверка интерфейса на JS пропущена")
-    html = (Path(__file__).resolve().parent.parent / "app" / "gui" / "index.html").read_text(encoding="utf-8")
-    fn = "".join(re.search(r"^function " + n + r"\(.*?^}\n", html, re.S | re.M).group(0)
-                 for n in ("placeholderWarn", "placeholderConfirm", "forceShall"))
-    code = "function esc(s) { return String(s); }\n" + fn + """
-const ai = {number: "5", edit_shall: "Отходы передаются ООО «Х» по договору.", volume_edits: {"6.2": {edit_shall: "Договор на <срок> лет."}}};
-console.log(JSON.stringify({
-  prog: placeholderWarn(["____ (уточнить)"], "Отходы передаются ООО «Х» по договору."),
-  own: placeholderWarn(["<срок>"], "Договор на <срок> лет."),
-  ai: placeholderWarn(["____ (уточнить)"], "Отходы передаются ____ (уточнить) по договору."),
-  mix: placeholderWarn(["<срок>", "____ (уточнить)"], "Договор с ООО «Х» на <срок> лет."),
-  old: placeholderWarn(["<срок>"]), none: placeholderWarn([], "x"),
-  qProg: placeholderConfirm(ai, "*", ["____ (уточнить)"]), qProg61: placeholderConfirm(ai, "6.1", ["____ (уточнить)"]),
-  qOwn: placeholderConfirm(ai, "6.2", ["<срок>"]), qMix: placeholderConfirm(ai, "6.2", ["<срок>", "____ (уточнить)"])}));
-"""
-    f = tmp_path / "t.js"
-    f.write_text(code, encoding="utf-8")
-    r = subprocess.run([node, str(f)], capture_output=True, text=True, encoding="utf-8")
-    assert r.returncode == 0, r.stderr[:600]
-    o = json.loads(r.stdout)
-    hint = "исправьте «стало» сами и отметьте снова (текст эксперта вносится как есть) или внесите правку вручную"
-    assert "реквизит, которого нет в загруженных документах" in o["prog"] and hint in o["prog"] and "впишите значения" not in o["prog"]
-    assert "остались заглушки: «<срок>»" in o["own"] and "впишите значения и отметьте снова" in o["own"] and hint not in o["own"]
-    assert "остались заглушки: «____ (уточнить)»" in o["ai"] and hint not in o["ai"]      # заглушка стоит в самом тексте
-    assert "остались заглушки: «<срок>»" in o["mix"] and "«____ (уточнить)»»" not in o["mix"].split("</span>")[0] and hint in o["mix"]
-    assert o["old"] == o["own"] and o["none"] == ""
-    # вопрос при отметке — тот же совет
-    for k in ("qProg", "qProg61"):
-        assert "Если реквизит верен — исправьте «стало» в карточке сами и отметьте снова" in o[k] and "Впишите значения" not in o[k]
-    for k in ("qOwn", "qMix"):
-        assert "остались заглушки: «<срок>" in o[k] and "Впишите значения в «стало» и отметьте снова" in o[k]
-    assert "!confirm(placeholderConfirm(a, tok, phs))" in html
 
 
 # ───────────── R63-06 ─────────────

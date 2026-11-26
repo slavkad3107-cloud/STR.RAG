@@ -173,12 +173,19 @@ def test_a_mark_and_manual(guard, monkeypatch):
     plan, _ = DW.plan_corrections(d, [a], "6.1")
     e = plan[0]
     assert e["mode"] == "manual" and e["shall"] == shall and "____" not in e["shall"], e
-    assert e["hint"].startswith(f"в «стало» ссылки без источника: {lab} — проверить и внести вручную"), e["hint"]
+    assert e["hint"].startswith(f"{DW.B_UNCONF_REASON}: {lab} — {DW.B_DEFUSED_ADVICE}"), e["hint"]
     assert "уточнить по оригиналу документа: № пр-05-6132 от 08.12.2025" in not_ready_reason(a)
-    # по отметке «Проверено — внести» — вносится с предупреждением, которое называет запись и орган
+    # круг 3 (решение по R63-05): по отметке «Проверено — внести» запись ИИ без подтверждения в том НЕ идёт (отметка могла
+    # быть поставлена до появления пометки) — отказ с причиной, которая называет запись и орган…
     plan, _ = DW.plan_corrections(d, [dict(a, force_apply={"6.1": True})], "6.1")
     e = plan[0]
-    assert e["mode"] == "replace" and e.get("forced") and lab in e["forced_warn"], e
+    assert e["mode"] == "manual" and e.get("force_failed") and e["shall"] == shall, e
+    assert e["hint"].startswith(f"отмечено «внести», но {DW.FORCE_UNCONF_KIND}: {lab} — {DW.B_DEFUSED_ADVICE_FORCE}"), e["hint"]
+    # …а после «реквизит верен» у этой записи — вносится с предупреждением
+    ok = dict(a, force_apply={"6.1": True}, confirmed_requisites=DW.req_keys(shall, lab))
+    e = DW.plan_corrections(d, [ok], "6.1")[0][0]
+    assert e["mode"] == "replace" and e.get("forced") and DW.B_CONF_REASON in e["forced_warn"] and lab in e["forced_warn"], e
+    assert DW.plan_corrections(d, [dict(ok, force_apply={})], "6.1")[0][0]["mode"] == "manual"     # без отметки — вручную
 
 
 # ───────────── (б) верный номер акта с чужим названием ─────────────
@@ -302,7 +309,13 @@ def test_b_marks_and_manual(REG, guard, monkeypatch):
          "edit_shall": t7, "target_volumes": ["6.1"], "sources": [], "attachments": [], "was_verified": True,
          "answer": "Сведения уточнены.", "unsupported_entities_shall": e7, "unsupported_entities": e7}
     plan, _ = DW.plan_corrections(d, [a], "6.1")
-    assert plan[0]["mode"] == "manual" and "в «стало» ссылки без источника: № 273 (название акта не совпадает" in plan[0]["hint"]
+    assert plan[0]["mode"] == "manual" and f"{DW.B_UNCONF_REASON}: № 273 (название акта не совпадает" in plan[0]["hint"]
+    # круг 3: по отметке без подтверждения записи — отказ; после «реквизит верен» — вносится с предупреждением
+    e = DW.plan_corrections(d, [dict(a, force_apply={"6.1": True})], "6.1")[0][0]
+    assert e["mode"] == "manual" and e.get("force_failed") and DW.FORCE_UNCONF_KIND in e["hint"], e
+    ok = dict(a, force_apply={"6.1": True}, confirmed_requisites=DW.req_keys(t7, e7[0]))
+    e = DW.plan_corrections(d, [ok], "6.1")[0][0]
+    assert e["mode"] == "replace" and e.get("forced") and "№ 273 (название акта не совпадает" in e["forced_warn"], e
 
 
 def test_b_act_absent_in_sources_one_entity_both_reasons(REG, guard, monkeypatch):

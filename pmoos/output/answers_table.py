@@ -295,15 +295,27 @@ def _mark_unconfirmed(body: str, a: dict) -> str:
     occ = _occurrences(t, ents)
     if not occ:
         return body
+    # v0.63, круг 3 (решение по R63-05): запись, которую эксперт подтвердил («реквизит верен»), заглушкой не заменяется —
+    # остаётся в тексте с пометкой «… — реквизит подтверждён экспертом» (предупреждение во всех документах). Реквизит,
+    # который эксперт вписал в «стало» САМ (в тексте ИИ его не было), тоже не стирается — и когда статус ответа уже не
+    # «edited» (после правки эксперт принял место: accept_placement ставит «accepted»); пометка у него прежняя
+    conf = _confirmed_spans(t, ents, a)
+    own = _expert_spans(t, ents, a)
     if a.get("status") != "edited":
-        t = _defuse(t, occ)
+        t = _defuse(t, [o for o in occ if not _span_in(o, conf + own)])
         occ = _occurrences(t, ents)             # что осталось после замены: нормативы, составные, метки
+        conf = _confirmed_spans(t, ents, a)
+        own = _expert_spans(t, ents, a)
     for _s, _e, p, _k in sorted(occ, key=lambda o: o[2], reverse=True):
+        ok = MARK_CONF_TAIL if _span_in((_s, _e), conf) else ""
         if _k.startswith("b:"):
             # v0.62, аудит B: дата документа/акта не подтверждена — заглушка только на дате (не в тексте эксперта) и пометка
             # «[⚠ дата не подтверждена]»; шифр документа — пометка с обоими шифрами, запись остаётся
             note = _k[2:]
-            if a.get("status") != "edited" and note.startswith("дата") and t[p:p + 3] != " [⚠":
+            if ok:
+                t = _put_mark(t, p, f"[⚠ {note}{ok}]")
+                continue
+            if a.get("status") != "edited" and note.startswith("дата") and t[p:p + 3] != " [⚠" and not _span_in((_s, _e), own):
                 try:
                     from .docx_writer import b_defuse_record
                     new = b_defuse_record(t[_s:_e], note)
@@ -329,8 +341,55 @@ def _mark_unconfirmed(body: str, a: dict) -> str:
                     note = "нет в источниках; " + note
             t = _put_mark(t, p, f"[⚠ {note}]")
             continue
-        t = _put_mark(t, p, MARK_ENT)           # с конца: места пометок впереди не сдвигаются
+        t = _put_mark(t, p, MARK_ENT[:-1] + ok + "]" if ok else MARK_ENT)   # с конца: места пометок впереди не сдвигаются
     return t
+
+
+MARK_CONF_TAIL = " — реквизит подтверждён экспертом"
+
+
+def _confirmed_spans(t: str, ents: list[str], a: dict) -> list[tuple[int, int]]:
+    """Места записей, которые эксперт подтвердил («реквизит верен», answers.json: confirmed_requisites) — в этом тексте."""
+    if not a.get("confirmed_requisites"):
+        return []
+    try:
+        from .docx_writer import req_confirmed
+    except Exception:  # noqa: BLE001
+        return []
+    out: list[tuple[int, int]] = []
+    for e in ents:
+        try:
+            if not req_confirmed(a, t, e):
+                continue
+        except Exception as ex:  # noqa: BLE001 — сбой сверки: запись остаётся неподтверждённой (строже)
+            print(f"[сдаточные] №{a.get('number')}: подтверждение реквизита не проверено: {str(ex)[:160]}", flush=True)
+            continue
+        for v in _variants(e):
+            out += [(s, e_) for s, e_, _p, _k in _ent_spans(t, v)]
+    return out
+
+
+def _expert_spans(t: str, ents: list[str], a: dict) -> list[tuple[int, int]]:
+    """Места реквизитов, которые эксперт вписал в «стало» сам (answers.json: ai_shall — текст ИИ поля при первой правке; в
+    нём записи не было), — в этом тексте. Ответ без ai_shall (не правлен или правлен до v0.63) — []: всё «от ИИ»."""
+    if not a.get("ai_shall"):
+        return []
+    try:
+        from .docx_writer import requisite_checks
+        mine = {_nz(str(c.get("ent") or "")).strip() for c in requisite_checks(a) if c.get("state") == "expert"}
+    except Exception as ex:  # noqa: BLE001 — сбой сверки: запись остаётся «от ИИ» (строже)
+        print(f"[сдаточные] №{a.get('number')}: реквизиты, вписанные экспертом, не определены: {str(ex)[:160]}", flush=True)
+        return []
+    out: list[tuple[int, int]] = []
+    for e in ents:
+        if e in mine:
+            for v in _variants(e):
+                out += [(s, e_) for s, e_, _p, _k in _ent_spans(t, v)]
+    return out
+
+
+def _span_in(o, spans: list[tuple[int, int]]) -> bool:
+    return any(o[0] < e and s < o[1] for s, e in spans)
 
 
 def _plain_end(t: str, ents: list[str], s: int, e: int) -> int | None:
