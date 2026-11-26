@@ -5117,12 +5117,16 @@ def sheet_note(project: str | None, file: str, page) -> str:
 #     найденным: запись числа (от 3 цифр) сверяется со страницей и без пробелов.
 #   · R3-10 — пометка называет, ЧТО не найдено: значения (до трёх) из «своих», которых нет ни на одной странице.
 #   · R3-11 — итог поиска «в другом месте базы» запоминается: сто одинаковых неподтверждённых ссылок — один поиск.
+#   · Ссылка в виде имени файла («…_том 3.1.2.pdf, стр. 22», «(по Разделу ПД №3_ТКР.АД_том 3.1.3.pdf, стр. 23)») — та же
+#     ссылка «том X, стр. N»: сверяется так же; имя файла без номера тома («116-25С-ИЭИ.pdf, стр. 38») не сверяется.
 PAGE_REF_FIELD = "page_refs_unconfirmed"
 _PREF_RX = re.compile(
-    r"(?<![А-Яа-яЁёA-Za-z_])[Тт]ом[аеу]?[ \t\u00a0]*(?:№[ \t\u00a0]*)?(?P<vol>\d{1,3}(?:\.\d{1,3})*)"
-    r"[ \t\u00a0]*(?:[,(][ \t\u00a0]*)?"
+    r"(?<![А-Яа-яЁёA-Za-z])[Тт]ом[аеу]?[ \t\u00a0]*(?:№[ \t\u00a0]*)?(?P<vol>\d{1,3}(?:\.\d{1,3})*)"
+    r"(?P<ext>\.(?:pdf|PDF|docx?|DOCX?))?[ \t\u00a0]*(?:[,(][ \t\u00a0]*)?"
     r"(?:стр\.|с\.|страниц[аеы]?)[ \t\u00a0]*(?P<pg>\d{1,4})"
     r"(?P<tail>(?:[ \t\u00a0]{0,2}(?:,|и|[-–—])[ \t\u00a0]{0,2}\d{1,4}(?![\d.]|,\d|[ \t\u00a0]{0,2}[А-Яа-яЁёA-Za-z%°]))*)\)?")
+# начало имени файла перед «том N.pdf»: «Разделу ПД №3_ТКР.АД_» — в числа предложения не идёт
+_PREF_FNAME_RX = re.compile(r"(?:Раздел[а-яё]{0,3}[ \t\u00a0]{1,2}ПД[ \t\u00a0]{1,2})?[^\s()\[\],;«»\"]{1,80}$")
 _PREF_MIN_PAGE_TEXT = 200                 # меньше — страницы в базе нет (скан без текста): не проверяется
 _PREF_OTHERS_MAX = 24                     # со сколькими страницами других ссылок предложения сверяется число (ближайшие)
 _PREF_WORD_RX = re.compile(r"[а-яёa-z]{5,}")
@@ -5137,12 +5141,18 @@ def _pref_glued(between: str) -> bool:
 
 
 def _pref_find(s: str) -> list:
-    """Ссылки «том X, стр. N» строки."""
-    return list(_PREF_RX.finditer(s))
+    """Ссылки «том X, стр. N» строки. Имя файла («…_том 3.1.2.pdf, стр. 22») — ссылка; «…_том 6.1, стр. 5» без расширения
+    (обрывок имени файла) — нет."""
+    return [m for m in _PREF_RX.finditer(s) if m.group("ext") or s[max(0, m.start() - 1): m.start()] != "_"]
 
 
 def _pref_span(s: str, m) -> tuple[int, int]:
-    """Место ссылки в строке."""
+    """Место ссылки в строке; у имени файла — вместе с началом имени («Разделу ПД №3_ТКР.АД_том 3.1.3.pdf, стр. 23»)."""
+    if m.group("ext") and s[max(0, m.start() - 1): m.start()] == "_":
+        lo = max(0, m.start() - 120)
+        pm = _PREF_FNAME_RX.search(s[lo: m.start()])
+        if pm:
+            return lo + pm.start(), m.end()
     return m.start(), m.end()
 
 
@@ -5346,6 +5356,8 @@ def page_refs_unconfirmed(project: str | None, a: dict, trace: list | None = Non
                     for ri, m in enumerate(refs):
                         ps = _pref_pages(m.group("pg"), m.group("tail"))
                         files = vf.get(m.group("vol")) or []
+                        if m.group("ext") and len(files) > 1:   # имя файла названо целиком — тот самый файл
+                            files = [f for f in files if clause[:m.end("ext")].endswith(f)] or files
                         part.append({"field": field, "m": m, "clause": clause, "claim": claim, "derived": derived,
                                      "vol": m.group("vol"), "pages": ps, "files": files,
                                      "near": {q for p in ps for q in (p - 1, p, p + 1) if q > 0},
