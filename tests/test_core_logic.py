@@ -1260,7 +1260,7 @@ def test_v056_defuse_requisites_and_registry_date(tmp_path, monkeypatch):
     rows = {r["number"]: r for r in DW.last_report("Обезвр")["volumes"][0]["rows"]}
     assert rows["1"]["status"] == "вручную", rows["1"]
     assert "в «стало» остались заглушки: «____ (уточнить)» (её программа поставила вместо неподтверждённых реквизитов: " \
-        in rows["1"]["note"] and "впишите значение и внесите вручную" in rows["1"]["note"], rows["1"]["note"]
+        in rows["1"]["note"] and DW.B_DEFUSED_ADVICE in rows["1"]["note"], rows["1"]["note"]   # проверка v0.63 (R63-05)
     manual = "\n".join(paras).split("ТРЕБУЮЩИЕ РУЧНОГО РАЗМЕЩЕНИЯ")[1]
     assert "____ (уточнить)" in manual and "ЭкоТранс-Сервис" not in manual.split("СТАЛО:")[-1]   # назван только в причине
 

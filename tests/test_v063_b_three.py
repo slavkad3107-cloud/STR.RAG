@@ -84,8 +84,8 @@ def test_a_bare_number_of_another_organ(guard):
     assert e == [f"№ пр-05-6132 (номер есть в источниках, но у другого органа: {ORG_MPR})"], e
     m = mark_text(t, {"number": "1", "status": "accepted", "unsupported_entities": e})
     assert f"Росавиации № пр-05-6132 [⚠ номер есть в источниках, но у другого органа: {ORG_MPR}] приаэродромные" in m, m
-    assert DW._defuse_requisites(t, e)[0] == "Согласно письму Управления С-З МТУ Росавиации ____ (уточнить) приаэродромные " \
-                                              "территории отсутствуют."
+    # проверка v0.63 (R63-04): настоящий номер заглушкой не заменяется — правка уйдёт вручную с причиной
+    assert DW._defuse_requisites(t, e) == (t, [], e)
     e = guard("Ответ Комитета по ветеринарии Псковской области (исх. № 13227/СЗМТУ) приложен.")
     assert e == ["№ 13227/СЗМТУ (номер есть в источниках, но у другого органа: управление с з мту росавиации)"], e
     # тот же орган, орган не назван, короткий номер из одних цифр (стоит в базе у многих документов) — без пометки
@@ -94,20 +94,23 @@ def test_a_bare_number_of_another_organ(guard):
               "Ответ Росавиации № 13227/СЗМТУ приложен.",
               "Согласно ответу Комитета по ветеринарии Псковской области № 1868 скотомогильники отсутствуют."):
         assert guard(t) == [], (t, guard(t))
-    # тот же номер в одном тексте без даты (чужой орган) и с датой (свой): помечается и заменяется только первый
+    # тот же номер в одном тексте без даты (чужой орган) и с датой (свой): помечается только первый
     t = "Письмо Росавиации № пр-05-6132 приложено; ранее получено письмо Минприроды области № пр-05-6132 от 08.12.2025."
     e = guard(t)
     assert e == [f"№ пр-05-6132 (номер есть в источниках, но у другого органа: {ORG_MPR})"], e
-    m = mark_text(t, {"number": "1", "status": "edited", "unsupported_entities": e})
-    assert m.count("[⚠") == 1 and m.endswith("Минприроды области № пр-05-6132 от 08.12.2025."), m
-    assert DW._defuse_requisites(t, e)[0] == ("Письмо Росавиации ____ (уточнить) приложено; ранее получено письмо Минприроды "
-                                              "области № пр-05-6132 от 08.12.2025.")
+    for st in ("accepted", "edited"):
+        m = mark_text(t, {"number": "1", "status": st, "unsupported_entities": e})
+        assert m.count("[⚠") == 1 and m.endswith("Минприроды области № пр-05-6132 от 08.12.2025."), m
 
 
 def test_a_common_record_not_judged(guard):
-    """Запись, которая стоит в базе больше чем в 12 местах (номер договора, доп. соглашения), — у многих органов: не судим."""
+    """Запись, которая стоит в базе больше чем в 12 местах (номер договора, доп. соглашения), — у многих органов: не судим.
+    (В названиях органов выдуманной базы нет цифр: орган «у самой записи» — без цифр между ним и записью, R63-01.)"""
+    names = ("молодёжи", "культуры", "печати", "спорта", "туризма", "занятости", "торговли", "связи", "архивов", "образования",
+             "тарифов", "труда", "науки", "статистики")
+
     def base(n):
-        return BASE + "".join(f" Письмо Комитета по делам {i} о согласовании № 77-ОП/25 от 01.02.2025." + PAD for i in range(n))
+        return BASE + "".join(f" Письмо Комитета по делам {x} № 77-ОП/25 от 01.02.2025 о согласовании." + PAD for x in names[:n])
     for t in ("Согласно письму Росавиации № 77-ОП/25 от 01.02.2025 работы согласованы.",
               "Согласно письму Росавиации № 77-ОП/25 работы согласованы."):
         assert guard(t, base=base(14)) == [], (t, guard(t, base=base(14)))
@@ -143,8 +146,9 @@ def test_a_short_groups_number_after_date_is_real(guard):
     assert guard("Письмо Псковского ЦГМС от 09.12.2025 № 60/01/178 приложено.") == ["№ 60/01/178"]
 
 
-def test_a_mark_placeholder_and_manual(guard, monkeypatch):
-    """Пометка — у записи во всех сдаточных; в «стало» для тома запись заменяется заглушкой, правка — вручную."""
+def test_a_mark_and_manual(guard, monkeypatch):
+    """Пометка — у записи во всех сдаточных; правка — вручную с причиной, которая называет запись и орган целиком.
+    Проверка v0.63 (R63-04): настоящий номер заглушкой не заменяется (раньше стирался в ручном файле без объяснения)."""
     from pmoos.output import docx_writer as DW
     from pmoos.output.answers_table import mark_text
     from pmoos.pipeline.block1_answers import not_ready_reason
@@ -157,8 +161,7 @@ def test_a_mark_placeholder_and_manual(guard, monkeypatch):
         m = mark_text(shall, {"number": "1", "status": st, "unsupported_entities": ents})
         assert f"№ пр-05-6132 от 08.12.2025 [⚠ номер есть в источниках, но у другого органа: {ORG_MPR}]." in m, m
         assert mark_text(m, {"number": "1", "status": st, "unsupported_entities": ents}) == m
-    t, defused, remaining = DW._defuse_requisites(shall, ents)
-    assert "пр-05-6132" not in t and "____ (уточнить)" in t and defused == ents and remaining == []
+    assert DW._defuse_requisites(shall, ents) == (shall, [], ents)
     from docx import Document
     d = Document()
     w = "Сведения о приаэродромных территориях приведены в приложении 6 к настоящему тому проектной документации."
@@ -168,8 +171,14 @@ def test_a_mark_placeholder_and_manual(guard, monkeypatch):
          "edit_shall": shall, "target_volumes": ["6.1"], "sources": [], "attachments": [], "was_verified": True,
          "answer": "Сведения актуализированы.", "unsupported_entities_shall": ents, "unsupported_entities": ents}
     plan, _ = DW.plan_corrections(d, [a], "6.1")
-    assert plan[0]["mode"] == "manual" and "остались заглушки: «____ (уточнить)»" in plan[0]["hint"], plan[0]
+    e = plan[0]
+    assert e["mode"] == "manual" and e["shall"] == shall and "____" not in e["shall"], e
+    assert e["hint"].startswith(f"в «стало» ссылки без источника: {lab} — проверить и внести вручную"), e["hint"]
     assert "уточнить по оригиналу документа: № пр-05-6132 от 08.12.2025" in not_ready_reason(a)
+    # по отметке «Проверено — внести» — вносится с предупреждением, которое называет запись и орган
+    plan, _ = DW.plan_corrections(d, [dict(a, force_apply={"6.1": True})], "6.1")
+    e = plan[0]
+    assert e["mode"] == "replace" and e.get("forced") and lab in e["forced_warn"], e
 
 
 # ───────────── (б) верный номер акта с чужим названием ─────────────
@@ -296,23 +305,39 @@ def test_b_marks_and_manual(REG, guard, monkeypatch):
     assert plan[0]["mode"] == "manual" and "в «стало» ссылки без источника: № 273 (название акта не совпадает" in plan[0]["hint"]
 
 
-def test_b_act_absent_in_sources_keeps_both_reasons(REG, guard):
+def test_b_act_absent_in_sources_one_entity_both_reasons(REG, guard, monkeypatch):
     """Опочка №75: акт с чужой датой сторож называет целиком («Приказ … от 05.09.2017 № 273» — нет в источниках), и у того же
-    номера чужое название. Метка названия не вытесняет прежнюю пометку: одна пометка с обеими причинами, после всей ссылки."""
+    номера чужое название. Проверка v0.63 (R63-07): один реквизит — ОДНА сущность с обеими причинами (раньше две, и карточка
+    печатала один приказ в двух строках); одна пометка после всей ссылки; правка — вручную; причина — главная, как раньше."""
+    from pmoos.output import docx_writer as DW
     from pmoos.output.answers_table import mark_text
+    from pmoos.pipeline.block1_answers import _b_soft_records
+    monkeypatch.setattr(DW, "_PLAN_PROJECT", {"name": ""})
     head = "Нормативы определены в соответствии с Методическими рекомендациями по нормированию образования отходов (МРР-2017, "
     for ref in ("Приказ Минприроды России от 05.09.2017 № 273", "приказ Минприроды России № 273 от 05.09.2017"):
         text = head + ref + ")."
         ents = guard(text)
-        assert ents == [ref, f"№ 273 ({N273})"], ents
+        assert ents == [f"{ref} (нет в источниках; {N273})"], ents
+        assert DW.b_label_split(ents[0]) == (ref, f"нет в источниках; {N273}")
         for st in ("accepted", "edited"):
             m = mark_text(text, {"number": "75", "status": st, "unsupported_entities": ents})
             assert m == head + ref + f" [⚠ нет в источниках; {N273}]).", m
             assert mark_text(m, {"number": "75", "status": st, "unsupported_entities": ents}) == m
+        assert DW._defuse_requisites(text, ents) == (text, [], ents)          # акт заглушкой не заменяется — вручную
+        assert DW._entity_in(ents[0], text) and _b_soft_records(ents) == []   # не «уточнить по оригиналу», а главная причина
+    # прежние списки (сущность и метка порознь — из разных полей ответа): пометка всё равно одна, с обеими причинами
+    text = head + "Приказ Минприроды России от 05.09.2017 № 273)."
+    old = ["Приказ Минприроды России от 05.09.2017 № 273", f"№ 273 ({N273})"]
+    m = mark_text(text, {"number": "75", "status": "accepted", "unsupported_entities": old})
+    assert m == text[:-2] + f" [⚠ нет в источниках; {N273}]).", m
     # без метки названия — прежняя пометка
-    m = mark_text(head + "Приказ Минприроды России от 05.09.2017 № 273).",
-                  {"number": "75", "status": "accepted", "unsupported_entities": ["Приказ Минприроды России от 05.09.2017 № 273"]})
+    m = mark_text(text, {"number": "75", "status": "accepted", "unsupported_entities": old[:1]})
     assert m.endswith("№ 273 [⚠ нет в источниках]).")
+    # голый номер акта, названный сторожем, и чужое название — тоже одна сущность
+    s = "по Методике расчёта платы (приказ Минприроды России № 273)"
+    tm = [(s.index("№"), s.index("№") + len("№ 273"), "Методике расчёта платы", T273)]
+    assert DW._b63_titles_into(s, tm, ["№ 273"]) == [f"№ 273 (нет в источниках; {N273})"]
+    assert DW._b63_titles_into(s, tm, ["№ 2731", "ГОСТ 12.1.005-88"]) == ["№ 2731", "ГОСТ 12.1.005-88", f"№ 273 ({N273})"]
 
 
 def test_b_merged_with_act_date_label(REG):
@@ -338,7 +363,10 @@ def test_b_merged_with_act_date_label(REG):
 
 
 def test_card_line_for_misattributed(tmp_path):
-    """Карточка: новые метки — своя строка, не под «возможна выдумка ИИ» и не под «не подтверждена дата» (index.html — в node)."""
+    """Карточка: новые метки — свои строки, не под «возможна выдумка ИИ» и не под «не подтверждена дата» (index.html — в
+    node). Проверка v0.63 (R63-07): один реквизит — одна строка и один приговор: «у другого органа» и «название акта не
+    совпадает» — разные строки со своей припиской; акт, которого нет в источниках и у номера которого чужое название, —
+    одной записью в строке «возможна выдумка ИИ»."""
     import json
     import re
     import shutil
@@ -352,16 +380,24 @@ def test_card_line_for_misattributed(tmp_path):
                    for h in ("const B_SOFT_RX = ", "function bHard(", "function bSoft(", "function bMis("))
     labs = [f"№ пр-05-6132 от 08.12.2025 (номер есть в источниках, но у другого органа: {ORG_MPR})", f"№ 273 ({N273})",
             f"от 05.09.2017 № 273 (дата акта не подтверждена; {N273})"]
-    code += "const a = " + json.dumps({"unsupported_entities": labs + ["ООО «Х»", "№ 7794 от 04.12.2025 (дата не подтверждена)"],
+    both = f"Приказ Минприроды России от 05.09.2017 № 273 (нет в источниках; {N273})"          # Опочка №75
+    code += "const a = " + json.dumps({"unsupported_entities": labs + ["ООО «Х»", "№ 7794 от 04.12.2025 (дата не подтверждена)", both],
                                        "unsupported_entities_att": [labs[0]]}, ensure_ascii=False) + ";\n"
-    code += "console.log(JSON.stringify({hard: bHard(a.unsupported_entities), soft: bSoft(a), mis: bMis(a), att: bHard(a.unsupported_entities_att)}));\n"
+    code += ("console.log(JSON.stringify({hard: bHard(a.unsupported_entities), soft: bSoft(a), org: bMis(a, B_ORG_RX), "
+             "title: bMis(a, B_TITLE_RX), att: bHard(a.unsupported_entities_att)}));\n")
     f = tmp_path / "t.js"
     f.write_text(code, encoding="utf-8")
     r = subprocess.run([node, str(f)], capture_output=True, text=True, encoding="utf-8")
     assert r.returncode == 0, r.stderr[:600]
     o = json.loads(r.stdout)
-    assert o == {"hard": ["ООО «Х»"], "soft": ["№ 7794 от 04.12.2025 (дата не подтверждена)"], "mis": labs, "att": []}, o
-    assert "${bMis(a).length ?" in html and "Реквизит настоящий, но приписан не тому" in html
+    assert o == {"hard": ["ООО «Х»", both], "soft": ["№ 7794 от 04.12.2025 (дата не подтверждена)"], "org": labs[:1],
+                 "title": labs[1:], "att": []}, o
+    # каждая сущность — ровно в одной строке карточки
+    allx = o["hard"] + o["soft"] + o["org"] + o["title"]
+    assert len(allx) == len(set(allx)) == 6
+    assert "${bMis(a, B_ORG_RX).length ?" in html and "Номер письма есть в источниках, но у другого органа" in html
+    assert "${bMis(a, B_TITLE_RX).length ?" in html and "Номер акта есть в справочнике программы, но название в тексте другое" in html
+    assert "Реквизит настоящий, но приписан не тому" not in html
 
 
 # ───────────── (в) методика без кода ─────────────

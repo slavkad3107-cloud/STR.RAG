@@ -49,7 +49,9 @@ def test_p2_placeholder_edit_goes_manual_not_into_volume(DW):
         assert e["mode"] == "manual" and e["idx"] == -1 and not e.get("force_failed"), e
         assert e["hint"].startswith("в «стало» остались заглушки: «____ (уточнить)» (её программа поставила вместо "
                                     "неподтверждённых реквизитов: "), e["hint"]
-        assert REQ in e["hint"] and ORG in e["hint"] and "впишите значение и внесите вручную" in e["hint"], e["hint"]
+        # проверка v0.63 (R63-05): совет говорит, что делать (вписать тот же реквизит снова бесполезно)
+        assert REQ in e["hint"] and ORG in e["hint"] and DW.B_DEFUSED_ADVICE in e["hint"], e["hint"]
+        assert "впишите значение" not in e["hint"]
         assert "____ (уточнить)" in e["shall"] and "ЭкоТранс" not in e["shall"]      # в ручном файле — «стало» с заглушкой
 
 
@@ -68,7 +70,7 @@ def test_p2_force_refused_same_reason_once(DW):
     assert e["mode"] == "manual" and e.get("force_failed") and not e.get("forced"), e
     assert e["hint"].startswith("отмечено «внести», но в «стало» остались заглушки: «____ (уточнить)» (её программа поставила "
                                 "вместо неподтверждённых реквизитов: "), e["hint"]
-    assert e["hint"].count("остались заглушки") == 1 and "отметьте снова" in e["hint"], e["hint"]
+    assert e["hint"].count("остались заглушки") == 1 and DW.B_DEFUSED_ADVICE_FORCE in e["hint"], e["hint"]
 
 
 def test_p2_report_status_manual(tmp_path, monkeypatch):

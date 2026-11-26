@@ -1659,6 +1659,29 @@ def swap_requisites(a: dict, shall: str) -> list[str]:
     return out
 
 
+def _ents_text(ents: list, n: int = 4) -> str:
+    """Перечень сущностей для причины. Проверка v0.63 (R63-04): метки аудита B («<запись> (номер есть в источниках, но у
+    другого органа: <орган>)») — целиком, до 220 знаков (на 60 знаках пометка обрывалась «…но у др)» и не называла то,
+    ради чего стоит); прочие — до 60 знаков, как раньше."""
+    ents = [str(x) for x in ents or []]
+    return "; ".join(x[:(220 if b_label_split(x) else 60)] for x in ents[:n]) + \
+        (f" и ещё {len(ents) - n}" if len(ents) > n else "")
+
+
+# Проверка v0.63 (R63-05): что делать с заглушкой, которую поставила ПРОГРАММА (реквизита нет в загруженных документах).
+# Совет «впишите значение и отметьте снова» вёл по кругу: вписанный реквизит программа снова заменяла заглушкой. Теперь:
+# «стало» ИИ с таким реквизитом в том не вносится (и по отметке) — сказано, что делать; «стало», которое правил эксперт
+# (expert_fields), программа не стирает: без отметки — вручную с причиной, с отметкой «Проверено — внести» — вносится как
+# есть, реквизиты названы в предупреждении
+B_DEFUSED_ADVICE = ("в загруженных документах их нет: проверьте и внесите правку вручную, либо исправьте «стало» в карточке "
+                    "сами и отметьте «Проверено — внести» (текст эксперта вносится как есть)")
+B_DEFUSED_ADVICE_FORCE = ("в загруженных документах их нет, а «стало» составил ИИ — такой текст программа в том не вносит и "
+                          "по отметке: исправьте «стало» в карточке сами и отметьте снова (текст эксперта вносится как "
+                          "есть) либо внесите правку вручную")
+B_KEPT_REASON = "в «стало» реквизиты, которых нет в загруженных документах (вписаны экспертом)"
+B_KEPT_ADVICE = "если они верны, отметьте «Проверено — внести» (текст эксперта вносится как есть) или внесите правку вручную"
+
+
 def defused_reason(phs: list, defused: list) -> str:
     """v0.63 (B, п. 5): перечень заглушек «стало» для причины «в «стало» остались заглушки: …». Раньше — «<5920 м>»,
     «____ (уточнить)» (вместо неподтверждённых реквизитов: …)»: скобка относилась только к «____ (уточнить)», а читалась
@@ -1666,13 +1689,13 @@ def defused_reason(phs: list, defused: list) -> str:
     own = "«" + "», «".join(str(p)[:60] for p in phs[:4]) + "»" + (f" и ещё {len(phs) - 4}" if len(phs) > 4 else "")
     if not defused:
         return own
-    what = "; ".join(str(x)[:60] for x in defused[:4]) + (f" и ещё {len(defused) - 4}" if len(defused) > 4 else "")
+    what = _ents_text(defused)
     if all(str(p) == "____ (уточнить)" for p in phs):
         return f"{own} (её программа поставила вместо неподтверждённых реквизитов: {what})"
     return f"{own} (из них «____ (уточнить)» программа поставила вместо неподтверждённых реквизитов: {what})"
 
 
-def prepare_force_shall(shall: str, was: str, novel: list, requisites: list) -> dict:
+def prepare_force_shall(shall: str, was: str, novel: list, requisites: list, keep: bool = False) -> dict:
     """v0.59c, Т14в, п.1–2: ОДИН путь подготовки «стало» к записи по решению эксперта («Проверено — внести») — им
     пользуются и карточка (force_shall_placeholders → предупреждение у галочки), и запись (_force_one), поэтому они видят
     одно и то же «стало» и одни и те же заглушки. Шаги: _clean_shall → сторож новизны (неподтверждённые реквизиты и
@@ -1688,9 +1711,11 @@ def prepare_force_shall(shall: str, was: str, novel: list, requisites: list) -> 
        real_placeholders: заглушки без служебного текста, meta: первое совпадение _META_RX или «»,
        remaining: неподтверждённые ссылки, которые заглушкой не обезвреживаются (нормативы, статьи, коды методик,
        километраж) — в том по отметке идут, но запись называет их в forced_warn/статусе «ссылки без источника», как
-       обычный путь (ревизия R, apply: a_unsupported_norm_early_exit — раньше терялись молча)}."""
+       обычный путь (ревизия R, apply: a_unsupported_norm_early_exit — раньше терялись молча),
+       kept: проверка v0.63 (R63-05) — keep=True («стало» правил сам эксперт): реквизиты, которые программа заменила бы
+       заглушкой, НЕ заменяются — текст эксперта по отметке идёт в том как есть, реквизиты называются в предупреждении}."""
     out: dict = {"shall": "", "svc": False, "defused": [], "instr": [], "instr_only": False,
-                 "placeholders": [], "real_placeholders": [], "meta": "", "remaining": []}
+                 "placeholders": [], "real_placeholders": [], "meta": "", "remaining": [], "kept": []}
     t = decode_garbled((shall or "").strip()).replace("\\n", "\n").replace("\\t", " ")
     t = _clean_shall(t)
     out["shall"] = t
@@ -1702,13 +1727,21 @@ def prepare_force_shall(shall: str, was: str, novel: list, requisites: list) -> 
     was = decode_garbled((was or "").strip())
     ents = [str(x) for x in (novel or []) if str(x).strip() and _entity_in(str(x), t) and not _entity_in(str(x), was)]
     if ents:
-        t, defused, _rem = _defuse_requisites(t, ents)
-        out["defused"] += defused
+        t2, defused, _rem = _defuse_requisites(t, ents)
+        if keep:
+            out["kept"] += defused
+        else:
+            t = t2
+            out["defused"] += defused
         out["remaining"] += [x for x in _rem if x not in out["remaining"]]
     left = [str(x) for x in (requisites or []) if str(x).strip() and str(x).strip() in t]
     if left:
-        t, defused3, _rem3 = _defuse_requisites(t, left)
-        out["defused"] += [x for x in defused3 if x not in out["defused"]]
+        t3, defused3, _rem3 = _defuse_requisites(t, left)
+        if keep:
+            out["kept"] += [x for x in defused3 if x not in out["kept"]]
+        else:
+            t = t3
+            out["defused"] += [x for x in defused3 if x not in out["defused"]]
         out["remaining"] += [x for x in _rem3 if x not in out["remaining"]]
     sw, instr = _strip_instructions(t)
     if instr:
@@ -1771,7 +1804,15 @@ def force_shall_placeholders(a: dict, texts: "dict[str, str] | None" = None, pro
     basis = str(a.get("remark") or "") + " " + " ".join(str(s.get("snippet") or "") for s in (a.get("sources") or [])[:8]
                                                         if isinstance(s, dict))
 
-    def one(shall_raw: str, was: str, tok: str = "") -> list[str]:
+    def by_expert(field: str) -> bool:
+        # проверка v0.63 (R63-05): «стало», которое правил эксперт, программа по отметке не стирает (как _force_one)
+        try:
+            from ..pipeline.volumes import _expert_field
+            return bool(_expert_field(a, field))
+        except Exception:  # noqa: BLE001 — то же правило без импорта
+            return field in (a.get("expert_fields") or [])
+
+    def one(shall_raw: str, was: str, tok: str = "", field: str = "edit_shall") -> list[str]:
         # v0.59c, Т14в, п.1: тот же путь, что у записи (_force_one) — prepare_force_shall
         if rechecked:
             ents = [str(x) for x in (a.get("unsupported_entities_shall") or [])]
@@ -1782,7 +1823,7 @@ def force_shall_placeholders(a: dict, texts: "dict[str, str] | None" = None, pro
             ents = _novel_index(_clean_shall(decode_garbled((shall_raw or "").strip())), was, basis, None,
                                 project=project or "", volume_text=vt)
         prep = prepare_force_shall(shall_raw, was, ents, list(a.get("unsupported_requisites") or [])
-                                   + swap_requisites(a, decode_garbled(shall_raw or "")))
+                                   + swap_requisites(a, decode_garbled(shall_raw or "")), keep=by_expert(field))
         if prep["svc"]:
             return []                        # служебная пометка вместо текста — отказ по другой причине
         return prep["placeholders"]
@@ -1797,7 +1838,8 @@ def force_shall_placeholders(a: dict, texts: "dict[str, str] | None" = None, pro
         shall_t = own if own and not _SVC_NOTE_RX.search(own) else top
         was_t = str(ve.get("edit_was") or "").strip() if own else was_top
         try:
-            out[t] = one(shall_t, decode_garbled(was_t), t)
+            out[t] = one(shall_t, decode_garbled(was_t), t,
+                         f"volume_edits.{t}.edit_shall" if (own and not _SVC_NOTE_RX.search(own)) else "edit_shall")
         except Exception:  # noqa: BLE001
             out[t] = shall_placeholders(shall_t)
     return out
@@ -1919,6 +1961,9 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
              "force": force_for(a, vol_token), "filled": filled_for(a, vol_token),
              # v0.59c, Т14в, п.4: подстановки в «стало», которое правил эксперт, — проверенные (обычный путь v0.58)
              "filled_reviewed": filled_reviewed(a, vol_token),
+             # проверка v0.63 (R63-05): «стало», идущее в этот том, правил сам эксперт (то же правило: expert_fields) —
+             # его реквизиты программа заглушкой не заменяет
+             "shall_by_expert": filled_reviewed(a, vol_token),
              # v0.59c, Т14в, п.1: списки перепроверки для сторожа новизны в force-пути (_force_one → prepare_force_shall);
              # None — ответ не перепроверялся, сущности ищет сам план (_novel_index), как в обычном пути
              "_ents": ([str(x) for x in (a.get("unsupported_entities_shall") or [])]
@@ -2077,7 +2122,11 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             # реквизиты и организации — обезвреживаются заглушкой «____ (уточнить)» и правка
             # идёт дальше; нормативы/статьи/названия документов — вручную с причиной
             shall2, defused, remaining = _defuse_requisites(shall, novel)
-            if defused:
+            if defused and e["shall_by_expert"]:
+                # проверка v0.63 (R63-05): «стало» правил эксперт — его реквизиты программа не стирает: без отметки
+                # правка уходит вручную с причиной, с отметкой «Проверено — внести» вносится как есть (_force_one)
+                e["kept_reqs"] = list(defused)
+            elif defused:
                 shall = shall2
                 e["shall"] = shall
                 e["defused"] = defused
@@ -2105,7 +2154,9 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             # то, что уже заменено заглушкой сторожем новизны, в текущем «стало» отсутствует
             _left = [str(x) for x in _reqs_all if str(x).strip() in shall]
             shall3, defused3, remaining3 = _defuse_requisites(shall, _left)
-            if defused3:
+            if defused3 and e["shall_by_expert"]:
+                e["kept_reqs"] = list(e.get("kept_reqs") or []) + [x for x in defused3 if x not in (e.get("kept_reqs") or [])]
+            elif defused3:
                 shall = shall3
                 e["shall"] = shall
                 e["defused"] = list(e.get("defused") or []) + defused3
@@ -2164,12 +2215,19 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             e["hint"] = _filled_hint(e["filled"]) + _dry_place(ix, was, shall, remark, used)
             plan.append(e)
             continue
+        if e.get("kept_reqs"):
+            # проверка v0.63 (R63-05): реквизиты, которых нет в загруженных документах, в «стало» ЭКСПЕРТА — не стёрты;
+            # автоматически в том не идут (как п. 2), решение — за экспертом: отметка «Проверено — внести»
+            e["hint"] = f"{B_KEPT_REASON}: {_ents_text(e['kept_reqs'])} — {B_KEPT_ADVICE}" + _dry_place(ix, was, shall, remark, used)
+            plan.append(e)
+            continue
         if e.get("defused"):
             # v0.63 (B, п. 2): неподтверждённый реквизит программа заменила на «____ (уточнить)» — текст недоделан: в том
             # автоматически не вносится (раньше — «⚠ заменено, реквизиты заменены заглушками»), а уходит вручную с причиной,
-            # как по отметке «Проверено — внести»; в ручном файле и сдаточных — заглушка и пометка, как были
+            # как по отметке «Проверено — внести»; в ручном файле и сдаточных — заглушка и пометка, как были.
+            # Проверка v0.63 (R63-05): совет говорит, что делать (B_DEFUSED_ADVICE), а не «впишите значение»
             e["hint"] = "в «стало» остались заглушки: " + defused_reason(["____ (уточнить)"], e["defused"]) + \
-                " — впишите значение и внесите вручную" + _dry_place(ix, was, shall, remark, used)
+                f" — {B_DEFUSED_ADVICE}" + _dry_place(ix, was, shall, remark, used)
             plan.append(e)
             continue
         # Т8, A6: неподтверждённые числа ответа, которые есть в ЭТОМ «стало» (6.2 №42: «500 м», «27 км» — адрес
@@ -2549,6 +2607,15 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             # (v0.59c, Т14в, п.4: не у «стало», которое правил эксперт, — оно проверено)
             h0 = (e.get("hint") or "").rstrip("; ")
             e["hint"] = (h0 + "; " if h0 else "") + _filled_hint(e["filled"], forced=bool(e.get("force")))
+        if e["mode"] == "manual" and e.get("defused") and "вместо неподтверждённых реквизитов" not in (e.get("hint") or ""):
+            # проверка v0.63 (R63-04): строка ушла вручную по ДРУГОЙ причине (ссылки без источника, расчётная правка…), а
+            # в её «стало» программа поставила заглушку: в ручном файле, выноске PDF и финал-проверке стояло «… ____
+            # (уточнить)» без объяснения — причина заглушки видна везде, где виден текст
+            h0 = (e.get("hint") or "").rstrip("; ")
+            e["hint"] = (h0 + "; " if h0 else "") + "в «стало» заглушки: " + defused_reason(["____ (уточнить)"], e["defused"])
+        if e["mode"] == "manual" and e.get("kept_reqs") and B_KEPT_REASON not in (e.get("hint") or ""):
+            h0 = (e.get("hint") or "").rstrip("; ")
+            e["hint"] = (h0 + "; " if h0 else "") + f"{B_KEPT_REASON}: {_ents_text(e['kept_reqs'])}"
         e.pop("_kept", None)
         e.pop("_own", None)
         e.pop("_ents", None)
@@ -2731,6 +2798,11 @@ def _drop_repeated_reason(hint0: str, why: str) -> str:
 def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
     """Одна ручная строка с отметкой «Проверено — внести» (см. _force_rows)."""
     hint0 = (e.get("hint") or "").rstrip("; ")
+    if e.get("kept_reqs"):
+        # проверка v0.63 (R63-05): причина обычного пути о реквизитах в тексте эксперта («…— если они верны, отметьте
+        # «Проверено — внести»…») — отметка уже стоит: в предупреждение они пойдут без совета (см. ниже)
+        _kh = f"{B_KEPT_REASON}: {_ents_text(e['kept_reqs'])} — {B_KEPT_ADVICE}"
+        hint0 = "; ".join(x for x in (p.strip("; ") for p in hint0.split(_kh)) if x)
     lw = (e.get("loc_why") or "").split(" — в том автоматически")[0]
     sw = e.get("struct_why") or ""                    # v0.62 (A-04): адрес не сходится с томом — в предупреждение
     fw = e.get("fvol_why") or ""                      # v0.62 (A-03): ссылка на другой том ООС в «стало» — тоже
@@ -2768,7 +2840,10 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
         # v0.62, R_B (R-07): реквизиты проверены не полностью — выдумка за пределом сторожа не названа и не обезврежена,
         # поэтому и по отметке эксперта в том не вносится
         return fail("замена небезопасна", B_UNCHECKED_HINT)
-    prep = prepare_force_shall(shall, was, ents, e.get("_reqs") or [])
+    # проверка v0.63 (R63-05): «стало» правил эксперт и он же отметил «Проверено — внести» — его реквизиты программа
+    # заглушкой не заменяет (раньше: отказ «впишите значение и отметьте снова», хотя значение вписано, — по кругу)
+    by_expert = bool(e.get("shall_by_expert"))
+    prep = prepare_force_shall(shall, was, ents, e.get("_reqs") or [], keep=by_expert)
     if prep["svc"]:
         return fail("замена небезопасна", "в «стало» служебная пометка (ссылка на поле ответа) вместо текста правки")
     if prep["instr_only"]:
@@ -2781,8 +2856,18 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
         # v0.63 (B, п. 2): строка ушла вручную обычным путём с той же причиной — в отказе она не повторяется
         hint0 = "; ".join(p for p in _top_parts(hint0) if not p.startswith("в «стало» остались заглушки:"))
         # заглушку мог поставить уже обычный путь плана (e["defused"]) — тогда в подготовленном тексте реквизитов нет
-        return fail("в «стало» остались заглушки",
-                    defused_reason(phs, prep["defused"] or e.get("defused") or []) + " — впишите значение и отметьте снова")
+        _def = prep["defused"] or e.get("defused") or []
+        _own_ph = [p for p in prep["real_placeholders"] if str(p) != "____ (уточнить)"]
+        # проверка v0.63 (R63-05): совет — по тому, чья заглушка. Заглушка из самого текста («<…>», «____») — «впишите
+        # значение и отметьте снова»; заглушка программы на реквизите, которого нет в загруженных документах, — что делать
+        # (B_DEFUSED_ADVICE_FORCE): вписать тот же реквизит снова бесполезно, пока «стало» остаётся текстом ИИ
+        if not _def:
+            advice = "впишите значение и отметьте снова"
+        elif _own_ph:
+            advice = "впишите значения в «стало» в карточке и отметьте снова (текст эксперта вносится как есть)"
+        else:
+            advice = B_DEFUSED_ADVICE_FORCE
+        return fail("в «стало» остались заглушки", defused_reason(phs, _def) + " — " + advice)
     if phs:
         # v0.59c, Т14в, п.2: «{значение по расчёту}», «(см. таблицу выше)», «было → стало» — служебный текст / поле для
         # заполнения (_META_RX): обычный путь уводит вручную, force раньше вносил без предупреждения
@@ -2795,6 +2880,12 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
         e["instr_removed"] = prep["instr"]
         e["instr_note"] = "из «стало» убрано указание исполнителю (выполнить вручную): «" + \
             "; ".join(x[:80] for x in prep["instr"]) + "»"
+    _kept = prep["kept"] or (e.get("kept_reqs") if by_expert else None) or []
+    if _kept:
+        # проверка v0.63 (R63-05): текст эксперта вносится как есть; реквизиты, которых нет в загруженных документах,
+        # названы в предупреждении (совет «отметьте…» из причины обычного пути снят выше — отметка уже стоит)
+        warn = _forced_warn_text((warn.rstrip("; ") + "; " if warn else "") + f"{B_KEPT_REASON}: {_ents_text(_kept)} — проверить")
+        e["kept_reqs"] = list(_kept)
     if prep["remaining"] and "ссылки без источника" not in warn:
         # ревизия R (apply, a_unsupported_norm_early_exit): норматив/статья/код методики без источника заглушкой не
         # обезвреживается — по отметке в том идёт, но причина «ссылки без источника: …» должна быть в forced_warn,
@@ -5045,6 +5136,11 @@ def _norm_type_before(text_before: str) -> bool:
 _DATE_END_RX = re.compile(r"\d{1,2}[./]\d{1,2}[./]\d{2,4}$")
 
 
+# метки аудита B, запись которых заглушкой не заменяется (правка — вручную с причиной, запись — с пометкой)
+_B_KEEP_NOTES = ("название акта не совпадает", "нет в источниках; название акта не совпадает",
+                 "номер есть в источниках, но у другого органа")
+
+
 def _bounded_rx(ent: str) -> "re.Pattern":
     tail = r"(?![0-9A-Za-zА-Яа-яЁё])"
     if _DATE_END_RX.search(ent):
@@ -5063,8 +5159,11 @@ def _defuse_requisites(shall: str, novel: list[str]) -> tuple[str, list[str], li
     for ent in novel:
         e = ent.strip()
         bl = b_label_split(e)
-        if bl and bl[1].startswith("название акта не совпадает"):
-            remaining.append(e)               # v0.63 (B, п. 1б): номер акта заглушкой не заменяется — вручную с причиной
+        if bl and bl[1].startswith(_B_KEEP_NOTES):
+            # v0.63 (B, п. 1б): номер акта заглушкой не заменяется — вручную с причиной. Проверка v0.63 (R63-04): и запись
+            # «у другого органа» — номер НАСТОЯЩИЙ, он нужен эксперту для сверки: заглушка стирала его в ручном файле, PDF и
+            # финал-проверке без объяснения; теперь запись остаётся с пометкой во всех файлах, правка — вручную с причиной
+            remaining.append(e)
             continue
         if bl:
             # v0.62, B-02/B-03: дата документа/акта не подтверждена — заглушка только на дате («№ 7794 от ____ (уточнить)»)
@@ -7390,7 +7489,9 @@ def _whole_was_reason(ix: "_Index", was: str, long_only: bool = False) -> str:
 _B_LABEL_RX = re.compile(r"^(.*\S) \((дата не подтверждена|дата акта не подтверждена(?:; название акта не совпадает[^()]*)?"
                          r"|шифр документа не подтверждён[^()]*"
                          # v0.63 (B, п. 1): настоящий номер у другого органа; верный номер акта с чужим названием
-                         r"|номер есть в источниках, но у другого органа[^()]*|название акта не совпадает[^()]*)\)$",
+                         r"|номер есть в источниках, но у другого органа[^()]*|название акта не совпадает[^()]*"
+                         # проверка v0.63 (R63-07): акт назван целиком «нет в источниках», и у того же номера чужое название
+                         r"|нет в источниках; название акта не совпадает[^()]*)\)$",
                          re.S)
 _B_WS = r"[ \t  \n]*"
 _B_DATE = (r"(?:\d{1,2}" + _B_WS + r"\." + _B_WS + r"\d{1,2}" + _B_WS + r"\." + _B_WS + r"(?:19|20)?\d{2}(?!\d)(?![.,]\d)|"
@@ -7470,9 +7571,6 @@ def b_defuse_label(t: str, bl: "tuple[str, str]") -> "str | None":
     """Все вхождения записи метки в тексте t (по границам) → с заглушкой (b_defuse_record); None — записи в тексте нет."""
     rec, note = bl
     rx = _bounded_rx(rec)
-    if note.startswith("номер есть в источниках") and " от " not in rec:
-        # v0.63 (B, п. 1а): номер без даты — не тот же номер в записи с датой (она проверена отдельно)
-        rx = re.compile(rx.pattern + r"(?!,?\s*от\s*\d)")
     if not rx.search(t or ""):
         return None
     return rx.sub(lambda m: b_defuse_record(m.group(0), note), t)
@@ -7617,6 +7715,11 @@ _B63_OTHERDOC_RX = re.compile(r"(?<![А-Яа-яЁё])(?:договор|конт�
                               r"|сертификат|акт(?:а|у|ом|е|ы|ов|ам|ами|ах)?(?![А-Яа-яЁё]))", re.I)
 
 
+_B63_REQUEST_RX = re.compile(r"(?<![А-Яа-яЁё])(?:запрос|запрош|обращени|заявлени|заявк|ходатайств)", re.I)
+_B63_REQUEST_TO_RX = re.compile(r"(?<![А-Яа-яЁё])(?:запрос|обращени|заявлени|заявк|ходатайств)[а-яё]*(?:,?[ \t]+направленн[а-яё]+)?"
+                                r"[ \t]+(?:в|во|к|на[ \t]+имя|в[ \t]+адрес)[ \t]+(?:[А-ЯЁа-яё\-‑]+[ \t]+){0,2}$", re.I)
+
+
 def _b63_org_stems(before: str) -> "tuple[set, set, set]":
     """Орган(ы), названные перед записью в тексте ИИ (в пределах фразы): (отличительные основы слов, названия мест,
     семейства). Пусто — орган не назван."""
@@ -7625,6 +7728,11 @@ def _b63_org_stems(before: str) -> "tuple[set, set, set]":
     # между органом и записью назван документ другого рода («Администрация … по договору № 12 от …», «ООО «Х» по
     # лицензии № …») — запись не письмо этого органа: в источнике она стоит у сторон договора, сверять орган не с чем
     if not mo or _B63_OTHERDOC_RX.search(seg[mo[-1].end():]):
+        return set(), set(), set()
+    # проверка v0.63 (R63-01): запись — номер ЗАПРОСА, орган — его адресат («Запрос в Псковский ЦГМС № АК-40/12-25 от …»,
+    # «Сведения запрошены: <орган>, запрос № …»): в источнике у номера запроса стоит не адресат (он в другой графе
+    # таблицы запросов), а соседние строки — орган не сверяется
+    if _B63_REQUEST_RX.search(seg[mo[-1].end():]) or any(_B63_REQUEST_TO_RX.search(seg[:m.start()]) for m in mo):
         return set(), set(), set()
     ms = [m.group(0) for m in mo]
     txt = " ".join(ms)
@@ -7682,6 +7790,7 @@ def _b63_num_pos(num_t: str, pool: str, many: int) -> list[int]:
 
 
 _B63_MANY = 12        # мест записи в одном пуле, по которым судим об органе; больше — запись расхожая, не судим
+_B63_GAP_BEFORE, _B63_GAP_AFTER = 200, 60     # орган «у самой записи» в источнике: знаков между ними (и ни одной цифры)
 
 
 def _b63_other_organ(before: str, num_t: str, forms: "list[str] | None", pools: tuple) -> str:
@@ -7707,10 +7816,30 @@ def _b63_other_organ(before: str, num_t: str, forms: "list[str] | None", pools: 
         w = wb + wa
         if any((" " + st) in w for st in (prim or (() if fam else sec))) or any(rx.search(w) for rx in fam_rx):
             return ""                         # тот же орган (основа слова названия или то же семейство)
+    # Проверка v0.63 (R63-01): другой орган называется, только если в источнике он стоит У САМОЙ записи — между ним и
+    # записью нет цифр (чужого номера, даты, номера строки таблицы) и не больше 200 знаков (после записи — 60). В таблице
+    # запросов ИЭИ Опочки («№ п/п | № запроса от даты | что запрошено | орган | № ответа») перед «№ АК-40/12-25 от
+    # 04.12.2025» стоят орган и номер ответа ПРЕДЫДУЩЕЙ строки («…Управление С-З МТУ Росавиации № 13227/СЗМТУ от
+    # 23.12.2025 г. 8.»), а свой адресат — дальше окна: настоящий запрос в ЦГМС помечался «у другого органа: …
+    # Росавиации» (12 ложных пометок на 10 настоящих запросах). Своя дата записи («от Д № N» перед номером, «№ N от Д»
+    # за ним) — часть записи. Органа у самой записи не видно — не судим: ложная пометка хуже пропуска
+    alt = "|".join(re.escape(f) for f in forms) if forms else ""
     for wb, wa in wins:
-        ms = list(_B63_SRC_ORG_RX.finditer(wb))
-        m = ms[-1] if ms else _B63_SRC_ORG_RX.search(wa)
-        if m:
+        if alt:
+            mo = re.search(r"(?:^| )от ?(?:" + alt + r")(?:г|года)? (?:(?:г|года|n|за|исх|рег|вх) ){0,3}$", wb[-70:])
+            if mo:
+                wb = wb[: len(wb) - (len(wb[-70:]) - mo.start())] + " "
+        ms = [m for m in _B63_SRC_ORG_RX.finditer(wb)
+              if len(wb) - m.end() <= _B63_GAP_BEFORE and not re.search(r"\d", wb[m.end():])]
+        if ms:
+            return re.sub(r"[()«»\"]", "", ms[-1].group(0)).strip()[:100]
+        tail = wa[len(num_t) + 1:]
+        if alt:
+            mo = re.match(r" ?(?:(?:исх|вх) )?от ?(?:" + alt + r")(?:г(?= )| года)?", tail)
+            if mo:
+                tail = tail[mo.end():]
+        m = _B63_SRC_ORG_RX.search(tail)
+        if m and m.start() <= _B63_GAP_AFTER and not re.search(r"\d", tail[:m.start()]):
             return re.sub(r"[()«»\"]", "", m.group(0)).strip()[:100]
     return ""
 
@@ -7817,15 +7946,27 @@ def _b63_title_mismatches(s: str) -> list[tuple[int, int, str, str]]:
             name = mq.group(1).strip() if mq else ""
         if not name:
             continue
-        okey = _b_organ_key(before[-120:])
         nk = re.sub(r"[\W_]", "", num.lower())
-        items = [it for it in _b_reg_items(num, _doc_type_of(before[-150:] + " № " + num))
-                 if str(it.get("title") or "").strip() and _b_organ_ok(okey, it) and nk == _b63_item_num(it)]
+        _same = [it for it in _b_reg_items(num, _doc_type_of(before[-150:] + " № " + num))
+                 if str(it.get("title") or "").strip() and nk == _b63_item_num(it)]
         # тот же ли это акт: номера актов повторяются каждый год («№ 52-ФЗ» 1995 г. «О животном мире» и 1999 г. «О санитарно-
         # эпидемиологическом благополучии населения» — оба настоящие). Дата в тексте другого года, чем у записи
         # справочника, — другой акт (дату и номер сверяют свои проверки); закон без даты — не судим
         d = _b_act_date(before, t[m.end(): m.end() + 40])
         law = bool(re.fullmatch(r"\d{1,3}[-‐‑–]?ФЗ", num, re.I))
+        # Проверка v0.63 (R63-02): номера приказов и постановлений повторяются у разных органов — акт справочника узнаётся
+        # ТОЛЬКО по федеральному органу, названному перед номером (_b_act_organ: список v0.62, «Правительство» без «РФ»,
+        # министерство области, территориальное управление — региональные). «Приказ № 194», «приказ директора ООО … № 273»,
+        # «решение Собрания депутатов № 87», «постановление Правительства Санкт-Петербурга № 913», «приказ Министерства
+        # природных ресурсов и экологии Псковской области № 273» — не акты справочника: орган не назван или не тот — не
+        # судим. «Правительства от <дата записи справочника> № N» — как в п. 4. Закон узнаётся по номеру и году
+        if law:
+            items = _same
+        else:
+            okey = _b_act_organ(before)
+            items = [it for it in _same if okey and _b_organ_ok(okey, it)]
+            if not items and okey == "регион" and d and _B_GOV_BARE_RX.search(before[-120:]):
+                items = [it for it in _same if str(it.get("date") or "") == d and _b_item_organ(it) == "правительство"]
         items = [it for it in items
                  if (d[-4:] == str(it.get("date"))[-4:] if d and it.get("date") else not law)]
         if items and all(_b63_title_differs(name, str(it.get("title"))) for it in items):
@@ -7855,6 +7996,23 @@ def _b63_titles_into(s: str, tm: list, res: list) -> list:
                     out[i] = f"{bl[0]} (дата акта не подтверждена; {note})"
                 merged = True
                 break
+            if bl and bl[1].startswith("нет в источниках; название акта") and (" " + num_t + " ") in _tok_norm(bl[0]):
+                merged = True
+                break
+        if not merged:
+            # проверка v0.63 (R63-07): тот же акт сторож уже назвал целиком («Приказ Минприроды России от 05.09.2017
+            # № 273» — нет в источниках, Опочка №75): один реквизит — одна сущность с обеими причинами. Раньше их было две,
+            # и карточка печатала один приказ в двух строках с противоположным смыслом («возможна выдумка ИИ» и «реквизит
+            # настоящий, но приписан не тому»)
+            num_rx = re.compile(r"(?:№|N)\s*" + re.escape(rec.lstrip("№N").strip()) + r"(?![0-9A-Za-zА-Яа-яЁё]|[/\-‐‑–.][0-9A-Za-zА-Яа-яЁё])")
+            for i, x in enumerate(out):
+                if b_label_split(x) or x.startswith(("название документа", "дата закона")):
+                    continue
+                mx = num_rx.search(x)
+                if mx and (mx.start() == len(x) - len(x.lstrip()) or _norm_type_before(x[:mx.start()])):
+                    out[i] = f"{x} (нет в источниках; {note})"
+                    merged = True
+                    break
         if not merged and f"{rec} ({note})" not in out:
             out.append(f"{rec} ({note})")
     return out
@@ -7866,6 +8024,15 @@ _B63_MTITLE_RX = re.compile(
     r"|указани|пособи)[а-яё]+|Рекомендаци[а-яё]+|Руководств[а-яё]+|Инструкци[а-яё]+|Пособи[а-яё]+)[ \t][^«»\"\n]{12,240})[»\"]",
     re.I)
 _B63_MHEAD = frozenset("време отрас типов унифи метод реком указа пособ руков инстр".split())
+# слово ссылки сразу перед кавычкой; слово-заголовок перед кавычкой (с номером: «Таблица 4.2 «…»»); выходные данные после
+_B63_MREF_BEFORE_RX = re.compile(
+    r"(?<![А-Яа-яЁё])(?:по|согласно|в[ \t]+соответствии[ \t]+с|на[ \t]+основании|с[ \t]+уч[её]том|руководствуясь|из|в|во|см\.?"
+    r"|использован[аоы]?|использовал[аои]сь|применен[аоы]?|применён|применял[аои]сь|применя[ею]тся|приведен[аоы]?[ \t]+в"
+    r"|изложен[аоы]?[ \t]+в)[ \t]*$", re.I)
+_B63_MSTRUCT_BEFORE_RX = re.compile(
+    r"(?<![А-Яа-яЁё])(?:таблиц|раздел|подраздел|пункт|подпункт|приложени|глав|рисун|граф|столб|строк|абзац|заголов|наименовани"
+    r"|названи)[а-яё]*[ \t]*(?:№?[ \t]*\d[\d.]{0,10}[ \t]*)?$", re.I)
+_B63_MBIBLIO_AFTER_RX = re.compile(r"[ \t]*[,(][^«»()\n]{0,60}?(?:19|20)\d{2}(?!\d)")
 
 
 _B63_SCAN_FAST, _B63_SCAN_EXTRA = 1500, 120000
@@ -7884,12 +8051,16 @@ def _b63_title_known(content: list[str], span: int, pools: tuple, budget: "_BBud
              for a, b in zip(stems, stems[1:])]
     need = max(2, int(0.7 * len(pairs) + 0.999))
     ancs = [" " + x for x in sorted(set(stems), key=len, reverse=True)[:3]]
+    # проверка v0.63 (R63-06): конец названия отличает одну методику от другой — последняя пара слов должна найтись
+    # обязательно («Методика расчёта выбросов загрязняющих веществ в атмосферу при бурении» — начало настоящее, 4 пары из
+    # 5 есть в базе у других методик, а «…атмосферу при бурении» нет нигде: раньше порог 70 % пропускал такую выдумку)
+    last = pairs[-1]
 
     def scan(pl: str, pat: str, i: int, limit: int) -> "tuple[bool, int, int]":
         n = 0
         while i >= 0 and n < limit:
             w = pl[max(0, i - span): i + span]
-            if sum(1 for rx in pairs if rx.search(w)) >= need:
+            if last.search(w) and sum(1 for rx in pairs if rx.search(w)) >= need:
                 return True, i, n
             i = pl.find(pat, i + 1)
             n += 1
@@ -7922,6 +8093,15 @@ def _b63_method_titles(s: str, pools: tuple, out: list, budget: "_BBudget") -> l
     источники, база проекта, том, справочник), → «название документа «…»»."""
     res = list(out)
     for m in _B63_MTITLE_RX.finditer(s or ""):
+        # проверка v0.63 (R63-06): судим только ССЫЛКУ на документ — кавычки после предлога или слова ссылки («по
+        # «Методике…»», «согласно «Методическим рекомендациям…»», «использовано «Методическое пособие…»») либо с выходными
+        # данными после («…» (М., 1999)). Заголовок («Таблица «Методика и результаты расчёта выбросов»», «подраздел
+        # «Инструкция по действиям персонала…»») и цитата («указано: «Методика расчёта … не приведена»») — не название
+        # документа: раньше они получали «[⚠ нет в источниках]» и уводили правку вручную
+        before = s[max(0, m.start() - 60): m.start()]
+        if _B63_MSTRUCT_BEFORE_RX.search(before) or not (_B63_MREF_BEFORE_RX.search(before)
+                                                         or _B63_MBIBLIO_AFTER_RX.match(s, m.end(), m.end() + 80)):
+            continue
         title = m.group(1).strip()
         words = _tok_norm(title).split()
         k = 0
@@ -8243,6 +8423,30 @@ def _b_organ_key(text: str, rxs: "list | None" = None) -> str:
     return best
 
 
+# Проверка v0.63 (R63-02): орган АКТА СПРАВОЧНИКА (федеральный), названный перед номером. Министерство или ведомство с
+# названием региона после него («Министерства природных ресурсов и экологии Псковской области», «Минздрава Республики
+# Карелия», «Росприроднадзора по Псковской области») и территориальное подразделение («Управления Росприроднадзора»,
+# «Балтийско-Арктического межрегионального управления Росприроднадзора») издают свои акты с теми же номерами — «регион»
+_B_REGIONAL_RX = re.compile(r"(?<![а-яё])(?:област[ьи]|кра[яюе]|краем|республик[иаеу]|округ[ауе]?|район[ауе]?|город[ауе]?"
+                            r"|санкт-петербург[ауе]?|москв[ыеу]|севастопол[яюе]|муниципальн[а-яё]+|поселени[яюе])(?![а-яё])", re.I)
+_B_TERR_RX = re.compile(r"(?<![а-яё])(?:управлени|департамент|территориальн|межрегиональн|филиал|отдел)[а-яё]*"
+                        r"(?:[ \t]+[А-ЯЁа-яё\-‑]+){0,3}[ \t]+$", re.I)
+
+
+def _b_act_organ(before: str) -> str:
+    """Орган, названный перед номером акта ПОСЛЕДНИМ: ключ списка v0.62 (_B_ORGAN_RXS_B09: «правительство» — только с «РФ»),
+    «регион» — региональный или территориальный орган (см. выше), «» — орган не назван."""
+    seg = (before or "")[-120:]
+    best, pos, end = "", -1, -1
+    for k, rx in _B_ORGAN_RXS_B09:
+        for m in rx.finditer(seg):
+            if m.start() > pos:
+                best, pos, end = k, m.start(), m.end()
+    if best and best != "регион" and (_B_REGIONAL_RX.search(seg[end:]) or _B_TERR_RX.search(seg[:pos])):
+        return "регион"
+    return best
+
+
 def _b_item_organ(it) -> str:
     idt = str(it.get("id") or "") + " " + str(it.get("title") or "")[:60]
     k = _b_organ_key(str(it.get("id") or "")) or _b_organ_key(idt)
@@ -8477,7 +8681,8 @@ def stale_normatives_at(text: str) -> list[tuple[int, int, str, str]]:
                  if str(it.get("status")) in ("replaced", "cancelled")]
         # R_B: тот же номер целиком («№ 536/пр» Минстроя — не «№ 536» Минприроды) и тот же орган, названный перед номером
         # (приказ МЧС № 50, постановление Администрации района № 17 — не акты справочника); орган не назван — не судим
-        okey = _b_organ_key(before[-120:], _B_ORGAN_RXS_B09)
+        # (проверка v0.63, R63-02: министерство области и территориальное управление — тоже не орган акта справочника)
+        okey = _b_act_organ(before)
         _same_num = [it for it in items
                      if re.sub(r"[\W_]", "", num.lower()) == re.sub(r"[\W_]", "", str(it.get("id") or "").lower().rsplit("№", 1)[-1])]
         items = [it for it in _same_num if okey and _b_organ_ok(okey, it)]

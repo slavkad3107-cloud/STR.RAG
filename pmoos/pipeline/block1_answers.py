@@ -471,6 +471,8 @@ def _b_soft_records(ents: list) -> list[str]:
     out = []
     for x in ents or []:
         bl = b_label_split(str(x))
+        if bl and bl[1].startswith("нет в источниках"):
+            continue        # проверка v0.63 (R63-07): акта нет в источниках (и название чужое) — главная причина, как раньше
         if bl and bl[0] not in out:
             out.append(bl[0])
     return out

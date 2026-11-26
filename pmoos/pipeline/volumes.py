@@ -3202,6 +3202,35 @@ def requisite_pools(project: str, toks: "list | None" = None) -> tuple:
     return tuple(out)
 
 
+# Проверка v0.63 (R63-03): название организации база подтверждает, только если оно стоит там КАК НАЗВАНИЕ ОРГАНИЗАЦИИ —
+# сразу после формы собственности («ооо гранит»; между ними — только «г <город>» или слово в 1–2 буквы: «мп г пскова
+# горводоканал», «гбу по псковавтодор») или после «общество (с ограниченной ответственностью)». Слова «мост», «полигон»,
+# «трасса», «строительные материалы», «охрана окружающей среды» есть в любой базе: выдуманные «АО «Мост»», «ООО
+# «Полигон»», «ООО «Строительные материалы»» подтверждались словами базы и не назывались никем (в main их называл
+# первичный детектор — открылся обход). Последнее слово чужого названия («ФГУП «Октябрьская железная дорога»» для
+# «ООО «Дорога»») — не подтверждение
+_REQ_FORM_BEFORE_RX = re.compile(
+    r" (?:(?:ооо|оао|зао|пао|ао|нао|муп|гуп|мп|фгбу|фгау|фгбну|фгуп|фгку|фку|фбу|фбуз|гбу|гку|гау|ип|нии|ано)"
+    r"(?: г [0-9a-zа-я]{2,20}| [a-zа-я]{1,2}){0,2}|ответственностью|обществ(?:о|а|у|ом|е)) $")
+_REQ_NAME_SCAN = 50000      # мест названия в одном пуле; дальше — не подтверждено (организация остаётся названной)
+
+
+def _org_name_in_pools(t: str, pools: tuple) -> bool:
+    """Название организации t (слова по tok_norm) стоит в одном из пулов после формы собственности."""
+    if not t:
+        return False
+    pat = " " + t + " "
+    for pl in pools:
+        i = pl.find(pat) if pl else -1
+        n = 0
+        while i >= 0 and n < _REQ_NAME_SCAN:
+            if _REQ_FORM_BEFORE_RX.search(pl[max(0, i - 60): i + 1]):
+                return True
+            i = pl.find(pat, i + 1)
+            n += 1
+    return False
+
+
 def _req_in_pools(tok: str, text: str, a: int, b: int, pools: tuple) -> bool:
     """Реквизит tok (место text[a:b]) подтверждён базой проекта или томом-адресатом — по правилам сторожа перепроверки
     (docx_writer): организация — название в кавычках по границам слов; «документ № N» — номер рядом с тем же типом
@@ -3221,10 +3250,13 @@ def _req_in_pools(tok: str, text: str, a: int, b: int, pools: tuple) -> bool:
             return any(DW._b_in_pools(f, pools) for f in forms)
         name = re.search(r"[«\"]([^»\"]+)[»\"]", tok)
         if name:
-            t = DW._tok_norm(name.group(1)).strip()
-            return bool(t) and any(DW._tok_near(pl, t) for pl in pools)
+            return _org_name_in_pools(DW._tok_norm(name.group(1)).strip(), pools)
         mn = re.search(r"(?:№|N)\s*\S", tok)
         if mn:
+            if re.fullmatch(r"(?:19[5-9]\d|20[0-4]\d)", tok[mn.end() - 1:].strip().rstrip(".,;:-–/")):
+                # проверка v0.63 (R63-03): номер, похожий на год («письмо № 2025»), база «подтверждает» датами писем
+                # («письмо от 04.12.2025») — такой номер без своей даты остаётся названным, как в main
+                return False
             return DW._ref_confirmed("№ " + tok[mn.end() - 1:], text, a + mn.start(), pools, requisite=True,
                                      raws=tuple(DW._raw_of_tokens(pl) for pl in pools))
     except Exception:  # noqa: BLE001 — сверка вторична: без неё реквизит остаётся названным, как раньше
