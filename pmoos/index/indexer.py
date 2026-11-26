@@ -49,10 +49,16 @@ def read_state(project: str) -> dict[str, Any]:
     if not p.exists():
         return {"status": "idle", "pause_requested": False, "total_files": 0,
                 "done_files": 0, "total_chunks": 0, "done_chunks": 0, "files": {}}
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return {"status": "idle", "pause_requested": False, "files": {}}
+    # круг 3: в миг замены файла Windows отвечает читателю отказом — повторить, прежде чем считать реестр пустым
+    for _ in range(4):
+        try:
+            st = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(st, dict):
+                return st
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.05)
+    return {"status": "idle", "pause_requested": False, "files": {}}
 
 
 _WRITE_LOCK = threading.Lock()
@@ -77,7 +83,22 @@ def _write_state_unlocked(project: str, state: dict[str, Any]) -> None:
     tmp.replace(p)
 
 
+_STATE_CHECKED: set = set()        # файлы состояния, проверенные этим процессом перед первой записью
+
+
 def write_state(project: str, state: dict[str, Any]) -> None:
+    # v0.63 (круг 3): первая запись состояния объекта за процесс — не затираем ли повреждённый файл реестра. Если он
+    # не читается, _keep_broken_state кладёт рядом копию, а в записываемое состояние ставится отметка registry_lost:
+    # список документов восстановится по базе при запуске индексации (раньше файл молча заменялся пустым реестром)
+    key = str(project_paths(project)["index_state"])
+    if key not in _STATE_CHECKED:
+        _STATE_CHECKED.add(key)
+        try:
+            lost = _keep_broken_state(project)
+            if lost:
+                state.setdefault("registry_lost", lost)
+        except Exception as e:  # noqa: BLE001 — проверка не должна мешать записи состояния
+            print(f"[indexer] файл реестра перед записью не проверен: {e}", flush=True)
     with _WRITE_LOCK:
         _write_state_unlocked(project, state)
 
@@ -354,6 +375,7 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
     # индексации как он лежит на диске): отметка действует, только пока у объекта нет проиндексированных файлов
     from ..projects import leftover_state as _leftover_state
     _lo_state = _leftover_state(project)
+    _keep_broken_state(project)                 # круг 3: нечитаемый реестр — копия рядом, а не молчаливое обнуление
     state = read_state(project)
     # ТИП ОБЪЕКТА ФИКСИРУЕТСЯ ПРИ ПЕРВОМ ЗАПУСКЕ (v0.30.3). Раньше «⏯ Продолжить»
     # брал тип из переключателя интерфейса на момент нажатия: переключил
@@ -517,6 +539,9 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
             state["object_type"] = object_type
             write_state(project, state)
         store.ensure_collection(project)
+        # круг 3 (R2-01): реестр из zip ещё не сверен с базой либо файл реестра был повреждён — привести реестр к
+        # тому, что действительно лежит в базе, прежде чем решать, какие файлы «уже проиндексированы»
+        _sync_registry_with_base(project, state, store)
         known_shas = store.existing_doc_shas(project)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
@@ -701,6 +726,8 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
         state["message"] = (f"Индексация завершена: файлов {state.get('done_files', 0)}/"
                             f"{state.get('total_files', 0)}, чанков {state.get('total_chunks', 0)}.")
         state["message"] += problems_note(state)    # v0.62, D-07: ошибки и пустые файлы — числом и именами
+        if state.get("registry_note"):              # круг 3: реестр восстанавливался по базе — сказать об этом
+            state["message"] += " " + str(state.pop("registry_note"))
         # АВТО-СБОР ПОКАЗАТЕЛЕЙ (ТЗ: «в процессе загрузки должны появляться
         # найденные данные») — сразу по завершении индексации, пока store наш;
         # результат виден в БАЗЕ и ДАННЫХ без отдельной кнопки.
@@ -749,6 +776,7 @@ def start_background(project: str, *, object_type: str | None = None,
     # сначала «⏹ Стоп», затем переиндексация.
     if is_running(project):
         return int(read_state(project).get("pid") or 0)
+    _keep_broken_state(project)                 # круг 3: до первой записи состояния (иначе повреждённый файл затирался)
     clear_pause(project)
     # Пред-скан файлов, чтобы число сразу было видно в интерфейсе (не «0/0»).
     paths = project_paths(project)
@@ -984,6 +1012,59 @@ def _main() -> int:
         write_state(a.project, st)
         return 1
     return 0
+
+
+# ─────────── v0.63 (круг 3): повреждённый реестр индексации; реестр и база ───────────
+def _keep_broken_state(project: str) -> str:
+    """index_state.json есть, но не читается (обрезан, испорчен): раньше любой запуск индексации молча заменял его
+    пустым (так и в main). Чтение — с повторами; не прочитался — копия кладётся рядом
+    (index_state_повреждён_<время>.json), а новый реестр начинается с отметкой registry_lost: процесс индексации
+    восстановит список документов по самой базе и скажет об этом. → имя копии или «» (файл читается или его нет)."""
+    import shutil
+    p = project_paths(project)["index_state"]
+    if not p.exists():
+        return ""
+    for _ in range(5):
+        try:
+            if isinstance(json.loads(p.read_text(encoding="utf-8")), dict):
+                return ""
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.1)
+    kept = p.with_name(f"index_state_повреждён_{datetime.now():%Y%m%d-%H%M%S}.json")
+    try:
+        shutil.copy2(p, kept)
+        name = kept.name
+    except OSError as e:
+        print(f"[indexer] копия повреждённого реестра не сделана: {e}", flush=True)
+        name = "копия не сделана"
+    print(f"[indexer] файл реестра индексации объекта «{project}» повреждён и не читается — копия: {name}; список "
+          f"документов будет восстановлен по базе поиска", flush=True)
+    write_state(project, {"status": "idle", "pause_requested": False, "total_files": 0, "done_files": 0,
+                          "total_chunks": 0, "done_chunks": 0, "files": {}, "registry_lost": name,
+                          "message": (f"⚠ Список проиндексированных документов был повреждён (копия: {name}). Он "
+                                      f"восстановится по базе поиска при запуске индексации.")})
+    return name
+
+
+def _sync_registry_with_base(project: str, state: dict, store) -> None:
+    """Реестр ждёт сверки (объект загружен из zip либо файл реестра был повреждён) — привести его к документам базы
+    тем же подключением. Сбой сверки индексацию не роняет: отметки остаются, сверка повторится."""
+    from . import registry_sync as RS
+    if not RS.pending(state):
+        return
+    keep = {k: state.get(k) for k in ("status", "pid", "total_files", "done_files", "current_file")}   # ход этого запуска
+    try:
+        rep = RS.reconcile(state, RS.base_documents(store, project))
+    except Exception as e:  # noqa: BLE001
+        print(f"[indexer] список документов не сверен с базой поиска: {e}", flush=True)
+        return
+    print(f"[indexer] {rep['message']}", flush=True)
+    if not rep["clean"] or rep.get("lost_copy"):
+        state["registry_note"] = rep["message"]
+    state.update(keep)
+    state["message"] = "Список документов сверен с базой. Индексация…"
+    write_state(project, state)
 
 
 # ─────────── v0.63 (круг 2, R-D63-01): сверка перед «♻ Переиндексировать заново» ───────────

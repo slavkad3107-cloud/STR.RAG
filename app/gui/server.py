@@ -318,6 +318,7 @@ def api_index_state(q, body):
     p = q["project"]
     from pmoos.index.indexer import log_path as _lp
     st = _stale_fix(read_state(p), lambda s: write_state(p, s), "Индексация", log=_lp(p))
+    _registry_sync_poll(p, st)                  # круг 3 (R2-01): база объекта приехала после zip — сверить список
     out = {k: st.get(k) for k in ("status", "message", "total_files", "done_files",
                                   "total_chunks", "object_type", "current_file", "reindex_blocked")}
     try:                                        # v0.62, D-07: файлы с ошибкой и без текста — на вкладку БАЗА
@@ -1421,6 +1422,42 @@ def api_project_import(q, body_bytes):
     return {"ok": True, "project": created} | ({"warning": warn} if warn else {})
 
 
+# Круг 3 (R2-01): объект загружен из zip без базы, а база объекта появилась позже (перенесена отдельно — так советует
+# само предупреждение). Сверка списка документов с базой открывает базу — поэтому в фоне, по одному разу, с паузой
+# между попытками (база может быть занята).
+_SYNC_JOBS: dict[str, dict] = {}
+_SYNC_RETRY_SEC = 30
+
+
+def _registry_sync_poll(p: str, st: dict) -> None:
+    import time
+    try:
+        from pmoos.index import registry_sync as RS
+        from pmoos.projects import collection_registered
+        if not RS.pending(st) or st.get("status") == "running" or not collection_registered(p):
+            return
+        now = time.monotonic()
+        with _JOBS_LOCK:
+            job = _SYNC_JOBS.get(p) or {}
+            if job.get("running") or now - job.get("t", -1e9) < _SYNC_RETRY_SEC:
+                return
+            _SYNC_JOBS[p] = {"running": True, "t": now}
+
+        def run():
+            try:
+                rep = RS.apply(p, _cfg())
+                if rep.get("done"):
+                    _log(f"объект «{p}»: база поиска найдена — {rep['message']}")
+            except Exception as e:  # noqa: BLE001 — база занята или реестр не читается: повтор позже
+                _log_api_error("registry_sync", {"project": p}, None, e)
+            finally:
+                with _JOBS_LOCK:
+                    _SYNC_JOBS[p] = {"running": False, "t": time.monotonic()}
+        threading.Thread(target=run, daemon=True).start()
+    except Exception:  # noqa: BLE001 — сверка вторична, опрос состояния не должен падать
+        pass
+
+
 def _import_base_note(name: str) -> str:
     """Круг 2 (R-D63-01, соседнее место). В zip объекта базы поиска нет (она переносится отдельно — «база в облако /
     из облака»). Если реестр индексации из zip говорит «документы в базе», а коллекции объекта в базе этого компьютера
@@ -1429,16 +1466,32 @@ def _import_base_note(name: str) -> str:
     С v0.63 это достижимо и на одном компьютере: удаление объекта стирает его данные поиска по-настоящему, поэтому
     «выгрузил — удалил — загрузил обратно» поиск больше не возвращает (раньше возвращало из-за ошибки D-14)."""
     try:
-        from pmoos.index import indexer as I, reindex_guard as RG
-        from pmoos.projects import collection_listed
+        from pmoos.index import indexer as I, registry_sync as RS, reindex_guard as RG
+        from pmoos.projects import collection_registered
         st = RG.read_state_strict(name)
         docs = RG.indexed_docs(st)
-        if not docs or collection_listed(name):
+        if not docs:
             return ""
         n = len(docs)
+        # круг 3 (R2-01): список документов из zip сохраняется и возвращается, когда база объекта есть, — но не на
+        # слово, а после сверки с тем, что действительно лежит в базе (registry_sync)
+        st["zip_registry"] = RS.snapshot(st)
+        if collection_registered(name):         # база объекта уже здесь (перенесена раньше) — сверить сразу
+            I.write_state(name, st)
+            try:
+                rep = RS.apply(name, _cfg())
+            except Exception as e:  # noqa: BLE001 — база занята: сверка выполнится позже (опрос вкладки БАЗА)
+                _log(f"загрузка объекта «{name}» из zip: список документов пока не сверен с базой поиска: {e}")
+                return ("Объект загружен. Список его документов взят из zip и пока не сверен с базой поиска этого "
+                        "компьютера (база сейчас занята) — сверка выполнится сама, когда база освободится.")
+            if rep.get("done"):
+                _log(f"загрузка объекта «{name}» из zip: {rep['message']}")
+                return "" if rep.get("clean") else rep["message"]
+            return ""
         msg = (f"Объект загружен, но базы поиска в zip нет: {n} "
                f"{RG._plural(n, 'документ', 'документа', 'документов')} придётся загрузить и проиндексировать заново "
-               f"(вкладки ЗАГРУЗКА и БАЗА) либо забрать базу целиком — «база_из_облака.bat». До этого поиск ответов и "
+               f"(вкладки ЗАГРУЗКА и БАЗА) либо забрать базу целиком — «база_из_облака.bat»: когда база объекта "
+               f"появится, список документов восстановится сам и будет сверен с ней. До этого поиск ответов и "
                f"генерация по объекту документов не найдут.")
         st["imported_without_base"] = sorted(docs)[:500]        # какие документы были в базе на прежнем месте
         st.update({"files": {}, "done_files": 0, "total_files": 0, "total_chunks": 0, "done_chunks": 0,
@@ -1885,7 +1938,8 @@ ROUTES_JSON["log_tail"] = api_log_tail
 # Сбор показателей, выгрузка сдаточных, запись откорректированных томов, импорт УПРЗА идут в процессе сервера: своего
 # журнала у них нет, причина сбоя была только во всплывающем сообщении. Теперь ошибка любого запроса и итог этих
 # действий пишутся в gui_server.log, а кнопка «Журнал» на вкладках ДАННЫЕ, ВЫГРУЗКА, УПРЗА показывает его хвост.
-_LOG_ACTIONS = {"export": "выгрузка", "corr_write": "запись откорректированного раздела",
+_LOG_ACTIONS = {"registry_sync": "сверка списка документов с базой поиска",
+                "export": "выгрузка", "corr_write": "запись откорректированного раздела",
                 "corr_preview": "проверка размещения правок", "collect": "сбор показателей",
                 "uprza_import": "импорт результатов УПРЗА", "corr_upload": "загрузка тома для корректировки"}
 _LAST_API_ERR = {"key": "", "t": 0.0}
@@ -1893,7 +1947,7 @@ _ERR_POLL_SEC, _ERR_ACT_SEC = 600, 5
 # запросы, которые страница повторяет сама (опрос состояния и перерисовка вкладок)
 _POLL_NAMES = {"meta", "info", "index_state", "answers_state", "gen_state", "ai_state", "registry", "answers",
                "missing_docs", "corr_list", "corr_report", "versions", "uprza", "health", "log_tail", "answers_backup",
-               "ai_options", "ai_task"}
+               "ai_options", "ai_task", "registry_sync"}
 _ERR_LIMIT = 600                    # было 400: сообщение о повреждённом файле ответов с путём папки не помещалось
 
 

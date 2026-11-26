@@ -274,6 +274,18 @@ def collection_listed(name: str) -> bool:
         return False
 
 
+def collection_registered(name: str) -> bool:
+    """Круг 3 (R2-01): коллекция объекта именно в СПИСКЕ базы (qdrant/meta.json) — по ней работает поиск. Папка-остаток
+    без записи в списке (collection_listed её тоже видит) поиском не используется и «базой объекта» не считается."""
+    from .index.vectorstore import collection_name
+    from .paths import qdrant_dir
+    try:
+        meta = json.loads((qdrant_dir() / "meta.json").read_text(encoding="utf-8"))
+        return collection_name(name) in (meta.get("collections") or {})
+    except Exception:  # noqa: BLE001 — базы нет или список не читается
+        return False
+
+
 def _busy_why(e: Exception) -> str:
     s = str(e)
     return ("идёт индексация, поиск ответов или генерация, или открыто второе окно программы"
@@ -345,6 +357,8 @@ def leftover_state(name: str) -> str:
     for _ in range(4):                          # в миг замены файла Windows отвечает читателю отказом — повторить
         try:
             st = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(st, dict) and (st.get("registry_lost") or isinstance(st.get("zip_registry"), dict)):
+                return "void"                   # круг 3: реестр потерян или ещё не сверен с базой — не удалять
             files = st.get("files") if isinstance(st, dict) else None
             if files is None:
                 return "active" if isinstance(st, dict) else "void"
