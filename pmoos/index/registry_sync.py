@@ -96,7 +96,8 @@ def reconcile(state: dict, base_docs: dict) -> dict:
                 break
         if ent is None:
             ent = {"status": "done", "section": info.get("section") or "UNKNOWN", "version": "",
-                   "note": "есть в базе поиска, в списке документов не было"}
+                   "note": ("есть в базе поиска, в списке документов не было" if listed else
+                            "запись восстановлена по базе поиска")}
             extra.append(rel)
         elif int(ent.get("chunks") or 0) != int(info["chunks"]):
             changed.append((rel, int(ent.get("chunks") or 0), int(info["chunks"])))
@@ -117,7 +118,10 @@ def reconcile(state: dict, base_docs: dict) -> dict:
                   "current_file": "", "pid": 0})
     rep = {"in_base": n, "in_list": len(listed), "confirmed": confirmed, "missing": missing, "extra": extra,
            "changed": changed, "lost_copy": lost_copy}
-    rep["clean"] = not (missing or extra or changed)
+    # круг 4: прежний список был пуст (файл реестра повреждён и начат заново) — всё, что есть в базе, «не было в
+    # списке» лишь поэтому. Это успешное восстановление, а не расхождение
+    rep["restored"] = not listed
+    rep["clean"] = rep["restored"] or not (missing or extra or changed)
     rep["message"] = message(rep)
     state["status"] = "done" if n or not missing else "idle"
     state["message"] = rep["message"]
@@ -139,6 +143,12 @@ def _names(items, show: int = SHOW_NAMES) -> str:
 def message(rep: dict) -> str:
     """Текст для вкладки БАЗА и журнала: подтверждение либо честное расхождение с именами."""
     n, m = int(rep.get("in_base") or 0), int(rep.get("in_list") or 0)
+    if rep.get("restored"):                     # круг 4: без «⚠ не совпадает… в списке было 0»
+        docs = f"{n} {_plural(n, 'документ', 'документа', 'документов')}" if n else "документов в базе нет"
+        if rep.get("lost_copy"):
+            return (f"Список проиндексированных документов был повреждён и восстановлен по базе поиска: {docs} "
+                    f"(копия повреждённого файла: {rep['lost_copy']}).")
+        return f"Список документов восстановлен по базе поиска: {docs}."
     head = ""
     if rep.get("lost_copy"):
         head = (f"Список проиндексированных документов был повреждён и восстановлен по базе поиска (копия "
@@ -159,6 +169,43 @@ def message(rep: dict) -> str:
             f"«{PurePosixPath(str(r).replace(chr(92), '/')).name}» — в базе {b}, в списке было {a}"
             for r, a, b in changed[:SHOW_NAMES]) + (f" и ещё {len(changed) - SHOW_NAMES}" if len(changed) > SHOW_NAMES
                                                    else "") + ".")
+    return " ".join(parts)
+
+
+def pending_note(rep: dict) -> dict:
+    """Что из отчёта сверки сохранить до конца индексации (чтобы итог говорил о базе ПОСЛЕ неё)."""
+    return {"missing": list(rep.get("missing") or []), "extra": list(rep.get("extra") or []),
+            "changed": [list(c) for c in (rep.get("changed") or [])], "lost_copy": rep.get("lost_copy") or "",
+            "restored": bool(rep.get("restored")), "in_base": rep.get("in_base") or 0, "in_list": rep.get("in_list") or 0}
+
+
+def after_indexing_note(rep: dict, state: dict) -> str:
+    """Круг 4: приписка к итогу индексации о списке документов. Сверка шла ДО индексации, и её перечень «в базе нет»
+    включал тома, которые этот же запуск только что проиндексировал. Недостающими называются только документы,
+    которых в базе нет и после индексации; запись registry_mismatch в state приводится к тому же."""
+    files = state.get("files") if isinstance(state.get("files"), dict) else {}
+    have = {norm_rel(r) for r, e in files.items() if _done(e)}
+    still = [r for r in (rep.get("missing") or []) if norm_rel(r) not in have]
+    restored = bool(rep.get("restored"))
+    extra = [] if restored else list(rep.get("extra") or [])
+    changed = [tuple(c) for c in (rep.get("changed") or [])]
+    parts = []
+    if restored:
+        parts.append(message(rep))
+    if still:
+        parts.append(f"Из прежнего списка документов в базе по-прежнему нет {len(still)}: {_names(still)} — загрузите "
+                     f"эти файлы (вкладка ЗАГРУЗКА) и нажмите «▶ Индексировать».")
+    if extra:
+        parts.append(f"В прежнем списке не было {len(extra)}: {_names(extra)} — в поиске они есть.")
+    if changed:
+        parts.append("Число фрагментов отличается от прежнего списка: " + "; ".join(
+            f"«{PurePosixPath(str(r).replace(chr(92), '/')).name}» — в базе {b}, в списке было {a}"
+            for r, a, b in changed[:SHOW_NAMES]) + (f" и ещё {len(changed) - SHOW_NAMES}" if len(changed) > SHOW_NAMES
+                                                   else "") + ".")
+    if still or extra or changed:
+        state["registry_mismatch"] = {"missing": still, "extra": extra, "changed": [list(c) for c in changed]}
+    else:
+        state.pop("registry_mismatch", None)
     return " ".join(parts)
 
 
