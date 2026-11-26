@@ -11,26 +11,70 @@ import json
 from .paths import projects_registry, slugify, data_root
 
 
-def _read() -> dict[str, str]:
+class ProjectsUnreadable(RuntimeError):
+    """projects.json есть, но не прочитан — записывать поверх него нельзя (пропали бы имена остальных объектов)."""
+
+
+def _read(strict: bool = False) -> dict[str, str]:
+    """Список объектов {папка: название}. Круг 3 (R2-03): чтение с повторами — в миг замены файла Windows отвечает
+    читателю отказом. strict=True — для путей «прочитать — изменить — записать» (создание, удаление объекта): файл
+    есть, но не читается — ProjectsUnreadable вместо пустого списка. Раньше в таком случае файл перезаписывался одним
+    объектом: объект без inventory.json получал имя своей папки («Объект: №5/2» → «Объект__№5_2»), а пустой, ещё не
+    наполненный объект исчезал из списка."""
+    import time
     p = projects_registry()
     if not p.exists():
         return {}
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        return {}
+    last: Exception | None = None
+    for _ in range(5):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(d, dict):
+                raise ValueError("в файле не словарь")
+            return d
+        except Exception as e:  # noqa: BLE001 — занят, обрезан или испорчен
+            last = e
+            time.sleep(0.1)
+    if strict:
+        raise ProjectsUnreadable(
+            f"список объектов не прочитан ({type(last).__name__}) — изменение не записано, чтобы не стереть названия "
+            f"остальных объектов. Повторите через несколько секунд; если повторяется — файл {p} повреждён: удалите "
+            f"его, список восстановится по папкам объектов")
+    return {}
 
 
 def _write(data: dict[str, str]) -> None:
-    projects_registry().write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    """Запись через временный файл с повторами замены (круг 3, R2-03): обрыв записи не оставит список обрезанным."""
+    import os
+    import threading
+    import time
+    p = projects_registry()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        for i in range(10):
+            try:
+                os.replace(tmp, p)
+                break
+            except PermissionError as e:
+                if i == 9:
+                    raise RuntimeError("список объектов не сохранён: файл projects.json занят другой программой — "
+                                       "повторите через несколько секунд") from e
+                time.sleep(0.15)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def register_project(name: str) -> str:
     name = (name or "").strip()
     if not name:
         return ""
-    data = _read()
+    data = _read(strict=True)
     data[slugify(name)] = name
     _write(data)
     return name
@@ -56,13 +100,17 @@ def list_projects() -> list[str]:
     Незарегистрированные папки-призраки (см. _is_ghost_dir) не показываются и
     подчищаются."""
     import shutil
-    data = _read()
+    try:
+        data, readable = _read(strict=True), True
+    except ProjectsUnreadable:
+        # круг 3 (R2-03): список не прочитан — папки «призраков» не чистим: среди них пустые, ещё не наполненные объекты
+        data, readable = {}, False
     names = set(data.values())
     proj_root = data_root() / "projects"
     if proj_root.exists():
         known_slugs = set(data.keys())
         for d in proj_root.iterdir():
-            if d.is_dir() and d.name not in known_slugs and _is_ghost_dir(d):
+            if readable and d.is_dir() and d.name not in known_slugs and _is_ghost_dir(d):
                 shutil.rmtree(d, ignore_errors=True)
                 continue
             if d.is_dir() and d.name not in known_slugs:
@@ -79,7 +127,7 @@ def list_projects() -> list[str]:
 
 
 def forget_project(name: str) -> None:
-    data = _read()
+    data = _read(strict=True)
     data.pop(slugify(name), None)
     _write(data)
 

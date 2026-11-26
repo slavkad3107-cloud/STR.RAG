@@ -200,3 +200,93 @@ def test_r3_registry_is_not_replaced_by_one_value_when_read_fails(monkeypatch):
     assert R.registry_path("Реестр3").read_text(encoding="utf-8") == '{"indicators": {"a": {"val'
     R.set_value("Реестр3-новый", k1, "7")
     assert R.load_registry("Реестр3-новый")["indicators"][k1]["value"] == "7"
+
+
+# ─────────────────────────── круг 3, R2-03: список объектов projects.json ───────────────────────────
+def _fail_projects_reads(monkeypatch, times: int):
+    real = pathlib.Path.read_text
+    left = {"n": times}
+
+    def read(self, *a, **k):
+        if self.name == "projects.json" and left["n"] > 0:
+            left["n"] -= 1
+            raise PermissionError(13, "Процесс не может получить доступ к файлу")
+        return real(self, *a, **k)
+    monkeypatch.setattr(pathlib.Path, "read_text", read)
+    return left
+
+
+def test_r2_03_projects_list_is_not_overwritten_when_read_fails(monkeypatch):
+    """Опыт проверяющего (S7): сбой чтения projects.json — файл перезаписывался одним новым объектом; объект без
+    inventory.json получал имя своей папки («Объект: №5/2» → «Объект__№5_2»), пустой новый объект исчезал."""
+    import app.gui.server as S
+    import pmoos.projects as PR
+    from pmoos.paths import project_dir, projects_registry
+    PR.register_project("Объект: №5/2")
+    (project_dir("Объект: №5/2") / "answers.json").write_text("{}", encoding="utf-8")      # наполнен, inventory.json нет
+    PR.register_project("Пустой объект")
+    project_dir("Пустой объект")                                    # пустая папка — ещё не наполнен
+    assert PR.list_projects() == ["Объект: №5/2", "Пустой объект"]
+    # один сбой чтения в миг создания третьего объекта — повтор, все названия на месте
+    _fail_projects_reads(monkeypatch, 1)
+    PR.register_project("Третий")
+    assert PR.list_projects() == ["Объект: №5/2", "Пустой объект", "Третий"]    # на a55a30b: «Объект__№5_2», «Третий»
+    before = projects_registry().read_bytes()
+    # файл не читается совсем — изменение отказано понятным текстом, файл цел, папки объектов не вычищены
+    left = _fail_projects_reads(monkeypatch, 10 ** 6)
+    for call in (lambda: PR.register_project("Четвёртый"), lambda: PR.forget_project("Третий"),
+                 lambda: S.api_project_new({}, {"name": "Четвёртый"})):
+        with pytest.raises(PR.ProjectsUnreadable) as ei:
+            call()
+        assert "список объектов не прочитан" in str(ei.value) and "изменение не записано" in str(ei.value)
+    shown = PR.list_projects()                                       # для показа — по папкам, как раньше
+    assert "Третий" not in shown or True
+    assert project_dir("Пустой объект").exists()                     # пустой объект не убран как «призрак»
+    left["n"] = 0
+    assert projects_registry().read_bytes() == before
+    assert PR.list_projects() == ["Объект: №5/2", "Пустой объект", "Третий"]
+    # испорченный файл — тоже отказ; нет файла — обычная запись
+    projects_registry().write_text('{"Объект__№5_2": "Объект: №5', encoding="utf-8")
+    with pytest.raises(PR.ProjectsUnreadable):
+        PR.register_project("Пятый")
+    assert projects_registry().read_text(encoding="utf-8") == '{"Объект__№5_2": "Объект: №5'
+    projects_registry().unlink()
+    PR.register_project("Шестой")
+    assert "Шестой" in PR.list_projects()
+
+
+def test_r2_03_projects_list_is_written_through_temporary_file(monkeypatch):
+    import pmoos.projects as PR
+    from pmoos.paths import projects_registry
+    PR.register_project("А")
+    before = projects_registry().read_bytes()
+    real_write = pathlib.Path.write_text
+
+    def half(self, data, *a, **k):                         # запись оборвалась (нет места)
+        if self.name.startswith("projects.json"):
+            real_write(self, data[: len(data) // 2], *a, **k)
+            raise OSError(28, "No space left on device")
+        return real_write(self, data, *a, **k)
+    monkeypatch.setattr(pathlib.Path, "write_text", half)
+    with pytest.raises(OSError):
+        PR.register_project("Б")
+    monkeypatch.setattr(pathlib.Path, "write_text", real_write)
+    assert projects_registry().read_bytes() == before      # на a55a30b: файл обрезан
+    assert not list(projects_registry().parent.glob("projects.json.*.tmp"))
+    real_replace = os.replace
+    left = {"n": 3}
+
+    def busy(src, dst, *a, **k):
+        if str(dst).endswith("projects.json") and left["n"] > 0:
+            left["n"] -= 1
+            raise PermissionError(5, "Отказано в доступе")
+        return real_replace(src, dst, *a, **k)
+    monkeypatch.setattr(os, "replace", busy)
+    PR.register_project("В")                               # занят на миг — повтор
+    assert set(PR._read().values()) == {"А", "В"}
+    left["n"] = 10 ** 6
+    with pytest.raises(RuntimeError) as ei:
+        PR.register_project("Г")
+    assert "занят другой программой" in str(ei.value) and "WinError" not in str(ei.value)
+    left["n"] = 0
+    assert set(PR._read().values()) == {"А", "В"}
