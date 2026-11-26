@@ -11,8 +11,9 @@
 
 Сомнение толкуется в сторону «не стирать, спросить»: документ считается присутствующим, только если в загрузках есть
 файл с тем же относительным путём, тем же именем (без учёта регистра и вида записи букв), его перевод из
-.doc/.rtf/.odt («X (из doc).docx» для «X.doc») либо файл с тем же содержимым (sha256 из реестра). Один файл загрузок
-покрывает один документ базы; пустой файл (0 байт) документ не покрывает.
+.doc/.rtf/.odt («X (из doc).docx» для «X.doc») либо файл с тем же содержимым (sha256 из реестра). Одноимённые файлы
+из РАЗНЫХ папок — разные документы (имя без пути сравнивается, только если папка та же или одна из сторон лежит в
+корне). Один файл загрузок покрывает один документ базы; пустой файл (0 байт) документ не покрывает.
 """
 from __future__ import annotations
 
@@ -41,6 +42,12 @@ def norm_name(name) -> str:
     """Только имя файла (без папок) в том же виде."""
     rel = norm_rel(name)
     return PurePosixPath(rel).name if rel else ""
+
+
+def _folder(name) -> str:
+    """Папка документа внутри загрузок в виде для сверки («» — файл лежит в корне)."""
+    rel = norm_rel(name)
+    return rel.rsplit("/", 1)[0] if "/" in rel else ""
 
 
 def name_keys(name) -> set:
@@ -113,11 +120,15 @@ def compare(base_docs: dict, upload_files: Iterable, *, sha_of: "Callable | None
             free.pop(hit.pop(0), None)
         else:
             rest.append(d)
-    # 2) то же имя файла (или перевод «X (из doc).docx» для «X.doc»)
+    # 2) то же имя файла (или перевод «X (из doc).docx» для «X.doc»).
+    # Круг 3 (R2-02): имя без пути сравнивается, только если папка та же либо одна из сторон лежит в корне (файл,
+    # загруженный отдельно). «ПОС/ПЗ.pdf» и «ООС/ПЗ.pdf» — разные документы: сомнение — «спросить»
     rest2 = []
     for d in rest:
         dk = name_keys(d)
-        i = next((i for i, u in free.items() if dk & name_keys(u)), None)
+        df = _folder(d)
+        i = next((i for i, u in free.items()
+                  if dk & name_keys(u) and (not df or not _folder(u) or df == _folder(u))), None)
         if i is None:
             rest2.append(d)
         else:

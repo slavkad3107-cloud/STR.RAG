@@ -53,7 +53,9 @@ def test_compare_converted_doc_and_same_name_in_two_folders():
     two = {"ИЭИ/Том 1.pdf": "", "ИГИ/Том 1.pdf": ""}
     assert len(RG.compare(two, [("Том 1.pdf", 5)])["lost"]) == 1
     assert RG.compare(two, [("ИГИ/Том 1.pdf", 5), ("ИЭИ/Том 1.pdf", 5)])["lost"] == []
-    assert RG.compare(two, [("Том 1.pdf", 5), ("копия/Том 1.pdf", 5)])["lost"] == []
+    assert RG.compare(two, [("Том 1.pdf", 5), ("ИГИ/Том 1.pdf", 5)])["lost"] == []
+    # круг 3 (R2-02): одноимённый файл из ДРУГОЙ папки — не тот же документ наверняка: спросить
+    assert RG.compare(two, [("Том 1.pdf", 5), ("копия/Том 1.pdf", 5)])["lost"] == ["ИЭИ/Том 1.pdf"]
 
 
 def test_compare_same_content_under_another_name_and_message_text():
@@ -380,3 +382,42 @@ def test_compare_archive_names_and_all_convertible_formats():
         assert RG.compare({f"Записка.{ext}": ""}, [(f"Записка (из {ext}).docx", 5)])["lost"] == [], ext
     assert RG.compare({"Записка.xls": ""}, [("Записка (из xls).docx", 5)])["lost"] == ["Записка.xls"]
     assert RG.compare({"Записка.doc": ""}, [("Записка (из rtf).docx", 5)])["lost"] == ["Записка.doc"]
+
+
+# ─────────────────────────── круг 3, R2-02: одноимённые файлы из разных папок ───────────────────────────
+def test_r2_02_same_file_name_in_another_folder_is_not_the_same_document(monkeypatch):
+    from pmoos.index import reindex_guard as RG
+    # опыт проверяющего: в базе документы папки ПОС, в загрузках одноимённые файлы папки ООС
+    base = {"ПОС/ПЗ.pdf": "", "ПОС/Содержание.pdf": ""}
+    r = RG.compare(base, [("ООС/ПЗ.pdf", 5), ("ООС/Содержание.pdf", 5)])
+    assert r["lost"] == ["ПОС/ПЗ.pdf", "ПОС/Содержание.pdf"]      # на 402b4e9: [] — база стиралась без вопроса
+    # соседние случаи: та же папка (в другом регистре), файл в корне, вложенная папка, перевод из doc, содержимое
+    assert RG.compare(base, [("пос/пз.PDF", 5), ("ПОС\Содержание.pdf", 5)])["lost"] == []
+    assert RG.compare(base, [("ПЗ.pdf", 5), ("Содержание.pdf", 5)])["lost"] == []              # загружены отдельно
+    assert RG.compare({"ПЗ.pdf": ""}, [("ООС/ПЗ.pdf", 5)])["lost"] == []                       # в базе — из корня
+    assert RG.compare({"ПОС/кн1/ПЗ.pdf": ""}, [("ПОС/кн2/ПЗ.pdf", 5)])["lost"] == ["ПОС/кн1/ПЗ.pdf"]
+    assert RG.compare({"ПОС/ПЗ.doc": ""}, [("ООС/ПЗ (из doc).docx", 5)])["lost"] == ["ПОС/ПЗ.doc"]
+    assert RG.compare({"ПОС/ПЗ.doc": ""}, [("ПОС/ПЗ (из doc).docx", 5)])["lost"] == []
+    shas = {"ООС/ПЗ.pdf": "aaa"}
+    assert RG.compare({"ПОС/ПЗ.pdf": "aaa"}, [("ООС/ПЗ.pdf", 5)], sha_of=shas.get)["lost"] == []   # то же содержимое — достаточно
+    assert RG.compare({"ПОС/ПЗ.pdf": "bbb"}, [("ООС/ПЗ.pdf", 5)], sha_of=shas.get)["lost"] == ["ПОС/ПЗ.pdf"]
+    # настоящая индексация: документы ПОС не пропадают без вопроса
+    import pmoos.index.vectorstore as V
+    from pmoos.paths import project_paths
+    I = _env(monkeypatch)
+    try:
+        up = project_paths("Папки")["uploads"]
+        (up / "ПОС").mkdir(parents=True, exist_ok=True)
+        (up / "ПОС" / "ПЗ.txt").write_text("Пояснительная записка ПОС: срок строительства 14 месяцев. " * 60, encoding="utf-8")
+        I.run_indexing("Папки")
+        V._close_all()
+        doc = next(iter(_base("Папки")))
+        assert doc.replace("\\", "/") == "ПОС/ПЗ.txt"
+        (up / "ООС").mkdir(parents=True, exist_ok=True)
+        (up / "ООС" / "ПЗ.txt").write_text("Пояснительная записка ООС: выбросы 3,55 т/год. " * 60, encoding="utf-8")
+        st = I.run_indexing("Папки", reindex=True)
+        V._close_all()
+        assert st["status"] == "paused" and st["reindex_blocked"]["lost"] == [doc]
+        assert _base("Папки") == {doc}
+    finally:
+        V._close_all()
