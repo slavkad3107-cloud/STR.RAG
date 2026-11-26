@@ -153,3 +153,50 @@ def test_r6_config_save_retries_and_reports_busy_file_in_plain_words(monkeypatch
     left["n"] = 0
     assert load_config().get("target_section") == "OCENKA"
     assert not list(path.parent.glob("config.yaml.*.tmp"))
+
+
+# ─────────────────────────── тот же случай для реестра показателей ───────────────────────────
+def _fail_registry_reads(monkeypatch, times: int):
+    real = pathlib.Path.read_text
+    left = {"n": times}
+
+    def read(self, *a, **k):
+        if self.name == "registry.json" and left["n"] > 0:
+            left["n"] -= 1
+            raise PermissionError(13, "Процесс не может получить доступ к файлу")
+        return real(self, *a, **k)
+    monkeypatch.setattr(pathlib.Path, "read_text", read)
+    return left
+
+
+def test_r3_registry_is_not_replaced_by_one_value_when_read_fails(monkeypatch):
+    """Замер проверяющего: в миг замены registry.json читатель получает отказ, и load_registry молча отдавал пустой
+    реестр. В пути «прочитать — изменить — записать» это стирало все показатели, кроме только что вписанного."""
+    import pmoos.data.registry as R
+    k1, k2, k3 = (m["key"] for m in R.INDICATORS[:3])
+    R.set_value("Реестр3", k1, "5,92")
+    R.set_value("Реестр3", k2, "14,1")
+    before = R.registry_path("Реестр3").read_bytes()
+    # один сбой чтения — повтор, значение записано, остальные на месте
+    _fail_registry_reads(monkeypatch, 1)
+    R.set_value("Реестр3", k3, "45")
+    inds = R.load_registry("Реестр3")["indicators"]
+    assert (inds[k1]["value"], inds[k2]["value"], inds[k3]["value"]) == ("5.92", "14.1", "45")   # на 03eeb8f: k1 и k2 пропали
+    # файл не читается совсем — отказ с понятным текстом, файл не тронут
+    before = R.registry_path("Реестр3").read_bytes()
+    left = _fail_registry_reads(monkeypatch, 10 ** 6)
+    for call in (lambda: R.set_value("Реестр3", k1, "1"), lambda: R.choose_variant("Реестр3", k1, "1"),
+                 lambda: R._keep_expert_values("Реестр3", {})):
+        with pytest.raises(R.RegistryUnreadable) as ei:
+            call()
+        assert "реестр показателей не прочитан" in str(ei.value) and "значение не записано" in str(ei.value)
+    assert R.load_registry("Реестр3") == {"project": "Реестр3", "indicators": {}}     # для показа — как раньше, пусто
+    left["n"] = 0
+    assert R.registry_path("Реестр3").read_bytes() == before
+    # испорченный файл — тоже отказ, а не «одно значение поверх пустого реестра»; нет файла — обычная запись
+    R.registry_path("Реестр3").write_text('{"indicators": {"a": {"val', encoding="utf-8")
+    with pytest.raises(R.RegistryUnreadable):
+        R.set_value("Реестр3", k1, "1")
+    assert R.registry_path("Реестр3").read_text(encoding="utf-8") == '{"indicators": {"a": {"val'
+    R.set_value("Реестр3-новый", k1, "7")
+    assert R.load_registry("Реестр3-новый")["indicators"][k1]["value"] == "7"

@@ -117,14 +117,35 @@ def registry_path(project: str):
     return project_paths(project)["root"] / "registry.json"
 
 
-def load_registry(project: str) -> dict:
+class RegistryUnreadable(RuntimeError):
+    """registry.json есть, но не прочитан — записывать поверх него нельзя (пропали бы остальные показатели)."""
+
+
+def load_registry(project: str, *, strict: bool = False) -> dict:
+    """Реестр показателей объекта. Круг 2 (v0.63): чтение с повторами — в миг замены файла Windows отвечает читателю
+    отказом, и раньше страница на этот миг получала пустой реестр. strict=True — для путей «прочитать — изменить —
+    записать»: файл есть, но не читается — RegistryUnreadable вместо пустого реестра (иначе одно вписанное значение
+    записалось бы поверх всех собранных)."""
+    import time
     p = registry_path(project)
     if not p.exists():
         return {"project": project, "indicators": {}}
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        return {"project": project, "indicators": {}}
+    last: Exception | None = None
+    for _ in range(5):
+        try:
+            reg = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(reg, dict):
+                raise ValueError("в файле не словарь")
+            return reg
+        except Exception as e:  # noqa: BLE001 — занят, обрезан или испорчен
+            last = e
+            time.sleep(0.1)
+    if strict:
+        raise RegistryUnreadable(
+            f"реестр показателей не прочитан ({type(last).__name__}) — значение не записано, чтобы не стереть остальные "
+            f"показатели. Повторите через несколько секунд; если повторяется — файл {p} повреждён: удалите его и "
+            f"нажмите «Собрать показатели» (вписанные вручную значения придётся ввести снова)")
+    return {"project": project, "indicators": {}}
 
 
 def save_registry(project: str, reg: dict) -> None:
@@ -376,7 +397,7 @@ def set_value(project: str, key: str, value: str, *, unit: str = "",
               note: str = "") -> dict:
     """Ручной ввод/правка значения (ТЗ: «возможность внесения вручную»)."""
     with registry_lock(project):                # v0.62/v0.63, D-09: чтение-изменение-запись — под общим замком
-        reg = load_registry(project)
+        reg = load_registry(project, strict=True)
         rec = reg.setdefault("indicators", {}).setdefault(key, {})
         meta = _BY_KEY.get(key, {})
         rec.setdefault("label", meta.get("label", key))
@@ -393,7 +414,7 @@ def set_value(project: str, key: str, value: str, *, unit: str = "",
 def choose_variant(project: str, key: str, value: str) -> dict:
     """Выбрать, какое из расходящихся значений считать верным."""
     with registry_lock(project):                # v0.62/v0.63, D-09
-        reg = load_registry(project)
+        reg = load_registry(project, strict=True)
         rec = reg.setdefault("indicators", {}).setdefault(key, {})
         for v in rec.get("variants", []):
             if v["value"] == value:
@@ -452,7 +473,7 @@ def _keep_expert_values(project: str, inds: dict) -> None:
     реестра — в том числе ЗА ВРЕМЯ сбора (десятки секунд), — переносятся поверх собранного. Раньше сбор писал свою
     копию, прочитанную в начале, и ручное значение молча пропадало. Вызывается под registry_lock — общим замком всех
     процессов (v0.63): между этим чтением и записью никто другой реестр не меняет."""
-    fresh = (load_registry(project).get("indicators") or {})
+    fresh = (load_registry(project, strict=True).get("indicators") or {})   # не прочитан — сбор не затирает ручное
     for key, frec in fresh.items():
         if not isinstance(frec, dict) or frec.get("source") not in ("manual", "chosen"):
             continue
