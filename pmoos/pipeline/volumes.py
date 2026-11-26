@@ -4753,10 +4753,27 @@ def _is_title_page(text: str) -> bool:
                for ln in t.split("\n"))
 
 
+# Круг 2 (проверка R_A, R3-07): буква — номер ПК только в начале строки (части строки) либо после знака препинания или
+# «Часть 2» / «Книга 3» (точку распознавание теряет): на титулах Опочки — «Часть 2. П пусковой комплекс», «Книга 3. Ш
+# пусковой комплекс», «Часть3 . Ш пусковой комплекс». «Стадия П» — стадия проектирования, «717/14/15-П» — шифр, «Раздел
+# П» — не номер; и если номер стоит ЗА словами («П Пусковой комплекс 1», «…-П Пусковой комплекс № 3»), номер ПК — он.
+_PK_OCR_PRE_RX = re.compile(r"(?:[.,;:(«\"]|(?<![А-Яа-яЁё])и|(?<![А-Яа-яЁё])(?:часть|книга|том|этап|очередь)[ \t\u00a0]*\d{1,2})"
+                            r"[ \t\u00a0]*$", re.I)       # «П пусковой комплекс и Ш пусковой комплекс» — названы оба
+_PK_OCR_STAGE_RX = re.compile(r"(?<![А-Яа-яЁё])стади[яи][ \t\u00a0]*[:.\-–—]?[ \t\u00a0]*$", re.I)
+
+
+def _pk_ocr_ok(m) -> bool:
+    s, pos = m.string, m.start()
+    pre = s[max(0, pos - 40): pos]
+    if _PK_OCR_STAGE_RX.search(pre) or _PK_AFTER_RX.match(s, m.start("w")):
+        return False
+    return not s[:pos].strip() or bool(_PK_OCR_PRE_RX.search(pre))      # строка титула — не длиннее 160 знаков
+
+
 def _pk_value(m) -> str | None:
     g = m.groupdict()
     if g.get("ocr"):                          # v0.63: «П» / «Ш» распознанного титула — II / III
-        return _PK_OCR_LETTERS.get(g["ocr"])
+        return _PK_OCR_LETTERS.get(g["ocr"]) if _pk_ocr_ok(m) else None
     if g.get("rom"):
         return _PK_ROMAN.get(g["rom"].upper())
     for k in ("num", "num2"):
