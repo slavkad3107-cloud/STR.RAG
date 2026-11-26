@@ -436,6 +436,9 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
         state["status"] = "done"
         state["message"] = ("Нет файлов для индексации. Загрузите файлы проекта "
                             "в Модуле 1 (поддерживаются pdf/docx/xlsx/txt).")
+        if reindex:                              # круг 3: сказать, что произошло на самом деле, — база не стёрта
+            from .reindex_guard import EMPTY_UPLOADS
+            state["message"] = EMPTY_UPLOADS
         write_state(project, state)
         return state
 

@@ -351,3 +351,26 @@ def test_r7_restore_offer_when_answers_are_gone_but_backup_has_them(tmp_path):
     assert "answersRestore()" in out["missing"] and "(ответов: 75)" in out["missing"]
     assert "В файле ответов нет ни одного ответа" in out["empty"] and "answers_пустой_" in out["empty"]
     assert out["fresh"] == "" and out["askedWhenFull"] is False
+
+
+# ─────────────────────────── круг 3: отказ переиндексации остаётся на вкладке ───────────────────────────
+def test_r3_reindex_refusal_stays_on_base_tab(tmp_path):
+    out = _run(tmp_path, """
+  P = "ОБ";
+  globalThis.confirm = () => true;
+  window._reidx = {lost: ["Том 6.1.pdf"], sig: "s", message: "…"};
+  _fail.index = "Переиндексация не начата: в загрузках нет файлов — переиндексировать нечего, база не тронута.";
+  idxReindex();
+  await new Promise(r => setTimeout(r, 20));
+  out.box = _el("reidxBox").innerHTML;
+  out.toast = _el("toast").textContent;
+  out.stale = window._reidx;
+  // ошибка обычной индексации блок переиндексации не трогает
+  _el("reidxBox").innerHTML = "прежнее";
+  _fail.index = "идёт сбор показателей";
+  await idx("start");
+  out.afterStart = _el("reidxBox").innerHTML;
+""")
+    assert "в загрузках нет файлов — переиндексировать нечего, база не тронута" in out["box"]   # раньше — только всплывающее
+    assert "reindexConfirm()" not in out["box"] and out["stale"] is None                          # кнопки «стереть» нет
+    assert "в загрузках нет файлов" in out["toast"] and out["afterStart"] == "прежнее"

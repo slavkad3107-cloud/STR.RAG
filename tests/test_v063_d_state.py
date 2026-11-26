@@ -173,6 +173,7 @@ def test_d08_action_results_logged():
 
 # ─────────────────────────── D-14: остатки базы удалённого объекта с тем же именем ───────────────────────────
 def _files_in_base(project: str) -> set:
+    _sandbox_only()
     import pmoos.index.vectorstore as V
     from pmoos.config import load_config
     store = V.VectorStore(load_config(), dim=8)
@@ -256,7 +257,19 @@ def test_d14_leftover_is_dropped_by_first_indexing_and_blocks_search(monkeypatch
         V._close_all()
 
 
+def _sandbox_only():
+    """Страховка: помощники этого файла пишут в каталог данных и открывают базу — только во временной папке теста."""
+    import os
+    from pathlib import Path
+    from pmoos.paths import data_root
+    real = (Path.home() / ".pmoos-rag").resolve()
+    here = Path(data_root()).resolve()
+    assert os.environ.get("PMOOS_DATA_DIR") and here != real and real not in here.parents, \
+        f"тест вышел из песочницы: каталог данных {here}"
+
+
 def _index_env(monkeypatch):
+    _sandbox_only()
     import numpy as np
     import pmoos.index.indexer as I
     import pmoos.index.embeddings as E
@@ -276,6 +289,7 @@ def _index_env(monkeypatch):
 
 
 def _put(project: str, fname: str, text: str):
+    _sandbox_only()
     from pmoos.paths import project_paths
     up = project_paths(project)["uploads"]
     up.mkdir(parents=True, exist_ok=True)
@@ -831,3 +845,33 @@ def test_r7_refusals_say_what_is_wrong_and_empty_file_does_not_wipe_backup():
     assert [a["number"] for a in json.loads(bak.read_text(encoding="utf-8"))["answers"]] == ["1"]   # на f29a14b копия = «{}»
     B._save("Д7-копия", {"answers": [{"number": "9", "answer": "новый прогон, правка"}]})
     assert [a["number"] for a in json.loads(bak.read_text(encoding="utf-8"))["answers"]] == ["9"]   # дальше — как обычно
+
+
+# ─────────────────────────── круг 3: посторонние ключи и ключи в кодировке адреса ───────────────────────────
+def test_r3_foreign_keys_and_url_encoded_keys_are_masked_in_journal(monkeypatch):
+    import time
+    import app.gui.server as S
+    monkeypatch.setenv("GROQ_API_KEY", "abc+def/ghi=jkl12345")
+    known_url = "abc%2Bdef%2Fghi%3Djkl12345"
+    secrets = [known_url, known_url.lower(),
+               "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig",        # Authorization: Bearer <чужой>
+               "ZZ99чужойКлюч7788", "sk-proj-AbCdEf0123456789XYZ", "hf_AbCdEfGhIjKlMnOpQrStUv",
+               "AIzaSyA-1234567890abcdefghijk", "чужой%2Bтокен%3D1234567890"]
+    text = (f"401 при запросе https://api.example/v1?x=1&api_key={secrets[0]} и {secrets[1]}; "
+            f"Authorization: Bearer {secrets[2]}; api_key=ZZ99чужойКлюч7788; ключ {secrets[4]} отозван; "
+            f"HF {secrets[5]}; ?key={secrets[6]}&q=1; token%3D{secrets[7]}")
+    out = S._mask_secrets(text)
+    for sec in secrets:
+        assert sec not in out, sec                         # на a55a30b все восемь остаются открытыми
+    assert "Bearer ***" in out and "api_key=***" in out and "?key=***&q=1" in out and "token%3D***" in out
+    # соседние записи — не ключи: не трогаются
+    for plain in ("max_tokens=4096 слишком много", "KeyError: 'exceedances_total'", "ключ: значение по умолчанию",
+                  "файл key.txt не найден", "Раздел ПД №6_ООС_том 6.1.pdf", "sk-1", "token: нет", "Bearer",
+                  "объект «Опочка»: сбор показателей запущен"):
+        assert S._mask_secrets(plain) == plain, plain
+    evil = ("key=" + " " * 5000) * 40 + "bearer " * 20000   # время линейное
+    t0 = time.perf_counter()
+    S._mask_secrets(evil)
+    assert time.perf_counter() - t0 < 1.5
+    S._log("ошибка поставщика: Authorization: Bearer " + secrets[2])
+    assert secrets[2] not in _server_log() and "Bearer ***" in _server_log()

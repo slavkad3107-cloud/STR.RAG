@@ -77,7 +77,19 @@ def test_compare_same_content_under_another_name_and_message_text():
 
 
 # ─────────────────────────── настоящая индексация на своей маленькой базе ───────────────────────────
+def _sandbox_only():
+    """Страховка: помощники этого файла пишут в каталог данных и открывают базу — только во временной папке теста."""
+    import os
+    from pathlib import Path
+    from pmoos.paths import data_root
+    real = (Path.home() / ".pmoos-rag").resolve()
+    here = Path(data_root()).resolve()
+    assert os.environ.get("PMOOS_DATA_DIR") and here != real and real not in here.parents, \
+        f"тест вышел из песочницы: каталог данных {here}"
+
+
 def _env(monkeypatch):
+    _sandbox_only()
     import numpy as np
     import pmoos.index.indexer as I
     import pmoos.index.embeddings as E
@@ -97,6 +109,7 @@ def _env(monkeypatch):
 
 
 def _put(project: str, fname: str, text: str):
+    _sandbox_only()
     from pmoos.paths import project_paths
     up = project_paths(project)["uploads"]
     up.mkdir(parents=True, exist_ok=True)
@@ -105,6 +118,7 @@ def _put(project: str, fname: str, text: str):
 
 
 def _base(project: str) -> set:
+    _sandbox_only()
     import pmoos.index.vectorstore as V
     from pmoos.config import load_config
     store = V.VectorStore(load_config(), dim=8)
@@ -421,3 +435,60 @@ def test_r2_02_same_file_name_in_another_folder_is_not_the_same_document(monkeyp
         assert _base("Папки") == {doc}
     finally:
         V._close_all()
+
+
+# ─────────────────────────── круг 3: переиндексация при пустых загрузках ───────────────────────────
+def test_r3_reindex_with_empty_uploads_is_refused_at_once_with_what_really_happens(monkeypatch):
+    import app.gui.server as S
+    import pmoos.index.indexer as I
+    import pmoos.index.vectorstore as V
+    from pmoos.index import reindex_guard as RG
+    from pmoos.paths import project_paths
+    calls = []
+    _sandbox_only()
+    monkeypatch.setattr(I, "start_background", lambda p, **k: (calls.append(k), 9)[1])
+    _registry("Пусто", {f"Том {i}.pdf": 10 for i in range(1, 55)})
+    with pytest.raises(RuntimeError) as ei:                # на a55a30b: блок «стереть базу… (пропадёт: 54)»
+        S.api_index({}, {"project": "Пусто", "action": "reindex"})
+    msg = str(ei.value)
+    assert "в загрузках нет файлов" in msg and "переиндексировать нечего" in msg and "база не тронута" in msg
+    assert msg == RG.EMPTY_UPLOADS and not calls
+    # соседние случаи: только пустой файл или файл неподдерживаемого формата — тоже «нет файлов»
+    up = project_paths("Пусто")["uploads"]
+    up.mkdir(parents=True, exist_ok=True)
+    (up / "Том 1.pdf").write_bytes(b"")
+    (up / "Записка.doc").write_bytes(b"not converted")
+    with pytest.raises(RuntimeError) as ei:
+        S.api_index({}, {"project": "Пусто", "action": "reindex", "confirm_lost": "что угодно"})
+    assert str(ei.value) == RG.EMPTY_UPLOADS and not calls
+    (up / "Том 1.pdf").write_bytes(b"%PDF-1.4 x")           # появился настоящий файл — обычный вопрос с перечнем
+    assert len(S.api_index({}, {"project": "Пусто", "action": "reindex"})["need_confirm"]["lost"]) == 53
+    assert S.api_index({}, {"project": "Пусто", "action": "start"}) == {"pid": 9}    # обычная индексация не затронута
+    # сам процесс (командная строка) при пустых загрузках говорит то же и базу не трогает
+    # (monkeypatch.undo() здесь нельзя: 26.11.2026 он снял и изоляцию каталога данных — см. conftest.py)
+    I = _env(monkeypatch)
+    try:
+        _put("Пусто2", "Том 6.1.txt", "Протяжённость участка 5,92 км. ")
+        I.run_indexing("Пусто2")
+        V._close_all()
+        st = I.run_indexing("Пусто2", reindex=True, confirm_lost="x")
+        V._close_all()
+        assert st["message"] == RG.EMPTY_UPLOADS and _base("Пусто2") == {"Том 6.1.txt"}
+        assert "Нет файлов для индексации" in I.run_indexing("Пусто2")["message"]     # обычный запуск — как раньше
+    finally:
+        V._close_all()
+
+
+# ─────────────────────────── изоляция каталога данных в тестах ───────────────────────────
+def test_data_dir_isolation_survives_monkeypatch_undo(monkeypatch):
+    """monkeypatch.undo() в теле теста не должен возвращать настоящий каталог данных пользователя (26.11.2026 так
+    тест этой ветки проиндексировал объект в настоящей базе)."""
+    import os
+    from pathlib import Path
+    from pmoos.paths import data_root
+    before = os.environ.get("PMOOS_DATA_DIR")
+    assert before and Path(data_root()).resolve() == Path(before).resolve()
+    monkeypatch.setenv("ЛЮБАЯ_ПОДМЕНА", "1")
+    monkeypatch.undo()
+    assert os.environ.get("PMOOS_DATA_DIR") == before          # на a55a30b: None — дальше шёл настоящий каталог
+    _sandbox_only()

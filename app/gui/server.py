@@ -70,16 +70,33 @@ def _rotate_log(p) -> None:
 
 
 def _mask_secrets(text: str) -> str:
-    """Ключи и токены (значения переменных окружения с KEY / TOKEN / SECRET / PASSWORD в имени) в тексте журнала
-    заменяются на «***»: поставщик ИИ может вернуть ключ в тексте своей ошибки."""
+    """Ключи и токены в тексте журнала заменяются на «***»: поставщик ИИ может вернуть ключ в тексте своей ошибки.
+    Известные программе (значения переменных окружения с KEY / TOKEN / SECRET / PASSWORD в имени — в том числе в
+    кодировке адреса) и посторонние — по виду записи (Bearer …, api_key=…, sk-…, gsk_…, hf_… и т. п.)."""
     import os
     try:
+        from urllib.parse import quote, quote_plus
         for k, v in os.environ.items():
-            if len(v) >= 8 and v in text and any(t in k.upper() for t in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
-                text = text.replace(v, "***")
+            if len(v) >= 8 and any(t in k.upper() for t in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
+                # круг 3: тот же ключ в кодировке адреса («+», «/», «=» → %2B, %2F, %3D) — тоже
+                for form in {v, quote(v, safe=""), quote_plus(v), quote(v, safe="").lower()}:
+                    if form in text:
+                        text = text.replace(form, "***")
+        # круг 3: ключ, которого программа не знает (чужой, отозванный, из другого файла), — по виду записи
+        for rx, repl in _SECRET_RXS:
+            text = rx.sub(repl, text)
     except Exception:  # noqa: BLE001
         pass
     return text
+
+
+# Вид записи ключей и токенов (каждый шаблон — приставка и один повтор класса знаков: время линейное).
+_SECRET_RXS = (
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=%-]{12,}"), r"\1 ***"),
+    (re.compile(r"(?i)\b(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|"
+                r"password|passwd|x-api-key|key)(\s*[=:]\s*|%3D)[\"']?[^\s\"'&,;)]{8,}"), r"\1\2***"),
+    (re.compile(r"\b(?:sk-|gsk_|hf_|xai-|csk-|pplx-|r8_|ghp_|glpat-|AIza)[A-Za-z0-9_%+/=-]{16,}"), "***"),
+)
 
 # фоновые задачи в процессе сервера (сбор показателей): project → {running, error}
 _JOBS: dict[str, dict] = {}
@@ -265,6 +282,10 @@ def api_index(q, body):
             # Здесь — по реестру индексации (быстро, без открытия базы); по самой базе сверит процесс индексации.
             from pmoos.index import reindex_guard as RG
             confirm = str(body.get("confirm_lost") or "")
+            # круг 3: при пустых загрузках блок обещал «стереть базу… (пропадёт: N)», а процесс отвечал «Нет файлов» и
+            # ничего не трогал — теперь сразу отказ, соответствующий тому, что произойдёт
+            if not any(size > 0 for _rel, size in RG.upload_listing(p)):     # нет ни одного непустого файла
+                raise RuntimeError(RG.EMPTY_UPLOADS)
             try:
                 blk = RG.check(p)
             except RG.GuardError as e:
