@@ -58,13 +58,20 @@ def read_state(project: str) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             pass
         time.sleep(0.05)
-    return {"status": "idle", "pause_requested": False, "files": {}}
+    # круг 4: файл есть, но не читается. Раньше вкладка БАЗА показывала пустое состояние без слова о повреждении —
+    # предупреждение появлялось только с первой записью состояния. Признак state_broken в файл не записывается.
+    return {"status": "idle", "pause_requested": False, "files": {}, "state_broken": True, "message": STATE_BROKEN}
+
+
+STATE_BROKEN = ("⚠ Файл состояния индексации повреждён и не читается. Список документов восстановится по базе поиска "
+                "при следующей индексации («▶ Индексировать»), копия повреждённого файла сохранится рядом.")
 
 
 _WRITE_LOCK = threading.Lock()
 
 
 def _write_state_unlocked(project: str, state: dict[str, Any]) -> None:
+    state.pop("state_broken", None)             # круг 4: признак «файл не прочитан» — только для показа
     state["updated_at"] = _now()
     state["heartbeat"] = _now()  # любая запись состояния = признак жизни процесса
     p = project_paths(project)["index_state"]
@@ -726,8 +733,12 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
         state["message"] = (f"Индексация завершена: файлов {state.get('done_files', 0)}/"
                             f"{state.get('total_files', 0)}, чанков {state.get('total_chunks', 0)}.")
         state["message"] += problems_note(state)    # v0.62, D-07: ошибки и пустые файлы — числом и именами
-        if state.get("registry_note"):              # круг 3: реестр восстанавливался по базе — сказать об этом
-            state["message"] += " " + str(state.pop("registry_note"))
+        _rr = state.pop("registry_rep", None)       # круги 3–4: список сверялся с базой — сказать, что осталось верным
+        if isinstance(_rr, dict):                   # ПОСЛЕ индексации (тома, проиндексированные сейчас, не «недостающие»)
+            from .registry_sync import after_indexing_note
+            _note = after_indexing_note(_rr, state)
+            if _note:
+                state["message"] += " " + _note
         # АВТО-СБОР ПОКАЗАТЕЛЕЙ (ТЗ: «в процессе загрузки должны появляться
         # найденные данные») — сразу по завершении индексации, пока store наш;
         # результат виден в БАЗЕ и ДАННЫХ без отдельной кнопки.
@@ -1060,8 +1071,8 @@ def _sync_registry_with_base(project: str, state: dict, store) -> None:
         print(f"[indexer] список документов не сверен с базой поиска: {e}", flush=True)
         return
     print(f"[indexer] {rep['message']}", flush=True)
-    if not rep["clean"] or rep.get("lost_copy"):
-        state["registry_note"] = rep["message"]
+    if not rep["clean"] or rep.get("lost_copy") or rep.get("restored"):
+        state["registry_rep"] = RS.pending_note(rep)
     state.update(keep)
     state["message"] = "Список документов сверен с базой. Индексация…"
     write_state(project, state)

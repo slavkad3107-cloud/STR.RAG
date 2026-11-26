@@ -256,7 +256,9 @@ def test_same_zip_twice_and_own_indexing_after_zip_without_base(monkeypatch):
         V._close_all()
         assert st["status"] == "done" and {k for k, v in st["files"].items() if v.get("status") == "done"} == {T61}
         assert not RS.pending(st) and set(_base("Дважды")) == {T61}
-        assert f"В базе НЕТ 2: «{T61}», «{T62}»" in st["message"]    # перед индексацией в базе не было обоих — сказано
+        # круг 4: недостающим называется только том, которого в базе нет и ПОСЛЕ индексации (6.1 только что вошёл)
+        assert f"в базе по-прежнему нет 1: «{T62}»" in st["message"] and st["message"].count(T61) == 0
+        assert st["registry_mismatch"] == {"missing": [T62], "extra": [], "changed": []}
     finally:
         V._close_all()
 
@@ -367,3 +369,101 @@ def test_broken_index_state_is_not_overwritten_by_any_state_write(monkeypatch):
     I.write_state("Целый", {"status": "done", "files": {}})
     assert "registry_lost" not in I.read_state("Целый")
     assert not list(project_paths("Целый")["index_state"].parent.glob("index_state_повреждён_*"))
+
+
+# ─────────────────────────── круг 4: три наблюдения второй допроверки ───────────────────────────
+def test_r4_indexing_summary_names_only_documents_still_missing_after_it(monkeypatch):
+    """«zip без базы → загружен один том → Индексировать»: итог называл недостающим и только что проиндексированный
+    том 6.1 — перечень был посчитан до индексации."""
+    import app.gui.server as S
+    import pmoos.index.vectorstore as V
+    from pmoos.projects import export_project, delete_project
+    I = _env(monkeypatch)
+    try:
+        for name, upload, still in (("Итог1", [T61], [T62]), ("Итог2", [T61, T62], []), ("Итог3", ["Иной.txt"], [T61, T62])):
+            _object_with_two_volumes(I, name)
+            z = export_project(name).read_bytes()
+            delete_project(name)
+            V._close_all()
+            S.api_project_import({"name": name + ".zip"}, z)
+            for f in upload:
+                _put(name, f, f"Текст документа {f} для повторной индексации. ")
+            st = I.run_indexing(name)
+            V._close_all()
+            msg = st["message"]
+            assert st["status"] == "done" and "registry_rep" not in st
+            for f in upload:                                # проиндексированное этим запуском недостающим не названо
+                assert msg.count(f) == 0, (name, msg)       # на 91e067f: «В базе НЕТ 2: том 6.1, том 6.2»
+            if still:
+                assert f"в базе по-прежнему нет {len(still)}: " + ", ".join(f"«{x}»" for x in still) in msg
+                assert st["registry_mismatch"]["missing"] == still
+            else:
+                assert "по-прежнему нет" not in msg and "НЕТ" not in msg and "registry_mismatch" not in st
+    finally:
+        V._close_all()
+
+
+def test_r4_broken_state_file_is_visible_on_base_tab_before_any_write():
+    """Пока повреждённый index_state.json никто не записывал, вкладка БАЗА показывала пустое состояние без слова о
+    повреждении."""
+    import app.gui.server as S
+    from pmoos.index import indexer as I
+    from pmoos.paths import project_paths
+    _sandbox_only()
+    sp = project_paths("Видно")["index_state"]
+    broken = '{"status": "done", "files": {"Том 6.1.pdf": {"status": "done", "chu'
+    sp.write_text(broken, encoding="utf-8")
+    out = S.api_index_state({"project": "Видно"}, None)
+    assert out["status"] == "idle"
+    assert "Файл состояния индексации повреждён" in out["message"]          # на 91e067f: message == None
+    assert "восстановится по базе" in out["message"] and "копия" in out["message"]
+    assert sp.read_text(encoding="utf-8") == broken and len(list(sp.parent.iterdir())) == 1    # показ ничего не пишет
+    assert I.read_state("Видно").get("state_broken") is True
+    # первая запись: признак в файл не попадает, копия кладётся рядом, отметка «восстановить по базе» ставится
+    st = I.read_state("Видно")
+    st["object_type"] = "линейный"
+    I._STATE_CHECKED.discard(str(sp))
+    I.write_state("Видно", st)
+    saved = json.loads(sp.read_text(encoding="utf-8"))
+    assert "state_broken" not in saved and saved["registry_lost"].startswith("index_state_повреждён_")
+    assert "state_broken" not in I.read_state("Видно")
+    # соседние случаи: целый файл, файла нет — никакого предупреждения
+    I.write_state("Цел", {"status": "done", "files": {}, "message": "Готово"})
+    assert S.api_index_state({"project": "Цел"}, None)["message"] == "Готово"
+    assert "state_broken" not in I.read_state("Нету") and not S.api_index_state({"project": "Нету"}, None)["message"]
+
+
+def test_r4_restoring_empty_list_from_base_is_not_reported_as_mismatch(monkeypatch):
+    """После восстановления списка по базе шло «⚠ не совпадает… в списке было 0» — читалось как ошибка."""
+    import pmoos.index.vectorstore as V
+    from pmoos.index import registry_sync as RS
+    from pmoos.paths import project_paths
+    base = {"А.pdf": {"chunks": 10, "section": "OOS"}, "Б.pdf": {"chunks": 7, "section": "POS"}}
+    st = {"status": "idle", "files": {}, "registry_lost": "index_state_повреждён_1.json"}
+    rep = RS.reconcile(st, dict(base))
+    assert rep["clean"] and rep["restored"] and "registry_mismatch" not in st
+    assert st["message"] == ("Список проиндексированных документов был повреждён и восстановлен по базе поиска: "
+                             "2 документа (копия повреждённого файла: index_state_повреждён_1.json).")
+    assert "⚠" not in st["message"] and "не совпадает" not in st["message"]        # на 91e067f: «⚠ … в списке было 0»
+    assert st["files"]["А.pdf"]["note"] == "запись восстановлена по базе поиска" and (st["done_files"], st["total_files"]) == (2, 2)
+    # соседние случаи: база пуста; настоящее расхождение списка из zip по-прежнему называется расхождением
+    st = {"status": "idle", "files": {}, "registry_lost": "к.json"}
+    assert "документов в базе нет" in RS.reconcile(st, {})["message"] and "⚠" not in st["message"]
+    st = {"status": "idle", "files": {}, "zip_registry": {"files": {"А.pdf": {"status": "done", "chunks": 10}}}}
+    rep = RS.reconcile(st, {"Чужой.pdf": {"chunks": 3, "section": "IEI"}})
+    assert not rep["clean"] and not rep["restored"] and st["message"].startswith("⚠ База поиска объекта не совпадает")
+    # целиком, через индексацию: итог — «восстановлен», без «не совпадает»
+    I = _env(monkeypatch)
+    try:
+        _object_with_two_volumes(I, "Восст")
+        sp = project_paths("Восст")["index_state"]
+        sp.write_text(sp.read_text(encoding="utf-8")[:40], encoding="utf-8")
+        I._STATE_CHECKED.discard(str(sp))
+        _put("Восст", "Том 6.3.txt", "Численность работающих третьего комплекса 45 человек. ")
+        st = I.run_indexing("Восст")
+        V._close_all()
+        assert "был повреждён и восстановлен по базе поиска: 2 документа" in st["message"]
+        assert "не совпадает" not in st["message"] and "В списке не было" not in st["message"] and "registry_mismatch" not in st
+        assert {k for k, v in st["files"].items() if v.get("status") == "done"} == {T61, T62, "Том 6.3.txt"}
+    finally:
+        V._close_all()
