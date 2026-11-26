@@ -335,8 +335,8 @@ def test_r2_page_over_limits_is_not_searched(tmp_path, monkeypatch, capsys, kind
     # Теперь такая страница оценивается до поиска и остаётся текстом
     from pmoos.ingest import loaders as L
     called = []
-    real = L.pdf_page_tables
-    monkeypatch.setattr(L, "pdf_page_tables", lambda *a, **k: called.append(1) or real(*a, **k))
+    real = fitz.Page.find_tables
+    monkeypatch.setattr(fitz.Page, "find_tables", lambda self, *a, **k: called.append(1) or real(self, *a, **k))
     d = fitz.open()
     if kind == "grid":
         _big_grid(d, 300, 60)
@@ -357,6 +357,9 @@ def test_r2_page_over_limits_is_not_searched(tmp_path, monkeypatch, capsys, kind
     assert time.perf_counter() - t0 < 5.0 and not called and not g.units and g.stat["limit"] == 1
     out = capsys.readouterr().out
     assert "стр. 1 — таблицы по линиям не искались (линий сетки" in out and "страница индексируется текстом" in out
+    why: list = []                                          # прямой вызов поиска таблиц страницы защищён так же
+    assert L.pdf_page_tables(d[0], None, why) == [] and why[0][0].startswith("страница сверх предела: линий сетки")
+    assert not called
     # обычная страница под пределами ищется как раньше
     d2 = fitz.open()
     _big_grid(d2, 30, 6)
@@ -378,7 +381,7 @@ def test_r2_time_limit_per_page_interrupts_the_search(tmp_path, monkeypatch, cap
             n = step(n)
         return []
 
-    monkeypatch.setattr(L, "pdf_page_tables", slow)
+    monkeypatch.setattr(fitz.Page, "find_tables", slow)
     monkeypatch.setattr(L, "PDF_TABLE_WATCH", 0.0)          # под часовым — любая страница
     monkeypatch.setattr(L, "PDF_TABLE_PAGE_S", 0.3)
     d = fitz.open()

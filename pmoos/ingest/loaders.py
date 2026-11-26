@@ -895,7 +895,8 @@ def pdf_page_tables(page, decode=None, why: list | None = None, info: dict | Non
     Круг 2 (R63C-01): "title" — текст прямо над таблицей без подписи «Таблица N» (до двух строк, до PDF_TITLE_MAX
     знаков; строки без слов и строка штампа названием не считаются); "title_top" — ключ названия, если оно — первые
     строки страницы (так выглядит колонтитул; решает _PdfGridTables.finish); "above" — рамка таблицы прямо над этой,
-    если между ними нет текста. info — словарь, куда пишутся сведения о странице: "top" (ключи первых строк),
+    если между ними нет текста. info — словарь, куда пишутся сведения о странице: "limit" (страница сверх предела
+    линий / ячеек / времени — таблицы не искались, R63C-05), "top" (ключи первых строк),
     "after" (строки под последней таблицей страницы — там подпись таблицы, начатой или стоящей на следующей)."""
     decode = decode or (lambda s: s)
 
@@ -907,12 +908,32 @@ def pdf_page_tables(page, decode=None, why: list | None = None, info: dict | Non
         if int(getattr(page, "rotation", 0) or 0) != 0:
             no("страница с поворотом")
             return []
-        found = page.find_tables()
+        # круг 2 (R63C-05): цена поиска — до поиска. Сверх предела — не ищем; близко к пределу — с пределом времени
+        try:
+            npath, nseg, ncell = _pdf_grid_cost(page)
+        except Exception:  # noqa: BLE001
+            npath = nseg = ncell = 0
+        if npath > PDF_TABLE_MAX_DRAWINGS or nseg > PDF_TABLE_MAX_SEGMENTS or ncell > PDF_TABLE_MAX_CELLS:
+            limit = f"линий сетки {nseg}, ячеек по оценке {ncell}, фигур {npath}"
+            no("страница сверх предела: " + limit)
+            if info is not None:
+                info["limit"] = limit
+            return []
+        if nseg > PDF_TABLE_WATCH * PDF_TABLE_MAX_SEGMENTS or ncell > PDF_TABLE_WATCH * PDF_TABLE_MAX_CELLS:
+            found = _with_deadline(page.find_tables, PDF_TABLE_PAGE_S)
+        else:
+            found = page.find_tables()
         tabs = list(getattr(found, "tables", None) or [])
         if not tabs and info is None:
             return []
         words = [w for w in (page.get_text("words") or []) if str(w[4]).strip()]
         pw, ph = float(page.rect.width), float(page.rect.height)
+    except _PdfTableTimeout:
+        limit = f"поиск шёл дольше {PDF_TABLE_PAGE_S:g} с"
+        no("страница сверх предела: " + limit)
+        if info is not None:
+            info["limit"] = limit
+        return []
     except Exception as e:  # noqa: BLE001 — библиотека не справилась со страницей: остаётся текст страницы, как раньше
         no(f"сбой библиотеки: {type(e).__name__}")
         return []
@@ -1178,22 +1199,10 @@ class _PdfGridTables:
             except Exception:  # noqa: BLE001
                 pass
             info: dict = {}
-            try:
-                npath, nseg, ncell = _pdf_grid_cost(page)
-            except Exception:  # noqa: BLE001
-                npath = nseg = ncell = 0
-            if npath > PDF_TABLE_MAX_DRAWINGS or nseg > PDF_TABLE_MAX_SEGMENTS or ncell > PDF_TABLE_MAX_CELLS:
-                # круг 2 (R63C-05): страница-чертёж / огромная сетка — таблицы не ищем, страница остаётся текстом
-                self._limit(i, f"линий сетки {nseg}, ячеек по оценке {ncell}, фигур {npath}")
-                tabs = []
-            elif nseg > PDF_TABLE_WATCH * PDF_TABLE_MAX_SEGMENTS or ncell > PDF_TABLE_WATCH * PDF_TABLE_MAX_CELLS:
-                try:
-                    tabs = _with_deadline(lambda: pdf_page_tables(page, decode_garbled_text, None, info), PDF_TABLE_PAGE_S)
-                except _PdfTableTimeout:
-                    self._limit(i, f"поиск шёл дольше {PDF_TABLE_PAGE_S:g} с")
-                    tabs, info = [], {}
-            else:
-                tabs = pdf_page_tables(page, decode_garbled_text, None, info)
+            tabs = pdf_page_tables(page, decode_garbled_text, None, info)
+            if info.get("limit"):
+                # круг 2 (R63C-05): страница-чертёж, огромная сетка или слишком долгий поиск — страница остаётся текстом
+                self._limit(i, info["limit"])
         except Exception as e:  # noqa: BLE001
             print(f"[loaders] таблицы стр. {i} в {self.name}: {type(e).__name__}: {str(e)[:160]}", flush=True)
             tabs, info = [], {}
