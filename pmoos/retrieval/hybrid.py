@@ -64,6 +64,7 @@ def _tok(text: str) -> list[str]:
 
 
 GRID_POOL = 8          # сколько таблиц сетки оценивается вместе с текстовыми кандидатами (v0.63)
+GRID_FETCH_MAX = 1000  # запас запроса к векторной базе: таблицы сетки мест кандидатов не занимают (v0.63)
 
 
 def _is_grid(pl) -> bool:
@@ -184,6 +185,7 @@ class _Corpus:
     by_index: dict = field(default_factory=dict)  # (file, chunk_index) -> {id,text,is_table}
     tokens: Any = None  # предвычисленные токены для BM25 (персистятся на диск)
     has_grid: bool = False  # v0.63: в корпусе есть куски таблиц по линиям сетки (table_src = «grid»)
+    n_grid: int = 0         # … и сколько их
 
 
 def _preload_ml() -> None:
@@ -271,7 +273,8 @@ class HybridRetriever:
                 bx[(f, ci)] = {"id": cid, "text": txt, "is_table": bool(pl.get("is_table")), "payload": pl,
                                "pos": pos}
         corp.by_index = bx
-        corp.has_grid = any(_is_grid(pl) for pl in corp.payloads)       # v0.63: в базе есть таблицы сетки
+        corp.n_grid = sum(1 for pl in corp.payloads if _is_grid(pl))    # v0.63: сколько в базе кусков таблиц сетки
+        corp.has_grid = corp.n_grid > 0
 
     def file_chunks(self, project: str, file: str) -> list[dict]:
         """Чанки одного файла по порядку (v0.58): [{chunk_index, page, is_table, text}] — для поиска внутри
@@ -456,8 +459,10 @@ class HybridRetriever:
         ff = getattr(self, "_files_filter", None)
         grid_on = bool(getattr(self, "_grid_on", False))
         base = candidates * (4 if ff else 1)
-        # v0.63: в базе с таблицами сетки запрашиваем с запасом — таблицы сетки не занимают мест кандидатов
-        hits = self.store.search(project, qv, top=base + (GRID_POOL * (4 if ff else 1) if grid_on else 0),
+        # v0.63: в базе с таблицами сетки запрашиваем с запасом на все такие таблицы (их может оказаться впереди
+        # сколько угодно, в том числе из других томов) — мест текстовых кандидатов они не занимают
+        hits = self.store.search(project, qv,
+                                 top=base + (min(int(getattr(self, "_grid_n", 0)), GRID_FETCH_MAX) if grid_on else 0),
                                  sections=sections, exclude_sections=exclude_sections)
         inactive = self._inactive(project)
         if inactive:
@@ -614,12 +619,13 @@ class HybridRetriever:
         # retrieval.grid_tables_extra: сколько таких таблиц добавить СВЕРХ мест (0 — не добавлять; −1 — прежнее
         # поведение: таблицы сетки наравне с текстом). В базе без таблиц сетки поиск идёт прежним путём.
         grid_extra = int(self.cfg.get("retrieval.grid_tables_extra", 1))
-        self._grid_on = False
+        self._grid_on, self._grid_n = False, 0
         if grid_extra >= 0:
             try:
-                self._grid_on = bool(getattr(self._load_corpus(project), "has_grid", False))
+                self._grid_n = int(getattr(self._load_corpus(project), "n_grid", 0) or 0)
+                self._grid_on = self._grid_n > 0
             except Exception:  # noqa: BLE001
-                self._grid_on = False
+                self._grid_on, self._grid_n = False, 0
         grid_on = self._grid_on
         candidates = candidates or int(self.cfg.get("retrieval.candidates", 60))
         use_expansion = self.cfg.get("retrieval.use_query_expansion", True) if use_expansion is None else use_expansion

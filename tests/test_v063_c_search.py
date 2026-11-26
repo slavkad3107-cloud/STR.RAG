@@ -110,7 +110,7 @@ def test_grid_tables_do_not_take_text_slots(monkeypatch):
     assert [h["id"] for h in r.search("П", Q, top=3, candidates=6, files=[F])] == ["t0", "t1", "t2", "g0"]
     # в базе без таблиц сетки запрос к векторной базе прежний (без запаса), с таблицами — с запасом
     from pmoos.retrieval import hybrid as H
-    assert store0.tops == [6] and store.tops[0] == 6 + H.GRID_POOL
+    assert store0.tops == [6] and store.tops[0] == 6 + 4           # запас — на все четыре куска таблиц сетки базы
 
 
 def test_grid_table_is_added_only_if_it_would_have_entered(monkeypatch):
@@ -140,7 +140,7 @@ def test_bm25_and_dense_candidates_are_counted_without_grid_tables(monkeypatch):
     assert len(text) == 2                                        # два текстовых кандидата, таблицы сетки — сверх
     r._grid_on = False
     assert len(r._bm25("П", Q, candidates=2, sections=None, exclude_sections=None)) == 2      # прежний путь
-    r._grid_on = True
+    r._grid_on, r._grid_n = True, 4
     d = r._dense("П", Q, candidates=3, sections=None, exclude_sections=None)
     assert [h["id"] for h in d if h["payload"].get("table_src") != "grid"] == ["t0", "t1", "t2"]
     r._grid_on = False
