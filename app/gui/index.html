@@ -81,6 +81,7 @@ img.scan{max-width:100%;border:1px solid var(--line);border-radius:6px;margin-to
   <span class="mut" id="hdrInfo">—</span>
 </header>
 <nav id="nav"></nav>
+<div id="pollWarn" class="warn" style="display:none;padding:6px 14px;background:#fff3ea"></div>
 <main id="main"></main>
 <div id="toast"></div>
 
@@ -93,6 +94,19 @@ let remarksPath = "";             // выбранный файл замечан�
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+/* v0.63: длинный текст в карточке не обрезается молча. longText — начало и «… показать полностью (ещё N зн.)»
+   (по нажатию остаток раскрывается на месте). «Было» ИИ у правок по томам показывается целиком, выдержки
+   подставленных значений — с «…» (их функции прежние тесты запускают отдельно от страницы — без этого помощника). */
+function longText(s, n) {
+  s = String(s ?? "");
+  if (s.length <= n) return esc(s);
+  if (/[\uD800-\uDBFF]/.test(s[n - 1])) n -= 1;          // не резать знак из двух половин
+  const more = s.length - n;
+  return `${esc(s.slice(0, n))}<span hidden>${esc(s.slice(n))}</span><a href="#" style="white-space:nowrap" ` +
+    `onclick="const r=this.previousElementSibling;r.hidden=!r.hidden;` +
+    `this.textContent=r.hidden?'… показать полностью (ещё ${more} зн.)':' ▲ свернуть';return false">` +
+    `… показать полностью (ещё ${more} зн.)</a>`;
+}
 
 async function api(name, body, q) {
   const qs = new URLSearchParams(Object.assign({}, q, name.match(/^(info|index_state|registry|answers|answers_state|uprza|corr_list|corr_report|versions|gen_state|missing_docs)$/) ? {project: P} : {})).toString();
@@ -184,6 +198,7 @@ async function switchProject() {
   P = next; localStorage.setItem("strrag_prj", P);
   remarksPath = "";
   window._placeWarn = ""; window._placeMissing = {};                    // проверка R_D, R-D-06: предупреждения размещения — от прежнего объекта
+  window._reidx = null;                                                  // v0.63: отказ переиндексации — тоже от прежнего объекта
   await refreshHeader();
   showTab(0);
 }
@@ -229,14 +244,16 @@ async function reloadProjects(selectName) {
 }
 async function delProject() {
   if (!P) return toast("Объект не выбран.", true);
-  if (!confirm(`Удалить объект «${P}»?\nПапка объекта уйдёт в _trash (можно вернуть вручную), база поиска будет удалена.`)) return;
+  if (!confirm(`Удалить объект «${P}»?\n\nПапка объекта уйдёт в _trash (её можно вернуть вручную).\n` +
+      `Данные поиска (база объекта) удаляются НАСОВСЕМ: если вернуть папку из _trash, документы придётся загрузить и ` +
+      `проиндексировать заново — исходные файлы после индексации программа не хранит.`)) return;
   const victim = P;
   // опрос вкладок (каждые 2,5 с) пересоздавал папку удаляемого объекта —
   // на время удаления текущий объект снимаем
   P = ""; localStorage.removeItem("strrag_prj");
   try {
     const r = await api("project_delete", {name: victim, confirm: victim});
-    toast("Объект удалён" + (r.trashed ? " (копия в _trash)" : "") + (r.warning ? ". ⚠ " + r.warning : ""), !!r.warning);   // v0.62, D-14
+    toast("Объект удалён" + (r.trashed ? " (папка — в _trash" + (r.warning ? ")" : ", данные поиска удалены насовсем)") : "") + (r.warning ? ". ⚠ " + r.warning : ""), !!r.warning);   // v0.62, D-14
   } catch (e) { err(e); }
   await reloadProjects("");
 }
@@ -255,7 +272,7 @@ async function importProject(f) {
     const resp = await fetch(`/api/project_import?${qs}`, {method: "POST", body: f});
     const d = await resp.json();
     if (d && d.error) throw new Error(d.error);
-    toast("Объект загружен: " + d.project);
+    toast("Объект загружен: " + d.project + (d.warning ? ". ⚠ " + d.warning : ""), !!d.warning);   // v0.63: базы поиска в zip нет
     await reloadProjects(d.project);
   } catch (e) { err(e); }
   $("impInp").value = "";
@@ -490,7 +507,8 @@ function renderIndex() {
         <option ${ot==="площадной"?"selected":""}>площадной</option>
         <option ${ot==="линейный"?"selected":""}>линейный</option></select></label>
       <span class="msg">влияет на распознавание разделов (ППО/ТКР у линейных);
-        для уже собранной базы новый тип применится при «♻ Переиндексировать заново»</span>
+        для уже собранной базы новый тип применится при «♻ Переиндексировать заново»
+        (для неё в загрузках должны лежать исходные файлы всех документов объекта)</span>
     </div>
     <button class="act" onclick="idx('start')">▶ Индексировать</button>
     <button class="sec" onclick="idxReindex()">♻ Переиндексировать заново</button>
@@ -498,6 +516,7 @@ function renderIndex() {
     <button class="sec" onclick="idx('stop')">⏹ Стоп</button>
     <div class="bar"><i id="idxBar"></i></div>
     <div class="msg" id="idxMsg">—</div>
+    <div id="reidxBox">${reindexBlockHtml(window._reidx)}</div>
     <button class="sec" onclick="showLog('index', 'idxLog')" title="журнал индексации: ход и причина сбоя">📄 Журнал</button>
     <div id="idxLog"></div>
   </div>
@@ -506,11 +525,48 @@ function renderIndex() {
   </div>`;
   pollStates();
 }
-async function idx(action) {
-  const body = {project: P, action};
+async function idx(action, extra) {
+  const body = Object.assign({project: P, action}, extra || {});
   if ($("otSel") && (action === "start" || action === "reindex")) body.object_type = $("otSel").value;
-  try { await api("index", body); toast("Команда отправлена."); }
-  catch (e) { err(e); }
+  try {
+    const r = await api("index", body);
+    if (r && r.need_confirm) { reindexAsk(r.need_confirm); toast("Переиндексация не начата — нужно подтверждение (см. вкладку БАЗА).", true); return; }
+    if (action === "start" || action === "reindex") reindexAsk(null);
+    toast("Команда отправлена.");
+  }
+  catch (e) {
+    err(e);
+    // круг 3: отказ переиндексации (пустые загрузки, нечитаемый реестр) остаётся на вкладке, а не только всплывает
+    if (action === "reindex" && $("reidxBox")) { window._reidx = null; $("reidxBox").innerHTML = `<div class="warn">⚠ ${esc(e.message)}</div>`; }
+  }
+}
+/* v0.63 (круг 2, R-D63-01): стирание базы теперь настоящее, а исходники после индексации программа удаляет. Если в
+   загрузках нет части документов базы, сервер базу не трогает и возвращает перечень — здесь он показывается, и
+   стирание идёт только после явного второго подтверждения (кнопка в этом блоке). Подтверждение — подпись именно этого
+   перечня, оно уходит одним запросом и нигде не запоминается. */
+function reindexBlockHtml(b) {
+  if (!b || !(b.lost || []).length) return "";
+  const names = b.lost.map(x => String(x).split(/[\\/]/).pop());
+  return `<div class="warn" style="border:1px solid var(--warn);border-radius:6px;padding:8px;margin:6px 0;font-weight:400">
+    <b>⚠ Переиндексация не начата — база не тронута.</b><br>${esc(b.message || "")}
+    ${names.length > 10 ? `<details><summary>Все документы, которые пропадут из поиска (${names.length})</summary>${names.map(esc).join("<br>")}</details>` : ""}
+    <div style="margin-top:6px">
+      <button class="sec" onclick="reindexCancel()">Отмена — оставить базу как есть</button>
+      <button class="act" onclick="reindexConfirm()">Эти документы больше не нужны — стереть базу и переиндексировать (пропадёт: ${names.length})</button>
+    </div></div>`;
+}
+function reindexAsk(b) {
+  window._reidx = (b && (b.lost || []).length) ? b : null;
+  if ($("reidxBox")) $("reidxBox").innerHTML = reindexBlockHtml(window._reidx);
+}
+function reindexConfirm() {
+  const b = window._reidx;
+  if (!b || !b.sig) return;
+  idx("reindex", {confirm_lost: b.sig});
+}
+async function reindexCancel() {
+  reindexAsk(null);
+  try { await api("index", {project: P, action: "reindex_cancel"}); } catch (e) { err(e); }
 }
 /* D-08: хвост журнала фонового процесса (причина сбоя раньше была только в файле) */
 async function showLog(kind, boxId) {
@@ -525,7 +581,10 @@ async function showLog(kind, boxId) {
   } catch (e) { err(e); }
 }
 function idxReindex() {
-  if (confirm("Стереть базу проекта и переиндексировать заново?\n" +
+  if (confirm("Стереть базу объекта и переиндексировать заново?\n\n" +
+      "В поиске останутся только документы, файлы которых сейчас лежат в загрузках (вкладка ЗАГРУЗКА): " +
+      "исходные файлы после индексации программа не хранит.\n" +
+      "Если каких-то документов базы в загрузках нет, программа покажет их список и спросит ещё раз.\n\n" +
       "Нужно после обновлений с починкой распознавания (битые тома ООС)."))
     idx("reindex");
 }
@@ -541,6 +600,9 @@ async function renderData() {
     ${conf ? `<span class="warn">⚠ Расхождения между разделами: ${conf} — выберите верное значение (кнопка «варианты»)</span>` : ""}
     <div class="msg" id="collMsg">${d.job && d.job.running ? "Идёт сбор…" :
       (d.scanned_chunks ? `Просмотрено фрагментов: ${d.scanned_chunks}` : "")}</div>
+    ${d.job && !d.job.running && d.job.error ? `<div class="warn">✗ Последний сбор показателей не удался: ${esc(d.job.error)} — значения ниже остались прежними. Причина подробно — «Журнал».</div>` : ""}
+    <button class="sec" onclick="showLog('server', 'collLog')" title="журнал программы: сбор показателей и причина сбоя">📄 Журнал</button>
+    <div id="collLog"></div>
     <table><thead><tr><th>Показатель</th><th>Значение</th><th>Ед.</th>
       <th>Откуда</th><th>Способ</th><th style="width:210px">Действия</th></tr></thead>
     <tbody>${d.rows.map(r => `
@@ -603,10 +665,39 @@ function showScan(key, vi) {
 }
 
 /* ── ОТВЕТЫ ── */
+/* v0.63, D-18: повреждённый файл ответов восстанавливается кнопкой (раньше — только инструкцией «закройте программу и
+   замените файл»). Кнопка появляется, только когда answers.json не читается. */
+async function answersRestoreBox() {
+  let b;
+  try { b = await api("answers_backup", undefined, {project: P}); } catch (e) { return; }
+  const box = $("ansRestore");
+  if (!box) return;
+  // круг 2 (R-D63-07): восстановить можно и пропавший, и пустой файл ответов — если в резервной копии ответы есть
+  if (b.restorable) {
+    const what = b.broken ? "" : `<div class="warn">⚠ ${b.missing ? "Файла ответов нет" : "В файле ответов нет ни одного ответа"}, а в резервной копии от ${esc(b.when)} их ${b.count}. Если ответы не удаляли намеренно — восстановите их.</div>`;
+    box.innerHTML = `<div class="card">${what}<button class="act" onclick="answersRestore()">♻ Восстановить из резервной копии от ${esc(b.when)} (ответов: ${b.count})</button>
+       <div class="msg">Вернётся состояние на предыдущее сохранение: последнее действие перед сбоем (правку, отметку, ответ)
+       возможно, придётся повторить. Прежний файл не удаляется — остаётся в папке объекта как «answers_${b.broken ? "повреждён" : "пустой"}_…json».</div></div>`;
+  } else if (b.broken) {
+    box.innerHTML = `<div class="card msg">Резервной копии ответов нет или она тоже не читается — восстановить кнопкой нельзя.
+       Загрузите объект из его экспорта («📥 Загрузить») или сформируйте ответы заново.</div>`;
+  } else box.innerHTML = "";
+}
+async function answersRestore() {
+  if (!confirm("Восстановить ответы из резервной копии?\n\nПрежний файл ответов (если он есть) останется в папке объекта под другим именем.")) return;
+  const done = busyStart("ansRestore", "answersRestore(");
+  if (!done) return;
+  try {
+    const r = await api("answers_restore", {project: P});
+    toast(`Ответы восстановлены: ${r.count} (копия от ${r.when}). Проверьте последнее, что делали перед сбоем.`);
+    renderAnswers();
+  } catch (e) { err(e); }
+  finally { done(); }
+}
 async function renderAnswers() {
   let d;
   // v0.62, D-18: ошибка (например, повреждён answers.json) остаётся на вкладке, а не только во всплывающем
-  try { d = await api("answers"); } catch (e) { err(e); $("tab3").innerHTML = `<div class="card warn">⚠ ${esc(e.message)}</div>`; return; }
+  try { d = await api("answers"); } catch (e) { err(e); $("tab3").innerHTML = `<div class="card warn">⚠ ${esc(e.message)}</div><div id="ansRestore"></div>`; answersRestoreBox(); return; }
   const stRu = {proposed:"⚠ новый", accepted:"принят", edited:"правка", rejected:"отклонён"};
   const task = await api("ai_task").catch(() => ({value: ""}));
   const noAi = d.answers.filter(a => a.needs_ai || !(a.answer||"").trim()).length;
@@ -626,6 +717,7 @@ async function renderAnswers() {
     <div class="bar"><i id="ansBar"></i></div>
     <div class="msg" id="ansMsg">—</div>
     <div id="placeWarn">${window._placeWarn || ""}</div>
+    <div id="ansRestore"></div>
     <button class="sec" onclick="showLog('answers', 'ansLog')" title="журнал поиска ответов: ход и причина сбоя">📄 Журнал</button>
     <div id="ansLog"></div>
     <details style="margin-top:6px"><summary>📝 Доп. задание ИИ (необязательно)</summary>
@@ -650,6 +742,7 @@ async function renderAnswers() {
     </div>
   </div>`;
   window._ans = d.answers; window._ansSel = -1; window._placement = window._placement || {};
+  if (!d.answers.length) answersRestoreBox();            // круг 2 (R-D63-07): ответов нет, а в резервной копии они есть
   pollStates();
 }
 /* ПОМЕТКИ ПРОВЕРКИ ОТВЕТА (Т8, C3): бейдж — от флагов (review_flags с сервера, те же, что в сдаточных
@@ -831,7 +924,7 @@ function filledNote(list) {
     // стр. 101» / «из источника ответа: ПОС, стр. 12»
     const how = String(f.how || "").includes("было") ? "«было»" : "источника ответа";
     const src = String(f.source || "").replace(/\s+/g, " ").trim();
-    const s = (f.placeholder ? `«${String(f.placeholder).slice(0, 50)}» → ` : "") + `«${v.slice(0, 60)}» (из ${how}${src ? `: ${src}` : ""}${f.page ? `, стр. ${f.page}` : ""})`;
+    const s = (f.placeholder ? `«${String(f.placeholder).slice(0, 50)}${String(f.placeholder).length > 50 ? "…" : ""}» → ` : "") + `«${v.slice(0, 60)}${v.length > 60 ? "…" : ""}» (из ${how}${src ? `: ${src}` : ""}${f.page ? `, стр. ${f.page}` : ""})`;
     if (!seen.has(s)) { seen.add(s); out.push(s); }
   }
   return out.join("; ");
@@ -979,7 +1072,7 @@ function showAns(i) {
     ${(a.stale_notes||[]).length ? `<div class="warn">${esc(a.stale_notes.join("; "))} (правку не блокирует)</div>` : ""}
     ${a.unchecked_reqs ? `<div class="warn">⚠ Реквизиты проверены не полностью: в тексте слишком много номеров и записей — программа сверила с источниками не все. Проверьте по источникам${a.unchecked_shall ? "; «стало» с таким текстом в том вносится только вручную («Проверено — внести» не сработает)" : ""}.</div>` : ""}
     ${Object.keys(a.unsupported_numbers_side||{}).length ? `<div class="warn">⚠ Числа без источника ${a.unsupported_numbers_side.calc_task ? "в задании расчётчику: " + esc(a.unsupported_numbers_side.calc_task.join("; ")) : ""}${a.unsupported_numbers_side.correction ? " в описании правки: " + esc(a.unsupported_numbers_side.correction.join("; ")) : ""} — проверить по тому/изысканиям.</div>` : ""}
-    ${a.calc_task ? `<div class="warn">📐 Задание расчётчику (ИИ расчёт не выполняет, числа в «стало» заменены полями): ${esc(a.calc_task.slice(0, 600))}</div>` : ""}
+    ${a.calc_task ? `<div class="warn">📐 Задание расчётчику (ИИ расчёт не выполняет, числа в «стало» заменены полями): ${longText(a.calc_task, 600)}</div>` : ""}
     ${(a.calc_numbers||[]).length ? `<div class="warn">⚠ В расчётном ответе ИИ подставил числа без расчёта: ${esc(a.calc_numbers.join("; "))} — правка в том не вносится.</div>` : ""}
     ${a.no_change ? `<div class="warn">⚠ «Стало» совпадает с «было» — менять нечего, проверьте ответ.</div>` : ""}
     ${notReadyWarn(a)}
@@ -991,7 +1084,7 @@ function showAns(i) {
     ${(a.foreign_volume_soft||[]).length ? `<div class="mut">ℹ Ответ ссылается на ${esc(a.foreign_volume_soft.map(t => "том " + t).join(", "))}, а замечание — к ${esc((a.target_volumes||[]).length > 1 ? "томам " : "тому ")}${esc((a.target_volumes||[]).join(", "))}; пусковой комплекс томов по титулам не определён — проверьте, что ссылка верна (правка вносится обычным порядком).</div>` : ""}
     ${(a.foreign_volume_refs||[]).length ? `<div class="warn">⚠ Ответ ссылается на другой том ООС (${esc(a.foreign_volume_refs.map(t => "том " + t).join(", "))}), а замечание — к ${esc((a.target_volumes||[]).length > 1 ? "томам " : "тому ")}${esc((a.target_volumes||[]).join(", "))}. Если ссылка в «стало», правка в том автоматически не вносится; ссылка бывает законной — решение за вами («Проверено — внести»).</div>` : ""}
     <h3>КАК БЫЛО ${a.was_verified ? '<span class="badge g">цитата подтверждена в томе</span>' : (a.edit_was ? '<span class="badge w">не проверено</span>' : "")}</h3>${ta("edWas", a.edit_was, 3)}
-    ${a.edit_was_unverified ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${esc(a.edit_was_unverified.slice(0,300))}» — впишите дословную цитату из тома или оставьте пустым.</div>` : ""}
+    ${a.edit_was_unverified ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${longText(a.edit_was_unverified, 300)}» — впишите дословную цитату из тома или оставьте пустым.</div>` : ""}
     ${((window._placeCands||{})[String(a.number)]||[]).length ? `<div class="warn">Программа предлагает место для этой правки — проверьте и подтвердите кнопкой. «Принять место»: найденный абзац тома станет «было» и при записи заменится текстом правки. «Вставить после заголовка»: текст правки встанет сразу после заголовка пункта, прежний текст пункта останется — проверьте, нет ли противоречия.</div>` +
       candAnswerWarn(a) +
       (window._placeCands[String(a.number)]).map((c, j) => `<div style="margin:2px 0;padding:4px 6px;border-left:3px solid #c90">
@@ -1144,7 +1237,7 @@ function veEditor(a) {
       `<summary><b>том ${esc(t)}</b> ${e.was_verified ? '<span class="badge g">было подтверждено</span>' : (e.edit_was_unverified ? '<span class="badge w">было не найдено</span>' : "")} <span class="mut">где: ${esc(ruSec(e.edit_location)||"—")}</span></summary>` +
       `<label>где: <input type="text" id="veLoc${i}" value="${esc(o.edit_location)}" style="width:100%"></label>` +
       `<label>было (дословно из тома ${esc(t)}): <textarea id="veWas${i}" rows="2" style="width:100%">${esc(o.edit_was)}</textarea></label>` +
-      (e.edit_was_unverified && !e.edit_was ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${esc(String(e.edit_was_unverified).slice(0, 300))}» — впишите дословную цитату или оставьте пустым.</div>` : "") +
+      (e.edit_was_unverified && !e.edit_was ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${esc(String(e.edit_was_unverified))}» — впишите дословную цитату или оставьте пустым.</div>` : "") +
       `<label>стало (идёт в том ${esc(t)}): <textarea id="veShall${i}" rows="3" style="width:100%">${esc(o.edit_shall)}</textarea></label></details>`;
   }).join("");
 }
@@ -1287,7 +1380,7 @@ async function decideAll(status) {
 /* ── ВЫГРУЗКА ── */
 async function renderExport() {
   let cv = {volumes: []};
-  try { cv = await api("corr_list"); } catch (e) {}
+  try { cv = await api("corr_list"); } catch (e) { cv.error = e.message || String(e); }   // v0.63: сбой — не «тома не загружены»
   const lastRep = await api("corr_report").catch(() => null);
   setTimeout(() => { const b = $("corrReport");
     if (lastRep && ((lastRep.volumes || []).length || lastRep.broken) && b && !b.innerHTML.trim()) renderCorrReport(lastRep); }, 0);
@@ -1302,7 +1395,8 @@ async function renderExport() {
     <table style="margin:6px 0"><tbody>${cv.volumes.map(v =>
       `<tr><td>${esc(v.name)}${corrOrigNote(v)}${v.note ? ` <span class="msg">· ${esc(v.note)}</span>` : ""}</td><td style="width:80px">${v.kb} КБ</td>
        <td style="width:60px"><button class="sec" data-cdel="${esc(v.name)}">✖</button></td></tr>`).join("") ||
-      "<tr><td class='msg'>исходные тома не загружены</td></tr>"}</tbody></table>
+      (cv.error ? `<tr><td class='warn'>⚠ Список загруженных томов не получен: ${esc(cv.error)} — обновите страницу; подробности — «Журнал»</td></tr>`
+                : "<tr><td class='msg'>исходные тома не загружены</td></tr>")}</tbody></table>
     <div class="msg"><b>Что получится:</b><br>
       • том загружен как Word (.docx) → «…_КОРР.docx» — тот же том с внесёнными заменами;<br>
       • том загружен как PDF → «…_РАБОЧАЯ_КОПИЯ.docx» (текст тома без рамок и штампов — для работы) и «…_ПРАВКИ.pdf»
@@ -1312,6 +1406,8 @@ async function renderExport() {
       Куда встанет каждая правка — во вкладке ОТВЕТЫ («🔎 Проверить размещение правок»), там же правки редактируются.</div>
     <button class="act" onclick="corrWrite()" ${cv.volumes.length ? "" : "disabled"}>📝 Сформировать откорректированный раздел</button>
     <div id="corrBox" class="msg"></div>
+    <button class="sec" onclick="showLog('server', 'corrLog')" title="журнал программы: запись томов, что не записано и почему">📄 Журнал</button>
+    <div id="corrLog"></div>
     <div id="corrReport"></div>
   </div>
   <div class="card"><h3>🤖 ГЕНЕРАЦИЯ РАЗДЕЛА ИИ по исходным данным других разделов ПД</h3>
@@ -1334,6 +1430,8 @@ async function renderExport() {
     <button class="act" onclick="doExport('deliverables')" title="таблица ответов (docx и xlsx), таблица изменений и ведомость — заново, по текущим ответам и пометкам">📋 Все сдаточные документы заново</button>
     <button class="act" onclick="doExport('draft')">🏗 Каркас раздела из базы (docx)</button>
     <div class="msg" id="expMsg"></div>
+    <button class="sec" onclick="showLog('server', 'expLog')" title="журнал программы: выгрузка документов и причина сбоя">📄 Журнал</button>
+    <div id="expLog"></div>
   </div>`;
   document.querySelectorAll("[data-cdel]").forEach(b =>
     b.onclick = async () => {
@@ -1484,7 +1582,7 @@ async function pollGen() {
 /* ── УПРЗА ── */
 async function renderUprza() {
   let d;
-  try { d = await api("uprza"); } catch (e) { d = {rows: []}; }
+  try { d = await api("uprza"); } catch (e) { d = {rows: [], load_error: "Результаты УПРЗА не прочитаны: " + e.message}; }
   const exc = (d.exceedances || []).length;
   $("tab5").innerHTML = `
   <div class="card"><h3>УПРЗА «Эколог» / ИНТЕГРАЛ</h3>
@@ -1498,12 +1596,16 @@ async function renderUprza() {
     <button class="sec" onclick="$('uprInp').click()">📥 Импортировать результаты…</button>
     <input type="file" id="uprInp" hidden accept=".txt,.csv,.xlsx" onchange="upUprza(this.files[0])">
     <div class="msg" id="uprMsg">${d.file ? `загружено: ${esc(d.file)} · ${esc(d.imported_at||"")}` : ""}</div>
+    <button class="sec" onclick="showLog('server', 'uprLog')" title="журнал программы: выгрузка и импорт УПРЗА, причина сбоя">📄 Журнал</button>
+    <div id="uprLog"></div>
     ${exc ? `<div class="warn">⚠ ПРЕВЫШЕНИЯ (&gt;1 ПДК): ${d.exceedances.map(r =>
         `${esc(r.code)} ${esc(r.name||"")} — ${r.max_pdk.toFixed(2)}`).join(", ")}</div>` : ""}
-    <table><thead><tr><th>Код ЗВ</th><th>Вещество</th><th>Макс, доли ПДК</th></tr></thead>
-    <tbody>${(d.rows||[]).slice(0,60).map(r =>
+    ${d.load_error ? `<div class="warn">⚠ ${esc(d.load_error)}</div>` : ""}
+    ${(d.rows||[]).length ? `<div class="msg">Веществ в результатах: ${d.rows.length}</div>` : ""}
+    <div style="max-height:70vh;overflow:auto"><table><thead><tr><th>Код ЗВ</th><th>Вещество</th><th>Макс, доли ПДК</th></tr></thead>
+    <tbody>${(d.rows||[]).map(r =>
       `<tr><td>${esc(r.code)}</td><td>${esc(r.name)||"—"}</td><td>${r.max_pdk}</td></tr>`).join("") ||
-      "<tr><td colspan=3>результаты не импортированы</td></tr>"}</tbody></table>
+      "<tr><td colspan=3>результаты не импортированы</td></tr>"}</tbody></table></div>
   </div>`;
 }
 /* формат файла импорта результатов УПРЗА — справка с сервера (uprza_import.IMPORT_FORMAT: одно описание с ЗАДАНИЕМ;
@@ -1534,7 +1636,7 @@ async function upUprza(f) {
   try {
     const r = await apiRaw("uprza_import", {name: encodeURIComponent(f.name)}, f);
     toast(`Импортировано веществ: ${r.rows}` +
-      (r.exceedances.length ? ` · превышений: ${r.exceedances.length}` : ""));
+      ((r.exceedances_total ?? r.exceedances.length) ? ` · превышений: ${r.exceedances_total ?? r.exceedances.length}` : ""));
     renderUprza();
   } catch (e) { err(e); }
 }
@@ -1657,6 +1759,7 @@ async function pollStates() {
       $("idxMsg").textContent = `[${s.status||"—"}] файлов ${dn}/${t}` +
         (s.current_file ? ` · сейчас: ${s.current_file}` : "") +
         (s.message ? `\n${s.message}` : "");
+      if (s.reindex_blocked && (!window._reidx || window._reidx.sig !== s.reindex_blocked.sig)) reindexAsk(s.reindex_blocked);
       const dups = s.duplicates || [];
       let dbox = $("idxDups");
       if (!dbox && $("idxMsg")) { dbox = document.createElement("div"); dbox.id = "idxDups"; $("idxMsg").after(dbox); }
@@ -1664,11 +1767,14 @@ async function pollStates() {
       const prb = s.problems || [];
       let pbox = $("idxProblems");
       if (!pbox && $("idxMsg")) { pbox = document.createElement("div"); pbox.id = "idxProblems"; $("idxMsg").after(pbox); }
-      if (pbox) pbox.innerHTML = prb.length ? `<div class="warn">⚠ Не попали в базу: ` + prb.map(p =>
-        `${esc(p.file)} — ${p.status === "empty" ? "без текста" : "ошибка"}: ${esc(p.error)}`).join("<br>") + `</div>` : "";
+      // v0.63, D-14: остатки базы удалённого объекта с тем же именем — постоянной строкой (раньше — всплывающее на 7 с)
+      if (pbox) pbox.innerHTML = (s.leftover ? `<div class="warn">⚠ ${esc(s.leftover[0].toUpperCase() + s.leftover.slice(1))}</div>` : "") +
+        (prb.length ? `<div class="warn">⚠ Не попали в базу: ` + prb.map(p =>
+        `${esc(p.file)} — ${p.status === "empty" ? "без текста" : "ошибка"}: ${esc(p.error)}`).join("<br>") + `</div>` : "");
       if (dbox) dbox.innerHTML = dups.length ? `<div class="warn">⚠ Возможные дубли томов в базе (числа удваиваются в подборке): ` +
         dups.map(d => `том ${esc(d.token)} (${esc(d.section)}): ${d.files.map(f => esc(f.name) + " — " + f.chunks + " фрагм.").join("; ")}`).join("<br>") +
-        `<br>Оставьте один файл: удалите лишний во вкладке ЗАГРУЗКА и нажмите «♻ Переиндексировать заново».</div>` : "";
+        `<br>Оставьте один файл: удалите лишний во вкладке ЗАГРУЗКА. Его фрагменты уйдут из базы только при «♻ Переиндексировать заново» — ` +
+        `для неё в загрузках должны лежать исходные файлы ВСЕХ документов объекта (программа сверит и, если каких-то нет, покажет список и спросит).</div>` : "";
     }
     const a = await api("answers_state");
     if ($("ansBar")) {
@@ -1698,7 +1804,21 @@ async function pollStates() {
         renderData();
       }
     }
-  } catch (e) { /* тихо: сервер мог быть занят */ }
+  } catch (e) { pollFail(e); return; }
+  pollFail(null);
+}
+/* v0.63, D-17 (остаток): раньше сбой опроса глотался молча — программа закрыта или упала, а страница показывала
+   последнее состояние («идёт… 12/75») сколько угодно. Два сбоя подряд — строка под вкладками; опрос ожил — строка
+   убирается. Один сбой не показываем: сервер мог быть занят долгим действием. */
+function pollFail(e) {
+  const box = $("pollWarn");
+  if (!e) { window._pollFails = 0; if (box) { box.style.display = "none"; box.textContent = ""; } return; }
+  window._pollFails = (window._pollFails || 0) + 1;
+  if (!box || window._pollFails < 2) return;
+  box.textContent = (e instanceof TypeError)
+    ? "⚠ Программа не отвечает (закрыта или перезапускается) — состояние на странице не обновляется и может быть устаревшим. Запустите СТРОЙРАГ.bat и обновите страницу."
+    : "⚠ Состояние на странице не обновляется: " + (e.message || e) + " — подробности: кнопка «Журнал» (журнал программы).";
+  box.style.display = "block";
 }
 
 boot();

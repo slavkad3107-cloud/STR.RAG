@@ -8,7 +8,7 @@ set "PYC=%PMOOS_DATA%\venv\Scripts\python.exe"
 if exist "%PYC%" goto RUN
 set "PYC=.venv\Scripts\python.exe"
 if exist "%PYC%" goto RUN
-echo [ERROR] Environment not found. Run install.bat first.
+echo [ОШИБКА] Окружение программы не найдено. Сначала запустите install.bat - он в этой же папке.
 :FAIL
 pause
 exit /b 1

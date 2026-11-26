@@ -1769,8 +1769,12 @@ def run_block1(project: str, cfg: Config | None = None, *,
             out = load_answers(project)
     except Exception as e:  # noqa: BLE001
         print(f"[block1] повторная проверка «было»: {e}", flush=True)
+    # v0.63, D-16: «Готово: 75 ответов» при части ответов без ИИ (заглушки) выглядело как полный успех
+    _no_ai = sum(1 for _a in by_num.values() if _a.get("needs_ai"))
     _ans_progress(project, total, len(by_num),
-                  f"Готово: {len(by_num)} ответов.", status="done")
+                  f"Готово: {len(by_num)} ответов." + (
+                      f" Из них без ответа ИИ: {_no_ai} — проверьте модель во вкладке СЕРВИС и нажмите "
+                      f"«🔁 Дозаполнить» на вкладке ОТВЕТЫ." if _no_ai else ""), status="done")
     return out
 
 
@@ -3274,15 +3278,15 @@ def _replace_atomic(tmp: Path, dst: Path) -> None:
     tmp.replace(dst)
 
 
+# v0.63, D-16: один замок на запись состояния и на «прочитал-проверил-записал» пульса. Раньше пульс читал состояние
+# без замка: между его чтением («running») и записью главный поток успевал записать итог («Готово», причина ошибки),
+# и пульс затирал его прежним «running» — после выхода процесса интерфейс показывал «прервался» вместо итога.
+_ANS_STATE_LOCK = _threading.RLock()
+
+
 def write_answers_state(project: str, st: dict) -> None:
     import os
-    import threading
-    global _ANS_WRITE_LOCK
-    try:
-        _ANS_WRITE_LOCK
-    except NameError:
-        _ANS_WRITE_LOCK = threading.Lock()
-    with _ANS_WRITE_LOCK:
+    with _ANS_STATE_LOCK:
         st["updated_at"] = st["heartbeat"] = datetime.now().isoformat(timespec="seconds")
         p = _ans_state_path(project)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -3453,12 +3457,13 @@ def _start_ans_heartbeat(project: str) -> None:
         while True:
             time.sleep(5)
             try:
-                st = read_answers_state(project)
-                if int(st.get("pid") or 0) != os.getpid():
-                    return
-                if st.get("status") != "running":
-                    return
-                write_answers_state(project, st)
+                with _ANS_STATE_LOCK:           # v0.63, D-16: итог главного потока не затирается прежним «running»
+                    st = read_answers_state(project)
+                    if int(st.get("pid") or 0) != os.getpid():
+                        return
+                    if st.get("status") != "running":
+                        return
+                    write_answers_state(project, st)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -3530,7 +3535,15 @@ def _backup_answers(p: Path) -> None:
     tmp = p.with_name(p.name + f".bak.{os.getpid()}.tmp")
     try:
         if p.exists():
-            json.loads(p.read_text(encoding="utf-8"))
+            cur = json.loads(p.read_text(encoding="utf-8"))
+            # круг 2 (R-D63-07): файл без единого ответа («{}», «null», пустой список) не затирает копию с ответами —
+            # иначе первое же сохранение после пропажи ответов уничтожало бы то, из чего их можно вернуть
+            if _answers_count(cur) == 0:
+                try:
+                    if _answers_count(json.loads(p.with_name(p.name + ".bak").read_text(encoding="utf-8"))) > 0:
+                        return
+                except Exception:  # noqa: BLE001 — копии нет или она не читается: обычный путь
+                    pass
             shutil.copy2(p, tmp)                # проверка R_D, R-D-05: через временный файл — прежняя копия цела
             os.replace(tmp, p.with_name(p.name + ".bak"))
     except Exception as e:  # noqa: BLE001
@@ -3549,12 +3562,98 @@ def _broken_answers_text(p: Path, e: Exception) -> str:
         n = len(json.loads(bak.read_text(encoding="utf-8")).get("answers") or [])
         when = datetime.fromtimestamp(bak.stat().st_mtime).strftime("%d.%m.%Y %H:%M")
         return (f"файл ответов answers.json повреждён ({why}). Есть резервная копия answers.json.bak от {when} "
-                f"(ответов: {n}). Восстановить: закройте программу и в папке {p.parent} замените answers.json "
-                f"файлом answers.json.bak")
+                f"(ответов: {n}). Восстановить: вкладка ОТВЕТЫ, кнопка «Восстановить из резервной копии» (или вручную: "
+                f"закройте программу и в папке {p.parent} замените answers.json файлом answers.json.bak)")
     except Exception:  # noqa: BLE001
         return (f"файл ответов answers.json повреждён ({why}), резервной копии нет. Восстановите answers.json из "
                 f"экспорта объекта или удалите его (в папке {p.parent}) и сформируйте ответы заново «① Найти ответы» — "
                 f"решения эксперта при этом пропадут")
+
+
+def _answers_count(d) -> int:
+    """Сколько ответов в прочитанном файле ответов (не словарь, нет списка — 0)."""
+    a = d.get("answers") if isinstance(d, dict) else None
+    return len(a) if isinstance(a, list) else 0
+
+
+def answers_backup_info(project: str) -> dict:
+    """v0.63, D-18: состояние файла ответов для кнопки «Восстановить из резервной копии»: {"broken": answers.json не
+    читается, "why": почему, "missing": файла нет, "empty": файл читается, но ответов в нём нет, "answers": сколько в
+    нём ответов, "backup": резервная копия есть и читается, "count": ответов в ней, "when": её время,
+    "restorable": восстановление имеет смысл}.
+    Круг 2 (R-D63-07): восстановить можно не только нечитаемый файл, но и пропавший или пустой («{}», «null», пустой
+    список) — если в резервной копии ответы есть."""
+    p = project_paths(project)["answers"]
+    bak = p.with_name(p.name + ".bak")
+    out = {"broken": False, "why": "", "missing": False, "empty": False, "answers": 0,
+           "backup": False, "count": 0, "when": "", "restorable": False}
+    if not p.exists():
+        out["missing"] = True
+    else:
+        try:
+            out["answers"] = _answers_count(json.loads(p.read_text(encoding="utf-8")))
+            out["empty"] = out["answers"] == 0
+        except ValueError as e:
+            out["broken"], out["why"] = True, str(e)[:90]
+    try:
+        d = json.loads(bak.read_text(encoding="utf-8"))
+        if isinstance(d, dict):
+            out.update(backup=True, count=_answers_count(d),
+                       when=datetime.fromtimestamp(bak.stat().st_mtime).strftime("%d.%m.%Y %H:%M"))
+    except Exception:  # noqa: BLE001 — копии нет или она не читается
+        pass
+    out["restorable"] = bool(out["backup"] and (out["broken"] or ((out["missing"] or out["empty"]) and out["count"] > 0)))
+    return out
+
+
+def restore_answers_backup(project: str) -> dict:
+    """v0.63, D-18: восстановить answers.json из answers.json.bak (кнопка на вкладке ОТВЕТЫ; раньше — только инструкция
+    «закройте программу и замените файл»). Только когда answers.json НЕ читается: целый файл резервной копией (она на
+    одно сохранение старше) не заменяется. Повреждённый файл не удаляется — остаётся рядом под именем
+    answers_повреждён_<дата-время>.json. → {"count", "when", "kept"}."""
+    import os
+    import shutil
+    if answers_running(project):
+        raise RuntimeError("идёт поиск ответов — дождитесь окончания или нажмите «⏹ Стоп», затем повторите "
+                           "восстановление")
+    with _ANSWERS_LOCK:
+        p = project_paths(project)["answers"]
+        bak = p.with_name(p.name + ".bak")
+        info = answers_backup_info(project)
+        if not (info["broken"] or info["missing"] or info["empty"]):
+            # круг 2 (R-D63-07): причина по делу (раньше «файл ответов читается» — и при пустом файле)
+            raise ValueError(f"в файле ответов есть ответы ({info['answers']}) — восстанавливать нечего: резервная "
+                             f"копия на одно сохранение старше и не применена")
+        if not info["backup"]:
+            raise ValueError("резервной копии answers.json.bak нет или она тоже не читается — восстановите ответы из "
+                             "экспорта объекта или сформируйте заново")
+        if not info["broken"] and info["count"] == 0:
+            raise ValueError("в резервной копии тоже нет ответов — восстанавливать нечего")
+        stamp = f"{datetime.now():%Y%m%d-%H%M%S}"
+        kept = p.with_name(f"answers_повреждён_{stamp}.json" if info["broken"] else f"answers_пустой_{stamp}.json")
+        tmp = p.with_name(p.name + f".restore.{os.getpid()}.tmp")
+        try:
+            shutil.copy2(bak, tmp)
+            json.loads(tmp.read_text(encoding="utf-8"))     # копия легла целиком
+            if p.exists():
+                shutil.copy2(p, kept)                       # прежний файл — сохранить (вдруг пригодится)
+            _replace_atomic(tmp, p)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    try:                                                    # сообщение «Ошибка: файл ответов повреждён» больше не верно
+        st = read_answers_state(project)
+        if st.get("status") == "error" and "повреждён" in str(st.get("message") or ""):
+            st.update({"status": "paused", "pid": 0,
+                       "message": f"Ответы восстановлены из резервной копии от {info['when']} (ответов: "
+                                  f"{info['count']}). «① Найти ответы» доделает недостающие."})
+            write_answers_state(project, st)
+    except Exception as e:  # noqa: BLE001
+        print(f"[block1] состояние после восстановления ответов не обновлено: {e}", flush=True)
+    return {"count": info["count"], "when": info["when"], "kept": kept.name if kept.exists() else "",
+            "was": "broken" if info["broken"] else ("missing" if info["missing"] else "empty")}
 
 
 # ─────────── v0.62 (проверка R_D, R-D-04): правка без томов — пометки только у добавленного экспертом ───────────

@@ -49,10 +49,16 @@ def read_state(project: str) -> dict[str, Any]:
     if not p.exists():
         return {"status": "idle", "pause_requested": False, "total_files": 0,
                 "done_files": 0, "total_chunks": 0, "done_chunks": 0, "files": {}}
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return {"status": "idle", "pause_requested": False, "files": {}}
+    # круг 3: в миг замены файла Windows отвечает читателю отказом — повторить, прежде чем считать реестр пустым
+    for _ in range(4):
+        try:
+            st = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(st, dict):
+                return st
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.05)
+    return {"status": "idle", "pause_requested": False, "files": {}}
 
 
 _WRITE_LOCK = threading.Lock()
@@ -77,7 +83,22 @@ def _write_state_unlocked(project: str, state: dict[str, Any]) -> None:
     tmp.replace(p)
 
 
+_STATE_CHECKED: set = set()        # файлы состояния, проверенные этим процессом перед первой записью
+
+
 def write_state(project: str, state: dict[str, Any]) -> None:
+    # v0.63 (круг 3): первая запись состояния объекта за процесс — не затираем ли повреждённый файл реестра. Если он
+    # не читается, _keep_broken_state кладёт рядом копию, а в записываемое состояние ставится отметка registry_lost:
+    # список документов восстановится по базе при запуске индексации (раньше файл молча заменялся пустым реестром)
+    key = str(project_paths(project)["index_state"])
+    if key not in _STATE_CHECKED:
+        _STATE_CHECKED.add(key)
+        try:
+            lost = _keep_broken_state(project)
+            if lost:
+                state.setdefault("registry_lost", lost)
+        except Exception as e:  # noqa: BLE001 — проверка не должна мешать записи состояния
+            print(f"[indexer] файл реестра перед записью не проверен: {e}", flush=True)
     with _WRITE_LOCK:
         _write_state_unlocked(project, state)
 
@@ -326,7 +347,7 @@ def _cleanup_sources(files: list, state: dict, cfg) -> str:
 
 
 def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | None = None,
-                 reindex: bool = False) -> dict:
+                 reindex: bool = False, confirm_lost: str = "") -> dict:
     """Синхронная индексация (вызывается в фоновом процессе или напрямую).
 
     Переиндексация безопасна: уже загруженные документы (по doc_sha) пропускаются,
@@ -350,6 +371,11 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
 
     # 1) СНАЧАЛА находим файлы и сразу показываем их число (чтобы не висело «0/0»).
     files = _iter_source_files(upload_dir)
+    # v0.63 (круг 2, R-D63-02): что значит отметка об остатках базы — решаем ДО первой записи состояния (по реестру
+    # индексации как он лежит на диске): отметка действует, только пока у объекта нет проиндексированных файлов
+    from ..projects import leftover_state as _leftover_state
+    _lo_state = _leftover_state(project)
+    _keep_broken_state(project)                 # круг 3: нечитаемый реестр — копия рядом, а не молчаливое обнуление
     state = read_state(project)
     # ТИП ОБЪЕКТА ФИКСИРУЕТСЯ ПРИ ПЕРВОМ ЗАПУСКЕ (v0.30.3). Раньше «⏯ Продолжить»
     # брал тип из переключателя интерфейса на момент нажатия: переключил
@@ -410,17 +436,37 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
         "total_files": len(files), "done_files": 0,
         "current_file": "", "message": "Подготовка…",
     })
+    state.pop("reindex_blocked", None)          # v0.63 (круг 2): отказ прошлой переиндексации — не про этот запуск
     state.setdefault("files", {})
     state.setdefault("total_chunks", 0)
     state.setdefault("done_chunks", 0)
     write_state(project, state)
+
+    # v0.63, D-14: данные поиска удалённого объекта с тем же именем — удалить ДО первой индексации нового (иначе старые
+    # фрагменты смешались бы с новыми); не удалось — индексацию не начинать
+    _lo_err, _lo_dropped = _drop_leftover(project, cfg, _lo_state)
+    if _lo_err:
+        state.update({"status": "error", "pid": 0, "message": _lo_err})
+        write_state(project, state)
+        return state
+    if _lo_dropped:                      # в базе объекта теперь пусто — отметок «уже в базе» быть не должно
+        state.update({"files": {}, "done_files": 0, "total_chunks": 0, "done_chunks": 0})
+        write_state(project, state)
 
     # Нет файлов — не грузим модель (2 ГБ), сразу понятное сообщение.
     if not files:
         state["status"] = "done"
         state["message"] = ("Нет файлов для индексации. Загрузите файлы проекта "
                             "в Модуле 1 (поддерживаются pdf/docx/xlsx/txt).")
+        if reindex:                              # круг 3: сказать, что произошло на самом деле, — база не стёрта
+            from .reindex_guard import EMPTY_UPLOADS
+            state["message"] = EMPTY_UPLOADS
         write_state(project, state)
+        return state
+
+    # v0.63 (круг 2, R-D63-01): стирание базы теперь настоящее, а исходники после индексации программа удаляет — перед
+    # стиранием сверяем документы базы с загрузками; нет части документов и нет явного подтверждения — база не трогается
+    if reindex and not _reindex_allowed(project, cfg, state, confirm_lost):
         return state
 
     # 2) Загрузка модели эмбеддингов и БД — в защите от ошибок (частая причина
@@ -458,7 +504,26 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
         _ = embedder.dim  # триггерим фактическую загрузку модели здесь, под try
         store = VectorStore(cfg, dim=embedder.dim)
         if reindex:
-            dropped = store.drop_collection(project)
+            # повторная сверка тем же подключением: за время загрузки модели загрузки могли измениться
+            if not _reindex_allowed(project, cfg, state, confirm_lost, store=store):
+                store.close()
+                return state
+            try:
+                dropped = store.drop_collection(project)
+            except RuntimeError as e:
+                # круг 2 (R-D63-04): причина по делу (раньше — «Не удалось загрузить модель/векторную БД: … 'C:\…
+                # Проверьте, что установлены зависимости (запустите install.bat…»). Коллекцию возвращаем в список
+                # базы: её файл остался, поиск работает по прежним данным
+                print(f"[indexer] переиндексация с нуля не начата: {e}", flush=True)
+                try:
+                    store.ensure_collection(project)
+                except Exception as e2:  # noqa: BLE001
+                    print(f"[indexer] коллекция не возвращена в список базы: {e2}", flush=True)
+                store.close()
+                state.update({"status": "error", "pid": 0,
+                              "message": f"✗ Переиндексация не начата, база не стёрта: {e}"})
+                write_state(project, state)
+                return state
             try:  # BM25-кэш от старой коллекции больше не валиден
                 (paths["root"] / "bm25_corpus.pkl").unlink(missing_ok=True)
             except OSError:
@@ -474,6 +539,9 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
             state["object_type"] = object_type
             write_state(project, state)
         store.ensure_collection(project)
+        # круг 3 (R2-01): реестр из zip ещё не сверен с базой либо файл реестра был повреждён — привести реестр к
+        # тому, что действительно лежит в базе, прежде чем решать, какие файлы «уже проиндексированы»
+        _sync_registry_with_base(project, state, store)
         known_shas = store.existing_doc_shas(project)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
@@ -658,6 +726,8 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
         state["message"] = (f"Индексация завершена: файлов {state.get('done_files', 0)}/"
                             f"{state.get('total_files', 0)}, чанков {state.get('total_chunks', 0)}.")
         state["message"] += problems_note(state)    # v0.62, D-07: ошибки и пустые файлы — числом и именами
+        if state.get("registry_note"):              # круг 3: реестр восстанавливался по базе — сказать об этом
+            state["message"] += " " + str(state.pop("registry_note"))
         # АВТО-СБОР ПОКАЗАТЕЛЕЙ (ТЗ: «в процессе загрузки должны появляться
         # найденные данные») — сразу по завершении индексации, пока store наш;
         # результат виден в БАЗЕ и ДАННЫХ без отдельной кнопки.
@@ -693,7 +763,7 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
 
 
 def start_background(project: str, *, object_type: str | None = None,
-                     reindex: bool = False) -> int:
+                     reindex: bool = False, confirm_lost: str = "") -> int:
     """Запускает индексацию отдельным detached-процессом.
 
     Процесс продолжит работу даже если вкладка Streamlit закрыта. Для
@@ -706,6 +776,7 @@ def start_background(project: str, *, object_type: str | None = None,
     # сначала «⏹ Стоп», затем переиндексация.
     if is_running(project):
         return int(read_state(project).get("pid") or 0)
+    _keep_broken_state(project)                 # круг 3: до первой записи состояния (иначе повреждённый файл затирался)
     clear_pause(project)
     # Пред-скан файлов, чтобы число сразу было видно в интерфейсе (не «0/0»).
     paths = project_paths(project)
@@ -744,6 +815,8 @@ def start_background(project: str, *, object_type: str | None = None,
         args += ["--object-type", object_type]
     if reindex:
         args += ["--reindex"]
+        if confirm_lost:                        # подтверждение — только этому запуску, нигде не сохраняется
+            args += ["--confirm-lost", str(confirm_lost)]
     logf.write(f"команда: {' '.join(args)}\nрабочая папка: {APP_ROOT}\n".encode("utf-8"))
     logf.flush()
     kwargs: dict[str, Any] = {"env": env, "cwd": str(APP_ROOT),
@@ -919,6 +992,9 @@ def _main() -> int:
     ap.add_argument("--reindex", action="store_true",
                     help="Переиндексация с нуля: удалить коллекцию и обработать всё заново "
                          "(нужно при смене режима чанкинга)")
+    ap.add_argument("--confirm-lost", default="",
+                    help="Подпись перечня документов базы, которых нет в загрузках и которые пропадут из поиска "
+                         "при --reindex (её печатает отказ переиндексации). Без подписи база не стирается")
     a = ap.parse_args()
     print(f"[indexer] процесс запущен, pid={os.getpid()}", flush=True)
     _start_heartbeat(a.project)  # «пульс» — сразу, ещё до тяжёлых импортов
@@ -926,7 +1002,8 @@ def _main() -> int:
         if a.prefetch_models:
             prefetch_models(a.project)
         else:
-            run_indexing(a.project, object_type=a.object_type, reindex=a.reindex)
+            run_indexing(a.project, object_type=a.object_type, reindex=a.reindex,
+                         confirm_lost=a.confirm_lost)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         st = read_state(a.project)
@@ -935,6 +1012,143 @@ def _main() -> int:
         write_state(a.project, st)
         return 1
     return 0
+
+
+# ─────────── v0.63 (круг 3): повреждённый реестр индексации; реестр и база ───────────
+def _keep_broken_state(project: str) -> str:
+    """index_state.json есть, но не читается (обрезан, испорчен): раньше любой запуск индексации молча заменял его
+    пустым (так и в main). Чтение — с повторами; не прочитался — копия кладётся рядом
+    (index_state_повреждён_<время>.json), а новый реестр начинается с отметкой registry_lost: процесс индексации
+    восстановит список документов по самой базе и скажет об этом. → имя копии или «» (файл читается или его нет)."""
+    import shutil
+    p = project_paths(project)["index_state"]
+    if not p.exists():
+        return ""
+    for _ in range(5):
+        try:
+            if isinstance(json.loads(p.read_text(encoding="utf-8")), dict):
+                return ""
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.1)
+    kept = p.with_name(f"index_state_повреждён_{datetime.now():%Y%m%d-%H%M%S}.json")
+    try:
+        shutil.copy2(p, kept)
+        name = kept.name
+    except OSError as e:
+        print(f"[indexer] копия повреждённого реестра не сделана: {e}", flush=True)
+        name = "копия не сделана"
+    print(f"[indexer] файл реестра индексации объекта «{project}» повреждён и не читается — копия: {name}; список "
+          f"документов будет восстановлен по базе поиска", flush=True)
+    write_state(project, {"status": "idle", "pause_requested": False, "total_files": 0, "done_files": 0,
+                          "total_chunks": 0, "done_chunks": 0, "files": {}, "registry_lost": name,
+                          "message": (f"⚠ Список проиндексированных документов был повреждён (копия: {name}). Он "
+                                      f"восстановится по базе поиска при запуске индексации.")})
+    return name
+
+
+def _sync_registry_with_base(project: str, state: dict, store) -> None:
+    """Реестр ждёт сверки (объект загружен из zip либо файл реестра был повреждён) — привести его к документам базы
+    тем же подключением. Сбой сверки индексацию не роняет: отметки остаются, сверка повторится."""
+    from . import registry_sync as RS
+    if not RS.pending(state):
+        return
+    keep = {k: state.get(k) for k in ("status", "pid", "total_files", "done_files", "current_file")}   # ход этого запуска
+    try:
+        rep = RS.reconcile(state, RS.base_documents(store, project))
+    except Exception as e:  # noqa: BLE001
+        print(f"[indexer] список документов не сверен с базой поиска: {e}", flush=True)
+        return
+    print(f"[indexer] {rep['message']}", flush=True)
+    if not rep["clean"] or rep.get("lost_copy"):
+        state["registry_note"] = rep["message"]
+    state.update(keep)
+    state["message"] = "Список документов сверен с базой. Индексация…"
+    write_state(project, state)
+
+
+# ─────────── v0.63 (круг 2, R-D63-01): сверка перед «♻ Переиндексировать заново» ───────────
+def _reindex_allowed(project: str, cfg, state: dict, confirm_lost: str, store=None) -> bool:
+    """True — базу объекта можно стирать: все её документы есть в загрузках либо перечень потерь подтверждён
+    (confirm_lost == подпись перечня). False — нельзя: база не тронута, в state записаны причина и перечень
+    (reindex_blocked), статус «paused» («▶ Индексировать» по-прежнему добавит новые файлы без стирания)."""
+    from . import reindex_guard as RG
+    own = store is None
+    try:
+        if own:
+            from .vectorstore import VectorStore
+            store = VectorStore(cfg, dim=1024)
+        try:
+            base = store.existing_files(project)
+        finally:
+            if own:
+                store.close()
+        blk = RG.check(project, base_files=base, state=state)
+    except Exception as e:  # noqa: BLE001 — сверка не удалась: не стирать
+        print(f"[indexer] переиндексация с нуля отменена — сверка не выполнена: {e}", flush=True)
+        state.pop("reindex_blocked", None)
+        state.update({"status": "paused", "pid": 0,
+                      "message": ("⚠ Переиндексация не начата, база не тронута: не удалось сверить документы базы с "
+                                  f"загрузками ({str(e)[:200]}). Повторите позже. «▶ Индексировать» добавит новые "
+                                  "файлы без стирания базы.")})
+        write_state(project, state)
+        return False
+    if blk["lost"] and str(confirm_lost or "") != blk["sig"]:
+        msg = RG.message(blk)
+        print(f"[indexer] переиндексация с нуля отменена: {msg} Подпись перечня для подтверждения "
+              f"(--confirm-lost): {blk['sig']}", flush=True)
+        state.update({"status": "paused", "pid": 0,
+                      "message": "⚠ Переиндексация не начата. " + msg,
+                      "reindex_blocked": {"in_base": blk["in_base"], "in_uploads": blk["in_uploads"],
+                                          "lost": blk["lost"], "sig": blk["sig"], "message": msg}})
+        write_state(project, state)
+        return False
+    if blk["lost"]:
+        print(f"[indexer] переиндексация с нуля: потеря {len(blk['lost'])} документов подтверждена пользователем "
+              f"({', '.join(blk['lost'][:10])})", flush=True)
+    return True
+
+
+# ─────────── v0.63, D-14: остатки базы удалённого объекта с тем же именем ───────────
+def _drop_leftover(project: str, cfg, lo_state: str = "") -> "tuple[str, bool]":
+    """Отметка об остатках базы действует (projects.leftover_state == «active») — удалить коллекцию объекта (она от
+    удалённого тёзки) и снять отметку. → (текст ошибки или «», удалена ли коллекция). Ошибка — индексацию не начинать:
+    смешались бы два объекта.
+    Круг 2 (R-D63-02): отметка, пережившая первую индексацию (её не удалось снять), НЕ действует — в базе уже
+    собственные данные объекта, а исходники после индексации удалены: восстановить было бы не из чего."""
+    from ..projects import clear_leftover_flag, collection_listed, leftover_state
+    lo_state = lo_state or leftover_state(project)
+    if lo_state == "none":
+        return "", False
+    if lo_state != "active":
+        clear_leftover_flag(project)
+        print("[indexer] отметка об остатках базы устарела (у объекта есть свои проиндексированные файлы или реестр "
+              "индексации не читается) — данные поиска не удаляются", flush=True)
+        return "", False
+    dropped = False
+    try:
+        if collection_listed(project):
+            from .vectorstore import VectorStore
+            store = VectorStore(cfg, dim=1024)
+            try:
+                dropped = bool(store.drop_collection(project))
+            finally:
+                store.close()
+        if collection_listed(project):
+            raise RuntimeError("коллекция осталась в базе после удаления")
+    except Exception as e:  # noqa: BLE001
+        print(f"[indexer] данные поиска удалённого объекта «{project}» не удалены: {e}", flush=True)
+        return (f"✗ Индексация не начата: в базе остались данные поиска удалённого объекта с таким же именем, удалить "
+                f"их не удалось ({str(e)[:200]}). Закройте второе окно программы, дождитесь конца других задач и "
+                f"запустите индексацию снова."), False
+    clear_leftover_flag(project)                # не снялась — безвредно: после первой индексации она не действует
+    try:
+        (project_paths(project)["root"] / "bm25_corpus.pkl").unlink(missing_ok=True)
+    except OSError:
+        pass
+    print(f"[indexer] данные поиска удалённого объекта с тем же именем: "
+          f"{'удалены' if dropped else 'в базе уже отсутствовали'}", flush=True)
+    return "", dropped
 
 
 # ─────────── v0.62, D-07: проблемные файлы индексации ───────────

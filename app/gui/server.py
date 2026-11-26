@@ -46,15 +46,83 @@ def _log(msg: str) -> None:
         pass
     try:
         from pmoos.paths import data_root
-        with open(data_root() / "gui_server.log", "a", encoding="utf-8") as f:
+        p = data_root() / "gui_server.log"
+        _rotate_log(p)
+        with open(p, "a", encoding="utf-8") as f:
             import datetime
-            f.write(f"{datetime.datetime.now():%H:%M:%S} {msg}\n")
+            f.write(f"{datetime.datetime.now():%d.%m.%Y %H:%M:%S} {_mask_secrets(str(msg))}\n")
     except Exception:  # noqa: BLE001
         pass
+
+
+# v0.63 (круг 2, R-D63-05): журнал программы ограничен. Больше _LOG_MAX байт — файл становится gui_server.log.1
+# (одна прежняя копия, старая затирается), запись продолжается в новый.
+_LOG_MAX = 2_000_000
+
+
+def _rotate_log(p) -> None:
+    import os
+    try:
+        if os.path.getsize(p) > _LOG_MAX:
+            os.replace(p, str(p) + ".1")
+    except OSError:                             # журнала ещё нет или прежняя копия занята — пишем дальше как есть
+        pass
+
+
+def _mask_secrets(text: str) -> str:
+    """Ключи и токены в тексте журнала заменяются на «***»: поставщик ИИ может вернуть ключ в тексте своей ошибки.
+    Известные программе (значения переменных окружения с KEY / TOKEN / SECRET / PASSWORD в имени — в том числе в
+    кодировке адреса) и посторонние — по виду записи (Bearer …, api_key=…, sk-…, gsk_…, hf_… и т. п.)."""
+    import os
+    try:
+        from urllib.parse import quote, quote_plus
+        for k, v in os.environ.items():
+            if len(v) >= 8 and any(t in k.upper() for t in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
+                # круг 3: тот же ключ в кодировке адреса («+», «/», «=» → %2B, %2F, %3D) — тоже
+                for form in {v, quote(v, safe=""), quote_plus(v), quote(v, safe="").lower()}:
+                    if form in text:
+                        text = text.replace(form, "***")
+        # круг 3: ключ, которого программа не знает (чужой, отозванный, из другого файла), — по виду записи
+        for rx, repl in _SECRET_RXS:
+            text = rx.sub(repl, text)
+    except Exception:  # noqa: BLE001
+        pass
+    return text
+
+
+# Вид записи ключей и токенов (каждый шаблон — приставка и один повтор класса знаков: время линейное).
+_SECRET_RXS = (
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=%-]{12,}"), r"\1 ***"),
+    (re.compile(r"(?i)\b(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|"
+                r"password|passwd|x-api-key|key)(\s*[=:]\s*|%3D)[\"']?[^\s\"'&,;)]{8,}"), r"\1\2***"),
+    (re.compile(r"\b(?:sk-|gsk_|hf_|xai-|csk-|pplx-|r8_|ghp_|glpat-|AIza)[A-Za-z0-9_%+/=-]{16,}"), "***"),
+)
 
 # фоновые задачи в процессе сервера (сбор показателей): project → {running, error}
 _JOBS: dict[str, dict] = {}
 _JOBS_LOCK = threading.Lock()
+
+# v0.63, D-17в: действия записи, идущие в процессе сервера, — не больше одного на объект (и с двух вкладок браузера)
+_ACTIVE: set = set()
+
+
+class _single:
+    """with _single("corr_write", объект, текст_отказа): … — второе такое же действие по объекту не запускается."""
+
+    def __init__(self, action: str, project: str, text: str):
+        self.key, self.text = (action, project), text
+
+    def __enter__(self):
+        with _JOBS_LOCK:
+            if self.key in _ACTIVE:
+                raise RuntimeError(self.text)
+            _ACTIVE.add(self.key)
+        return self
+
+    def __exit__(self, *exc):
+        with _JOBS_LOCK:
+            _ACTIVE.discard(self.key)
+        return False
 
 
 def _cfg():
@@ -92,6 +160,9 @@ def api_project_new(q, body):
     name = str(body.get("name", "")).strip()
     if not name:
         raise ValueError("пустое имя проекта")
+    if name != name.rstrip(". "):               # круг 2 (R-D63-04): Windows отбрасывает точку в конце имени папки —
+        raise ValueError("название объекта не должно заканчиваться точкой: Windows не отличает папку «X.» от «X», "
+                         "и объект делил бы файлы и базу с объектом без точки")
     # v0.62, D-14: новый объект с именем удалённого — его оставшиеся данные поиска удалить (или предупредить)
     from pmoos.projects import _dir_nocreate, _read, drop_leftover_collection
     from pmoos.paths import slugify
@@ -205,9 +276,36 @@ def api_index(q, body):
             if (_JOBS.get(p) or {}).get("running"):
                 raise RuntimeError("идёт сбор показателей (десятки секунд) — "
                                    "запустите индексацию после его завершения")
+        confirm = ""
+        if action == "reindex":
+            # v0.63 (круг 2, R-D63-01): стирание базы теперь настоящее — сначала сверка документов базы с загрузками.
+            # Здесь — по реестру индексации (быстро, без открытия базы); по самой базе сверит процесс индексации.
+            from pmoos.index import reindex_guard as RG
+            confirm = str(body.get("confirm_lost") or "")
+            # круг 3: при пустых загрузках блок обещал «стереть базу… (пропадёт: N)», а процесс отвечал «Нет файлов» и
+            # ничего не трогал — теперь сразу отказ, соответствующий тому, что произойдёт
+            if not any(size > 0 for _rel, size in RG.upload_listing(p)):     # нет ни одного непустого файла
+                raise RuntimeError(RG.EMPTY_UPLOADS)
+            try:
+                blk = RG.check(p)
+            except RG.GuardError as e:
+                raise RuntimeError(f"Переиндексация не начата, база не тронута: {e}") from e
+            asked = str((indexer.read_state(p).get("reindex_blocked") or {}).get("sig") or "")
+            if blk["lost"] and not (confirm and confirm in (blk["sig"], asked)):
+                return {"need_confirm": dict(blk, message=RG.message(blk))}
+            if asked:                           # прежний отказ снят этим запуском — страница его больше не показывает
+                st = indexer.read_state(p)
+                st.pop("reindex_blocked", None)
+                indexer.write_state(p, st)
         pid = indexer.start_background(p, object_type=body.get("object_type") or _ot(p),
-                                       reindex=(action == "reindex"))
+                                       reindex=(action == "reindex"), confirm_lost=confirm)
         return {"pid": pid}
+    if action == "reindex_cancel":              # «Отмена» в окне подтверждения: убрать отказ из состояния
+        st = indexer.read_state(p)
+        if st.pop("reindex_blocked", None) is not None and st.get("status") != "running":
+            st["message"] = "Переиндексация отменена — база не изменена."
+            indexer.write_state(p, st)
+        return {"ok": True}
     if action == "pause":
         indexer.request_pause(p)
     elif action == "stop":
@@ -220,13 +318,19 @@ def api_index_state(q, body):
     p = q["project"]
     from pmoos.index.indexer import log_path as _lp
     st = _stale_fix(read_state(p), lambda s: write_state(p, s), "Индексация", log=_lp(p))
+    _registry_sync_poll(p, st)                  # круг 3 (R2-01): база объекта приехала после zip — сверить список
     out = {k: st.get(k) for k in ("status", "message", "total_files", "done_files",
-                                  "total_chunks", "object_type", "current_file")}
+                                  "total_chunks", "object_type", "current_file", "reindex_blocked")}
     try:                                        # v0.62, D-07: файлы с ошибкой и без текста — на вкладку БАЗА
         from pmoos.index.indexer import problem_files
         out["problems"] = problem_files(st)
     except Exception:  # noqa: BLE001
         out["problems"] = []
+    try:                                        # v0.63, D-14: остатки базы удалённого объекта — постоянной строкой
+        from pmoos.projects import leftover_note
+        out["leftover"] = leftover_note(p)
+    except Exception:  # noqa: BLE001
+        out["leftover"] = ""
     try:
         from pmoos.pipeline.volumes import duplicate_volumes
         out["duplicates"] = duplicate_volumes(p)
@@ -271,6 +375,8 @@ def api_collect(q, body):
     if _idx_running(p):
         raise RuntimeError("идёт индексация — показатели соберутся сами по её "
                            "завершении (или дождитесь конца и повторите)")
+    from pmoos.projects import require_no_leftover
+    require_no_leftover(p)                      # v0.63, D-14: не собирать показатели по базе удалённого объекта
     with _JOBS_LOCK:
         if (_JOBS.get(p) or {}).get("running"):
             return {"ok": False, "error": "сбор уже идёт"}
@@ -281,8 +387,10 @@ def api_collect(q, body):
         try:
             from pmoos.data.registry import extract_from_index
             extract_from_index(p, _cfg())
+            _log(f"сбор показателей · объект «{p}»: выполнен")
         except Exception as e:  # noqa: BLE001
             err = str(e)[:300]
+            _log_api_error("collect", {"project": p}, None, e)      # v0.63, D-08: причина — в журнал программы
         with _JOBS_LOCK:
             _JOBS[p] = {"running": False, "error": err}
     threading.Thread(target=run, daemon=True).start()
@@ -346,6 +454,8 @@ def api_answers_ctl(q, body):
     from pmoos.pipeline import block1_answers as B
     p, action = body["project"], body.get("action")
     if action == "start":
+        from pmoos.projects import require_no_leftover
+        require_no_leftover(p)                  # v0.63, D-14: не отвечать по документам удалённого объекта
         rp = body.get("remarks_path") or None
         if not rp:
             # после F5 браузер теряет выбор — берём СВЕЖАЙШИЙ файл замечаний
@@ -378,7 +488,7 @@ def _stale_fix(st: dict, write, label: str, log=None) -> dict:
     from pmoos.index.indexer import _pid_alive
     pid = int(st.get("pid") or 0)
     if pid:
-        if _pid_alive(pid):
+        if _pid_alive(pid) and not _pid_foreign(pid, st):
             return st
         why = f"процесс {pid} завершился"
     else:
@@ -411,6 +521,36 @@ def _stale_fix(st: dict, write, label: str, log=None) -> dict:
     except Exception:  # noqa: BLE001
         pass
     return st
+
+
+# v0.63: после перезагрузки компьютера посреди индексации / ответов / генерации номер процесса из файла состояния мог
+# достаться другой программе. Проверка «процесс жив» отвечала «да», и статус навсегда оставался «идёт» (индексация при
+# этом не запускалась: «уже идёт»). Признак: пульса нет дольше 3 минут (он бьётся каждые 5 с), а командная строка
+# процесса — не наша. Командную строку узнаём не чаще раза в минуту на процесс.
+_FOREIGN_CACHE: dict[int, tuple[float, bool]] = {}
+
+
+def _pid_foreign(pid: int, st: dict) -> bool:
+    import time
+    from datetime import datetime
+    try:
+        age = (datetime.now() - datetime.fromisoformat(st.get("heartbeat") or st.get("updated_at") or "")).total_seconds()
+    except (ValueError, TypeError):
+        return False                            # пульса нет вовсе — как раньше, верим номеру процесса
+    if age < 180:
+        return False
+    hit = _FOREIGN_CACHE.get(pid)
+    now = time.monotonic()
+    if hit and now - hit[0] < 60:
+        return hit[1]
+    try:
+        from pmoos.core.session_guard import _cmdline
+        cmd = (_cmdline(pid) or "").lower()
+    except Exception:  # noqa: BLE001
+        cmd = ""
+    foreign = bool(cmd) and "pmoos" not in cmd  # не узнали командную строку — не трогаем
+    _FOREIGN_CACHE[pid] = (now, foreign)
+    return foreign
 
 
 def api_answers_state(q, body):
@@ -992,6 +1132,23 @@ def api_decide(q, body):
 
 
 def api_export(q, body):
+    """v0.63. D-04 (остаток): одиночная кнопка выгрузки при открытом в Word/Excel файле отвечала «[Errno 13] Permission
+    denied: 'C:\\…'» — теперь понятная причина, как у «Все сдаточные документы». D-17в: вторая такая же выгрузка по
+    тому же объекту (другая вкладка браузера), пока идёт первая, не запускается."""
+    p = str(body.get("project") or "")
+    with _single("export", p, "выгрузка документов по этому объекту уже выполняется (возможно, в другой вкладке "
+                              "браузера) — дождитесь её окончания"):
+        try:
+            return _export_do(q, body)
+        except PermissionError as e:
+            from pmoos.output.docx_writer import busy_text
+            nm = Path(str(getattr(e, "filename", "") or "")).name
+            raise RuntimeError(busy_text([nm], again="нажмите кнопку ещё раз") if nm else
+                               "файл результата открыт в другой программе (Word, Excel) — закройте его и нажмите "
+                               "кнопку ещё раз") from e
+
+
+def _export_do(q, body):
     p, kind = body["project"], body.get("kind")
     if kind == "answers_docx":
         from pmoos.output.answers_table import build_answers_table_docx as f
@@ -1139,7 +1296,8 @@ def api_object_type(q, body):
             write_state(p, st)
         else:
             applied = ("при «♻ Переиндексировать заново» (база уже собрана с типом "
-                       f"«{st.get('object_type') or '?'}»)")
+                       f"«{st.get('object_type') or '?'}»; для переиндексации в загрузках должны лежать исходные "
+                       "файлы всех документов объекта)")
     except Exception:  # noqa: BLE001
         pass
     return {"ok": True, "object_type": value, "applied": applied}
@@ -1165,6 +1323,15 @@ def api_corr_preview(q, body):
 
 
 def api_corr_write(q, body):
+    """v0.63, D-17в: «Сформировать откорректированный раздел» с двух вкладок браузера запускал два прохода записи в
+    одни и те же файлы (защита v0.62 — только кнопка на своей странице). Второй запрос, пока идёт первый, отклоняется."""
+    with _single("corr_write", str(body.get("project") or ""),
+                 "запись откорректированного раздела уже выполняется (возможно, в другой вкладке браузера) — "
+                 "дождитесь её окончания"):
+        return _corr_write_do(q, body)
+
+
+def _corr_write_do(q, body):
     """СФОРМИРОВАТЬ откорректированный раздел: *_КОРР.docx с правками
     («было»→«стало» по месту с жёлтой заливкой; остальное — по якорям)."""
     from pmoos.output.docx_writer import write_corrected_volumes
@@ -1215,13 +1382,21 @@ def api_uprza_import(q, body_bytes):
     tmp.parent.mkdir(parents=True, exist_ok=True)
     tmp.write_bytes(body_bytes)
     r = import_uprza_results(q["project"], tmp)
-    return {"rows": len(r["rows"]), "exceedances": r["exceedances"][:10]}
+    # v0.63: число превышений — полное (раньше страница считала их по списку, обрезанному до 10)
+    return {"rows": len(r["rows"]), "exceedances": r["exceedances"][:10], "exceedances_total": len(r["exceedances"])}
 
 
 def api_uprza(q, body):
     from pmoos.output.uprza_import import IMPORT_FORMAT, load_uprza_results
     # v0.58: и формат файла импорта — справка вкладки УПРЗА (приёмки Т9–Т11: столбцы нигде не были описаны)
-    return dict(load_uprza_results(q["project"]) or {"rows": []}, format_help=IMPORT_FORMAT)
+    res = load_uprza_results(q["project"])
+    out = dict(res or {"rows": []}, format_help=IMPORT_FORMAT)
+    if res is None:                             # v0.63: файл результатов есть, но не читается — сказать, а не «не импортированы»
+        from pmoos.output.uprza_import import results_path
+        if results_path(q["project"]).exists():
+            out["load_error"] = ("файл результатов УПРЗА повреждён и не читается — импортируйте результаты заново "
+                                 "(кнопка выше)")
+    return out
 
 
 def api_open(q, body):
@@ -1271,7 +1446,91 @@ def api_project_import(q, body_bytes):
             Path(tmp).unlink()
         except OSError:
             pass
-    return {"ok": True, "project": created}
+    warn = _import_base_note(created)           # v0.63 (круг 2): базы поиска в zip нет — сказать и не врать «готово»
+    return {"ok": True, "project": created} | ({"warning": warn} if warn else {})
+
+
+# Круг 3 (R2-01): объект загружен из zip без базы, а база объекта появилась позже (перенесена отдельно — так советует
+# само предупреждение). Сверка списка документов с базой открывает базу — поэтому в фоне, по одному разу, с паузой
+# между попытками (база может быть занята).
+_SYNC_JOBS: dict[str, dict] = {}
+_SYNC_RETRY_SEC = 30
+
+
+def _registry_sync_poll(p: str, st: dict) -> None:
+    import time
+    try:
+        from pmoos.index import registry_sync as RS
+        from pmoos.projects import collection_registered
+        if not RS.pending(st) or st.get("status") == "running" or not collection_registered(p):
+            return
+        now = time.monotonic()
+        with _JOBS_LOCK:
+            job = _SYNC_JOBS.get(p) or {}
+            if job.get("running") or now - job.get("t", -1e9) < _SYNC_RETRY_SEC:
+                return
+            _SYNC_JOBS[p] = {"running": True, "t": now}
+
+        def run():
+            try:
+                rep = RS.apply(p, _cfg())
+                if rep.get("done"):
+                    _log(f"объект «{p}»: база поиска найдена — {rep['message']}")
+            except Exception as e:  # noqa: BLE001 — база занята или реестр не читается: повтор позже
+                _log_api_error("registry_sync", {"project": p}, None, e)
+            finally:
+                with _JOBS_LOCK:
+                    _SYNC_JOBS[p] = {"running": False, "t": time.monotonic()}
+        threading.Thread(target=run, daemon=True).start()
+    except Exception:  # noqa: BLE001 — сверка вторична, опрос состояния не должен падать
+        pass
+
+
+def _import_base_note(name: str) -> str:
+    """Круг 2 (R-D63-01, соседнее место). В zip объекта базы поиска нет (она переносится отдельно — «база в облако /
+    из облака»). Если реестр индексации из zip говорит «документы в базе», а коллекции объекта в базе этого компьютера
+    нет — состояние приводится к правде (иначе вкладка БАЗА показывала бы «готово N/N», а повторно загруженные файлы
+    индексация пропускала бы как «уже в базе») и возвращается текст для пользователя.
+    С v0.63 это достижимо и на одном компьютере: удаление объекта стирает его данные поиска по-настоящему, поэтому
+    «выгрузил — удалил — загрузил обратно» поиск больше не возвращает (раньше возвращало из-за ошибки D-14)."""
+    try:
+        from pmoos.index import indexer as I, registry_sync as RS, reindex_guard as RG
+        from pmoos.projects import collection_registered
+        st = RG.read_state_strict(name)
+        docs = RG.indexed_docs(st)
+        if not docs:
+            return ""
+        n = len(docs)
+        # круг 3 (R2-01): список документов из zip сохраняется и возвращается, когда база объекта есть, — но не на
+        # слово, а после сверки с тем, что действительно лежит в базе (registry_sync)
+        st["zip_registry"] = RS.snapshot(st)
+        if collection_registered(name):         # база объекта уже здесь (перенесена раньше) — сверить сразу
+            I.write_state(name, st)
+            try:
+                rep = RS.apply(name, _cfg())
+            except Exception as e:  # noqa: BLE001 — база занята: сверка выполнится позже (опрос вкладки БАЗА)
+                _log(f"загрузка объекта «{name}» из zip: список документов пока не сверен с базой поиска: {e}")
+                return ("Объект загружен. Список его документов взят из zip и пока не сверен с базой поиска этого "
+                        "компьютера (база сейчас занята) — сверка выполнится сама, когда база освободится.")
+            if rep.get("done"):
+                _log(f"загрузка объекта «{name}» из zip: {rep['message']}")
+                return "" if rep.get("clean") else rep["message"]
+            return ""
+        msg = (f"Объект загружен, но базы поиска в zip нет: {n} "
+               f"{RG._plural(n, 'документ', 'документа', 'документов')} придётся загрузить и проиндексировать заново "
+               f"(вкладки ЗАГРУЗКА и БАЗА) либо забрать базу целиком — «база_из_облака.bat»: когда база объекта "
+               f"появится, список документов восстановится сам и будет сверен с ней. До этого поиск ответов и "
+               f"генерация по объекту документов не найдут.")
+        st["imported_without_base"] = sorted(docs)[:500]        # какие документы были в базе на прежнем месте
+        st.update({"files": {}, "done_files": 0, "total_files": 0, "total_chunks": 0, "done_chunks": 0,
+                   "status": "idle", "pid": 0, "current_file": "", "message": "⚠ " + msg})
+        I.write_state(name, st)
+        _log(f"загрузка объекта «{name}» из zip: базы поиска нет, документов в прежнем реестре {n} — состояние "
+             f"индексации сброшено")
+        return msg
+    except Exception as e:  # noqa: BLE001 — проверка вторична: объект уже загружен
+        _log(f"загрузка объекта «{name}» из zip: состояние базы не проверено: {e}")
+        return ""
 
 
 # ───────────── ВЕРСИИ ДОКУМЕНТОВ (ТЗ: видно и выбрано, что использовать) ─────────────
@@ -1442,6 +1701,8 @@ def api_gen(q, body):
     from pmoos.pipeline import section_gen as G
     p, action = body["project"], body.get("action", "start")
     if action == "start":
+        from pmoos.projects import require_no_leftover
+        require_no_leftover(p)                  # v0.63, D-14: не писать раздел по документам удалённого объекта
         target = str(body.get("target") or _cfg().get("target_section", "OOS") or "OOS")
         pid = G.start_background(p, target, object_type=_ot(p))
         return {"pid": pid, "target": target}
@@ -1532,6 +1793,7 @@ class Handler(BaseHTTPRequestHandler):
         if not name.startswith("api/"):
             return self._send(404, "text/plain", b"not found")
         name = name[4:]
+        body = None
         try:
             # эндпоинты с проектом в query: пустой проект → понятная ошибка,
             # а не молчаливый «фантомный» проект (найдено ревью)
@@ -1551,7 +1813,9 @@ class Handler(BaseHTTPRequestHandler):
                 if n > 3_000_000_000:
                     raise ValueError("файл слишком большой")
                 raw = self.rfile.read(n) if n else b""
-                return self._json(ROUTES_RAW[name](q, raw))
+                res = ROUTES_RAW[name](q, raw)
+                _log_api_ok(name, q, None, res)
+                return self._json(res)
             if name in ROUTES_JSON:
                 body = {}
                 if method == "POST":
@@ -1569,10 +1833,13 @@ class Handler(BaseHTTPRequestHandler):
                                 continue
                         else:
                             raise
-                return self._json(ROUTES_JSON[name](q, body))
+                res = ROUTES_JSON[name](q, body)
+                _log_api_ok(name, q, body, res)
+                return self._json(res)
             return self._json({"error": f"нет эндпоинта {name}"}, 404)
         except Exception as e:  # noqa: BLE001 — ошибка уходит в интерфейс
-            return self._json({"error": str(e)[:400]}, 500)
+            _log_api_error(name, q, body, e)        # v0.63, D-08: и в журнал программы (раньше — только на страницу)
+            return self._json({"error": _err_text(e)}, 500)
 
     def do_GET(self):
         self._route("GET")
@@ -1679,10 +1946,13 @@ def api_log_tail(q, body):
     if not p:
         raise ValueError("объект не выбран")
     kind = str(q.get("kind") or "")
-    if kind not in _LOG_KINDS:
+    if kind == "server":                        # v0.63, D-08: журнал программы — сбор показателей, выгрузка, запись томов
+        path = Path(_log_file())
+    elif kind not in _LOG_KINDS:
         raise ValueError(f"неизвестный журнал: {kind}")
-    mod, fn = _LOG_KINDS[kind]
-    path = Path(getattr(importlib.import_module(mod), fn)(p))
+    else:
+        mod, fn = _LOG_KINDS[kind]
+        path = Path(getattr(importlib.import_module(mod), fn)(p))
     try:
         n = min(max(int(q.get("n") or 80), 1), 400)
     except ValueError:
@@ -1691,6 +1961,142 @@ def api_log_tail(q, body):
 
 
 ROUTES_JSON["log_tail"] = api_log_tail
+
+# ─────────── v0.63, D-08: журнал программы для действий без своего фонового процесса ───────────
+# Сбор показателей, выгрузка сдаточных, запись откорректированных томов, импорт УПРЗА идут в процессе сервера: своего
+# журнала у них нет, причина сбоя была только во всплывающем сообщении. Теперь ошибка любого запроса и итог этих
+# действий пишутся в gui_server.log, а кнопка «Журнал» на вкладках ДАННЫЕ, ВЫГРУЗКА, УПРЗА показывает его хвост.
+_LOG_ACTIONS = {"registry_sync": "сверка списка документов с базой поиска",
+                "export": "выгрузка", "corr_write": "запись откорректированного раздела",
+                "corr_preview": "проверка размещения правок", "collect": "сбор показателей",
+                "uprza_import": "импорт результатов УПРЗА", "corr_upload": "загрузка тома для корректировки"}
+_LAST_API_ERR = {"key": "", "t": 0.0}
+_ERR_POLL_SEC, _ERR_ACT_SEC = 600, 5
+# запросы, которые страница повторяет сама (опрос состояния и перерисовка вкладок)
+_POLL_NAMES = {"meta", "info", "index_state", "answers_state", "gen_state", "ai_state", "registry", "answers",
+               "missing_docs", "corr_list", "corr_report", "versions", "uprza", "health", "log_tail", "answers_backup",
+               "ai_options", "ai_task", "registry_sync"}
+_ERR_LIMIT = 600                    # было 400: сообщение о повреждённом файле ответов с путём папки не помещалось
+
+
+def _err_text(e: Exception) -> str:
+    """Текст ошибки для страницы: длинный обрезается С ПОМЕТКОЙ (раньше — молча на 400-м знаке)."""
+    s = str(e)
+    return s if len(s) <= _ERR_LIMIT else s[:_ERR_LIMIT] + "… (полный текст — в журнале программы gui_server.log)"
+
+
+def _api_project(q, body) -> str:
+    try:
+        return str((q or {}).get("project") or (body.get("project") if isinstance(body, dict) else "") or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _names(v) -> str:
+    """Имена файлов из пути / списка / словаря путей — для строки журнала."""
+    if isinstance(v, dict):
+        v = list(v.values())
+    if isinstance(v, (str, Path)):
+        v = [v]
+    out = []
+    for x in v or []:
+        if isinstance(x, (list, tuple)):
+            out += [Path(str(y)).name for y in x]
+        else:
+            out.append(Path(str(x)).name)
+    return ", ".join(out)
+
+
+def _log_api_ok(name: str, q, body, res) -> None:
+    """Итог действия — строкой в журнал программы (только действия из _LOG_ACTIONS; опросы состояния не пишутся)."""
+    try:
+        if name not in _LOG_ACTIONS or not isinstance(res, dict):
+            return
+        p = _api_project(q, body)
+        head = _LOG_ACTIONS[name] + (f" · объект «{p}»" if p else "")
+        if name == "export":
+            kind = str((body or {}).get("kind") or "")
+            nu = res.get("not_updated") or []
+            _log(f"{head} ({kind}): " + ("готово частично" if nu else "готово") + " — "
+                 + (_names(res.get("path") or res.get("paths")) or "—")
+                 + (" · НЕ ОБНОВЛЕНЫ: " + "; ".join(map(str, nu)) if nu else ""))
+        elif name == "corr_write":
+            bad = [str(x) for x in (res.get("failed") or [])]
+            rep_err = str((res.get("report") or {}).get("report_error") or "")
+            _log(f"{head}: " + ("готово частично" if bad or rep_err or res.get("reverify_error") else "готово")
+                 + " — " + (", ".join(res.get("names") or []) or "тома не записаны")
+                 + (" · НЕ ЗАПИСАНО: " + "; ".join(bad) if bad else "")
+                 + (f" · перечень изменений: {rep_err}" if rep_err else "")
+                 + (f" · перепроверка не выполнена: {res.get('reverify_error')}" if res.get("reverify_error") else ""))
+        elif name == "collect":
+            _log(f"{head}: " + ("запущен" if res.get("ok") else str(res.get("error") or "не запущен")))
+        elif name == "uprza_import":
+            _log(f"{head}: веществ {res.get('rows')}, превышений {res.get('exceedances_total')}")
+        elif name == "corr_preview":
+            rv = res.get("reverify") or {}
+            if rv.get("error"):
+                _log(f"{head}: перепроверка не выполнена: {rv['error']}")
+    except Exception:  # noqa: BLE001 — журнал не должен ронять запрос
+        pass
+
+
+def _log_api_error(name: str, q, body, e: Exception) -> None:
+    """Ошибка запроса — в журнал программы: что делали, объект, полный текст; у неожиданных ошибок — место в коде.
+    Одна и та же ошибка опроса (страница спрашивает состояние каждые 2,5 с) пишется не чаще раза в минуту."""
+    try:
+        import time
+        import traceback
+        p = _api_project(q, body)
+        key = f"{name}|{p}|{type(e).__name__}|{e}"
+        now = time.monotonic()
+        # круг 2 (R-D63-05): время и счётчик повторов — по КАЖДОЙ ошибке (раньше помнилась одна последняя: две
+        # чередующиеся ошибки опроса давали 2 880 строк в час). Опрос состояния — не чаще раза в 10 минут на ошибку,
+        # действие пользователя — не чаще раза в 5 секунд; при следующей записи — сколько раз повторилась
+        seen = _LAST_API_ERR.setdefault("seen", {})
+        rec = seen.get(key)
+        if rec and now - rec[0] < (_ERR_POLL_SEC if name in _POLL_NAMES else _ERR_ACT_SEC):
+            rec[1] += 1
+            return
+        repeats = rec[1] if rec else 0
+        if len(seen) > 200:
+            seen.clear()
+        seen[key] = [now, 0]
+        _LAST_API_ERR.update(key=key, t=now)
+        where = ""
+        if not isinstance(e, (ValueError, RuntimeError, FileNotFoundError)):
+            fr = traceback.extract_tb(e.__traceback__)[-3:]
+            where = " | место: " + " ← ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in reversed(fr))
+        _log(f"ОШИБКА · {_LOG_ACTIONS.get(name, name)}" + (f" · объект «{p}»" if p else "")
+             + f": {type(e).__name__}: {str(e)[:2000]}" + where
+             + (f" (с прошлой записи повторилась ещё {repeats} раз)" if repeats else ""))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def api_answers_backup(q, body):
+    """v0.63, D-18: есть ли из чего восстановить повреждённый файл ответов — для кнопки на вкладке ОТВЕТЫ."""
+    from pmoos.pipeline.block1_answers import answers_backup_info
+    p = str(q.get("project") or "").strip()
+    if not p:
+        raise ValueError("объект не выбран")
+    return answers_backup_info(p)
+
+
+def api_answers_restore(q, body):
+    """v0.63, D-18: восстановить answers.json из резервной копии (раньше — только вручную, с закрытием программы)."""
+    from pmoos.pipeline.block1_answers import restore_answers_backup
+    p = str(body.get("project") or "").strip()
+    if not p:
+        raise ValueError("объект не выбран")
+    r = restore_answers_backup(p)
+    was = {"broken": "файл был повреждён", "missing": "файла ответов не было", "empty": "в файле не было ответов"}
+    _log(f"объект «{p}»: ответы восстановлены из резервной копии от {r['when']} (ответов: {r['count']}); "
+         f"{was.get(r.get('was'), '')}" + (f", прежний файл сохранён как {r['kept']}" if r.get("kept") else ""))
+    return dict(r, ok=True)
+
+
+ROUTES_JSON["answers_backup"] = api_answers_backup
+ROUTES_JSON["answers_restore"] = api_answers_restore
 
 
 def _no_proxy_opener():

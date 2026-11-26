@@ -442,7 +442,7 @@ def read_state(project: str) -> dict:
 
 
 import threading as _threading
-_STATE_LOCK = _threading.Lock()
+_STATE_LOCK = _threading.RLock()    # v0.63, D-16: RLock — пульс держит его на «прочитал-проверил-записал»
 
 
 def write_state(project: str, st: dict) -> None:
@@ -9164,10 +9164,11 @@ def _heartbeat(project: str) -> None:
         while True:
             time.sleep(5)
             try:
-                st = read_state(project)
-                if int(st.get("pid") or 0) != os.getpid() or st.get("status") != "running":
-                    return
-                write_state(project, st)
+                with _STATE_LOCK:               # v0.63, D-16: итог главного потока не затирается прежним «running»
+                    st = read_state(project)
+                    if int(st.get("pid") or 0) != os.getpid() or st.get("status") != "running":
+                        return
+                    write_state(project, st)
             except Exception:  # noqa: BLE001
                 pass
     threading.Thread(target=beat, daemon=True).start()

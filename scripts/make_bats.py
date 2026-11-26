@@ -34,7 +34,8 @@ def build() -> str:
         f'if exist "%PYC%" goto RUN',
         f'set "PYC={_p(".venv", "Scripts", "python.exe")}"',
         f'if exist "%PYC%" goto RUN',
-        "echo [ERROR] Environment not found. Run install.bat first.",
+        # v0.63, D-11: по-русски, как соседняя ветка BROKEN (было «[ERROR] Environment not found. Run install.bat first.»)
+        "echo [ОШИБКА] Окружение программы не найдено. Сначала запустите install.bat - он в этой же папке.",
         ":FAIL",
         "pause",
         "exit /b 1",
