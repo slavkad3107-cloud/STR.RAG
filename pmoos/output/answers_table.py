@@ -692,8 +692,8 @@ _PREF_MARK_RX = re.compile(r"\[⚠ значени[ея] [^\[\]\n]{0,400}\]")
 
 def _pref_label(r: dict) -> str:
     try:
-        from ..pipeline.volumes import page_ref_label
-        return page_ref_label(r)
+        from ..pipeline.volumes import page_ref_brief
+        return page_ref_brief(r)                 # круг 2 (R3-10): и в строке состояния названо, что не найдено
     except Exception:  # noqa: BLE001
         return f"том {r.get('vol')}, стр. {', '.join(str(p) for p in (r.get('pages') or []))}"
 

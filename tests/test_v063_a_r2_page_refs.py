@@ -175,6 +175,10 @@ def test_r3_10_mark_names_the_value_everywhere(proj):
     assert V.page_refs_text(a) == ("ссылка на страницу не подтверждена: том 6.2, стр. 81–82 — значений 63,08 т, 70,08 м³ на "
                                    "этих страницах (и соседних) нет; по базе 63,08 т — том 6.1, стр. 80")
     assert S._page_refs_marks(a) == mark and S._page_refs_text(a) == V.page_refs_text(a)
+    # строка состояния (ведомость, таблица изменений): тоже названо, что не найдено
+    assert "ссылка на страницу не подтверждена: том 6.2, стр. 81–82 (нет значений 63,08 т, 70,08 м³)" in AT.review_flags(a)
+    assert V.page_ref_brief(one) == "том 6.2, стр. 81–82 (нет значения 63,08 т)"
+    assert V.page_ref_brief(dict(one, nums=[])) == "том 6.2, стр. 81–82"
     html = (__import__("pathlib").Path(S.__file__).parent / "index.html").read_text(encoding="utf-8")
     assert "a.page_refs_marks" in html and "[⚠ на стр. N тома X не найдено]" not in html
     assert AT.MARK_PREF_SAMPLE in AT.LEGEND and "значение" in AT.MARK_PREF_SAMPLE

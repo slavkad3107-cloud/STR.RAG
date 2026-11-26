@@ -5441,6 +5441,15 @@ def page_ref_label(r: dict) -> str:
     return f"том {r.get('vol')}, стр. {_pref_pages_txt(r.get('pages') or [])}"
 
 
+def page_ref_brief(r: dict) -> str:
+    """Коротко, для строки состояния (R3-10: и там названо, что не найдено): «том 6.2, стр. 81–82 (нет значений 63,08 т,
+    70,08 м³)»; запись без чисел — «том 6.2, стр. 81–82»."""
+    vals = _pref_values(r)
+    if not vals:
+        return page_ref_label(r)
+    return f"{page_ref_label(r)} (нет {'значения ' + vals[0] if len(vals) == 1 else 'значений ' + ', '.join(vals)})"
+
+
 def _pref_values(r: dict, limit: int = 3) -> list[str]:
     """Значения записи, которых на странице нет (без скобок — пометка сама в квадратных скобках)."""
     vals = [re.sub(r"[\[\]\n]", " ", str(x)).strip() for x in (r.get("nums") or [])]

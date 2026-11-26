@@ -146,7 +146,7 @@ def test_reflag_sets_and_clears_field_and_marks_everywhere(proj):
     assert "том 6.2 [⚠ другой том ООС] (стр. 81-82) " + MARK3 + " и том 6.3 [⚠" in mb
     assert AT.mark_text(mb, b) == mb
     assert marked.count("[⚠ значени") == 1 and AT.mark_text(marked, a) == marked        # один раз, повторно не ставится
-    assert "ссылка на страницу не подтверждена: том 6.2, стр. 81–82" in AT.review_flags(a)
+    assert "ссылка на страницу не подтверждена: том 6.2, стр. 81–82 (нет значений 63,08 т, 70,08 м³)" in AT.review_flags(a)
     assert AT.MARK_PREF_SAMPLE == "[⚠ значение … на стр. N тома X не найдено — сверить]" and AT.MARK_PREF_SAMPLE in AT.LEGEND
     assert S._page_refs_text(a).startswith("ссылка на страницу не подтверждена: том 6.2, стр. 81–82")
     html = (__import__("pathlib").Path(S.__file__).parent / "index.html").read_text(encoding="utf-8")
