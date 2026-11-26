@@ -464,15 +464,18 @@ class HybridRetriever:
         hits = self.store.search(project, qv,
                                  top=base + (min(int(getattr(self, "_grid_n", 0)), GRID_FETCH_MAX) if grid_on else 0),
                                  sections=sections, exclude_sections=exclude_sections)
+        grid: list[dict] = []
+        if grid_on:
+            grid = [h for h in hits if _is_grid(h.get("payload"))]
+            hits = [h for h in hits if not _is_grid(h.get("payload"))][:base]     # как запрос top=base без таблиц сетки
         inactive = self._inactive(project)
         if inactive:
             hits = [h for h in hits if (h.get("payload") or {}).get("file") not in inactive]
+            grid = [h for h in grid if (h.get("payload") or {}).get("file") not in inactive]
         if ff:
-            hits = [h for h in hits if (h.get("payload") or {}).get("file") in ff]
-        if grid_on:
-            text = [h for h in hits if not _is_grid(h.get("payload"))][:candidates if ff else base]
-            return text + [h for h in hits if _is_grid(h.get("payload"))][:GRID_POOL]
-        return hits[:candidates] if ff else hits
+            hits = [h for h in hits if (h.get("payload") or {}).get("file") in ff][:candidates]
+            grid = [h for h in grid if (h.get("payload") or {}).get("file") in ff]
+        return hits + grid[:GRID_POOL]
 
     def _bm25(self, project: str, query: str, *, candidates: int,
               sections, exclude_sections) -> list[dict]:
