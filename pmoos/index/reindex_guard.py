@@ -22,7 +22,8 @@ import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable
 
-_DERIVED_FROM = ("doc", "rtf", "odt", "docm", "dot", "wps")     # «X (из doc).docx» — перевод исходника при загрузке
+# «X (из doc).docx» — перевод исходника при загрузке; те же форматы, что переводит загрузка (uploads.CONVERTIBLE)
+_DERIVED_FROM = ("doc", "rtf", "odt", "docm", "dot", "dotx")
 SHOW_NAMES = 10
 
 

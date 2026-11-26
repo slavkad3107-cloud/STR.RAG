@@ -318,3 +318,65 @@ def test_command_line_reindex_needs_explicit_confirmation_flag(monkeypatch):
     I.write_state("КС", {"status": "idle"})
     I.start_background("КС", confirm_lost="abcabcabcabc")                  # не переиндексация — подпись не передаётся
     assert "--confirm-lost" not in args[-1] and "--reindex" not in args[-1]
+
+
+# ─────────────────────────── соседние места: загрузка объекта из zip, имена из архива ───────────────────────────
+def test_import_from_zip_without_base_tells_the_truth_and_reupload_is_indexed(monkeypatch):
+    """«Выгрузил — удалил — загрузил обратно»: до v0.63 поиск возвращался (удаление данные не стирало). Теперь базы
+    нет, а реестр из zip говорил «готово» — повторно загруженные файлы пропускались бы как «уже в базе»."""
+    import shutil
+    import app.gui.server as S
+    import pmoos.index.vectorstore as V
+    from pmoos.projects import register_project, export_project, delete_project, collection_listed
+    I = _env(monkeypatch)
+    try:
+        register_project("Перенос")
+        _put("Перенос", "Том 6.1.txt", "Протяжённость участка 5,92 км. ")
+        _put("Перенос", "Том 6.2.txt", "Площадь отвода 14,1 га. ")
+        I.run_indexing("Перенос")
+        V._close_all()
+        z = export_project("Перенос")
+        data = z.read_bytes()
+        assert "warning" not in delete_project("Перенос")        # удаление объекта — данные поиска стёрты по-настоящему
+        V._close_all()
+        assert not collection_listed("Перенос")
+        r = S.api_project_import({"name": "Перенос.zip"}, data)
+        assert r["project"] == "Перенос"
+        assert "базы поиска в zip нет" in r["warning"] and "2 документа придётся загрузить и проиндексировать заново" in r["warning"]
+        st = I.read_state("Перенос")
+        assert st["files"] == {} and st["status"] == "idle" and "базы поиска в zip нет" in st["message"]   # не «готово 2/2»
+        assert st["imported_without_base"] == ["Том 6.1.txt", "Том 6.2.txt"]
+        _put("Перенос", "Том 6.1.txt", "Протяжённость участка 5,92 км. ")
+        st = I.run_indexing("Перенос")
+        V._close_all()
+        assert st["status"] == "done" and _base("Перенос") == {"Том 6.1.txt"}   # до правки: файл пропущен, база пуста
+        # соседний случай: база объекта на месте (перенесена отдельно) — состояние из zip не трогается
+        z2 = export_project("Перенос")
+        shutil.rmtree(__import__("pmoos.projects", fromlist=["_dir_nocreate"])._dir_nocreate("Перенос"))
+        from pmoos.projects import forget_project
+        forget_project("Перенос")
+        r = S.api_project_import({"name": "Перенос.zip"}, z2.read_bytes())
+        assert "warning" not in r and set(I.read_state("Перенос")["files"]) == {"Том 6.1.txt"}
+        # объект, который не индексировался, — без предупреждения
+        register_project("Чистый")
+        z3 = export_project("Чистый")
+        shutil.rmtree(__import__("pmoos.projects", fromlist=["_dir_nocreate"])._dir_nocreate("Чистый"))
+        forget_project("Чистый")
+        assert "warning" not in S.api_project_import({"name": "Чистый.zip"}, z3.read_bytes())
+    finally:
+        V._close_all()
+
+
+def test_compare_archive_names_and_all_convertible_formats():
+    from pmoos.index import reindex_guard as RG
+    from pmoos.ingest.uploads import CONVERTIBLE
+    # файл из архива лежит в базе как «подпапка__Том.pdf»; тот же файл, загруженный отдельно, узнаётся по содержимому
+    shas = {"Том 6.1.pdf": "aaa"}
+    assert RG.compare({"ООС__Том 6.1.pdf": "aaa"}, [("Том 6.1.pdf", 5)], sha_of=shas.get)["lost"] == []
+    assert RG.compare({"ООС__Том 6.1.pdf": "bbb"}, [("Том 6.1.pdf", 5)], sha_of=shas.get)["lost"] == ["ООС__Том 6.1.pdf"]
+    assert RG.compare({"ООС__Том 6.1.pdf": "bbb"}, [("оос__том 6.1.PDF", 5)], sha_of=shas.get)["lost"] == []
+    # перевод «X (из <формат>).docx» узнаётся для всех форматов, которые переводит загрузка, и только для них
+    for ext in sorted(e.lstrip(".") for e in CONVERTIBLE):
+        assert RG.compare({f"Записка.{ext}": ""}, [(f"Записка (из {ext}).docx", 5)])["lost"] == [], ext
+    assert RG.compare({"Записка.xls": ""}, [("Записка (из xls).docx", 5)])["lost"] == ["Записка.xls"]
+    assert RG.compare({"Записка.doc": ""}, [("Записка (из rtf).docx", 5)])["lost"] == ["Записка.doc"]

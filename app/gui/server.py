@@ -1246,7 +1246,8 @@ def api_object_type(q, body):
             write_state(p, st)
         else:
             applied = ("при «♻ Переиндексировать заново» (база уже собрана с типом "
-                       f"«{st.get('object_type') or '?'}»)")
+                       f"«{st.get('object_type') or '?'}»; для переиндексации в загрузках должны лежать исходные "
+                       "файлы всех документов объекта)")
     except Exception:  # noqa: BLE001
         pass
     return {"ok": True, "object_type": value, "applied": applied}
@@ -1395,7 +1396,39 @@ def api_project_import(q, body_bytes):
             Path(tmp).unlink()
         except OSError:
             pass
-    return {"ok": True, "project": created}
+    warn = _import_base_note(created)           # v0.63 (круг 2): базы поиска в zip нет — сказать и не врать «готово»
+    return {"ok": True, "project": created} | ({"warning": warn} if warn else {})
+
+
+def _import_base_note(name: str) -> str:
+    """Круг 2 (R-D63-01, соседнее место). В zip объекта базы поиска нет (она переносится отдельно — «база в облако /
+    из облака»). Если реестр индексации из zip говорит «документы в базе», а коллекции объекта в базе этого компьютера
+    нет — состояние приводится к правде (иначе вкладка БАЗА показывала бы «готово N/N», а повторно загруженные файлы
+    индексация пропускала бы как «уже в базе») и возвращается текст для пользователя.
+    С v0.63 это достижимо и на одном компьютере: удаление объекта стирает его данные поиска по-настоящему, поэтому
+    «выгрузил — удалил — загрузил обратно» поиск больше не возвращает (раньше возвращало из-за ошибки D-14)."""
+    try:
+        from pmoos.index import indexer as I, reindex_guard as RG
+        from pmoos.projects import collection_listed
+        st = RG.read_state_strict(name)
+        docs = RG.indexed_docs(st)
+        if not docs or collection_listed(name):
+            return ""
+        n = len(docs)
+        msg = (f"Объект загружен, но базы поиска в zip нет: {n} "
+               f"{RG._plural(n, 'документ', 'документа', 'документов')} придётся загрузить и проиндексировать заново "
+               f"(вкладки ЗАГРУЗКА и БАЗА) либо забрать базу целиком — «база_из_облака.bat». До этого поиск ответов и "
+               f"генерация по объекту документов не найдут.")
+        st["imported_without_base"] = sorted(docs)[:500]        # какие документы были в базе на прежнем месте
+        st.update({"files": {}, "done_files": 0, "total_files": 0, "total_chunks": 0, "done_chunks": 0,
+                   "status": "idle", "pid": 0, "current_file": "", "message": "⚠ " + msg})
+        I.write_state(name, st)
+        _log(f"загрузка объекта «{name}» из zip: базы поиска нет, документов в прежнем реестре {n} — состояние "
+             f"индексации сброшено")
+        return msg
+    except Exception as e:  # noqa: BLE001 — проверка вторична: объект уже загружен
+        _log(f"загрузка объекта «{name}» из zip: состояние базы не проверено: {e}")
+        return ""
 
 
 # ───────────── ВЕРСИИ ДОКУМЕНТОВ (ТЗ: видно и выбрано, что использовать) ─────────────

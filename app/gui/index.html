@@ -272,7 +272,7 @@ async function importProject(f) {
     const resp = await fetch(`/api/project_import?${qs}`, {method: "POST", body: f});
     const d = await resp.json();
     if (d && d.error) throw new Error(d.error);
-    toast("Объект загружен: " + d.project);
+    toast("Объект загружен: " + d.project + (d.warning ? ". ⚠ " + d.warning : ""), !!d.warning);   // v0.63: базы поиска в zip нет
     await reloadProjects(d.project);
   } catch (e) { err(e); }
   $("impInp").value = "";
@@ -507,7 +507,8 @@ function renderIndex() {
         <option ${ot==="площадной"?"selected":""}>площадной</option>
         <option ${ot==="линейный"?"selected":""}>линейный</option></select></label>
       <span class="msg">влияет на распознавание разделов (ППО/ТКР у линейных);
-        для уже собранной базы новый тип применится при «♻ Переиндексировать заново»</span>
+        для уже собранной базы новый тип применится при «♻ Переиндексировать заново»
+        (для неё в загрузках должны лежать исходные файлы всех документов объекта)</span>
     </div>
     <button class="act" onclick="idx('start')">▶ Индексировать</button>
     <button class="sec" onclick="idxReindex()">♻ Переиндексировать заново</button>
@@ -1767,7 +1768,8 @@ async function pollStates() {
         `${esc(p.file)} — ${p.status === "empty" ? "без текста" : "ошибка"}: ${esc(p.error)}`).join("<br>") + `</div>` : "");
       if (dbox) dbox.innerHTML = dups.length ? `<div class="warn">⚠ Возможные дубли томов в базе (числа удваиваются в подборке): ` +
         dups.map(d => `том ${esc(d.token)} (${esc(d.section)}): ${d.files.map(f => esc(f.name) + " — " + f.chunks + " фрагм.").join("; ")}`).join("<br>") +
-        `<br>Оставьте один файл: удалите лишний во вкладке ЗАГРУЗКА и нажмите «♻ Переиндексировать заново».</div>` : "";
+        `<br>Оставьте один файл: удалите лишний во вкладке ЗАГРУЗКА. Его фрагменты уйдут из базы только при «♻ Переиндексировать заново» — ` +
+        `для неё в загрузках должны лежать исходные файлы ВСЕХ документов объекта (программа сверит и, если каких-то нет, покажет список и спросит).</div>` : "";
     }
     const a = await api("answers_state");
     if ($("ansBar")) {
