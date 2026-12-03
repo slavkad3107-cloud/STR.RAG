@@ -589,6 +589,8 @@ def _corpus_pages(project: str, corpus=None) -> dict:
     pages: dict = {}
     for t, pl in zip(texts, pls):
         pl = pl or {}
+        if pl.get("table_src") == "grid":
+            continue      # v0.63 (C-06): таблица по линиям сетки повторяет текст своей страницы — он уже в корпусе
         pages.setdefault((str(pl.get("file") or ""), _page_key(pl.get("loc"))), []).append(t or "")
     _CORPUS.clear()
     _CORPUS[project] = (key, pages)
@@ -5514,6 +5516,9 @@ def _vt_missing(p: dict, vt, pk: str, pers: list[str], ai: bool) -> list[str]:
     ai_pg = [x for x in p.get("ai_pages") or [] if pages and x not in pages]
     if ai_pg:
         where += f"; ИИ ссылался на стр. {', '.join(map(str, ai_pg))}"
+    note = (getattr(vt, "notes", None) or {}).get((kind, pk))
+    if note:                                  # v0.63: том DOCX — почему таблица не собрана и что сделать
+        where += f"; {note}"
     tail = " Таблица ИИ не приводится: её значения не сверены с таблицей тома." if ai else ""
     what = _VT_KIND_WORDS[kind]
     if not miss:
@@ -8174,6 +8179,8 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                       f", платы за отходы {n_f}"
                       + (f", разобраны не полностью {bad}" if bad else "") + (f"; сбой: {vtab.error}" if vtab.error else "")
                       + f"; {time.time() - t_vt:.1f} с", flush=True)
+                for (_k, _pk), _note in sorted((getattr(vtab, "notes", None) or {}).items()):
+                    print(f"[gen] ВНИМАНИЕ, ПК {_pk}: {_note}", flush=True)     # v0.63: том DOCX без таблиц программы
         except Exception as e:  # noqa: BLE001 — без таблиц тома генерация идёт как в v0.56
             print(f"[gen] таблицы томов ООС не собраны ({str(e)[:160]})", flush=True)
             vtab = None

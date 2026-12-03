@@ -63,8 +63,161 @@ def _tok(text: str) -> list[str]:
     return toks
 
 
+GRID_POOL = 8          # сколько таблиц сетки оценивается вместе с текстовыми кандидатами (v0.63)
+GRID_FETCH_MAX = 1000  # запас запроса к векторной базе: таблицы сетки мест кандидатов не занимают (v0.63)
+
+
+def _is_grid(pl) -> bool:
+    """Кусок таблицы по линиям сетки (loaders._PdfGridTables): повторяет текст своей страницы."""
+    return isinstance(pl, dict) and pl.get("table_src") == "grid"
+
+
+def _cell_pl(index: dict, f, i: int) -> dict:
+    cell = index.get((f, i)) or {}
+    pl = cell.get("payload")
+    return pl if isinstance(pl, dict) else {}
+
+
+class _Bm25NoGridStats:
+    """Словарный поиск (BM25) в базе с таблицами по линиям сетки: статистика слов — вес слова и средняя длина куска —
+    считается по кускам БЕЗ таблиц сетки, а оценки самих таблиц сетки — по той же статистике. Таблица сетки повторяет
+    текст своей страницы; учтённая в статистике, она сдвигает словарные оценки ВСЕХ кусков базы, в том числе других
+    разделов. Проверка R_C (круг 2) на Опочке: 512 кусков сетки трёх томов ООС сдвинули кусок смежного раздела с 58-го
+    места словарного списка на 61-е (в список идут 60), и общий поиск по замечаниям №30 и №53 потерял находку с оценкой 0,78.
+    Оценки не-сеточных кусков здесь — в точности те, что в базе без таблиц сетки."""
+
+    def __init__(self, tokens: list, grid_pos: list[int]):
+        import numpy as np
+        from rank_bm25 import BM25Okapi
+        grid = set(grid_pos)
+        self._n = len(tokens)
+        self._text_pos = np.array([k for k in range(self._n) if k not in grid], dtype=np.int64)
+        self._grid_pos = np.array(sorted(grid), dtype=np.int64)
+        self._main = BM25Okapi([tokens[k] for k in self._text_pos])
+        self._g_freq: list[dict] = []
+        for k in self._grid_pos:
+            fr: dict = {}
+            for t in tokens[k]:
+                fr[t] = fr.get(t, 0) + 1
+            self._g_freq.append(fr)
+        self._g_len = np.array([len(tokens[k]) for k in self._grid_pos], dtype=float)
+
+    def get_scores(self, query):
+        import numpy as np
+        m = self._main
+        out = np.zeros(self._n)
+        out[self._text_pos] = m.get_scores(query)
+        if len(self._grid_pos):
+            sc = np.zeros(len(self._grid_pos))
+            for q in query:                      # та же формула, что в BM25Okapi.get_scores, со статистикой основной части
+                idf = m.idf.get(q) or 0
+                if not idf:
+                    continue
+                f = np.array([(d.get(q) or 0) for d in self._g_freq], dtype=float)
+                sc += idf * (f * (m.k1 + 1) / (f + m.k1 * (1 - m.b + m.b * self._g_len / m.avgdl)))
+            out[self._grid_pos] = sc
+        return out
+
+
+_GRID_NAME_RX = re.compile(r"\s*(?:Таблица|Продолжение таблицы|Окончание таблицы|Над таблицей)", re.I)
+_GRID_CONT_MARK = "(продолжение таблицы)"
+
+
+def _grid_cont(pl, text: str = "") -> bool:
+    """Кусок таблицы сетки ПРОДОЛЖАЕТ предыдущий кусок той же таблицы: следующий кусок таблицы, разрезанной по строкам
+    (нарезка приклеила ему шапку — table_head), либо продолжение строки длиннее куска (row_cont). У первого куска
+    таблицы нет ни того, ни другого — по нему и видна граница между таблицами одной страницы. Круг 3: шапку приклеить
+    не удалось (длиннее предела приклейки) — продолжение узнаётся по тексту: кусок разрезанной таблицы начинается не
+    с её названия (у таблицы сетки первая строка — всегда название: подпись или «Над таблицей: …»)."""
+    if not _is_grid(pl):
+        return False
+    if pl.get("table_head") or pl.get("row_cont"):
+        return True
+    return bool(pl.get("table_cut")) and bool(text) and not _GRID_NAME_RX.match(text)
+
+
+def _grid_piece_body(text: str, pl) -> str:
+    """Кусок-продолжение без приклеенной нарезкой шапки («шапка ⏎ (продолжение таблицы) ⏎ строки» → строки)."""
+    head = str((pl or {}).get("table_head") or "")
+    if head and text.startswith(head):
+        text = text[len(head):].lstrip("\n")
+        if text.startswith(_GRID_CONT_MARK):
+            text = text[len(_GRID_CONT_MARK):].lstrip("\n")
+    return text
+
+
+GRID_TIE = 0.005       # оценки таблиц сетки «равны»: одноимённые таблицы разных расчётов (v0.63, круг 3)
+
+
+def _grid_near_text(extra: list[dict], text_hits: list[dict]) -> list[dict]:
+    """Таблицы сетки, прошедшие в выдачу, по убыванию оценки; среди РАВНЫХ лучшей (в пределах GRID_TIE) первой идёт
+    ближайшая по страницам к лучшей текстовой находке того же файла. В приложениях тома три расчёта рассеивания, и в
+    каждом своя таблица «Параметры источников выбросов» с той же шапкой — оценки равны до третьего знака (0,993), и
+    место «сверх мест» получала первая в пуле, не обязательно из того расчёта, который нашёл текстовый поиск."""
+    if len(extra) < 2 or extra[0].get("rerank_score") is None:
+        return extra
+    best = extra[0]["rerank_score"]
+    tie = [r for r in extra if r.get("rerank_score") is not None and best - r["rerank_score"] <= GRID_TIE]
+    if len(tie) < 2:
+        return extra
+
+    def page(h):
+        return _page_of(h.get("payload") or {})
+
+    f0 = (tie[0].get("payload") or {}).get("file")
+    anchor = next((page(t) for t in text_hits
+                   if page(t) is not None and (t.get("payload") or {}).get("file") == f0), None)
+    if anchor is None:
+        return extra
+    near = sorted(tie, key=lambda r: (abs(page(r) - anchor) if page(r) is not None
+                                      and (r.get("payload") or {}).get("file") == f0 else 10 ** 9))
+    return near + extra[len(tie):]
+
+
+def _grid_same_table(pl, of) -> bool:
+    """Кусок pl — кусок разрезанной таблицы сетки с того же места тома, что и кусок of."""
+    return _is_grid(pl) and bool(pl.get("table_cut")) and pl.get("loc") == of.get("loc")
+
+
+def _grid_span(index: dict, f, idx: int, pl) -> tuple[int, int]:
+    """Номера первого и последнего куска таблицы сетки, в которую входит кусок idx файла f: первый кусок таблицы и
+    её продолжения подряд (_grid_cont) с того же места тома."""
+    def _txt(i: int) -> str:
+        return str((index.get((f, i)) or {}).get("text") or "")
+
+    lo = idx
+    while _grid_cont(_cell_pl(index, f, lo), _txt(lo)) and _grid_same_table(_cell_pl(index, f, lo - 1), pl):
+        lo -= 1
+    hi = idx
+    while _grid_cont(_cell_pl(index, f, hi + 1), _txt(hi + 1)) \
+            and _grid_same_table(_cell_pl(index, f, hi + 1), pl):
+        hi += 1
+    return lo, hi
+
+
+def _grid_distinct(extra: list[dict], index: dict, n: int) -> list[dict]:
+    """Первые n таблиц сетки из extra — РАЗНЫХ: куски одной разрезанной таблицы занимают одно место (первый по
+    порядку extra). Круг 3: при retrieval.grid_tables_extra = 3 у №42 Опочки таблица 5.11 пришла дважды — целиком
+    по первому куску (оценка 0,451) и ещё раз вторым куском (0,411)."""
+    out, seen = [], set()
+    for r in extra:
+        pl = r.get("payload") or {}
+        f, idx = pl.get("file"), pl.get("chunk_index")
+        if index and f is not None and idx is not None and (f, idx) in index:
+            key = (f, _grid_span(index, f, idx, pl)[0])
+        else:
+            key = ("", r.get("id"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+        if len(out) >= n:
+            break
+    return out
+
+
 def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
-                merge_tables: bool = True) -> list[dict]:
+                merge_tables: bool = True, table_chars: int = 6000) -> list[dict]:
     """Расширить найденные чанки контекстом (пункт 3B).
 
     Для каждого попадания добавляет соседние чанки того же файла (±neighbors по
@@ -86,15 +239,29 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
         if f is None or idx is None or (f, idx) not in index:
             out.append(h)
             continue
-        want = set(range(idx - neighbors, idx + neighbors + 1))
-        if merge_tables and pl.get("is_table"):
-            lo = idx
-            while (f, lo - 1) in index and index[(f, lo - 1)].get("is_table"):
-                lo -= 1
-            hi = idx
-            while (f, hi + 1) in index and index[(f, hi + 1)].get("is_table"):
-                hi += 1
-            want |= set(range(lo, hi + 1))
+        if _is_grid(pl):
+            # v0.63: таблица по линиям сетки самодостаточна (название, шапка) и повторяет текст страницы; соседние
+            # по номеру куски — другие таблицы тома. Берём только куски этой же таблицы: таблица, разрезанная по
+            # строкам (table_cut), — её первый кусок и все продолжения (table_head / row_cont), по порядку.
+            # Проверка R_C (круг 2): признак row_cont стоит только у продолжения ОДНОЙ длинной строки — в томах Опочки
+            # его нет ни у одного из 512 кусков сетки, и находка была одним куском из 2–5 (таблица платы 7.5 — половина)
+            def _txt(i: int) -> str:
+                return str((index.get((f, i)) or {}).get("text") or "")
+
+            lo, hi = _grid_span(index, f, idx, pl)
+            want = set(range(lo, hi + 1))
+        else:
+            want = set(range(idx - neighbors, idx + neighbors + 1))
+            if merge_tables and pl.get("is_table"):
+                lo = idx
+                while (f, lo - 1) in index and index[(f, lo - 1)].get("is_table"):
+                    lo -= 1
+                hi = idx
+                while (f, hi + 1) in index and index[(f, hi + 1)].get("is_table"):
+                    hi += 1
+                want |= set(range(lo, hi + 1))
+            # v0.63: куски таблиц сетки в склейку других находок не входят (как если бы их в базе не было)
+            want = {i for i in want if i == idx or not _is_grid(_cell_pl(index, f, i))}
         parts, merged = [], []
         # v0.58: где в склейке сама находка и сколько в ней табличных чанков — окно фрагмента в контексте
         # ответа строится вокруг находки, а таблица показывается до конца (block1._format_context; Т11 №62:
@@ -103,28 +270,41 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
         # v0.62 (A-01): части склейки со своими страницами — метаданные (сам текст и подпись находки не меняются):
         # по ним страница цитаты «было» берётся у той части, где цитата стоит, а не у найденного чанка
         meta: list[dict] = []
+        sep = "\n…\n"
+        one_head = False
+        if _is_grid(pl) and len(want) > 1:
+            # круг 3 (Р2-01): таблица сетки целиком с ОДНОЙ шапкой — если помещается в окно таблицы; длиннее окна —
+            # куски остаются с приклеенными шапками (окно вокруг найденной строки должно нести шапку)
+            _ws = sorted(want)
+            _len = len(_txt(_ws[0])) + sum(1 + len(_grid_piece_body(_txt(i), _cell_pl(index, f, i))) for i in _ws[1:])
+            one_head = _len <= int(table_chars)
+            if one_head:
+                sep = "\n"
         for i in sorted(want):
             cell = index.get((f, i))
             if not cell or cell["id"] in used:
                 continue
             if cell.get("text"):
                 if parts:
-                    off += len("\n…\n")
+                    off += len(sep)
                 if i == idx:
                     hit_off = off
-                parts.append(cell["text"])
-                merged.append(cell["id"])
                 _cpl = cell.get("payload") if isinstance(cell.get("payload"), dict) else (pl if i == idx else {})
+                _piece = _grid_piece_body(cell["text"], _cpl) if (one_head and parts) else cell["text"]
+                parts.append(_piece)
+                merged.append(cell["id"])
                 meta.append({"id": cell["id"], "loc": str((_cpl or {}).get("loc") or ""), "page": _page_of(_cpl or {}),
-                             "start": off, "end": off + len(cell["text"])})
-                off += len(cell["text"])
+                             "start": off, "end": off + len(_piece)})
+                off += len(_piece)
                 n_tab += 1 if cell.get("is_table") else 0
         if not parts:
+            if _is_grid(pl) and index[(f, idx)].get("id") in used:
+                continue        # круг 3: эта таблица сетки уже отдана целиком — находкой другого её куска
             out.append(h)
             continue
         used.update(merged)
         new = dict(h)
-        joined = "\n…\n".join(parts)
+        joined = sep.join(parts)
         lead = len(joined) - len(joined.lstrip())
         new["text"] = joined.strip()
         new["expanded_from"] = merged
@@ -155,6 +335,8 @@ class _Corpus:
     bm25: Any = None
     by_index: dict = field(default_factory=dict)  # (file, chunk_index) -> {id,text,is_table}
     tokens: Any = None  # предвычисленные токены для BM25 (персистятся на диск)
+    has_grid: bool = False  # v0.63: в корпусе есть куски таблиц по линиям сетки (table_src = «grid»)
+    n_grid: int = 0         # … и сколько их
 
 
 def _preload_ml() -> None:
@@ -242,6 +424,8 @@ class HybridRetriever:
                 bx[(f, ci)] = {"id": cid, "text": txt, "is_table": bool(pl.get("is_table")), "payload": pl,
                                "pos": pos}
         corp.by_index = bx
+        corp.n_grid = sum(1 for pl in corp.payloads if _is_grid(pl))    # v0.63: сколько в базе кусков таблиц сетки
+        corp.has_grid = corp.n_grid > 0
 
     def file_chunks(self, project: str, file: str) -> list[dict]:
         """Чанки одного файла по порядку (v0.58): [{chunk_index, page, is_table, text}] — для поиска внутри
@@ -276,6 +460,27 @@ class HybridRetriever:
 
         def _item(c: dict, score: float) -> dict:
             return {"id": c["id"], "score": float(score), "text": c.get("text") or "", "payload": c.get("payload") or {}}
+
+        grid_on = bool(getattr(self, "_grid_on", False))
+
+        def _cut(order, cs: list[dict]) -> list:
+            """Первые candidates кусков набора по порядку. v0.63 (проверка R_C, круг 2): таблицы сетки мест кандидатов
+            не занимают и здесь — как в _dense и _bm25 (до GRID_POOL таких таблиц идут следом, сверх предела). Раньше
+            список обрезался вместе с ними: на Опочке в 39 поисках из 77 таблицы сетки заняли 166 мест текстовых
+            кандидатов (в одном списке — до 7 из 16). В базе без таблиц сетки — прежний срез."""
+            if not grid_on:
+                return list(order[:candidates])
+            text, grid = [], []
+            for i in order:
+                if _is_grid(cs[i].get("payload")):
+                    if len(grid) < GRID_POOL:
+                        grid.append(i)
+                elif len(text) < candidates:
+                    text.append(i)
+                if len(text) >= candidates and len(grid) >= GRID_POOL:
+                    break
+            return text + grid
+
         normalize = bool(self.cfg.get("retrieval.rrf_normalize_dense", True))
         dv, cells_d = None, cells
         try:
@@ -295,7 +500,7 @@ class HybridRetriever:
                 for q in queries:
                     qv = _np.asarray(self.embedder.embed_queries([q])[0], dtype=_np.float32)
                     sc = dv @ qv
-                    order = _np.argsort(-sc, kind="stable")[:candidates]
+                    order = _cut(_np.argsort(-sc, kind="stable"), cells_d)
                     lists.append([_item(cells_d[i], sc[i]) for i in order])
                     weights.append(float(self.cfg.get("retrieval.dense_weight", 1.0)))
                     groups.append("dense" if normalize else "flat")
@@ -305,7 +510,7 @@ class HybridRetriever:
             scores = corp.bm25.get_scores(_tok(query))
             ranked = sorted(range(len(cells)), key=lambda i: -float(scores[cells[i]["pos"]]) if "pos" in cells[i] else 0.0)
             lists.append([_item(cells[i], scores[cells[i]["pos"]] if "pos" in cells[i] else 0.0)
-                          for i in ranked[:candidates]])
+                          for i in _cut(ranked, cells)])
             weights.append(float(self.cfg.get("retrieval.bm25_weight", 1.0)))
             groups.append("bm25")
         return lists, weights, groups
@@ -336,7 +541,12 @@ class HybridRetriever:
         if corp.texts and self.cfg.get("retrieval.use_bm25", True):
             try:
                 from rank_bm25 import BM25Okapi
-                corp.bm25 = BM25Okapi(corp.tokens)
+                # v0.63 (проверка R_C, круг 2): статистика слов — без таблиц сетки (см. _Bm25NoGridStats)
+                grid = [k for k, pl in enumerate(corp.payloads) if _is_grid(pl)]
+                if 0 < len(grid) < len(corp.tokens) and int(self.cfg.get("retrieval.grid_tables_extra", 1)) >= 0:
+                    corp.bm25 = _Bm25NoGridStats(corp.tokens, grid)
+                else:
+                    corp.bm25 = BM25Okapi(corp.tokens)
             except Exception:  # noqa: BLE001
                 corp.bm25 = None
 
@@ -424,14 +634,25 @@ class HybridRetriever:
                sections, exclude_sections) -> list[dict]:
         qv = self.embedder.embed_queries([query])[0]
         ff = getattr(self, "_files_filter", None)
-        hits = self.store.search(project, qv, top=candidates * (4 if ff else 1),
+        grid_on = bool(getattr(self, "_grid_on", False))
+        base = candidates * (4 if ff else 1)
+        # v0.63: в базе с таблицами сетки запрашиваем с запасом на все такие таблицы (их может оказаться впереди
+        # сколько угодно, в том числе из других томов) — мест текстовых кандидатов они не занимают
+        hits = self.store.search(project, qv,
+                                 top=base + (min(int(getattr(self, "_grid_n", 0)), GRID_FETCH_MAX) if grid_on else 0),
                                  sections=sections, exclude_sections=exclude_sections)
+        grid: list[dict] = []
+        if grid_on:
+            grid = [h for h in hits if _is_grid(h.get("payload"))]
+            hits = [h for h in hits if not _is_grid(h.get("payload"))][:base]     # как запрос top=base без таблиц сетки
         inactive = self._inactive(project)
         if inactive:
             hits = [h for h in hits if (h.get("payload") or {}).get("file") not in inactive]
+            grid = [h for h in grid if (h.get("payload") or {}).get("file") not in inactive]
         if ff:
             hits = [h for h in hits if (h.get("payload") or {}).get("file") in ff][:candidates]
-        return hits
+            grid = [h for h in grid if (h.get("payload") or {}).get("file") in ff]
+        return hits + grid[:GRID_POOL]
 
     def _bm25(self, project: str, query: str, *, candidates: int,
               sections, exclude_sections) -> list[dict]:
@@ -447,6 +668,8 @@ class HybridRetriever:
         sset = set(sections) if sections else None
         xset = set(exclude_sections) if exclude_sections else None
         inactive = self._inactive(project)
+        grid_on = bool(getattr(self, "_grid_on", False))
+        n_grid = 0
         for i in order:
             if float(scores[i]) <= 0.0:
                 break  # порядок убывающий: дальше только нерелевантные (нулевые)
@@ -461,9 +684,14 @@ class HybridRetriever:
             ff = getattr(self, "_files_filter", None)
             if ff and pl.get("file") not in ff:
                 continue
+            if grid_on and _is_grid(pl):                 # v0.63: таблица сетки места кандидата не занимает
+                if n_grid < GRID_POOL:
+                    out.append({"id": corp.ids[i], "score": float(scores[i]), "text": corp.texts[i], "payload": pl})
+                    n_grid += 1
+                continue
             out.append({"id": corp.ids[i], "score": float(scores[i]),
                         "text": corp.texts[i], "payload": pl})
-            if len(out) >= candidates:
+            if len(out) - n_grid >= candidates:
                 break
         return out
 
@@ -554,6 +782,16 @@ class HybridRetriever:
                 sigs[dup_at] = sh
         return kept
 
+    def _grid_pick(self, project: str, extra: list[dict], n: int) -> list[dict]:
+        """Не больше n таблиц сетки сверх мест, и это разные таблицы (_grid_distinct). Одна таблица — прежний срез."""
+        if n <= 1 or len(extra) <= 1:
+            return extra[:n]
+        try:
+            index = self._load_corpus(project).by_index
+        except Exception:  # noqa: BLE001
+            index = None
+        return _grid_distinct(extra, index or {}, n)
+
     # ---- public API ------------------------------------------------------
     def search(self, project: str, query: str, *, top: int | None = None,
                candidates: int | None = None, sections: list[str] | None = None,
@@ -567,6 +805,18 @@ class HybridRetriever:
         chunks — набор (file, chunk_index): искать только среди них (v0.58: приложение тома, лист по штампу)."""
         top = top or int(self.cfg.get("retrieval.top_k", 8))
         self._files_filter = set(files) if files else None
+        # v0.63: таблицы по линиям сетки повторяют текст своих страниц — мест текстовых находок не занимают.
+        # retrieval.grid_tables_extra: сколько таких таблиц добавить СВЕРХ мест (0 — не добавлять; −1 — прежнее
+        # поведение: таблицы сетки наравне с текстом). В базе без таблиц сетки поиск идёт прежним путём.
+        grid_extra = int(self.cfg.get("retrieval.grid_tables_extra", 1))
+        self._grid_on, self._grid_n = False, 0
+        if grid_extra >= 0:
+            try:
+                self._grid_n = int(getattr(self._load_corpus(project), "n_grid", 0) or 0)
+                self._grid_on = self._grid_n > 0
+            except Exception:  # noqa: BLE001
+                self._grid_on, self._grid_n = False, 0
+        grid_on = self._grid_on
         candidates = candidates or int(self.cfg.get("retrieval.candidates", 60))
         use_expansion = self.cfg.get("retrieval.use_query_expansion", True) if use_expansion is None else use_expansion
 
@@ -608,6 +858,13 @@ class HybridRetriever:
                 weights.append(float(self.cfg.get("retrieval.bm25_weight", 1.0)))
                 groups.append("bm25")
 
+        g_fused: list[dict] = []
+        if grid_on:
+            g_lists = [[it for it in lst if _is_grid(it.get("payload"))] for lst in lists]
+            lists = [[it for it in lst if not _is_grid(it.get("payload"))] for lst in lists]
+            if grid_extra > 0 and any(g_lists):
+                g_fused = self._rrf(g_lists, k=int(self.cfg.get("retrieval.rrf_k", 60)),
+                                    weights=weights, groups=groups)[:GRID_POOL]
         fused = self._rrf(lists, k=int(self.cfg.get("retrieval.rrf_k", 60)),
                           weights=weights, groups=groups)
         # опциональный near-dup фильтр (версии одного тома) — до реранка
@@ -617,9 +874,29 @@ class HybridRetriever:
         pool = fused[: max(candidates, top)]
 
         if self.cfg.get("retrieval.use_rerank", True) and pool:
-            results = self.reranker.rerank(query, pool, top=top)
+            if g_fused:
+                # одна оценка на всех: порядок текстовых находок от присутствия таблиц не зависит (оценка — по паре)
+                ranked = self.reranker.rerank(query, pool + g_fused, top=len(pool) + len(g_fused))
+                results = [r for r in ranked if not _is_grid(r.get("payload"))][:top]
+                floor = results[-1].get("rerank_score") if len(results) >= top else None
+                # проверка R_C (круг 2): таблица сверх мест — только если она сама по теме запроса. Порог «не хуже
+                # последней текстовой находки» этого не даёт, когда текстовые находки случайные (том-адресат всегда
+                # отдаёт три лучших, хотя бы с оценкой 0,002): на Опочке 9 из 29 добавленных таблиц имели оценку
+                # ниже 0,04 (треть знаков всех таблиц сетки в контексте). retrieval.grid_tables_min_score, 0 — без порога
+                g_min = float(self.cfg.get("retrieval.grid_tables_min_score", 0.1))
+                extra = [r for r in ranked if _is_grid(r.get("payload"))
+                         and (floor is None or r.get("rerank_score") is None
+                              or r["rerank_score"] >= floor)
+                         and (r.get("rerank_score") is None or r["rerank_score"] >= g_min)]
+                results += self._grid_pick(project, _grid_near_text(extra, results), grid_extra)
+            else:
+                results = self.reranker.rerank(query, pool, top=top)
         else:
             results = pool[:top]
+            if g_fused:
+                floor = results[-1].get("rrf_score", 0.0) if len(results) >= top else None
+                results += self._grid_pick(project, [g for g in g_fused if floor is None
+                                                     or g.get("rrf_score", 0.0) >= floor], grid_extra)
 
         # расширение контекста соседями + склейка таблиц (пункт 3B)
         if self.cfg.get("retrieval.expand_context", True) and results:
@@ -628,6 +905,9 @@ class HybridRetriever:
                 results, corp.by_index,
                 neighbors=int(self.cfg.get("retrieval.context_neighbors", 1)),
                 merge_tables=bool(self.cfg.get("retrieval.merge_tables", True)),
+                # окно фрагмента-таблицы в контексте ответа (block1._format_context): целая таблица сетки с одной шапкой
+                table_chars=(int(self.cfg.get("retrieval.table_snippet_chars", 0) or 0)
+                             or 2 * int(self.cfg.get("retrieval.snippet_chars", 3000))),
             )
         return results
 

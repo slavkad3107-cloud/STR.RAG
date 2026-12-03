@@ -208,9 +208,14 @@ def build_chunks(*, project: str, file_rel: str, section_code: str,
         page_no = _page_number(loc)
         # Таблицы НЕ режем по смыслу (их собирает merge_tables при поиске) —
         # семантический режим применяем только к сплошному тексту.
+        row_cont: list[bool] = []           # v0.63: кусок таблицы продолжает строку предыдущего (строка длиннее куска)
+        glued: dict[int, str] = {}          # v0.63: номер куска → приклеенная к нему шапка (для склейки)
         if mode == "semantic" and not is_table:
             pieces = chunk_text_semantic(page.get("text", ""), target_tokens=target_tokens,
                                          chars_per_token=chars_per_token, min_chunk=min_chunk)
+        elif is_table:
+            # v0.63 (C-06): таблица режется по ЦЕЛЫМ строкам, без перекрытия — продолжение не начинается с обрывка строки
+            pieces, row_cont = chunk_table_rows(page.get("text", ""), size=size, min_chunk=min_chunk)
         else:
             pieces = chunk_text(page.get("text", ""), size=size, overlap=overlap, min_chunk=min_chunk)
         # Длинная таблица разрезана на несколько чанков → куски-продолжения теряли
@@ -221,13 +226,16 @@ def build_chunks(*, project: str, file_rel: str, section_code: str,
             # v0.62 (аудит, C-06): шапка — первая строка таблицы с двумя и более ячейками-словами, не рамка листа; раньше
             # бралась первая строка вообще — у 97 % продолжений Опочки это номер листа («|  | 96», «227») или надпись штампа
             _header = table_header(normalize_text(page.get("text", "") or ""))
-            if _header and len(_header) <= 400:
-                pieces = [pieces[0]] + [
-                    (p if p.lstrip().startswith(_header)
-                     else f"{_header}\n(продолжение таблицы)\n{p}")
-                    for p in pieces[1:]
-                ]
-        for piece in pieces:
+            # v0.63: загрузчик знает шапку таблицы (подпись + строки шапки, в т. ч. из двух строк) — она точнее
+            _own = normalize_text(str(page.get("header") or ""))
+            if _own and len(_own) <= 600:
+                _header = _own
+            if _header and len(_header) <= (600 if _own else 400):
+                for _k in range(1, len(pieces)):
+                    if not pieces[_k].lstrip().startswith(_header):
+                        pieces[_k] = f"{_header}\n(продолжение таблицы)\n{pieces[_k]}"
+                        glued[_k] = _header
+        for _pi, piece in enumerate(pieces):
             cid = deterministic_id(file_rel, loc, str(idx), piece)
             try:
                 norm_refs = find_references(piece)
@@ -251,6 +259,18 @@ def build_chunks(*, project: str, file_rel: str, section_code: str,
                     "chunk_index": idx,
                 },
             }
+            if is_table and page.get("origin"):
+                # v0.63: таблица найдена по линиям сетки страницы PDF и повторяет её текст («grid») — потребители
+                # «текста страницы» (сверка значений генерации) такие куски не добавляют к тексту страницы
+                chunk["payload"]["table_src"] = str(page["origin"])
+            if is_table and len(pieces) > 1:
+                # v0.63: как разрезана таблица — для склейки кусков (uprza_emissions.stitch_chunks): строки целые,
+                # шапка этого куска названа; у кусков прежних индексов этих полей нет — склейка работает по-старому
+                chunk["payload"]["table_cut"] = "rows"
+                if _pi in glued:
+                    chunk["payload"]["table_head"] = glued[_pi]
+                if _pi < len(row_cont) and row_cont[_pi]:
+                    chunk["payload"]["row_cont"] = True
             if ctx_prefix:
                 chunk["embed_text"] = f"{ctx_prefix}\n{piece}"  # для эмбеддинга
                 chunk["payload"]["ctx"] = ctx_prefix            # для BM25-корпуса
@@ -276,3 +296,66 @@ def table_header(text: str, max_lines: int = 6) -> str:
         if len(good) >= 2 and len(_STAMP_WORD_RX.findall(s)) < 2:
             return s
     return ""
+
+
+# ───────────── v0.63 (C-06): таблица режется по целым строкам ─────────────
+def chunk_table_rows(text: str, *, size: int = 1200, min_chunk: int = 80) -> tuple[list[str], list[bool]]:
+    """Текст таблицы («ячейка | ячейка | …» по строке) → (куски, признаки «кусок продолжает строку предыдущего»).
+    Куски собираются из ЦЕЛЫХ строк до size знаков, без перекрытия: раньше таблица резалась по знакам с перекрытием
+    200, и 3 727 продолжений корпуса Опочки начинались с обрывка строки — числа под приклеенной шапкой не совпадали с
+    графами. Строка длиннее size (ячейки с длинным текстом) режется по границе ячеек или по пробелу, её части помечаются. Короткий
+    хвост (меньше min_chunk) присоединяется к предыдущему куску, а не выбрасывается («Итого: …» под таблицей)."""
+    text = normalize_text(text)
+    if not text:
+        return [], []
+    if len(text) <= size:
+        return [text], [False]
+    pieces: list[str] = []
+    cont: list[bool] = []
+    buf = ""
+    for ln in text.split("\n"):
+        if len(ln) > size:
+            if buf:
+                pieces.append(buf)
+                cont.append(False)
+                buf = ""
+            parts = _split_long_row(ln, size)
+            pieces += parts
+            cont += [False] + [True] * (len(parts) - 1)
+            continue
+        if buf and len(buf) + 1 + len(ln) > size:
+            pieces.append(buf)
+            cont.append(False)
+            buf = ln
+        else:
+            buf = (buf + "\n" + ln) if buf else ln
+    if buf:
+        if pieces and len(buf) < min_chunk and len(pieces[-1]) + 1 + len(buf) <= size * 1.5:
+            pieces[-1] += "\n" + buf
+        else:
+            pieces.append(buf)
+            cont.append(False)
+    return pieces, cont
+
+
+def _split_long_row(ln: str, size: int) -> list[str]:
+    """Строка таблицы длиннее куска → части не длиннее size: по границе ячеек (« | »), иначе по пробелу; части,
+    соединённые пробелом, дают исходную строку."""
+    parts: list[str] = []
+    start, n = 0, len(ln)
+    while n - start > size:
+        lo, hi = start + size // 2, start + size
+        cut = ln.rfind(" | ", lo, hi)
+        if cut < 0:
+            cut = ln.rfind(" ", lo, hi)
+        if cut < 0:
+            cut = ln.rfind(" ", start + 1, hi)
+        if cut <= start:
+            parts.append(ln[start:hi])          # без единого пробела на size знаков — режем как есть
+            start = hi
+            continue
+        parts.append(ln[start:cut])
+        start = cut + 1
+    if start < n:
+        parts.append(ln[start:])
+    return parts

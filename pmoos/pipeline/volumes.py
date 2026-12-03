@@ -172,7 +172,7 @@ def _best_window(was_n: str, text: str) -> str:
                 best, best_cov = win, cov
             if cov >= 0.999:
                 break
-    return best.strip()
+    return _trim_outer_lines(best.strip(), gw)      # v0.63: без чужих строк по краям (таблицы, штамп листа)
 
 
 def verify_was(was: str, hits: list[dict], threshold: float = 0.85) -> dict:
@@ -369,8 +369,10 @@ def _project_corpus(project: str) -> dict:
         # тома самого раздела (неисправленные ООС) — НЕ источник подтверждения: в них могут
         # быть те же ошибки, что и в «стало» (аудит Opus 25.09: «ст. 87» подтверждалась томом)
         oos_files = set(oos_volumes(project, "OOS").values())
+        # v0.63: таблица по линиям сетки (table_src = «grid») повторяет текст своей страницы — в текст проекта и
+        # страниц не входит: после переиндексации тома он тот же, что был
         kept_ = [(t or "", (pl or {}).get("file") or "") for t, pl in zip(data.get("texts") or [], data.get("payloads") or [])
-                 if (pl or {}).get("file") not in oos_files]
+                 if (pl or {}).get("file") not in oos_files and (pl or {}).get("table_src") != "grid"]
         texts_ = [t for t, _f in kept_]
         text = decode_garbled(" ".join(texts_))           # декодер посимвольный — смещения сохраняются
         # начало каждого фрагмента и его пусковой комплекс — чтобы число подтверждалось документами
@@ -390,7 +392,7 @@ def _project_corpus(project: str) -> dict:
             if pg is None:
                 mm = re.search(r"\d+", str(pl.get("loc") or ""))
                 pg = int(mm.group(0)) if mm else None
-            if pl.get("file") and isinstance(pg, int):
+            if pl.get("file") and isinstance(pg, int) and pl.get("table_src") != "grid":
                 pages.setdefault((pl["file"], pg), []).append(decode_garbled(t or ""))
         rec["pages"] = pages
     except Exception:  # noqa: BLE001
@@ -5682,3 +5684,77 @@ def page_refs_in_shall(a: dict, shall: str, tok: str = "") -> list[dict]:
     fields = {"edit_shall", f"volume_edits.{tok}.edit_shall"}
     return [r for r in (a.get(PAGE_REF_FIELD) or []) if isinstance(r, dict) and r.get("field") in fields
             and str(r.get("ref") or "") and str(r["ref"]) in (shall or "")]
+
+
+# ───────────── v0.63 (линза C, замечание итоговой проверки): «было» без чужих строк по краям ─────────────
+# _best_window берёт фрагмент «по предложениям», а предложение кончается только на «. », «; », «: ». В строках таблицы
+# (ячейка — строка, знаков препинания нет) «предложение» тянулось от последней точки выше до первой точки ниже: «было»
+# из двух ячеек после проверки становилось восемью строками — «и дата» (обрывок штампа «Подп. и дата»), подпись
+# таблицы, вся шапка, обе ячейки и соседняя третья. Такое «было» показывалось пользователю и шло в план правок: замена
+# по нему затёрла бы подпись и шапку таблицы (её останавливали только сторожа записи тома). Теперь крайние строки
+# фрагмента, в которых нет ни слова цитаты, отбрасываются — но только по «жёсткому» переводу строки (_hard_break):
+# длинная строка сплошного текста продолжается на следующей, и такое предложение остаётся целым, как раньше.
+WINDOW_WRAP_LINE = 60          # строка не короче — обычная строка сплошного текста (перенос по ширине страницы)
+
+
+_WINDOW_HYPHEN_END_RX = re.compile(r"[А-Яа-яЁёA-Za-z]-$")
+_WINDOW_NUMBER_LINE_RX = re.compile(r"[\d\s.,%+\-–—]*\d[\d\s.,%+\-–—]*")
+
+
+def _hard_break(prev_line: str, next_line: str = "") -> bool:
+    """Перевод строки между prev_line и next_line — граница (конец фразы / ячейки), а не перенос по ширине страницы.
+    Не граница (круг 2, R63C-03): длинная строка сплошного текста; перенос слова («павиль-» / «онов»); строка,
+    продолженная со строчной буквы («Проектом предусмотрено» / «устройство …», «Демонтаж ж/б» / «плит крыши»).
+    Строка из одного числа — ячейка таблицы: после неё граница всегда («6,418564188» / «в том числе твердых : 5»)."""
+    s = (prev_line or "").strip()
+    if not s or s[-1] in ".!?;:":
+        return True
+    if len(s) >= WINDOW_WRAP_LINE:
+        return False
+    if _WINDOW_HYPHEN_END_RX.search(s[-3:]):
+        return False
+    if _WINDOW_NUMBER_LINE_RX.fullmatch(s):
+        return True
+    nx = (next_line or "").lstrip()
+    return not (nx[:1].isalpha() and nx[:1].islower())
+
+
+def _trim_outer_lines(win: str, gw: set) -> str:
+    """Фрагмент-цитата без крайних строк, в которых нет слов цитаты (см. комментарий выше). gw — тройки слов цитаты."""
+    lines = win.split("\n")
+    n = len(lines)
+    if n < 2 or not gw:
+        return win
+
+    def cov(lo: int, hi: int) -> int:
+        return len(gw & _grams(normalize("\n".join(lines[lo:hi]))))
+
+    full = cov(0, n)
+    if not full:
+        return win
+    # границы, по которым фрагмент можно начать / закончить: «жёсткий» перевод строки перед строкой k (круг 2,
+    # R63C-03: начало и конец — на любой жёсткой границе, а не только после череды коротких строк: иначе фрагмент
+    # начинался с половины слова «онов (…» или терял начало предложения из конца предыдущей строки)
+    hard = [False] + [_hard_break(lines[k - 1], lines[k]) for k in range(1, n)]
+    starts = [0] + [k for k in range(1, n) if hard[k]]
+    # самое позднее начало, при котором покрытие цитаты не падает (покрытие по сдвигу не растёт — деление пополам)
+    a, b = 0, len(starts) - 1
+    while a < b:
+        m = (a + b + 1) // 2
+        if cov(starts[m], n) == full:
+            a = m
+        else:
+            b = m - 1
+    lo = starts[a]
+    ends = [k for k in range(lo + 1, n) if hard[k]] + [n]
+    a, b = 0, len(ends) - 1
+    while a < b:
+        m = (a + b) // 2
+        if cov(lo, ends[m]) == full:
+            b = m
+        else:
+            a = m + 1
+    hi = ends[a]
+    if (lo, hi) == (0, n) or cov(lo, hi) != full:
+        return win
+    return "\n".join(lines[lo:hi]).strip()

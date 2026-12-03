@@ -266,6 +266,12 @@ def stitch_chunks(chunks: list[dict]) -> dict[str, list[tuple[int | None, str, b
     for (f, pg, _loc, is_t), cs in groups.items():
         cs.sort(key=lambda c: _int(c.get("chunk_index")))
         pieces = [str(c.get("text") or "") for c in cs]
+        if is_t and any(c.get("table_cut") == "rows" for c in cs):
+            # v0.63: индекс новой версии — таблица разрезана по целым строкам без перекрытия, у куска записана его
+            # приклеенная шапка (chunking.build_chunks): снимается ровно она, куски соединяются переводом строки
+            by_file.setdefault(f, []).append((pg if pg is not None else -1, _int(cs[0].get("chunk_index")), is_t,
+                                              _join_row_pieces(cs), _loc))
+            continue
         if is_t and len(pieces) > 1:   # к продолжению таблицы приклеена шапка — снимаем перед склейкой
             head = next((ln.strip() for ln in pieces[0].splitlines() if ln.strip()), "")
             # v0.62 (аудит, C-06): индекс новой версии приклеивает шапку таблицы (chunking.table_header), прежний — первую
@@ -283,6 +289,30 @@ def stitch_chunks(chunks: list[dict]) -> dict[str, list[tuple[int | None, str, b
     for f, units in by_file.items():
         units.sort(key=lambda u: (u[0], u[1]))
         out[f] = [(pg if pg >= 0 else None, text, is_t, loc) for pg, _ci, is_t, text, loc in units]
+    return out
+
+
+def _join_row_pieces(cs: list[dict]) -> str:
+    """Куски таблиц одной единицы (индекс v0.63: «table_cut» = «rows») → текст единицы: приклеенная к продолжению шапка
+    («table_head» + «(продолжение таблицы)») снята, куски соединены переводом строки, части одной длинной строки
+    («row_cont») — пробелом. Куски без этих полей (таблица той же страницы из одного куска) идут как есть."""
+    out = ""
+    prev = None
+    for c in cs:
+        p = str(c.get("text") or "")
+        th = str(c.get("table_head") or "")
+        mark = f"{th}\n(продолжение таблицы)\n" if th else ""
+        if mark and p.startswith(mark):
+            p = p[len(mark):]
+        if c.get("table_cut") != "rows" and prev is not None and p == prev:
+            continue                   # повтор целой таблицы подряд (как и раньше — один раз)
+        prev = p
+        if not out:
+            out = p
+        elif c.get("row_cont"):
+            out = out + " " + p
+        else:
+            out = out + "\n" + p
     return out
 
 
@@ -636,16 +666,29 @@ def _block_status(rows: list[dict], total: dict | None) -> str:
 _TABLE_SEP_RX = re.compile(r"\s*\|\s*")
 
 
-def _table_unit_lines(text: str) -> list[str]:
+_OLD_DOCX_TABLE_LOC_RX = re.compile(r"\s*таблица\s+\d+\s*", re.I)                    # загрузчик до v0.63: «таблица 13»
+_DOCX_TABLE_LOC_RX = re.compile(r"\s*абз\.\s*~?\s*\d+\s*\(таблица\s+\d+(?:\.\d+){0,3}\)\s*", re.I)   # v0.63: «абз. ~492 (таблица 13)», вложенная — «(таблица 13.1)»
+
+
+def merged_repeats(loc: str) -> bool:
+    """Повторяет ли загрузчик текст объединённой ячейки в каждой её графе: да — таблицы DOCX индекса до v0.63 (место
+    «таблица K») и единицы без места; нет — таблицы DOCX v0.63 и листы XLSX (там одинаковые соседние ячейки — это два
+    настоящих значения: «65,096 | 65,096», и убирать «повтор» нельзя — строка теряла значение)."""
+    loc = str(loc or "")
+    return not loc.strip() or bool(_OLD_DOCX_TABLE_LOC_RX.fullmatch(loc))
+
+
+def _table_unit_lines(text: str, dedup: bool = True) -> list[str]:
     """Отдельная таблица файла (DOCX/XLSX: строки «ячейка | ячейка | …») → строки, как в тексте PDF:
     код и наименование — в одну строку («0301 Азота диоксид»), остальные ячейки — по одной в строке;
-    повторы объединённых ячеек («Земляные работы | Земляные работы | …») и пустые ячейки убираются."""
+    пустые ячейки убираются; повторы объединённых ячеек («Земляные работы | Земляные работы | …») — только при
+    dedup (см. merged_repeats)."""
     out: list[str] = []
     for row in (text or "").splitlines():
         cells: list[str] = []
         for c in _TABLE_SEP_RX.split(row):
             c = c.strip()
-            if c and (not cells or c != cells[-1]):
+            if c and (not dedup or not cells or c != cells[-1]):
                 cells.append(c)
         if len(cells) >= 2 and re.fullmatch(r"\d{4}", cells[0]) and re.match(r"[A-Za-zА-Яа-яЁё]", cells[1]):
             cells = [cells[0] + " " + cells[1]] + cells[2:]
@@ -833,6 +876,8 @@ def _scan_lines(lines: list[tuple], known: set[str], sheets: dict[int, str], st:
                         row["name"] = (row["name"][:-1] + t) if re.search(r"[А-Яа-яЁё]-$", row["name"]) \
                             else (row["name"] + (", " if row.get("_comma") else " ") + t)
                     break
+                else:                      # v0.63: хвост может стоять в следующей таблице Word (_take_name_tail)
+                    row["_tail_sep"] = ", " if row.get("_comma") else " "
             row.pop("_comma", None)
             i = j
             continue
@@ -865,6 +910,8 @@ def scan_document(units: list[tuple], known: set[str] | None = None) -> dict:
     текста страницы) вида «Перечень» разбираются: ячейки «|» → строки; период — по тексту самой таблицы
     (подпись в DOCX стоит в абзацах, с таблицей не связана), иначе «период не указан»."""
     known = known if known is not None else _known_codes()
+    if any(u[2] and len(u) > 3 and _DOCX_TABLE_LOC_RX.fullmatch(str(u[3] or "")) for u in units):
+        return _scan_placed(units, known)      # v0.63 (C-09): том DOCX — текст и таблицы в порядке документа
     lines: list[tuple] = []
     sheets: dict[int, str] = {}
     text_pages = {u[0] for u in units if not u[2] and u[0] is not None}
@@ -888,7 +935,7 @@ def scan_document(units: list[tuple], known: set[str] | None = None) -> dict:
     tables_info: list[dict] = []
     base = len(lines)
     for page, loc, text in tables:
-        tl = _table_unit_lines(text)
+        tl = _table_unit_lines(text, dedup=merged_repeats(loc))     # v0.63: лист XLSX — без «склейки» ячеек
         n_codes = sum(1 for s in tl if _row_start(s, known))
         if not n_codes:
             continue
@@ -907,6 +954,8 @@ def scan_document(units: list[tuple], known: set[str] | None = None) -> dict:
         info["parsed"], info["rows"] = True, len(t_rows)
         rows += t_rows
         blocks.update(t_blocks)
+    for r in rows:
+        r.pop("_tail_sep", None)       # v0.63: служебная пометка _scan_lines
     rows = _drop_repeats(rows)
     # контроль блоков «Перечня» по их итогам «Всего веществ»
     by_block: dict[int, list[dict]] = {}
@@ -924,6 +973,124 @@ def scan_document(units: list[tuple], known: set[str] | None = None) -> dict:
             r["status"] = ("не сверялось: таблица без итога «Всего веществ»" if r.get("table")
                            else "не сверялось: подпись таблицы не найдена")
     return {"rows": rows, "blocks": blocks, "iza": _iza_mentions(lines), "sheets": sheets, "tables": tables_info}
+
+
+def _take_name_tail(last: dict | None, tl: list[str]) -> list[str]:
+    """Наименование последней разобранной строки оборвано на открытой скобке («…оксометан,»), а его хвост
+    («метиленоксид)») — первая строка данных следующей таблицы Word (разрыв страницы посреди строки): хвост дописывается
+    к наименованию и убирается из строк таблицы (иначе он становился «заголовком этапа»)."""
+    if not last or "_tail_sep" not in last or last["name"].count("(") <= last["name"].count(")"):
+        return tl
+    for k, s in enumerate(tl[:40]):
+        t = s.strip()
+        if not t or _table_noise(t):
+            continue
+        if re.match(r"[а-яё]", t) and ")" in t and len(t) <= 60 and not _NUM_RX.match(t):
+            last["name"] = (last["name"][:-1] + t) if re.search(r"[А-Яа-яЁё]-$", last["name"]) \
+                else (last["name"] + last["_tail_sep"] + t)
+            return tl[:k] + tl[k + 1:]
+        break
+    return tl
+
+
+def _scan_placed(units: list[tuple], known: set[str]) -> dict:
+    """Том DOCX нового загрузчика (v0.63, C-09): таблицы стоят на своих местах («абз. ~N (таблица K)»), поэтому текст и
+    таблицы читаются ОДНИМ потоком с одним состоянием — как текст PDF, где ячейки таблицы и так идут строками страницы:
+    подпись и период берутся из текста над таблицей, таблица-перечень продолжается через несколько таблиц Word подряд
+    (том после конвертера: таблица на каждой странице своя) и через текст между ними, как через разрыв страницы PDF.
+    Внутри таблицы действует терпимый разбор отдельной таблицы (шапка — по словам, заголовок этапа — одна ячейка).
+    Таблица с кодами веществ, но не «Перечень» (ПДК, фон, параметры источников), не разбирается — как и раньше."""
+    sheets: dict[int, str] = {}
+    st = _State()
+    uid = itertools.count(1)
+    rows: list[dict] = []
+    blocks: dict[int, dict] = {}
+    tables_info: list[dict] = []
+    flow: list[tuple] = []         # все строки документа подряд: текст и ячейки таблиц (для номеров ИЗА)
+    seg: list[tuple] = []          # строки текста до очередной таблицы
+
+    def flush() -> None:
+        nonlocal seg
+        if not seg:
+            return
+        ls = _join_broken_exponents(seg)
+        r, b = _scan_lines(ls, known, sheets, st, uid, pos_base=len(flow))
+        rows.extend(r)
+        blocks.update(b)
+        flow.extend(ls)
+        seg = []
+
+    for u in units:
+        page, text, is_table = u[0], u[1], u[2]
+        loc = u[3] if len(u) > 3 else ""
+        if not is_table:
+            ls, sheet_no = _strip_stamp((text or "").splitlines())
+            if sheet_no and page is not None:
+                sheets.setdefault(page, sheet_no)
+            seg += [(page, ln.rstrip()) for ln in ls]
+            continue
+        flush()
+        tl = _table_unit_lines(text, dedup=merged_repeats(loc))
+        n_codes = sum(1 for s in tl if _row_start(s, known))
+        first = [s.strip() for s in tl if s.strip()][:2]
+        own_cap = bool(first) and bool(_TABLE_CAP_RX.match(first[0]) or _LIST_CAP_RX.match(first[0]))
+        is_list = bool(n_codes) and _looks_like_list_table(tl)
+        row_first = bool(first) and bool(_row_start(first[0], known) or _TOTAL_RX.match(first[0])
+                                         or _SUBTOTAL_RX.match(first[0])
+                                         or (len(first) > 1 and _row_start(first[1], known)))
+        cont = not own_cap and st.table_open and st.table_is_list and (is_list or row_first)
+        info = {"loc": loc, "page": page, "code_rows": n_codes, "parsed": False, "rows": 0, "placed": True}
+        if cont:
+            # продолжение перечня, начатого выше (текстом или предыдущей таблицей Word): этап/год, итоги, подпись — общие
+            tl = _take_name_tail(rows[-1] if rows else None, tl)
+            info["continues"] = True
+        elif is_list:
+            if not own_cap:
+                if not (st.table_open and st.table_no and len(flow) - st.table_pos <= 12):
+                    # ни своей подписи, ни подписи «Таблица N» в ближайших строках текста — таблица без названия
+                    st.table, st.table_no, st.table_period = f"{loc or 'таблица'} (отдельная таблица файла)", "", ""
+                st.table_is_list = True
+                st.table_period = _period_of(" ".join(tl[:12])) or st.table_period
+                if st.table_period:
+                    st.last_phrase = st.table_period
+                st.table_open, st.table_pos, st.sheet = True, len(flow) - 1, ""
+                st.block_uid = next(uid)
+                st.block, st.block_kind, st.year = "", "", ""
+                st.expect_block, st.pending, st.unexplained = True, [], 0
+            else:                  # период — по своей подписи и шапке, иначе по тексту над таблицей
+                st.table_period = _period_of(" ".join(tl[:12]))
+        if cont or is_list:
+            st.standalone = True
+            t_rows, t_blocks = _scan_lines([(page, s) for s in tl], known, sheets, st, uid, pos_base=len(flow))
+            st.standalone = False
+            rows.extend(t_rows)
+            blocks.update(t_blocks)
+            info["parsed"], info["rows"] = True, len(t_rows)
+            info["caption"] = st.table if st.table_no else ""
+        elif len([s for s in (text or "").splitlines() if "|" in s]) >= 2 and not st.sheet:
+            st.table_open = False              # другая таблица: перечень выше закончился
+        if n_codes or info["parsed"]:
+            tables_info.append(info)
+        flow.extend((page, s) for s in tl)
+    flush()
+    for r in rows:
+        r.pop("_tail_sep", None)
+    rows = _drop_repeats(rows)
+    by_block: dict[int, list[dict]] = {}
+    for r in rows:
+        if r["kind"] in (KIND_LIST, KIND_TOTAL):
+            by_block.setdefault(r["block"], []).append(r)
+    for bid, brs in by_block.items():
+        stt = _block_status(brs, blocks.get(bid))
+        for r in brs:
+            r["status"] = stt
+    for r in rows:
+        if r["kind"] == KIND_SHEET:
+            r["status"] = "справочно: расчёт одного источника — с итогом таблицы не сверяется"
+        elif r["kind"] == KIND_OTHER:
+            r["status"] = ("не сверялось: таблица без итога «Всего веществ»" if r.get("table")
+                           else "не сверялось: подпись таблицы не найдена")
+    return {"rows": rows, "blocks": blocks, "iza": _iza_mentions(flow), "sheets": sheets, "tables": tables_info}
 
 
 def parse_emission_rows(text: str) -> list[dict]:
@@ -992,8 +1159,9 @@ def collect_from_chunks(chunks: list[dict], files: list[str] | None = None) -> t
         tables += [dict(t, file=f) for t in res.get("tables") or []]
         for z, pg, hint, how, rng in res["iza"]:
             it = iza.setdefault((f, z), {"file": f, "iza": z, "name": "", "pages_text": set(),
-                                         "pages_params": set(), "ranges": set(), "single": False})
+                                         "pages_params": set(), "ranges": set(), "single": False, "params": False})
             if how == "параметры источников":
+                it["params"] = True        # v0.63: найден в «Параметрах источников» — и у тома без страниц (DOCX)
                 if pg is not None:
                     it["pages_params"].add(pg)
                 if hint and not it.get("name_params"):
@@ -1009,17 +1177,18 @@ def collect_from_chunks(chunks: list[dict], files: list[str] | None = None) -> t
                     it["single"] = True
     params_by_file: dict[str, set[str]] = {}
     for (f, z), it in iza.items():
-        if it["pages_params"]:
+        if it["pages_params"] or it["params"]:
             params_by_file.setdefault(f, set()).add(z)
     iza_list = []
     for (f, z), it in sorted(iza.items()):
         pt, pp = sorted(it["pages_text"]), sorted(it["pages_params"])
         rngs = sorted(it["ranges"])
-        only_range = bool(rngs) and not it["single"] and not pp
+        only_range = bool(rngs) and not it["single"] and not pp and not it["params"]
         iza_list.append({"file": f, "iza": z, "name": it.get("name_params") or it["name"],
-                         "pages_text": pt, "pages_params": pp,
+                         "pages_text": pt, "pages_params": pp, "in_params": bool(pp or it["params"]),
                          "page": (pp or pt or [None])[0], "ranges": rngs, "only_range": only_range,
-                         "note": _iza_note(pp, rngs, only_range, params_by_file.get(f, set()))})
+                         "note": _iza_note(pp or ([None] if it["params"] else []), rngs, only_range,
+                                           params_by_file.get(f, set()))})
     rows = dedup_rows(rows)
     return merge_rows(rows), {"per_file": per_file, "raw": len(rows), "rows": rows, "iza": iza_list,
                               "blocks": blocks, "tables": tables}

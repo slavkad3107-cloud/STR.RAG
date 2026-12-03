@@ -280,6 +280,8 @@ def _write_sources_csv(path: Path, iza: list[dict] | None = None, writer: _Write
             pt = it.get("pages_text") or []
             if pp:
                 where.append("Параметры источников выбросов: стр. " + ", ".join(str(p) for p in pp))
+            elif it.get("in_params"):          # v0.63: том DOCX — страниц нет
+                where.append("Параметры источников выбросов (том в формате DOCX — без номеров страниц)")
             if pt:
                 where.append("упоминания в тексте: стр. " + ", ".join(str(p) for p in pt[:12])
                              + (" …" if len(pt) > 12 else ""))
@@ -454,10 +456,21 @@ def _standalone_tables_text(tabs: list[dict]) -> list[str]:
     from ..pipeline.volumes import volume_token
     out = ["", "ОТДЕЛЬНЫЕ ТАБЛИЦЫ ФАЙЛОВ (DOCX/XLSX: таблица хранится отдельно от текста, подпись таблицы",
            "с ней не связана):"]
+    if all(t.get("placed") for t in tabs):
+        # v0.63 (C-09): том DOCX нового индекса — таблица стоит на своём месте, подпись и период берутся из текста над ней
+        out = ["", "ТАБЛИЦЫ ТОМОВ В ФОРМАТЕ DOCX С КОДАМИ ВЕЩЕСТВ (таблица Word читается на своём месте в документе;",
+               "страниц у тома DOCX нет — место названо номером абзаца и номером таблицы):"]
     parsed = [t for t in tabs if t.get("parsed")]
     other = [t for t in tabs if not t.get("parsed")]
     for t in parsed[:30]:
         vol = _vol_text(volume_token(t.get("file", "")) or t.get("file", ""))
+        if t.get("placed"):
+            cap = re.sub(r"\s+", " ", str(t.get("caption") or "")).strip()
+            what = (f"«{cap[:110]}{'…' if len(cap) > 110 else ''}»" if cap
+                    else "таблица без подписи «Таблица N» — период взят из текста над ней, иначе «период не указан»")
+            out.append(f"  • {vol}, {t.get('loc') or 'таблица'}: " + ("продолжение перечня — " if t.get("continues") else "")
+                       + f"{what} — разобрано строк {t.get('rows', 0)}.")
+            continue
         out.append(f"  • {vol}, {t.get('loc') or 'таблица'}: разобрана как «Перечень загрязняющих веществ» — "
                    f"строк {t.get('rows', 0)}; период — по тексту самой таблицы, иначе «период не указан».")
     if other:
