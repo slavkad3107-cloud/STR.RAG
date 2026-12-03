@@ -57,6 +57,9 @@ OVH_MODELS = ("gpt-oss-120b", "Qwen3.8-27B", "Meta-Llama-3_3-70B-Instruct",
               "Mistral-Small-3.2-24B-Instruct-2506", "gpt-oss-20b")
 # рассуждающие модели: дать запас токенов, иначе ответ целиком уходит в «мысли»
 OVH_MIN_MAX_TOKENS = 1500
+# повтор после пустого ответа рассуждающей модели (0 знаков, finish_reason
+# length): тот же запрос с этим запасом max_tokens (ЭКО.DOC, providers.OvhProvider)
+OVH_RETRY_MAX_TOKENS = 16384
 # у gpt-oss «размышления» можно урезать — иначе ответ 4 с вместо 2 с
 OVH_EXTRA = {"gpt-oss-120b": {"reasoning_effort": "low"},
              "gpt-oss-20b": {"reasoning_effort": "low"}}
