@@ -1153,12 +1153,15 @@ def _select_context(hits: list[dict], top_k: int = 8, *, min_general: int = 3,
     order = sorted(range(len(hits)), key=lambda i: (
         0 if _tag(hits[i]).startswith("ДОЗАГРУЖЕНО") else 2 if _tag(hits[i]).startswith(_TAG_VOL) else
         1 if _tag(hits[i]).startswith(_TAG_APP) else 3 if _tag(hits[i]) else 4, i))
+    _grid = lambda h: (h.get("payload") or {}).get("table_src") == "grid"   # noqa: E731
     for i in order:
         h = hits[i]
         if str(h.get("id")) in seen:
             continue
         seen.add(str(h.get("id")))
-        if h.get("wide"):
+        # круг 3: таблица сетки приходит целиком (все её куски — expanded_from); та же таблица, найденная другим
+        # поиском по другому куску, — повтор: её куски помечаются так же, как куски склейки «страницами»
+        if h.get("wide") or _grid(h):
             seen.update(str(x) for x in (h.get("expanded_from") or []))
         tg = _tag(h)
         if tg.startswith("ДОЗАГРУЖЕНО"):
@@ -1172,7 +1175,6 @@ def _select_context(hits: list[dict], top_k: int = 8, *, min_general: int = 3,
     # v0.63 (проверка R_C, круг 2): таблица по линиям сетки приходит из поиска СВЕРХ мест — сверх мест она и здесь:
     # в предел прицельных и в счёт мест общего поиска не входит. Иначе при retrieval.grid_tables_extra = 3 таблицы
     # сетки вытесняли прицельные находки (Опочка, №12, 34, 57: шесть находок «расчёт рассеивания» с оценкой 0,66–0,88)
-    _grid = lambda h: (h.get("payload") or {}).get("table_src") == "grid"   # noqa: E731
     _keep, _n_t = [], 0
     for h in out_t:
         if _grid(h):

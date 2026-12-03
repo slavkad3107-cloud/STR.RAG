@@ -179,6 +179,43 @@ def _grid_same_table(pl, of) -> bool:
     return _is_grid(pl) and bool(pl.get("table_cut")) and pl.get("loc") == of.get("loc")
 
 
+def _grid_span(index: dict, f, idx: int, pl) -> tuple[int, int]:
+    """Номера первого и последнего куска таблицы сетки, в которую входит кусок idx файла f: первый кусок таблицы и
+    её продолжения подряд (_grid_cont) с того же места тома."""
+    def _txt(i: int) -> str:
+        return str((index.get((f, i)) or {}).get("text") or "")
+
+    lo = idx
+    while _grid_cont(_cell_pl(index, f, lo), _txt(lo)) and _grid_same_table(_cell_pl(index, f, lo - 1), pl):
+        lo -= 1
+    hi = idx
+    while _grid_cont(_cell_pl(index, f, hi + 1), _txt(hi + 1)) \
+            and _grid_same_table(_cell_pl(index, f, hi + 1), pl):
+        hi += 1
+    return lo, hi
+
+
+def _grid_distinct(extra: list[dict], index: dict, n: int) -> list[dict]:
+    """Первые n таблиц сетки из extra — РАЗНЫХ: куски одной разрезанной таблицы занимают одно место (первый по
+    порядку extra). Круг 3: при retrieval.grid_tables_extra = 3 у №42 Опочки таблица 5.11 пришла дважды — целиком
+    по первому куску (оценка 0,451) и ещё раз вторым куском (0,411)."""
+    out, seen = [], set()
+    for r in extra:
+        pl = r.get("payload") or {}
+        f, idx = pl.get("file"), pl.get("chunk_index")
+        if index and f is not None and idx is not None and (f, idx) in index:
+            key = (f, _grid_span(index, f, idx, pl)[0])
+        else:
+            key = ("", r.get("id"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+        if len(out) >= n:
+            break
+    return out
+
+
 def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
                 merge_tables: bool = True, table_chars: int = 6000) -> list[dict]:
     """Расширить найденные чанки контекстом (пункт 3B).
@@ -211,13 +248,7 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
             def _txt(i: int) -> str:
                 return str((index.get((f, i)) or {}).get("text") or "")
 
-            lo = idx
-            while _grid_cont(_cell_pl(index, f, lo), _txt(lo)) and _grid_same_table(_cell_pl(index, f, lo - 1), pl):
-                lo -= 1
-            hi = idx
-            while _grid_cont(_cell_pl(index, f, hi + 1), _txt(hi + 1)) \
-                    and _grid_same_table(_cell_pl(index, f, hi + 1), pl):
-                hi += 1
+            lo, hi = _grid_span(index, f, idx, pl)
             want = set(range(lo, hi + 1))
         else:
             want = set(range(idx - neighbors, idx + neighbors + 1))
@@ -267,6 +298,8 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
                 off += len(_piece)
                 n_tab += 1 if cell.get("is_table") else 0
         if not parts:
+            if _is_grid(pl) and index[(f, idx)].get("id") in used:
+                continue        # круг 3: эта таблица сетки уже отдана целиком — находкой другого её куска
             out.append(h)
             continue
         used.update(merged)
@@ -749,6 +782,16 @@ class HybridRetriever:
                 sigs[dup_at] = sh
         return kept
 
+    def _grid_pick(self, project: str, extra: list[dict], n: int) -> list[dict]:
+        """Не больше n таблиц сетки сверх мест, и это разные таблицы (_grid_distinct). Одна таблица — прежний срез."""
+        if n <= 1 or len(extra) <= 1:
+            return extra[:n]
+        try:
+            index = self._load_corpus(project).by_index
+        except Exception:  # noqa: BLE001
+            index = None
+        return _grid_distinct(extra, index or {}, n)
+
     # ---- public API ------------------------------------------------------
     def search(self, project: str, query: str, *, top: int | None = None,
                candidates: int | None = None, sections: list[str] | None = None,
@@ -845,14 +888,15 @@ class HybridRetriever:
                          and (floor is None or r.get("rerank_score") is None
                               or r["rerank_score"] >= floor)
                          and (r.get("rerank_score") is None or r["rerank_score"] >= g_min)]
-                results += _grid_near_text(extra, results)[:grid_extra]
+                results += self._grid_pick(project, _grid_near_text(extra, results), grid_extra)
             else:
                 results = self.reranker.rerank(query, pool, top=top)
         else:
             results = pool[:top]
             if g_fused:
                 floor = results[-1].get("rrf_score", 0.0) if len(results) >= top else None
-                results += [g for g in g_fused if floor is None or g.get("rrf_score", 0.0) >= floor][:grid_extra]
+                results += self._grid_pick(project, [g for g in g_fused if floor is None
+                                                     or g.get("rrf_score", 0.0) >= floor], grid_extra)
 
         # расширение контекста соседями + склейка таблиц (пункт 3B)
         if self.cfg.get("retrieval.expand_context", True) and results:

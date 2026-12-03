@@ -378,3 +378,73 @@ def test_bm25_statistics_do_not_count_grid_tables(monkeypatch):
     # прежнее поведение по настройке (−1) и база без таблиц сетки — обычный BM25Okapi
     r1, _rer1, _keys1 = _retr(monkeypatch, grid_tables_extra=-1)
     assert isinstance(r1._corpus_cache["П"].bm25, BM25Okapi)
+
+
+def _retr_volume(monkeypatch, ch, scores, first, **cfg_set):
+    """Поиск внутри набора кусков ch тома _volume() (куски — настоящей нарезкой): плотный список — сначала куски
+    first, потом остальные по порядку тома; оценки реранкера — scores (кусок, оценка), у прочих 0."""
+    from pmoos.config import load_config
+    from pmoos.retrieval import hybrid as H
+    cfg = load_config()
+    cfg.set("retrieval.use_query_expansion", False)
+    cfg.set("retrieval.use_bm25", False)
+    for k, v in cfg_set.items():
+        cfg.set("retrieval." + k, v)
+    ids = {c["id"] for c in first}
+    order = [c["text"] for c in first] + [c["text"] for c in ch if c["id"] not in ids]
+    rer = _Rer({c["id"]: s for c, s in scores})
+    r = H.HybridRetriever(cfg, embedder=_Emb(order), store=_Store(), reranker=rer)
+    corp = _index(ch)
+    r._build_bm25(corp)
+    r._corpus_cache["П"] = corp
+    monkeypatch.setattr(r, "_inactive", lambda project: set())
+    return r, {(F, c["payload"]["chunk_index"]) for c in ch}
+
+
+def test_two_pieces_of_one_grid_table_take_one_place(monkeypatch):
+    """Круг 3: оба куска одной разрезанной таблицы прошли в «сверх мест» (retrieval.grid_tables_extra = 3) — таблица
+    приходила дважды: целиком и ещё раз вторым куском (Опочка, №42, таблица 5.11). Одна таблица — одно место."""
+    from pmoos.retrieval import hybrid as H
+    ch, _rows = _volume()
+    a, (b,), c = _of(ch, "A"), _of(ch, "B"), _of(ch, "C")
+    t = [x for x in ch if not x["payload"]["is_table"]]
+    scores = [(t[0], 0.5), (t[1], 0.4), (a[0], 0.9), (a[1], 0.8), (c[0], 0.7), (b, 0.6)]
+    r, keys = _retr_volume(monkeypatch, ch, scores, [a[0], a[1], c[0], b, t[0], t[1]], grid_tables_extra=3)
+    got = r.search("П", "перечень загрязняющих веществ", top=2, candidates=10, chunks=keys)
+    assert [h["id"] for h in got[:2]] == [t[0]["id"], t[1]["id"]]
+    # до правки: A целиком, второй кусок A отдельно, C — а таблица B в три места уже не входила
+    assert [h["id"] for h in got[2:]] == [a[0]["id"], c[0]["id"], b["id"]]
+    assert got[2]["expanded_from"] == [p["id"] for p in a] and got[3]["expanded_from"] == [p["id"] for p in c]
+    # одна таблица сверх мест (по умолчанию) — как раньше: лучшая
+    r, keys = _retr_volume(monkeypatch, ch, scores, [a[0], a[1], c[0], b, t[0], t[1]])
+    got = r.search("П", "перечень загрязняющих веществ", top=2, candidates=10, chunks=keys)
+    assert [h["id"] for h in got[2:]] == [a[0]["id"]]
+    # склейка (таблицы наравне с текстом, retrieval.grid_tables_extra = −1): кусок уже отданной таблицы не повторяется
+    corp = _index(ch)
+    hits = [{"id": x["id"], "text": x["text"], "payload": x["payload"]} for x in (a[1], a[0], b, a[2])]
+    out = H.expand_hits(hits, corp.by_index)
+    assert [h["id"] for h in out] == [a[1]["id"], b["id"]]
+    assert out[0]["expanded_from"] == [p["id"] for p in a]
+    # разные таблицы — каждая на своём месте; без склейки (index пуст) находки не трогаются
+    assert [h["id"] for h in H._grid_distinct(hits, corp.by_index, 3)] == [a[1]["id"], b["id"]]
+    assert H._grid_distinct(hits, {}, 3) == hits[:3]
+
+
+def test_same_grid_table_found_by_two_searches_goes_to_context_once():
+    """Круг 3: таблица сетки найдена поиском тома-адресата по первому куску и поиском темы — по второму; оба раза
+    она собрана целиком. В контекст ответа идёт один раз."""
+    from pmoos.pipeline import block1_answers as B
+
+    def hit(i, tag, parts=None, grid=True):
+        pl = {"_tag": tag}
+        if grid:
+            pl.update(table_src="grid", is_table=True)
+        return dict({"id": i, "text": i, "payload": pl}, **({"expanded_from": parts} if parts else {}))
+
+    hits = [hit("x", "ПО ТЕМЕ: расчёт", grid=False),
+            hit("p2", "ПО ТЕМЕ: расчёт", ["p1", "p2", "p3"]),          # та же таблица — по второму куску
+            hit("q1", "ПО ТЕМЕ: расчёт", ["q1", "q2"]),                # другая таблица
+            hit("p1", B._TAG_VOL + " 6.1", ["p1", "p2", "p3"]),        # том-адресат идёт в отборе раньше тем
+            hit("o1", "", grid=False)]
+    sel = [h["id"] for h in B._select_context(hits, 8, min_general=3, targeted_max=8)]
+    assert sel == ["p1", "x", "q1", "o1"]                              # до правки: p1, x, p2, q1, o1
