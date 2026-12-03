@@ -132,8 +132,9 @@ _W = "0-9A-Za-zА-Яа-яЁё"
 # «Протокол № 12 от 01.02.2023» → «№ 12 от 01.02.2023» и «Протокол № 12» (в тексте «протоколу № 12 от …»)
 _REQ_DATE_RX = re.compile(r"^((?:[А-ЯЁA-Zа-яёa-z]+\.?\s+){1,4})?((?:№|N)\s*[^\s,;]*\d[^\s,;]*)\s+от\s+\S")
 _REQ_NUM_RX = re.compile(r"^(?:[А-ЯЁA-Zа-яёa-z]+\.?\s+){1,4}((?:№|N)\s*[^\s,;]*\d[^\s,;]*)$")
+# v0.63, круг 5: организация в кавычках “…”, „…“, ‟…”, ‘…’, ‚…‘ — та же короткая форма (название в тех же кавычках)
 _ORG_FORM_RX = re.compile(r"^(?:ООО|ОАО|ЗАО|ПАО|АО|ФГБУ|ФГАУ|ФГБНУ|ФБУ|ФБУЗ|ФГУП|ГУП|МУП|ГБУ|ГКУ|ИП)\s*"
-                          r"([«\"][^»\"\n]{2,80}[»\"])$")
+                          r"([«\"“„‟‘‚‛][^«»\"“”„‟\n]{2,80}[»\"”“’‘])$")
 # составное обозначение: «ФЗ № 7‑ФЗ», «№ 2409‑р» — буквенный хвост после дефиса часть обозначения: пометка
 # ставится после него, а не внутрь (перекрёстная проверка Т8: «ФЗ № 7 [⚠ …]-ФЗ»)
 _SUFFIX_RX = re.compile(rf"[\-–][A-Za-zА-Яа-яЁё]+(?![{_W}])")
@@ -170,6 +171,23 @@ def _entities(a: dict) -> list[str]:
             if e and e not in out:
                 out.append(e)
     return sorted(out, key=len, reverse=True)
+
+
+_QFOLD_LAST: list = [None, None]
+
+
+def _qfold(t: str) -> str:
+    """v0.63, круг 5: копия текста, где парные “…”, „…“, ‘…’ записаны как «…» (docx_writer.quote_fold; места знаков те
+    же) — по ней ищется закрывающая кавычка названия. Последний текст — из памяти (одно поле — много пометок)."""
+    if _QFOLD_LAST[0] is t:
+        return _QFOLD_LAST[1]
+    try:
+        from .docx_writer import quote_fold
+        f = quote_fold(t)
+    except Exception:  # noqa: BLE001 — без свёртки: как раньше (только «…»)
+        f = t
+    _QFOLD_LAST[0], _QFOLD_LAST[1] = t, f
+    return f
 
 
 def _variants(e: str) -> list[str]:
@@ -219,8 +237,9 @@ def _ent_spans(t: str, e: str) -> list[tuple[int, int, int, str]]:
     m = re.match(r"название документа «(.+?)»?$", e)
     if m:
         out = []
+        tq = _qfold(t)                          # круг 5: закрывающая кавычка названия — и ”, и “ (в „…“), и ’
         for mm in re.finditer(re.escape(m.group(1)), t, re.I):
-            j = t.find("»", mm.end())
+            j = tq.find("»", mm.end())
             out.append((mm.start(), mm.end(), j + 1 if 0 <= j - mm.end() <= 100 else mm.end(), "label"))
         return out
     kind = "plain"

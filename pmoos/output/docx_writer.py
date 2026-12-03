@@ -1728,18 +1728,19 @@ def req_keys(text: str, ent: str) -> list[str]:
     base = _tok_norm(rec).strip()
     if not base or not text:
         return []
+    tq = quote_fold(text)                     # круг 5: «…», “…” и „…“ вокруг названия органа и акта — одно и то же
     keys: list[str] = []
     if "название акта не совпадает" in note:
         mnum = re.search(r"(?:№|N)\s*([0-9A-Za-zА-Яа-яЁё/\-‐‑–]+)\s*$", rec) or re.search(r"(?:№|N)\s*([0-9A-Za-zА-Яа-яЁё/\-‐‑–]+)", rec)
         num = _tok_norm(mnum.group(1)).strip() if mnum else ""
-        for a_, b_, name, _title in _b63_title_mismatches(text):
-            if num and _tok_norm(text[a_:b_]).strip().split()[-len(num.split()):] == num.split():
+        for a_, b_, name, _title in _b63_title_mismatches(tq):
+            if num and _tok_norm(tq[a_:b_]).strip().split()[-len(num.split()):] == num.split():
                 keys.append(base + "|название:" + ",".join(sorted(_b63_stems(name))))
     elif "№" in rec or note.startswith("номер есть в источниках"):
         # запись с номером: текст и запись — без различия пробелов и дефисов (как _entity_in), по границам слов
         organ = note.startswith("номер есть в источниках")
-        tw = re.sub(r"\s+", " ", _cmp_chars(text))
-        rx = _bounded_rx(re.sub(r"\s+", " ", _cmp_chars(rec)).strip())
+        tw = re.sub(r"\s+", " ", _cmp_chars(tq))
+        rx = _bounded_rx(re.sub(r"\s+", " ", _cmp_chars(quote_fold(rec))).strip())
         if organ and " от " not in rec:
             rx = re.compile(rx.pattern + r"(?!,?\s*от\s*\d)")      # номер без даты — не тот же номер в записи с датой
         for m in rx.finditer(tw):
@@ -1837,7 +1838,7 @@ def _req_cores(ent: str) -> "list[tuple[str, str]]":
     название в кавычках (без формы собственности), «num» — номер документа, «date» — написания даты через «|», «rec» —
     запись целиком (шифр, обозначение без кавычек и номера)."""
     bl = b_label_split(str(ent or ""))
-    rec = _cmp_chars(bl[0] if bl else str(ent or ""))
+    rec = quote_fold(_cmp_chars(bl[0] if bl else str(ent or "")))      # круг 5: ‘…’, ‚…‘, ‟…” — тоже название в кавычках
     out: list[tuple[str, str]] = []
     for m in _REQ_QUOTED_RX.finditer(rec):
         w = _req_words(m.group(1)).strip()
@@ -4636,6 +4637,137 @@ def _cmp_chars(t: str) -> str:
     return (t or "").translate(_CMP_CHARS)
 
 
+# ─────────── v0.63, круг 5: типографские кавычки “…”, „…“, ‟…”, ‘…’, ‚…‘ — для проверок то же, что «…» ───────────
+# Сторож и проверки B узнавали название по «…» и "…": организация в “…” или „…“ (так пишут и бесплатные модели, и Word
+# при вставке) не называлась вовсе — выдуманная ИИ организация могла уйти в том без пометки. Чинится на стороне
+# ПРОВЕРОК: текст ответа, «стало» и том программа не переписывает. Проверки смотрят на копию текста ТОЙ ЖЕ ДЛИНЫ
+# (quote_fold), где парные типографские кавычки заменены на «…» — все прежние правила работают как для «ёлочек», а места
+# совпадений годятся для исходного текста. Найденные сущности возвращаются в написании самого текста (quote_unfold) и
+# дальше идут обычным путём: заглушка при записи, состояния «от ИИ / вписан экспертом / подтверждён», пометки.
+# Заменяются только ПАРЫ в пределах строки: одиночная „ («не менее 3„» — промилле из PDF), апостроф («д’Арк») и кавычка
+# без пары остаются как есть. “ бывает открывающей (английский набор) и закрывающей (немецкий „…“) — решает пара.
+_TQ_RX = re.compile("[“”„‟‘’‚‛]")
+_TQ_SCAN_RX = re.compile("[“”„‟‘’‚‛\"\n]")
+_TQ_MAX = 320                # длина названия в кавычках (самое длинное правило — название акта до 300 знаков)
+_TQ_OPEN_PREV = "([«\"„“‟—–-"
+_TQ_TITLE_LABEL = "название документа «"
+_TQ_BIG = 4000
+_TQ_MEMO: dict = {}
+
+
+def quote_fold(s: str) -> str:
+    """Копия текста для проверок: парные типографские кавычки → «…» (длина та же). Нечего менять — тот же объект.
+    Пары ищутся в пределах строки, вложенные — стопкой («“Группа „Ромашка“ и партнёры”» → ««Группа «Ромашка» и партнёры»»,
+    как вложенные «ёлочки»). Прямая кавычка закрывает ждущую типографскую («„Ромашка"»), если у неё нет своей пары.
+    Длинный текст сворачивается один раз (память — по самому объекту строки): карточка и сдаточные спрашивают копию того
+    же «стало» на каждую сущность списка."""
+    if not s or not _TQ_RX.search(s):
+        return s
+    if len(s) < _TQ_BIG:
+        return _quote_fold(s)
+    hit = _TQ_MEMO.get(id(s))
+    if hit is not None and hit[0] is s:
+        return hit[1]
+    r = _quote_fold(s)
+    if len(_TQ_MEMO) >= 8:
+        _TQ_MEMO.clear()
+    _TQ_MEMO[id(s)] = (s, r)
+    return r
+
+
+def _quote_fold(s: str) -> str:
+    n = len(s)
+    fix: list = []                           # (место, знак)
+    sd: list = []                            # открывающие двойные, ждущие пары
+    ss: list = []                            # открывающие одинарные, ждущие пары
+    sq = False                               # открыта прямая кавычка со своей парой: "…"
+    for m in _TQ_SCAN_RX.finditer(s):
+        i, ch = m.start(), m.group(0)
+        if ch == "\n":
+            if sd:
+                sd = []
+            if ss:
+                ss = []
+            sq = False
+            continue
+        prev = s[i - 1] if i else ""
+        nxt = s[i + 1] if i + 1 < n else ""
+        can_open = bool(nxt) and not nxt.isspace() and nxt not in ".,;:!?)]»"
+        can_close = bool(prev) and not prev.isspace() and prev not in "([«"
+        if ch in "„‟":
+            if can_open:
+                sd.append(i)
+        elif ch in "“”":
+            if sd and can_close:
+                j = sd.pop()
+                if i - j <= _TQ_MAX:
+                    fix += [(j, "«"), (i, "»")]
+            elif can_open and (ch == "“" or not prev or prev.isspace() or prev in _TQ_OPEN_PREV):
+                sd.append(i)
+        elif ch == '"':
+            if not can_close:
+                sq = True                    # прямая открывающая: её закроет своя прямая
+            elif sq:
+                sq = False
+            elif sd:
+                j = sd.pop()
+                if i - j <= _TQ_MAX:
+                    fix.append((j, "«"))     # «„Ромашка"» — закрывает прямая кавычка: она остаётся
+        else:
+            start = (not prev or prev.isspace() or prev in _TQ_OPEN_PREV) and nxt.isalnum()   # в начале слова
+            if ch in "‚‛":
+                if start:
+                    ss.append(i)
+            elif ss and can_close and not nxt.isalnum():
+                j = ss.pop()                 # ‘ или ’ закрывает: перед ней не пробел, после — не буква и не цифра
+                if i - j <= _TQ_MAX:
+                    fix += [(j, "«"), (i, "»")]
+            elif start:
+                if ch == "‘":
+                    ss.append(i)             # одинарная открывающая — только в начале слова («‘Ромашка’»)
+                else:
+                    ss = []                  # апостроф в начале слова («’n’») — ждущая ‘ остаётся одиночной
+    if not fix:
+        return s
+    buf = list(s)
+    for i, c in fix:
+        buf[i] = c
+    return "".join(buf)
+
+
+def quote_unfold(ents: list, orig: str, folded: str) -> list:
+    """Сущности, найденные в копии для проверок (quote_fold), — в написании самого текста: запись ищется в копии, берётся
+    тот же отрезок исходного текста. Запись стоит в тексте в разных кавычках — по сущности на каждое написание (каждое
+    потом заменит заглушка и пометят сдаточные). Метки «название документа «…»», «дата закона …» — как есть."""
+    if folded is orig or not ents:
+        return ents
+    out: list = []
+    for e in ents:
+        e = str(e)
+        if e.startswith(_TQ_TITLE_LABEL):
+            # название с кавычками внутри («О порядке “особого” учёта…») — в метке оно как в тексте: по нему метку
+            # находят план (_entity_in) и пометки сдаточных
+            t = e[len(_TQ_TITLE_LABEL):]
+            t = t[:-1] if t.endswith("»") and len(t) > 1 else t
+            i = folded.find(t) if ("«" in t or "»" in t) else -1
+            out.append(_TQ_TITLE_LABEL + orig[i: i + len(t)] + e[len(_TQ_TITLE_LABEL) + len(t):] if i >= 0 else e)
+            continue
+        bl = b_label_split(e)
+        rec = bl[0] if bl else e
+        if ("«" not in rec and "»" not in rec) or e.startswith("дата закона") or not e.startswith(rec):
+            out.append(e)
+            continue
+        forms: list = []
+        i, k = folded.find(rec), 0
+        while i >= 0 and k < 200:
+            o = orig[i: i + len(rec)]
+            if o not in forms:
+                forms.append(o)
+            i, k = folded.find(rec, i + 1), k + 1
+        out += [o + e[len(rec):] for o in forms] or [e]
+    return list(dict.fromkeys(out))
+
+
 _NORM_KEY_MEMO: dict = {}
 
 
@@ -5216,8 +5348,10 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
     документа после номера, даты законов, организации и фирменные названия в кавычках, номера
     реестров/лицензий, коды договоров, даты справок/писем, ссылки на несуществующие тома.
     Сам исправляемый том (ix) — НЕ источник: в нём та же ошибка, что и в «стало»; исключение —
-    номера источников выбросов (volume_tokens): ИЗА, которые есть в приложении тома, реальны."""
-    s = shall or ""
+    номера источников выбросов (volume_tokens): ИЗА, которые есть в приложении тома, реальны.
+    v0.63, круг 5: названия в кавычках “…”, „…“, ‘…’ видны так же, как в «…» (quote_fold / quote_unfold)."""
+    s0 = shall or ""
+    s = quote_fold(s0)
     # v0.62, R_B (R-07, допроверка): обычная проверка ссылок и нормативов (обозначения ГОСТ/СП/СанПиН…, статьи, даты законов,
     # коды методик) — на любой длине, как в main; ограничены только дорогие проверки, каждая из которых ищет по всей базе
     # проекта: номер документа «№ …», запись «№ … от …», название, организация, дата и код документа, токены B-01 — не больше
@@ -5345,7 +5479,7 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
     out = _b_more(s, pools, pools_req, out, raws_req, budget=budget)   # v0.62, аудит B: номер и дата одной записью
     if budget.hit:
         out.append(B_LONG_LABEL)
-    return list(dict.fromkeys(out))
+    return quote_unfold(list(dict.fromkeys(out)), s0, s)
 
 
 # Т8, Б-Т8-5(а): код методики/документа — заглавные буквы, дефис и год («МРОПР-2006», «МРР-2017», «ОНД-86»). Не
@@ -8733,8 +8867,17 @@ _B_KAD_RX = re.compile(r"(?<![\d:])\d{2}:\d{2}:\d{6,7}:\d{1,7}(?![\d:])")
 _B_FKKO_RX = re.compile(r"(?i:фкко|(?<![а-яё])код\w*)[^\d\n]{0,25}?(?P<c>\d[  ]?\d{2}[  ]?\d{3}[  ]?\d{2}[  ]?\d{2}"
                         r"[  ]?\d)(?![\d.,])")
 _B_SUBST_RX = re.compile(r"(?<![А-Яа-яЁё])(?i:код\w*)[ \t]+(?:(?i:вещества|зв)[ \t]+)?(?P<c>\d{4})(?![\d.,/\-])")
+# v0.63, круг 5: название после формы собственности — ЦЕЛИКОМ: слитное с заглавными внутри («ЭкоТранс»), через дефис и с
+# цифрами («ЭкоТранс-Сервис», «Эко-2000»), до двух следующих слов с заглавной («Чистый Город»). Раньше бралось только
+# начало («ООО Эко» из «ООО ЭкоТранс-Сервис»): такую сущность заглушка заменить не могла (за ней — буквы названия), и
+# правка с выдуманной организацией шла по отметке «внести» как «ссылка без источника», минуя «реквизит верен». Первое
+# слово правила (group «head») — прежнее: по нему название по-прежнему подтверждается базой, как раньше
+_B_ORG_W = r"[А-ЯЁA-Z][0-9A-Za-zА-Яа-яЁё]+(?:[-‐‑–][0-9A-Za-zА-Яа-яЁё]+){0,3}"
 _B_ORG_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:ООО|ОАО|ЗАО|ПАО|АО|ИП|ФГБУ|ФГУП|ГУП|МУП|ГБУ|ГКУ|ФБУ)[ \t]+"
-                       r"(?P<name>[А-ЯЁ][а-яё]{2,}(?:-[А-ЯЁа-яё][а-яё]+)?(?:[ \t]+[А-ЯЁ]\.[ \t]?[А-ЯЁ]\.)?)")
+                       r"(?P<name>(?P<head>[А-ЯЁ][а-яё]{2,}(?:-[А-ЯЁа-яё][а-яё]+)?)(?P<rest>[0-9A-Za-zА-Яа-яЁё]*"
+                       r"(?:[-‐‑–][0-9A-Za-zА-Яа-яЁё]+){0,3}(?:[ \t](?!(?:Согласно|Договор|Письмо|Справка|Приложение|Таблица|Том|Раздел)"
+                       r"(?![а-яё]))" + _B_ORG_W + r"(?![0-9A-Za-zА-Яа-яЁё])(?![ \t]+(?:области|района|края|округа|республики)(?![а-яё]))){0,2})"
+                       r"(?:[ \t]+[А-ЯЁ]\.[ \t]?[А-ЯЁ]\.)?)")
 _B_LAW1_RX = re.compile(r"(?<![\d\-‐‑–./])(?P<n>\d)[ \t]*[-‐‑–][ \t]*ФЗ(?![А-Яа-яЁё])")
 _B_IDW_RX = re.compile(r"(?<![а-яё])(?:сертификат|лицензи|свидетельств|паспорт|аттестат|реестр|регистрационн)[а-яё]*", re.I)
 _B_IDTOK_RX = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё])(?=[0-9A-Za-zА-Яа-яЁё]*\d)[0-9A-Za-zА-Яа-яЁё]{2,}(?:[./:\-‐‑–][0-9A-Za-zА-Яа-яЁё]+)+")
@@ -8822,7 +8965,13 @@ def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: l
         tok = _tok_norm(m.group("name")).strip()
         if " " + tok + " " in covered:
             continue
-        if budget.costly(("b01q", tok), lambda: _b_in_pools(tok, pools_req)) is False:
+        # круг 5: название подтверждается, как раньше, по первому слову (group «head» — прежнее правило целиком) либо
+        # целиком; сущность — всё название (его заменит заглушка, хвост в тексте не останется)
+        head = tok if not m.group("rest") else _tok_norm(m.group("head")).strip()
+        if " " + head + " " in covered:
+            continue
+        if budget.costly(("b01q", head), lambda: _b_in_pools(head, pools_req)) is False \
+                and (head == tok or budget.costly(("b01q", tok), lambda: _b_in_pools(tok, pools_req)) is False):
             add(span(m.start(), m.end()), tok)
     for m in _B_LAW1_RX.finditer(s2):
         tok = m.group("n") + " фз"
