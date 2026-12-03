@@ -480,7 +480,11 @@ TABLE_CAPTION_MAX = 400            # предел длины подписи, к�
 TABLE_GLUE_CAPTION_MAX = 200       # … и в шапке, приклеиваемой к продолжениям разрезанной таблицы
 TABLE_GLUE_MAX = 600               # предел длины всей приклейки (подпись + строки шапки)
 _T_CAPTION_RX = re.compile(r"^\s*(?:Таблица\s*(?:№\s*)?\d|(?:Продолжение|Окончание)\s+таблицы\s*(?:№\s*)?\d)", re.I)
-_T_BARE_CAPTION_RX = re.compile(r"\s*Таблица\s*(?:№\s*)?\d+(?:\.\d+)*\s*[.:–—-]?\s*", re.I)   # подпись из одного номера
+# подпись из одного номера. Проверка R_C (круг 2): знак после номера — вместе с пробелами перед ним в одной скобке; при
+# записи «\s*[.:–—-]?\s*» абзац «Таблица 5.10» + 20 000 пробелов + знак разбирался 3,7 с (перебор пар пробелов)
+_T_BARE_CAPTION_RX = re.compile(r"\s*Таблица\s*(?:№\s*)?\d+(?:\.\d+)*(?:\s*[.:–—-])?\s*", re.I)
+# фраза О таблице, а не подпись: после номера сразу слово со строчной буквы («Таблица 3 показывает, что …»)
+_T_REF_SENTENCE_RX = re.compile(r"\s*[Тт]аблица\s*(?:№\s*)?\d+(?:\.\d+)*\s+[а-яё]")
 _T_NUMLIKE_RX = re.compile(r"[\d\s.,;:%+\-–—/()]*")
 _T_LETTER_RX = re.compile(r"[^\W\d_]")
 _T_HYPH_END_RX = re.compile(r"[А-Яа-яЁёA-Za-z]-$")
@@ -522,7 +526,7 @@ def _caption_of(recent: list[str]) -> str:
     подписи нет."""
     rec = [r for r in (recent or []) if (r or "").strip()][-6:]
     for k in range(len(rec) - 1, -1, -1):
-        if _T_CAPTION_RX.match(rec[k]):
+        if _T_CAPTION_RX.match(rec[k]) and not _T_REF_SENTENCE_RX.match(rec[k]):      # фраза о таблице — не подпись
             tail = rec[k:]
             if len(tail[0]) > TABLE_CAPTION_MAX * 3 // 2 or any(len(x) > 300 for x in tail[1:]):
                 return ""          # абзац текста, начатый словами «Таблица N …», или текст между подписью и таблицей
@@ -569,6 +573,11 @@ def _docx_captions_below(texts: list) -> bool:
     for k, t in enumerate(seq):
         if t is None or len(t) > TABLE_CAPTION_MAX * 3 // 2 or not _T_CAPTION_RX.match(t):
             continue
+        if _T_REF_SENTENCE_RX.match(t):
+            # проверка R_C (круг 2): «Таблица 3 показывает, что …» — фраза о таблице, а не подпись: два таких абзаца
+            # после таблиц против одной подписи переводили весь документ в «подписи под таблицами». Круг 3: фраза не
+            # голосует ни в одну сторону (перед таблицей она тоже не подпись)
+            continue
         after_table = k > 0 and seq[k - 1] is None
         near = nxt[k] - k <= 6
         if near and not after_table:
@@ -586,6 +595,8 @@ def _docx_caption_under(texts: list, k: int) -> str:
             return ""
         if texts[j]:
             cap = texts[j]
+            if _T_REF_SENTENCE_RX.match(cap):          # круг 3: фраза о таблице под таблицей — не её подпись
+                return ""
             if _T_BARE_CAPTION_RX.fullmatch(cap):
                 nx = next((t for t in texts[j + 1:j + 3] if t is None or t), None)
                 if nx and len(nx) <= TABLE_CAPTION_MAX * 3 // 2 and not _T_CAPTION_RX.match(nx):
@@ -1052,7 +1063,7 @@ def pdf_page_tables(page, decode=None, why: list | None = None, info: dict | Non
             if _T_CAPTION_RX.match(txt):
                 break
         cap = ""
-        if near and _T_CAPTION_RX.match(near[0]):
+        if near and _T_CAPTION_RX.match(near[0]) and not _T_REF_SENTENCE_RX.match(near[0]):
             cap = _join_lines(near[:6])
             if len(cap) > TABLE_CAPTION_MAX:
                 cap = cap[:TABLE_CAPTION_MAX].rsplit(" ", 1)[0] + " …"

@@ -344,7 +344,7 @@ def test_r2_tables_not_assembled_is_visible_to_user(tmp_path, capsys):
     V = VT.collect("X", {"1": VOL}, chunks=chunks)
     assert not V.waste and not V.fee                     # на коде круга 1 таблица отходов получала номер 5.9 из текста
     assert set(V.notes) == {("waste", "1"), ("fee", "1"), ("emis", "1")}
-    assert "«Код по ФККО» (абз. ~15 (таблица 4))" in V.notes[("waste", "1")] and "подпись «Таблица N …»" in V.notes[("waste", "1")]
+    assert "«Код по ФККО» (абз. ~15 (таблица 4))" in V.notes[("waste", "1")] and "подписи «Таблица N …»" in V.notes[("waste", "1")]
     assert "со ставками платы (абз. ~16 (таблица 5))" in V.notes[("fee", "1")]
     marks = G._vt_missing({"kind": "waste", "ai_pages": []}, V, "1", [VT.PER_C], True)
     assert len(marks) == 1 and marks[0].startswith("◈ ПРОВЕРИТЬ: таблицу отходов")

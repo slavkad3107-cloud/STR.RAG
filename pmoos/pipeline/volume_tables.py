@@ -193,16 +193,32 @@ def _w_lines(units: list[tuple]) -> list[tuple[int | None, str]]:
         page, text, is_table = u[0], u[1], u[2]
         if is_table and page is not None and page in text_pages:
             continue
+        src = None
         if is_table:            # отдельная таблица файла (DOCX/XLSX): ячейки «|» → строки
             # v0.63 (C-09): одинаковые соседние ячейки — повтор объединённой ячейки только у таблиц прежнего индекса
             ls = ue._table_unit_lines(text, dedup=ue.merged_repeats(u[3] if len(u) > 3 else ""))
             if ls and ue._DOCX_TABLE_LOC_RX.fullmatch(str(u[3] if len(u) > 3 else "")):
                 # v0.63 (C-09): таблица DOCX на своём месте — первая строка после её подписи начинает шапку
                 lines.table_starts.add(len(lines) + (1 if len(ls) > 1 and _W_CAP_RX.match(_w_norm(ls[0])) else 0))
+                src = str(u[3])
         else:
             ls, _sheet = ue._strip_stamp((text or "").splitlines())
         lines += [(page, _w_norm(ln)) for ln in ls]
+        lines.locs += [src] * len(ls)
     return lines
+
+
+def _src_add(tab: dict, lines, k: int) -> None:
+    """Круг 3 (Р2-07): строка k дала таблице программы строку или итог — запомнить таблицу Word, откуда она."""
+    locs = getattr(lines, "locs", None) or []
+    if 0 <= k < len(locs) and locs[k]:
+        tab.setdefault("_src", set()).add(locs[k])
+
+
+def _src_done(tab: dict) -> None:
+    src = tab.pop("_src", None)
+    if src:                           # у томов PDF поля нет — таблицы программы те же, что были
+        tab["src_locs"] = sorted(src)
 
 
 def _cap_rest(s: str) -> str:
@@ -219,6 +235,7 @@ class _Lines(list):
     def __init__(self, *a):
         super().__init__(*a)
         self.table_starts: set[int] = set()
+        self.locs: list = []          # круг 3 (Р2-07): место таблицы Word, из которой взята строка (иначе None)
 
 
 def _dec(s: str | None) -> Decimal | None:
@@ -391,6 +408,7 @@ def parse_waste_tables(units: list[tuple]) -> list[dict]:
             mcl = _W_CLASS_TOT_RX.search(label)
             cur["items"].append({"type": "total", "label": label, "class": _w_class(mcl.group(1)) if mcl else "",
                                  "vals": vals, "page": page})
+            _src_add(cur, lines, i)
             cur["unexplained"] = 0
             i = k
             if not mcl:                    # общий итог «Итого:» — конец таблицы
@@ -411,6 +429,7 @@ def parse_waste_tables(units: list[tuple]) -> list[dict]:
                 cur["items"].append({"type": "row", "no": mno.group(1), "name": name, "code": _fmt_code(code),
                                      "class": klass or (re.sub(r"\D", "", code)[-1:] if code else ""),
                                      "vals": vals, "page": pgc if pgc is not None else page})
+                _src_add(cur, lines, i)
                 cur["unexplained"] = 0
                 i = k2
                 continue
@@ -430,6 +449,7 @@ def parse_waste_tables(units: list[tuple]) -> list[dict]:
     for t in tables:
         t.pop("head_set", None)
         t.pop("unexplained", None)
+        _src_done(t)
         _w_dropped_only(t)                 # v0.62 (аудит, C-04)
         t["pages"] = sorted({it["page"] for it in t["items"] if it.get("page") is not None})
         t["status"] = waste_status(t)
@@ -615,6 +635,7 @@ def parse_fee_tables(units: list[tuple]) -> list[dict]:
                 label = re.sub(r"\s+", " ", ue._dehyphen_join(parts)).strip()
                 tp = _f_period(label) if re.search(r"за\s+период", label, re.I) else per
                 tab["items"].append({"type": "total", "label": label, "value": val or "", "page": pg, "period": tp})
+                _src_add(tab, lines, k)
                 unexplained = 0
                 k = q
                 continue
@@ -641,6 +662,7 @@ def parse_fee_tables(units: list[tuple]) -> list[dict]:
                 if name and vals:
                     tab["items"].append({"type": "row", "no": mno.group(1), "name": name, "class": klass,
                                          "vals": vals, "page": pg, "period": per})
+                    _src_add(tab, lines, k)
                     unexplained = 0
                     k = q2
                     continue
@@ -656,6 +678,7 @@ def parse_fee_tables(units: list[tuple]) -> list[dict]:
             k += 1
         if any(it["type"] == "row" for it in tab["items"]):
             tab["pages"] = sorted({it["page"] for it in tab["items"] if it.get("page") is not None})
+            _src_done(tab)
             _w_dropped_only(tab)
             # v0.62 (аудит, C-04): итоги платы, которые есть в томе рядом с таблицей, а в разобранной таблице их нет
             if not any(it["type"] == "total" and _dec(it.get("value")) is not None for it in tab["items"]):
@@ -873,9 +896,8 @@ def collect(project: str, pk_file: dict[str, str], corpus: Any = None,
 
 
 # ───────────── v0.63 (круг 2, R63C-02): том DOCX — таблицы есть, а программа их не собрала ─────────────
-_DOCX_NO_CAPTION = ("у таблицы должна быть подпись «Таблица N …» текстом, прямо над таблицей (или под ней, если так "
-                    "оформлен весь том); подпись картинкой, подпись далеко от таблицы и таблица без подписи не читаются — "
-                    "поправьте подпись в томе и загрузите том заново либо перенесите таблицу вручную")
+_DOCX_NO_CAPTION = ("у таблицы нет подписи «Таблица N …» на своём месте — прямо над таблицей (под таблицей — только "
+                    "если так во всём томе). Поставьте подпись и загрузите том заново либо перенесите таблицу вручную")
 
 
 def docx_notes(by_file: dict, pk_file: dict[str, str], emis: dict, waste: dict, fee: dict) -> dict[tuple[str, str], str]:
@@ -892,19 +914,42 @@ def docx_notes(by_file: dict, pk_file: dict[str, str], emis: dict, waste: dict, 
         if not tabs:
             continue
         w_like, f_like = [], []
+        w_bare, f_bare = [], []           # … из них без своей подписи (первая строка единицы — не «Таблица N …»)
         for u in tabs:
-            head = " ".join((u[1] or "").splitlines()[:4])[:1200]
+            first = (u[1] or "").splitlines()[:4]
+            head = " ".join(first)[:1200]
+            bare = not (first and _W_CAP_RX.match(_w_norm(first[0])))
             if _F_HEAD_OK_RX.search(head) and _F_HEAD_PAY_RX.search(head):
                 f_like.append(str(u[3]))
+                f_bare += [str(u[3])] if bare else []
             elif _W_HEAD_OK_RX.search(head) and _W_QTY_RX.search(head) and not _W_HEAD_BAD_RX.search(head):
                 w_like.append(str(u[3]))
+                w_bare += [str(u[3])] if bare else []
+
+        def used(tabs_: dict) -> set:
+            return {x for (p, _per), ts in (tabs_ or {}).items() if p == pk for t in ts for x in (t.get("src_locs") or [])}
+
+        def some(locs: list) -> str:
+            return ", ".join(locs[:3]) + (" …" if len(locs) > 3 else "")
+
         if w_like and not n_of(waste, pk):
-            out[("waste", pk)] = (f"в томе DOCX есть таблицы с графой «Код по ФККО» ({', '.join(w_like[:3])}"
-                                  f"{' …' if len(w_like) > 3 else ''}), но таблицу отходов программа не собрала: "
-                                  + _DOCX_NO_CAPTION)
+            out[("waste", pk)] = (f"в томе DOCX есть таблицы с графой «Код по ФККО» ({some(w_like)}), но таблицу отходов "
+                                  "программа не собрала: " + _DOCX_NO_CAPTION)
+        elif w_like:
+            # круг 3 (Р2-07): часть таблиц собрана — пояснение о таблице без подписи, из которой не взято ни строки
+            # (числа «похожих» и собранных таблиц не сравниваются: расчётные таблицы с кодом ФККО в перечень не входят)
+            miss = [x for x in w_bare if x not in used(waste)]
+            if miss:
+                out[("waste", pk)] = (f"таблица тома DOCX с графой «Код по ФККО» ({some(miss)}) в таблицы отходов программы "
+                                      "не вошла: " + _DOCX_NO_CAPTION)
         if f_like and not n_of(fee, pk):
-            out[("fee", pk)] = (f"в томе DOCX есть таблица со ставками платы ({', '.join(f_like[:3])}), но таблицу платы "
+            out[("fee", pk)] = (f"в томе DOCX есть таблица со ставками платы ({some(f_like)}), но таблицу платы "
                                 "программа не собрала: " + _DOCX_NO_CAPTION)
+        elif f_like:
+            miss = [x for x in f_bare if x not in used(fee)]
+            if miss:
+                out[("fee", pk)] = (f"таблица тома DOCX со ставками платы ({some(miss)}) в таблицы платы программы "
+                                    "не вошла: " + _DOCX_NO_CAPTION)
         no_num = [t for (p, _per), ts in (emis or {}).items() if p == pk for t in ts if not t.get("table_no")]
         if no_num:
             out[("emis", pk)] = (f"у таблицы выбросов тома DOCX не найдена подпись «Таблица N …» (таблиц: "
