@@ -44,6 +44,31 @@ def _kind(text: str) -> tuple[str, str]:
     return "иное", "Иные данные"
 
 
+def _requisite_needs(a: dict) -> list[str]:
+    """Строки ведомости о реквизитах «стало», подтверждённых или вписанных экспертом, которых нет в загруженных документах."""
+    if not (a.get("confirmed_requisites") or a.get("ai_shall")):
+        return []
+    try:
+        from .docx_writer import b_label_split, requisite_checks
+        out = []
+        for c in requisite_checks(a):
+            how = {"confirmed": "подтверждён экспертом", "expert": "вписан экспертом"}.get(c.get("state"))
+            if not how:
+                continue
+            bl = b_label_split(str(c.get("ent") or ""))
+            rec = bl[0] if bl else str(c.get("ent") or "")
+            # круг 4 (R3-05): у записи с меткой («номер есть в источниках, но у другого органа») слова «в загруженных
+            # документах его нет» противоречили самой метке
+            out.append(f"Документ с реквизитом «{rec}»: реквизит {how}, "
+                       + (f"с загруженными документами он не сходится ({bl[1]})" if bl else "в загруженных документах его нет")
+                       + " — приложить документ или загрузить его в базу проекта")
+        return out
+    except Exception as e:  # noqa: BLE001 — строка ведомости вторична, сама ведомость важнее
+        print(f"[ведомость] №{a.get('number')}: реквизиты, подтверждённые экспертом, не перечислены: {type(e).__name__}: {e}",
+              flush=True)
+        return []
+
+
 def collect_gaps(project: str) -> dict[str, Any]:
     """Собрать реестр пробелов из ответов Блока 1."""
     from ..pipeline.block1_answers import load_answers
@@ -62,6 +87,10 @@ def collect_gaps(project: str) -> dict[str, Any]:
             x = mark_text(str(x).strip(), a)
             if x:
                 need.append(x)
+        # v0.63, круг 3 (решение по R63-05): реквизит «стало», которого нет в загруженных документах, но который эксперт
+        # вписал сам или подтвердил («реквизит верен»), — тоже пробел: документ с ним надо приложить. Предупреждение о
+        # таком реквизите есть во всех сдаточных — и здесь отдельной строкой
+        need += _requisite_needs(a)
         # ответ без опоры на источники — это тоже пробел: подтверждать нечем
         if not need and (a.get("low_support") or a.get("sources_unverified")):
             need.append("Нет подтверждающих фрагментов в проектной документации — "

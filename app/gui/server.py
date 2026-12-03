@@ -738,6 +738,12 @@ def api_answers(q, body):
                # «____ (уточнить)», которое ставит сама программа вместо неподтверждённого реквизита — №37) — карточка
                # предупреждает у галочки «Проверено — внести» по ним, а не по регэкспу на сыром тексте
                "force_placeholders": _force_placeholders(a, q["project"], texts),
+               # v0.63, круг 3 (решение по R63-05): реквизиты «стало», которых программа не подтвердила, — у каждого в
+               # карточке действие «реквизит верен» (set_requisite_confirmed); состояние: ai / expert / confirmed
+               "requisite_checks": _requisite_checks(a),
+               # записи без подтверждения, которые программа заглушкой не заменяет (письмо «у другого органа», акт с чужим
+               # названием): по отметке «Проверено — внести» правка с ними не внесётся — карточка говорит это у галочки
+               "force_blocked": _force_blocked(a, q["project"], texts),
                "attachments": a.get("attachments") or [],
                "edit_was_src": a.get("edit_was_src") or {},
                "sources": [{"file": s.get("file", ""), "loc": s.get("loc", ""),
@@ -862,7 +868,8 @@ def _force_map(raw) -> dict:
 # перепроверки флагов после отметки (до 30 с, вне замка) хоть одно из них изменилось — флаги, посчитанные по старому
 # «стало», в файл не сливаются (их уже пересчитала сама правка эксперта)
 _EXPERT_KEYS = ("answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
-                "volume_edits", "status", "user_answer", "expert_fields", "placements")
+                "volume_edits", "status", "user_answer", "expert_fields", "placements",
+                "confirmed_requisites")       # v0.63, круг 3: подтверждения реквизитов — тоже решение эксперта
 
 
 def _force_volumes(a: dict) -> list[str]:
@@ -983,6 +990,99 @@ def api_corr_force(q, body):
     {project, number, volume, on}."""
     return set_force_apply(body["project"], str(body.get("number", "")), str(body.get("volume", "")),
                            bool(body.get("on", True)))
+
+
+def _force_blocked(a: dict, project: str, texts: dict | None = None) -> dict:
+    """v0.63, круг 3: записи «стало» по томам, из-за которых правка не внесётся и по отметке, хотя заглушек нет
+    (docx_writer.force_shall_blocked); сбой — {} (предупреждение карточки вторично, запись отказ даст сама)."""
+    try:
+        from pmoos.output.docx_writer import force_shall_blocked
+        return force_shall_blocked(a, texts, project)
+    except Exception as e:  # noqa: BLE001
+        _log(f"[answers] №{a.get('number')}: записи без подтверждения для карточки: {e}")
+        return {}
+
+
+def _requisite_checks(a: dict) -> list:
+    """v0.63, круг 3: реквизиты «стало», которых программа не подтвердила, с состоянием (ИИ / вписал эксперт / подтвердил
+    эксперт) — для строк карточки с действием «реквизит верен»; сбой — [] (строки карточки вторичны)."""
+    try:
+        from pmoos.output.docx_writer import requisite_checks
+        return [{"ent": str(c.get("ent") or ""), "state": str(c.get("state") or "ai")} for c in requisite_checks(a)]
+    except Exception as e:  # noqa: BLE001
+        _log(f"[answers] №{a.get('number')}: реквизиты для подтверждения: {e}")
+        return []
+
+
+def set_requisite_confirmed(project: str, number: str, entity: str, on: bool, recheck: bool = True) -> dict:
+    """v0.63, круг 3 (решение по R63-05): «РЕКВИЗИТ ВЕРЕН» — эксперт сверил с документом реквизит «стало», которого
+    программа не нашла в источниках (или нашла у другого органа / с другим названием акта), и подтвердил именно его.
+    В answers.json — confirmed_requisites: ключи записей (docx_writer.req_keys: номер и дата / название организации; у
+    письма — ещё орган, у акта — название). Запись изменилась — ключ другой, подтверждение не действует. Подтверждённый
+    реквизит программа заглушкой не заменяет; правка с ним вносится по отметке «Проверено — внести» с предупреждением во
+    всех документах. Отметка «внести» без этого действия реквизит НЕ подтверждает. on=False — снять подтверждение.
+    Запись — под замком answers.json; перепроверка флагов ответа — вне замка на копии (как set_force_apply)."""
+    import copy
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, _audit_entry, _save, load_answers
+    from pmoos.paths import project_paths
+    from pmoos.output.docx_writer import req_keys, req_text
+    ent = str(entity or "").strip()
+    if not ent:
+        raise ValueError("не указана запись реквизита")
+    stale = False
+    with _ANSWERS_LOCK:
+        data = load_answers(project) or {}
+        a = next((x for x in data.get("answers", []) if str(x.get("number")) == str(number)), None)
+        if a is None:
+            raise KeyError(f"замечание №{number} не найдено")
+        texts = [str(a.get("edit_shall") or "")] + [str((ve or {}).get("edit_shall") or "")
+                                                    for ve in (a.get("volume_edits") or {}).values() if isinstance(ve, dict)]
+        keys: list[str] = []
+        for t in texts:
+            keys += [k for k in req_keys(req_text(t), ent) if k not in keys]
+        if not keys:
+            raise ValueError(f"в «стало» ответа №{number} такой записи нет: «{ent[:120]}» — подтверждать нечего "
+                             f"(текст правки изменился — обновите карточку)")
+        conf = [str(x) for x in (a.get("confirmed_requisites") or [])]
+        conf = [k for k in conf if k not in keys] + (keys if on else [])
+        if conf:
+            a["confirmed_requisites"] = conf
+        else:
+            a.pop("confirmed_requisites", None)
+        a["flags_stale"] = True
+        _save(project, data)
+        snap = copy.deepcopy(a)
+        base = {k: copy.deepcopy(a.get(k)) for k in _EXPERT_KEYS}
+    if recheck:
+        _recheck_answer_flags(project, snap)                 # долго — вне замка, на копии
+        with _ANSWERS_LOCK:
+            data = load_answers(project) or {}
+            cur = next((x for x in data.get("answers", []) if str(x.get("number")) == str(number)), None)
+            if cur is not None and all(cur.get(k) == base.get(k) for k in _EXPERT_KEYS) \
+                    and _force_map(cur.get("force_apply")) == _force_map(snap.get("force_apply")):
+                cur.clear()
+                cur.update(snap)
+                _save(project, data)
+            if cur is not None:
+                stale = bool(cur.get("flags_stale"))
+                conf = [str(x) for x in (cur.get("confirmed_requisites") or [])]
+    what = ("реквизит подтверждён экспертом («реквизит верен»): " if on else "подтверждение реквизита снято: ") + ent[:200]
+    try:
+        dec = project_paths(project)["decisions"]
+        dec.parent.mkdir(parents=True, exist_ok=True)
+        with _ANSWERS_LOCK, dec.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(_audit_entry(data, str(number), "requisite", what), ensure_ascii=False) + "\n")
+    except OSError as ex:  # noqa: BLE001 — журнал решений не должен ронять само подтверждение
+        print(f"[m4] decisions.jsonl: {ex}", flush=True)
+    return {"ok": True, "number": str(number), "entity": ent, "confirmed": bool(on), "confirmed_requisites": conf,
+            "flags_stale": stale}
+
+
+def api_corr_requisite(q, body):
+    """v0.63, круг 3: действие «реквизит верен» / «снять подтверждение» у записи в карточке ответа:
+    {project, number, entity, on}."""
+    return set_requisite_confirmed(body["project"], str(body.get("number", "")), str(body.get("entity", "")),
+                                   bool(body.get("on", True)))
 
 
 _VE_FIELDS = ("edit_location", "edit_was", "edit_shall")
@@ -1756,6 +1856,7 @@ ROUTES_JSON["answer_edit"] = api_answer_edit
 ROUTES_JSON["corr_report"] = api_corr_report
 ROUTES_JSON["corr_accept"] = api_corr_accept
 ROUTES_JSON["corr_force"] = api_corr_force           # v0.59, п.1: «Проверено — внести»
+ROUTES_JSON["corr_requisite"] = api_corr_requisite   # v0.63, круг 3: «реквизит верен» у записи «стало»
 ROUTES_JSON["missing_docs"] = api_missing_docs
 ROUTES_JSON["reask"] = api_reask
 

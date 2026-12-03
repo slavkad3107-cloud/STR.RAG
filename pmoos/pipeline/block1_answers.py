@@ -459,7 +459,17 @@ def _novel_in_shall(a: dict) -> list[str]:
     from .volumes import tok_norm
     base = tok_norm((a.get("remark") or "") + " " + (a.get("edit_was") or "") + " " + " ".join(
         str(ed.get("edit_was") or "") for ed in (a.get("volume_edits") or {}).values() if isinstance(ed, dict)))
-    return [x for x in ents if tok_norm(x) not in base]
+    out = [x for x in ents if tok_norm(x) not in base]
+    if out and (a.get("confirmed_requisites") or a.get("ai_shall")):
+        # v0.63, круг 3 (решение по R63-05): реквизит, который эксперт вписал сам или подтвердил («реквизит верен»),
+        # правку «не завершённой» не делает — это его решение (в сдаточных он остаётся с пометкой)
+        try:
+            from ..output.docx_writer import requisite_checks
+            ok = {c["ent"] for c in requisite_checks(a) if c.get("state") in ("expert", "confirmed")}
+            out = [x for x in out if x not in ok]
+        except Exception as e:  # noqa: BLE001 — без проверки подтверждений реквизит остаётся причиной (строже)
+            print(f"[перепроверка] №{a.get('number')}: подтверждения реквизитов не учтены: {type(e).__name__}: {e}", flush=True)
+    return out
 
 
 def _b_soft_records(ents: list) -> list[str]:
@@ -471,6 +481,8 @@ def _b_soft_records(ents: list) -> list[str]:
     out = []
     for x in ents or []:
         bl = b_label_split(str(x))
+        if bl and bl[1].startswith("нет в источниках"):
+            continue        # проверка v0.63 (R63-07): акта нет в источниках (и название чужое) — главная причина, как раньше
         if bl and bl[0] not in out:
             out.append(bl[0])
     return out
@@ -2426,8 +2438,10 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                                   not _tag(h).startswith(_TAG_VOL)
                                   and (h.get("payload") or {}).get("file", "") not in _oos_files)) \
             + "\n" + passport
+        from .volumes import requisite_pools     # v0.63 (B, п. 3): и база проекта, и том-адресат — свидетели реквизита
         unsupported = unsupported_requisites(
-            " ".join([answer_text, data.get("edit_shall", ""), data.get("correction", "")]), _ctx_full)
+            " ".join([answer_text, data.get("edit_shall", ""), data.get("correction", "")]), _ctx_full,
+            requisite_pools(project, tv_by_idx.get(idx, [])))
         # ЧИСЛА В «СТАЛО» БЕЗ ИСТОЧНИКА и режим «нет данных» (тестировщик №2, рек. 1–2):
         # если ответ говорит «Требуется…»/не хватает данных, а в «стало» стоят
         # числа, которых нет ни во фрагментах, ни в паспорте, — это сочинённые
@@ -2758,7 +2772,10 @@ def _save(project: str, data: dict) -> Path:
 # accept_placement / set_decisions / set_force_apply / api_reask). Если за время долгой перепроверки они изменились — её
 # результат для этого ответа не сливается (правка эксперта уже перепроверила ответ сама, отметка — тоже)
 REVERIFY_KEEP_KEYS = ("answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
-                      "volume_edits", "status", "user_answer", "expert_fields", "placements", "force_apply", "needs_ai")
+                      "volume_edits", "status", "user_answer", "expert_fields", "placements", "force_apply", "needs_ai",
+                      # v0.63, круг 3: подтверждения реквизитов («реквизит верен») — тоже решение эксперта: поставленное за
+                      # время долгой перепроверки не затирается её итогом
+                      "confirmed_requisites")
 
 
 def reverify_answers_locked(project: str) -> dict:
@@ -3081,6 +3098,32 @@ def _edit_answer(project: str, number: str, fields: dict) -> dict:
             warnings.append(f"у ответа правки по томам {', '.join(own)} — верхнее «стало» в "
                             f"{'эти тома' if any(not t for t, _s, _f in _parts) else 'тома'} не идёт, "
                             f"правьте правки по томам")
+    # v0.63, круг 3 (решение по R63-05): при ПЕРВОЙ правке поля «стало» экспертом сохраняется текст ИИ этого поля (ai_shall):
+    # по нему запись отличает реквизит, который эксперт вписал сам (в тексте ИИ его не было), от реквизита ИИ, оставшегося
+    # в поле после правки других слов, — второй в том не вносится, пока эксперт не подтвердит его («реквизит верен»).
+    # Поле, которое уже числилось правленым экспертом без сохранённого текста ИИ (ответ правлен до этой версии), — история
+    # неизвестна: текст ИИ не записывается, все реквизиты поля считаются «от ИИ»
+    _prev_expert = set(a.get("expert_fields") or [])
+    _old_shall = {"edit_shall": _before.get("edit_shall")}
+    _old_shall.update({f"volume_edits.{t}.edit_shall": v for t, v in _ve_changed.items()})
+    # круг 4 (R3-02, решение координатора): реквизит «от ИИ», если он есть в ЛЮБОМ тексте ИИ ответа, — поэтому и текст ИИ
+    # остальных полей сохраняется при их первой правке экспертом (ai_text): реквизит, перенесённый в «стало» из текста
+    # ответа ИИ, «исправления», «не хватает», «что приложить», «где» или «было», остаётся «от ИИ» и после того, как эксперт
+    # поправил само это поле (docx_writer._req_ai_texts). Поле, правленное до этой версии, — текст ИИ неизвестен:
+    # не записывается, и нынешний текст такого поля считается текстом ИИ
+    for _k in ("answer", "correction", "missing_data", "attachments", "edit_location", "edit_was"):
+        if _k in _changed_f and _k not in _prev_expert:
+            _at = a.get("ai_text") if isinstance(a.get("ai_text"), dict) else {}
+            if _k not in _at:
+                _v = _before.get(_k)
+                _at[_k] = "; ".join(str(x) for x in _v) if isinstance(_v, list) else str(_v or "")
+                a["ai_text"] = _at
+    for _f in _changed_f:
+        if _f in _old_shall and _f not in _prev_expert:
+            _ai = a.get("ai_shall") if isinstance(a.get("ai_shall"), dict) else {}
+            if _f not in _ai:
+                _ai[_f] = str(_old_shall[_f] or "")
+                a["ai_shall"] = _ai
     a["expert_fields"] = sorted(set(a.get("expert_fields") or []) | set(_changed_f))
     # Т9fix (проверка Y1, №31, 54, 70): эксперт написал все правки по томам, а верхнее «стало» осталось текстом ИИ и
     # с ними не совпадает — флаги по нему больше не считаются (volumes.checked_shalls), но в карточке ответа оно

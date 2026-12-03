@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import bisect
 import re
 from datetime import datetime
 from pathlib import Path
@@ -208,6 +209,10 @@ def _ent_spans(t: str, e: str) -> list[tuple[int, int, int, str]]:
         # R-F-04 (итоговая проверка): шифр, за которым сразу идёт расширение файла («116-25С-ИЭИ.pdf»), — имя файла, а не
         # шифр в тексте (так считает и сторож, docx_writer._b_shifr): пометка имя файла не разрывает
         ext = r"(?!\.[A-Za-z]{2,4}\b)" if bl[1].startswith("шифр") else ""
+        # v0.63 (B, п. 1а): метка номера без даты («№ пр-05-6132 (… у другого органа …)») — не у того же номера в записи
+        # с датой («… № пр-05-6132 от 08.12.2025»): та запись проверена отдельно
+        if bl[1].startswith("номер есть в источниках") and " от " not in bl[0]:
+            ext = r"(?!,?\s*от\s*\d)"
         rx = re.compile((rf"(?<![{_W}])" if bl[0][:1].isalnum() else "") + rec + (rf"(?![{_W}])" if bl[0][-1:].isalnum() else "")
                         + ext)
         return [(mm.start(), mm.end(), mm.end(), "b:" + bl[1]) for mm in rx.finditer(t)]
@@ -239,10 +244,19 @@ def _occurrences(t: str, ents: list[str]) -> list[tuple[int, int, int, str]]:
     """Все места сущностей и их коротких форм без перекрытий: длинная форма раньше вложенной («ООО «ЭкоТех»»
     раньше «ЭкоТех»», «Протокол № 12 от …» раньше «№ 12 от …»). → [(начало, конец, место пометки, вид)]."""
     occ: list[tuple[int, int, int, str]] = []
+    # v0.63, круг 4 (R3-03): принятые места не пересекаются, поэтому новое место может пересечься только с соседями по
+    # началу — они ищутся делением пополам. Раньше каждое место сверялось со ВСЕМИ принятыми: одна пометка с тысячами
+    # вхождений в сбойном тексте (название методики, повторённое в каждой фразе) давала квадратичное время сдаточных
+    starts: list[int] = []
+    ends: list[int] = []
     for v in sorted({v for e in ents for v in _variants(e)}, key=len, reverse=True):
         for s, e, p, kind in _ent_spans(t, v):
-            if not any(s < oe and os_ < e for os_, oe, _p, _k in occ):
-                occ.append((s, e, p, kind))
+            i = bisect.bisect_right(starts, s)
+            if (i > 0 and ends[i - 1] > s) or (i < len(starts) and starts[i] < e):
+                continue
+            starts.insert(i, s)
+            ends.insert(i, e)
+            occ.append((s, e, p, kind))
     return sorted(occ)
 
 
@@ -291,15 +305,43 @@ def _mark_unconfirmed(body: str, a: dict) -> str:
     occ = _occurrences(t, ents)
     if not occ:
         return body
+    # v0.63, круг 3 (решение по R63-05): запись, которую эксперт подтвердил («реквизит верен»), заглушкой не заменяется —
+    # остаётся в тексте с пометкой «… — реквизит подтверждён экспертом» (предупреждение во всех документах). Реквизит,
+    # который эксперт вписал в «стало» САМ (в тексте ИИ его не было), тоже не стирается — и когда статус ответа уже не
+    # «edited» (после правки эксперт принял место: accept_placement ставит «accepted»); пометка у него прежняя
+    conf = _confirmed_spans(t, ents, a)
+    own = _expert_spans(t, ents, a)
     if a.get("status") != "edited":
-        t = _defuse(t, occ)
+        t = _defuse(t, [o for o in occ if not _span_in(o, conf + own)])
         occ = _occurrences(t, ents)             # что осталось после замены: нормативы, составные, метки
+        conf = _confirmed_spans(t, ents, a)
+        own = _expert_spans(t, ents, a)
+    # v0.63, круг 4 (R3-03): пометки ставятся с конца, и каждая вставка копировала ВЕСЬ текст — тысячи вхождений одной
+    # пометки в сбойном тексте давали время «вхождения × длина». Теперь работа идёт в окне: full[:cut] — ещё не тронутое
+    # начало текста (не копируется), t — рабочее окно от позиции cut (места в нём — относительно cut), tail — готовые
+    # куски правее окна. Окну хватает _MARK_LEFT знаков левее записи (обычная сущность, накрывающая запись с меткой,
+    # — _plain_end) и _MARK_LOOK знаков правее (пометка у того же места, уже стоящая пометка длиной до 600 знаков)
+    full, cut, tail = t, len(t), []
+    t = ""
     for _s, _e, p, _k in sorted(occ, key=lambda o: o[2], reverse=True):
+        ok = MARK_CONF_TAIL if _span_in((_s, _e), conf) else ""
+        mine = _span_in((_s, _e), own)
+        lo = max(0, min(_s, p) - _MARK_LEFT)
+        if lo < cut:
+            t = full[lo:cut] + t
+            cut = lo
+        if len(t) > 2 * _MARK_LOOK:
+            tail.append(t[_MARK_LOOK:])
+            t = t[:_MARK_LOOK]
+        _s, _e, p = _s - cut, _e - cut, p - cut
         if _k.startswith("b:"):
             # v0.62, аудит B: дата документа/акта не подтверждена — заглушка только на дате (не в тексте эксперта) и пометка
             # «[⚠ дата не подтверждена]»; шифр документа — пометка с обоими шифрами, запись остаётся
             note = _k[2:]
-            if a.get("status") != "edited" and note.startswith("дата") and t[p:p + 3] != " [⚠":
+            if ok:
+                t = _put_mark(t, p, f"[⚠ {note}{ok}]")
+                continue
+            if a.get("status") != "edited" and note.startswith("дата") and t[p:p + 3] != " [⚠" and not mine:
                 try:
                     from .docx_writer import b_defuse_record
                     new = b_defuse_record(t[_s:_e], note)
@@ -308,10 +350,85 @@ def _mark_unconfirmed(body: str, a: dict) -> str:
                 except Exception as e:  # noqa: BLE001 — без заглушки: только пометка
                     print(f"[сдаточные] заглушка на неподтверждённой дате не поставлена (осталась пометка): "
                           f"{str(e)[:200]}", flush=True)
+            if note.startswith("название акта не совпадает"):
+                # v0.63 (B, п. 1б): тот же акт назван сторожем и целиком («Приказ … от Д № N» — нет в источниках, Опочка
+                # №75): метка названия занимает его место (она длиннее), и «нет в источниках» терялось — одна пометка с
+                # обеими причинами, после всей ссылки
+                pe = _plain_end(t, ents, _s, _e)
+                if pe is not None and pe > p:    # «приказ … № N от Д»: пометка — после даты, а не между номером и датой
+                    mm = re.match(r" ?\[⚠ ([^\[\]]*)\]", t[pe: pe + 600])
+                    if mm is not None:           # пометка там уже стоит (повторная разметка) — причина дописывается один раз
+                        if note not in mm.group(1):
+                            j = pe + mm.end() - 1
+                            t = t[:j] + "; " + note + t[j:]
+                        continue
+                    p = pe
+                if pe is not None:
+                    note = "нет в источниках; " + note
             t = _put_mark(t, p, f"[⚠ {note}]")
             continue
-        t = _put_mark(t, p, MARK_ENT)           # с конца: места пометок впереди не сдвигаются
-    return t
+        t = _put_mark(t, p, MARK_ENT[:-1] + ok + "]" if ok else MARK_ENT)   # с конца: места пометок впереди не сдвигаются
+    return full[:cut] + t + "".join(reversed(tail))
+
+
+MARK_CONF_TAIL = " — реквизит подтверждён экспертом"
+_MARK_LEFT, _MARK_LOOK = 1024, 8192
+
+
+def _confirmed_spans(t: str, ents: list[str], a: dict) -> list[tuple[int, int]]:
+    """Места записей, которые эксперт подтвердил («реквизит верен», answers.json: confirmed_requisites) — в этом тексте."""
+    if not a.get("confirmed_requisites"):
+        return []
+    try:
+        from .docx_writer import req_confirmed
+    except Exception:  # noqa: BLE001
+        return []
+    out: list[tuple[int, int]] = []
+    for e in ents:
+        try:
+            if not req_confirmed(a, t, e):
+                continue
+        except Exception as ex:  # noqa: BLE001 — сбой сверки: запись остаётся неподтверждённой (строже)
+            print(f"[сдаточные] №{a.get('number')}: подтверждение реквизита не проверено: {str(ex)[:160]}", flush=True)
+            continue
+        for v in _variants(e):
+            out += [(s, e_) for s, e_, _p, _k in _ent_spans(t, v)]
+    return out
+
+
+def _expert_spans(t: str, ents: list[str], a: dict) -> list[tuple[int, int]]:
+    """Места реквизитов, которые эксперт вписал в «стало» сам (answers.json: ai_shall — текст ИИ поля при первой правке; в
+    нём записи не было), — в этом тексте. Ответ без ai_shall (не правлен или правлен до v0.63) — []: всё «от ИИ»."""
+    if not a.get("ai_shall"):
+        return []
+    try:
+        from .docx_writer import requisite_checks
+        mine = {_nz(str(c.get("ent") or "")).strip() for c in requisite_checks(a) if c.get("state") == "expert"}
+    except Exception as ex:  # noqa: BLE001 — сбой сверки: запись остаётся «от ИИ» (строже)
+        print(f"[сдаточные] №{a.get('number')}: реквизиты, вписанные экспертом, не определены: {str(ex)[:160]}", flush=True)
+        return []
+    out: list[tuple[int, int]] = []
+    for e in ents:
+        if e in mine:
+            for v in _variants(e):
+                out += [(s, e_) for s, e_, _p, _k in _ent_spans(t, v)]
+    return out
+
+
+def _span_in(o, spans: list[tuple[int, int]]) -> bool:
+    return any(o[0] < e and s < o[1] for s, e in spans)
+
+
+def _plain_end(t: str, ents: list[str], s: int, e: int) -> int | None:
+    """Место пометки обычной сущности (ссылка, реквизит — не метка детектора), которая накрывает кусок [s, e) текста."""
+    for x in ents:
+        if _b_label(x) or x.startswith(("название документа", "дата закона")):
+            continue
+        for v in _variants(x):
+            for s2, e2, p2, _k in _ent_spans(t, v):
+                if s2 < e and s < e2:
+                    return p2
+    return None
 
 
 def _b_label(e: str):
