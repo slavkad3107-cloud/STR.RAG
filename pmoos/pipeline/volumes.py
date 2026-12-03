@@ -3285,33 +3285,48 @@ def _req_in_pools(tok: str, text: str, a: int, b: int, pools: tuple) -> bool:
     return False
 
 
+def _qfold(s: str) -> str:
+    """v0.63, круг 5: копия текста для проверок — парные “…”, „…“, ‘…’ записаны как «…» (docx_writer.quote_fold; длина и
+    места знаков те же). Сам текст не меняется: найденное возвращается так, как написано в тексте."""
+    try:
+        from ..output.docx_writer import quote_fold
+        return quote_fold(s or "")
+    except Exception:  # noqa: BLE001 — без свёртки: как раньше (видны только «…» и "…")
+        return s or ""
+
+
 def unsupported_requisites(text: str, context: str, pools: tuple = ()) -> list[str]:
     """Реквизиты в ответе, которых нет ни в одном фрагменте контекста. pools (v0.63) — слова базы проекта и
-    томов-адресатов (requisite_pools): реквизит, который подтверждают они, не называется."""
+    томов-адресатов (requisite_pools): реквизит, который подтверждают они, не называется.
+    v0.63, круг 5: организация в кавычках “…”, „…“, ‘…’ — та же организация, что в «…»: поиск идёт по копии текста со
+    свёрнутыми кавычками (scan), а в список попадает запись так, как она стоит в тексте (src) — по ней её потом находят
+    заглушка при записи, пометки сдаточных и карточка."""
     pools = tuple(p for p in (pools or ()) if p)
-    ctx = normalize(context)
+    src = text or ""
+    scan = _qfold(src)
+    ctx = normalize(_qfold(context))
     ctx_digits = re.sub(r"\D", " ", ctx)
     out: list[str] = []
     for rx in _REQ_RX:
-        for m in rx.finditer(text or ""):
-            tok = m.group(0)
+        for m in rx.finditer(scan):
+            tok, ftok = src[m.start():m.end()], m.group(0)
             if "___" in tok or "__" in tok:
                 continue                      # плейсхолдер «№ ___» — не выдумка
-            if re.fullmatch(r"\d{2}\.\d{2}\.\d{4}", tok) and _NORM_BEFORE_RX.search(text[max(0, m.start() - 60):m.start()]):
+            if re.fullmatch(r"\d{2}\.\d{2}\.\d{4}", tok) and _NORM_BEFORE_RX.search(scan[max(0, m.start() - 60):m.start()]):
                 continue                      # дата норматива (ПП-87 от 16.02.2008)
             if re.search(r"(?:№|N)\s*[\w]{1,2}$", tok):
                 continue                      # обрезанный «№ пр» — не судим
-            tn = normalize(tok)
+            tn = normalize(ftok)
             digits = re.findall(r"\d{2,}", tn)
             if tn in ctx:
                 continue
             if digits and all(f" {d} " in f" {ctx_digits} " for d in digits):
                 continue
             # название организации: ищем по слову в кавычках
-            name = re.search(r"[«\"]([^»\"]+)[»\"]", tok)
+            name = re.search(r"[«\"]([^»\"]+)[»\"]", ftok)
             if name and normalize(name.group(1)) in ctx:
                 continue
-            if pools and _req_in_pools(tok, text or "", m.start(), m.end(), pools):
+            if pools and _req_in_pools(ftok, scan, m.start(), m.end(), pools):
                 continue                      # v0.63: есть в базе проекта или в томе-адресате — настоящий
             if tok not in out:
                 out.append(tok)
