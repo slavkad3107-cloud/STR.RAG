@@ -58,15 +58,19 @@ def _chunks(grid=True):
              {"is_table": True, "table_src": "grid", "table_cut": "rows"}),
             ("g1", "Таблица 3.4. Перечень выбросов азота диоксида\nКод | Вещество | г/с\n0301 | Азота диоксид | 0,1",
              {"is_table": True, "table_src": "grid", "table_cut": "rows"}),
-            ("g1b", "Таблица 3.4. Перечень выбросов азота диоксида\nКод | Вещество | г/с\n0337 | Углерода оксид | 0,5",
-             {"is_table": True, "table_src": "grid", "table_cut": "rows", "row_cont": True}),
+            ("g1b", "Таблица 3.4. Перечень выбросов азота диоксида\nКод | Вещество | г/с\n(продолжение таблицы)\n"
+                    "0337 | Углерода оксид | 0,5",
+             {"is_table": True, "table_src": "grid", "table_cut": "rows",
+              "table_head": "Таблица 3.4. Перечень выбросов азота диоксида\nКод | Вещество | г/с"}),
             ("g2", "Над таблицей: Роза ветров\nС | В | Ю | З\n10 | 20 | 30 | 40", {"is_table": True, "table_src": "grid", "table_cut": "rows"}),
             ("p0", "Код | Вещество | Выброс азота диоксида\n0301 | Азота диоксид | 1,0", {"is_table": True}),
             ("p1", "0337 | Углерода оксид | 2,0", {"is_table": True})]
     rows = [r for r in rows if grid or r[2].get("table_src") != "grid"]
     ids = [r[0] for r in rows]
     texts = [r[1] for r in rows]
-    pls = [dict(r[2], file=F, chunk_index=k, page_number=str(10 + k), section="OOS") for k, r in enumerate(rows)]
+    # куски одной таблицы стоят на одном месте тома (loc) — как у нарезки
+    pls = [dict(r[2], file=F, chunk_index=k, page_number=str(10 + k), section="OOS",
+                loc="стр. 16 (таблица)" if r[0] in ("g1", "g1b") else f"стр. {10 + k}") for k, r in enumerate(rows)]
     return ids, texts, pls
 
 

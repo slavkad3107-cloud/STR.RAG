@@ -1169,9 +1169,20 @@ def _select_context(hits: list[dict], top_k: int = 8, *, min_general: int = 3,
             out_t.append(h)
         else:
             out_g.append(h)
-    out_t = out_t[:max(0, targeted_max)]
-    n_src = max(int(top_k), len(out_d) + len(out_t) + int(min_general))
-    rest = max(0, n_src - len(out_d) - len(out_t))
+    # v0.63 (проверка R_C, круг 2): таблица по линиям сетки приходит из поиска СВЕРХ мест — сверх мест она и здесь:
+    # в предел прицельных и в счёт мест общего поиска не входит. Иначе при retrieval.grid_tables_extra = 3 таблицы
+    # сетки вытесняли прицельные находки (Опочка, №12, 34, 57: шесть находок «расчёт рассеивания» с оценкой 0,66–0,88)
+    _grid = lambda h: (h.get("payload") or {}).get("table_src") == "grid"   # noqa: E731
+    _keep, _n_t = [], 0
+    for h in out_t:
+        if _grid(h):
+            _keep.append(h)
+        elif _n_t < max(0, targeted_max):
+            _keep.append(h)
+            _n_t += 1
+    out_t = _keep
+    n_src = max(int(top_k), len(out_d) + _n_t + int(min_general))
+    rest = max(0, n_src - len(out_d) - _n_t)
     # порядок в промпте прежний: догруженное, том-адресат, прицельные, общий поиск
     return out_d + out_v + out_t + out_g[:rest]
 
@@ -2129,6 +2140,10 @@ def _regroup_pages(h: dict, chunks: list[dict], pages: set) -> dict:
     не доходили до строки «Qог=…=0.213467» (№34); склейка таблиц ведомости шла через все листы подряд (ВР1…ВР4), и
     лист ВР3 с FREGAT LED 55 — 18 шт в окно не попадал (№66). wide — окно фрагмента как у таблицы."""
     pl = h.get("payload") or {}
+    if pl.get("table_src") == "grid":
+        # v0.63 (круг 3, Р2-01): таблица по линиям сетки самодостаточна — поиск уже собрал её целиком (все куски, одна
+        # шапка); по страницам к ней приклеились бы все табличные куски страницы и следующей, с шапкой у каждого
+        return h
     ci0 = pl.get("chunk_index")
     is_tab = bool(pl.get("is_table"))
     sel = sorted((c for c in chunks if c.get("page") in pages and bool(c.get("is_table")) == is_tab and c.get("id")),
