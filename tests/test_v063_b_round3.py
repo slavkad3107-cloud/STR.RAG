@@ -590,7 +590,8 @@ def test_d1_expert_requisite_per_volume(DW):
     assert ph["6.1"] == [] and ph["6.2"] == ["____ (уточнить)"], ph
     def vol(tok):                             # ответ для тома — как его готовит запись (docx_writer._volume_answers)
         ve = a["volume_edits"][tok]
-        return dict(a, edit_shall=ve["edit_shall"], edit_was=ve["edit_was"], edit_location=ve["edit_location"])
+        return dict(a, edit_shall=ve["edit_shall"], edit_was=ve["edit_was"], edit_location=ve["edit_location"],
+                    _top_shall=a["edit_shall"])       # круг 4 (R3-02): верхнее «стало» запись сохраняет в _top_shall
     e1, e2 = _row(DW, vol("6.1"), "6.1"), _row(DW, vol("6.2"), "6.2")
     assert e1["mode"] == "replace" and e1["shall"] == EXP, e1
     assert e2["mode"] == "manual" and e2.get("force_failed") and "ЭкоТранс" not in e2["shall"], e2

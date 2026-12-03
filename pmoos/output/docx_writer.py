@@ -1675,7 +1675,9 @@ def _ents_text(ents: list, n: int = 4) -> str:
 # «____ (уточнить)»; письмо «у другого органа» и акт с чужим названием — их не заменяет), в том НЕ вносится — ни сам, ни
 # по отметке «Проверено — внести», — пока его не подтвердит эксперт. Подтверждение — одно из двух:
 #   1) эксперт вписал реквизит САМ: поле «стало» правил эксперт (expert_fields), текст ИИ этого поля сохранён при первой
-#      правке (ai_shall) и записи в нём не было;
+#      правке (ai_shall), и записи нет НИ В ОДНОМ тексте ИИ этого ответа НИ В КАКОМ НАПИСАНИИ (круг 4, R3-01 и R3-02:
+#      _req_in_ai — кавычки, пробелы, регистр, «№» / «N», вид даты, латинские буквы-двойники; _req_ai_texts — «стало»
+#      всех полей, текст ответа, «исправление», «не хватает», «что приложить», задание расчётчику, «где», «было»);
 #   2) эксперт нажал «реквизит верен» у этой записи в карточке (confirmed_requisites — ключи записей, req_keys).
 # Реквизит из текста ИИ остаётся «от ИИ», что бы эксперт ни правил в других словах поля; отметка «внести» сама ничего не
 # подтверждает (и поставленная до появления пометки — тоже); старый answers.json без новых полей — всё «от ИИ», отказ как
@@ -1757,7 +1759,8 @@ def _shall_field(a: dict, tok: str = "") -> str:
 
 def req_by_expert(a: dict, field: str, ent: str) -> bool:
     """Запись вписал САМ эксперт: поле правил эксперт, текст ИИ этого поля сохранён (ai_shall — пишет edit_answer при
-    первой правке поля), и записи в нём не было. Текста ИИ нет (ответ правлен до этой версии) — отличить нельзя: «от ИИ»."""
+    первой правке поля), и записи НЕТ НИ В ОДНОМ тексте ИИ этого ответа ни в каком написании (_req_in_ai, _req_ai_texts).
+    Текста ИИ поля нет (ответ правлен до этой версии) — отличить нельзя: «от ИИ»."""
     ai = a.get("ai_shall") if isinstance(a, dict) else None
     if not isinstance(ai, dict) or field not in ai:
         return False
@@ -1768,7 +1771,171 @@ def req_by_expert(a: dict, field: str, ent: str) -> bool:
     except Exception:  # noqa: BLE001 — то же правило без импорта
         if field not in (a.get("expert_fields") or []):
             return False
-    return not _entity_in(str(ent), req_text(ai.get(field)))
+    # Круг 4 (вторая допроверка, R3-01 и R3-02; решение координатора): запись «от ИИ», если она — В ЛЮБОМ НАПИСАНИИ — есть в
+    # ЛЮБОМ тексте ИИ этого ответа; «вписана экспертом» — только то, чего ИИ в этом ответе не писал нигде. Раньше запись
+    # сверялась дословной подстрокой и только с текстом ИИ того же поля: лапки вместо ёлочек, «№77-О» слитно, прописные
+    # буквы или перенос реквизита из текста ответа ИИ в «стало» делали выдумку ИИ «вписанной экспертом»
+    return not _req_in_ai(str(ent), _req_ai_texts(a, field))
+
+
+# латинские буквы-двойники кириллицы: «77-O» (латинская O) и «77-О», «ЭкоTранс» и «ЭкоТранс» — одна запись
+_REQ_FOLD = str.maketrans("ABCEHKMOPTXYaceopxyk", "АВСЕНКМОРТХУасеорхук")
+_REQ_QUOTED_RX = re.compile(r"[«\"“„][ \t]*([^«»\"“”„\n]{2,80}?)[ \t]*[»\"”“]")
+# знак номера: «№», «№№», латинские «N», «No», «N.» перед обозначением с цифрой («N 77-О», «No пр-05-6132»)
+_REQ_DOCNUM_RX = re.compile(
+    r"(?:№|(?<![0-9A-Za-zА-Яа-яЁё])N[oо°º]?\.?(?=[ \t]{0,3}[0-9A-Za-zА-Яа-яЁё/.\-]{0,40}\d))[ \t\n]{0,3}"
+    r"([0-9A-Za-zА-Яа-яЁё][0-9A-Za-zА-Яа-яЁё/.\-]{0,60})")
+_REQ_DATE_NUM_RX = re.compile(r"(?<!\d)\d{1,2}[ \t]?\.[ \t]?\d{1,2}[ \t]?\.[ \t]?(?:\d{4}|\d{2})(?!\d)")
+_REQ_DATE_WORD_RX = re.compile(r"(?<!\d)\d{1,2}[ \t\n]+[а-яё]{3,9}[ \t\n]+\d{4}(?!\d)", re.I)
+# поля ответа с текстом ИИ (кроме «стало»): эксперт правит часть из них (edit_answer), остальные всегда текст ИИ
+_REQ_AI_FIELDS = ("answer", "correction", "missing_data", "calc_task", "edit_location", "edit_was", "edit_was_unverified",
+                  "edit_shall_ai")
+_REQ_AI_VE_FIELDS = ("edit_shall", "edit_shall_ai", "edit_was", "edit_location")
+_REQ_VIEW_BIG = 2000
+_REQ_VIEW_MEMO: dict = {}
+
+
+def _req_words(s: str) -> str:
+    """Слова для сверки НАПИСАНИЙ одной записи: как _tok_norm (строчные, «ё» → «е», кавычки, дефисы, пробелы и прочие знаки
+    — пробел; слова по границам) и без различия латинских букв-двойников кириллицы."""
+    return _tok_norm(_cmp_chars(str(s or "")).translate(_REQ_FOLD))
+
+
+def _req_docnum(s: str) -> str:
+    """Номер документа словами: «№77-О», «N 77-О», «№ 77‑О.», «77-O» латиницей → «77 о»."""
+    return _req_words(str(s or "").rstrip(".-/")).strip()
+
+
+def _req_dates(rec: str) -> list[str]:
+    """Написания дат записи словами пула (_b_date_forms): «01.02.2025», «1.02.25», «1 февраля 2025» — одна дата."""
+    out: list[str] = []
+    for m in list(_REQ_DATE_NUM_RX.finditer(rec)) + list(_REQ_DATE_WORD_RX.finditer(rec)):
+        p = _b_date_parts(re.sub(r"\s+", " ", m.group(0)).replace(" .", ".").replace(". ", "."))
+        if p:
+            out += [f for f in _b_date_forms(p) if f not in out]
+    return out
+
+
+def _req_cores(ent: str) -> "list[tuple[str, str]]":
+    """Отличительные части записи — то, что делает её той же записью при другом написании: [(вид, слова)]. «name» —
+    название в кавычках (без формы собственности), «num» — номер документа, «date» — написания даты через «|», «rec» —
+    запись целиком (шифр, обозначение без кавычек и номера)."""
+    bl = b_label_split(str(ent or ""))
+    rec = _cmp_chars(bl[0] if bl else str(ent or ""))
+    out: list[tuple[str, str]] = []
+    for m in _REQ_QUOTED_RX.finditer(rec):
+        w = _req_words(m.group(1)).strip()
+        if w and ("name", w) not in out:
+            out.append(("name", w))
+    mn = _REQ_DOCNUM_RX.search(rec)
+    if mn and _req_docnum(mn.group(1)):
+        out.append(("num", _req_docnum(mn.group(1))))
+    dates = _req_dates(rec)
+    if dates:
+        out.append(("date", "|".join(dates)))
+    if not any(k in ("name", "num") for k, _v in out) and not dates:
+        w = _req_words(rec).strip()
+        if w:
+            out.append(("rec", w))
+    return out
+
+
+def _req_ai_texts(a: dict, field: str = "") -> list:
+    """ВСЕ тексты ИИ ответа, кроме нынешнего текста проверяемого поля field: сохранённые при первой правке эксперта
+    (ai_shall — поля «стало», ai_text — остальные поля; пишет edit_answer) и нынешние тексты полей, которые эксперт не
+    правил (ответ, «исправление», «не хватает», «что приложить», задание расчётчику, «где», «было», верхнее «стало» и
+    правки по томам, «стало» ИИ до подстановок программы). Поле, которое эксперт правил, а текста ИИ этого поля нет
+    (правка до этой версии), — отличить его слова от слов ИИ нельзя: нынешний текст поля считается текстом ИИ.
+    Замечание эксперта-заказчика, фрагменты источников и другие ответы — не тексты ИИ этого ответа."""
+    out: list = []
+    if not isinstance(a, dict):
+        return out
+
+    def add(v) -> None:
+        if isinstance(v, str):
+            if v.strip():
+                out.append(v)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                if isinstance(x, str) and x.strip():
+                    out.append(x)
+    base: set = set()
+    for key in ("ai_shall", "ai_text"):
+        d = a.get(key) if isinstance(a.get(key), dict) else {}
+        for k, v in d.items():
+            base.add(str(k))
+            add(v)
+    exp = {str(x) for x in a.get("expert_fields")} if isinstance(a.get("expert_fields"), (list, tuple)) else set()
+
+    ve = a.get("volume_edits") if isinstance(a.get("volume_edits"), dict) else {}
+    # верхнее «стало»: у ответа, подготовленного для тома (_volume_answers), в edit_shall лежит правка по тому, а верхнее
+    # поле сохранено в _top_shall
+    # поле сохранено в _top_shall. (Копию текста проверяемого поля в другом поле пропускать нельзя: эксперт мог дословно
+    # вставить в «стало» текст «исправления» ИИ или верхнее «стало» ИИ — это и есть перенос выдумки. Ответ для тома,
+    # собранный без _top_shall, даёт «от ИИ» у всех записей — ошибка в строгую сторону.)
+    top = a.get("_top_shall") if isinstance(a.get("_top_shall"), str) else a.get("edit_shall")
+
+    def cur(name: str, v) -> None:
+        if name == field or (name in exp and name in base):
+            return                             # проверяемое поле; поле эксперта с сохранённым текстом ИИ — уже учтён он
+        add(v)
+    for f in _REQ_AI_FIELDS:
+        cur(f, a.get(f))
+    cur("attachments", a.get("attachments"))
+    cur("edit_shall", top)
+    for tok, ed in ve.items():
+        if isinstance(ed, dict):
+            for k in _REQ_AI_VE_FIELDS:
+                cur(f"volume_edits.{tok}.{k}", ed.get(k))
+    return out
+
+
+def _req_ai_view(raw: str) -> "tuple[str, str, frozenset]":
+    """Текст ИИ для сверки записей: (текст как у плана, слова, номера документов после «№»). Длинный текст готовится один
+    раз (память по самому объекту строки): записей на текст — десятки и сотни, время не должно расти как «записи × длина»."""
+    big = len(raw) >= _REQ_VIEW_BIG
+    hit = _REQ_VIEW_MEMO.get(id(raw)) if big else None
+    if hit is not None and hit[0] is raw:
+        return hit[1]
+    t = req_text(raw)
+    tc = _cmp_chars(t)
+    view = (t, _req_words(tc), frozenset(_req_docnum(m.group(1)) for m in _REQ_DOCNUM_RX.finditer(tc)))
+    if big:
+        if len(_REQ_VIEW_MEMO) >= 64:
+            _REQ_VIEW_MEMO.clear()
+        _REQ_VIEW_MEMO[id(raw)] = (raw, view)
+    return view
+
+
+def _req_in_ai(ent: str, ai_texts: list) -> bool:
+    """Запись стояла в тексте ИИ — дословно либо отличительной частью в любом написании (по границам слов): название в
+    кавычках; номер документа после «№» / «N», а приметный номер (с буквой, составной, от пяти знаков) — и без знака; тот
+    же номер с той же датой одной записью; дата без номера; шифр. Номер ИИ с новой датой — запись ИИ. Число «15» в тексте
+    ИИ номером «№ 15» не считается. Сомнение — «да» (строже: записи понадобится «реквизит верен»)."""
+    cores = _req_cores(ent)
+    names = [v for k, v in cores if k == "name"]
+    num = next((v for k, v in cores if k == "num"), "")
+    forms = next((v.split("|") for k, v in cores if k == "date"), [])
+    rec = next((v for k, v in cores if k == "rec"), "")
+    marked = bool(num) and (" " in num or len(num) >= 5 or bool(re.search(r"\d", num) and re.search(r"[a-zа-я]", num)))
+    for raw in ai_texts:
+        if not isinstance(raw, str):
+            continue
+        t, words, nums = _req_ai_view(raw)
+        if not t:
+            continue
+        if _entity_in(ent, t):
+            return True
+        if any(" " + n + " " in words for n in names):
+            return True
+        if num:
+            if num in nums or (marked and " " + num + " " in words) or (forms and _b_pair_in(num, forms, words)):
+                return True
+        elif forms and any(" " + f + " " in words for f in forms):
+            return True
+        if rec and " " + rec + " " in words:
+            return True
+    return False
 
 
 def req_state(a: dict, field: str, text: str, ent: str) -> str:
@@ -2996,6 +3163,19 @@ def _drop_repeated_reason(hint0: str, why: str) -> str:
     return out
 
 
+def _drop_unconf_reason(hint: str) -> str:
+    """Убрать из причины строки причину обычного пути о записи без подтверждения — целиком, от её начала
+    (B_UNCONF_REASON) до конца совета (B_DEFUSED_ADVICE): записей в ней может быть несколько, они разделены «; »."""
+    out = hint or ""
+    for _ in range(8):
+        i = out.find(B_UNCONF_REASON)
+        j = out.find(B_DEFUSED_ADVICE, i) if i >= 0 else -1
+        if j < 0:
+            break
+        out = "; ".join(x for x in (out[:i].strip("; "), out[j + len(B_DEFUSED_ADVICE):].strip("; ")) if x)
+    return out
+
+
 def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
     """Одна ручная строка с отметкой «Проверено — внести» (см. _force_rows)."""
     hint0 = (e.get("hint") or "").rstrip("; ")
@@ -3085,6 +3265,11 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
         # круг 3 (решение по R63-05): запись ИИ, которую программа не подтвердила (письмо «у другого органа», акт с чужим
         # названием), по отметке в том не идёт, пока эксперт не подтвердит именно её («реквизит верен»): отметка могла
         # быть поставлена до появления пометки
+        # круг 4 (R3-04): причина обычного пути о тех же записях («в «стало» есть реквизит, который не сходится с
+        # источниками: … — сверьте…») в отказе не повторяется. Раньше общий разбор повторов (_drop_repeated_reason) вырезал
+        # из неё только перечень записей, и её начало приклеивалось к следующей причине: «…не сходится с источниками:
+        # «стало» намного длиннее «было»…»
+        hint0 = _drop_unconf_reason(hint0)
         return fail(FORCE_UNCONF_KIND, _ents_text(prep["blocked"]) + " — " + B_DEFUSED_ADVICE_FORCE)
     _req_keep(e, {"expert": prep["kept"], "confirmed": prep["confirmed"]})
     if e.get("kept_reqs") or e.get("confirmed_reqs"):
@@ -4906,13 +5091,29 @@ def _orgish(name: str, before: str) -> bool:
     return bool(re.search(r"[а-яёa-z][А-ЯЁA-Z]|[‑\-–][IVXА-ЯЁA-Z\d]|(?<![A-Za-z])[IVX]{2,4}(?![A-Za-z])", name))
 
 
+_ENT_W_BIG = 4000
+_ENT_W_MEMO: dict = {}
+
+
 def _entity_in(label: str, shall: str) -> bool:
     """Сущность из списка перепроверки относится к этому «стало» (а не к правке другого тома).
     v0.58: сравнение без различия обычных/неразрывных пробелов и дефисов и без различия пробела и переноса строки
     (_cmp_chars): метка «№ 0456/23‑01» (U+202F, U+2011) есть и в «стало», которое эксперт перепечатал с обычными
     знаками, и в «было» из тома, где та же запись разбита переносом строки."""
     def _w(t: str) -> str:
-        return re.sub(r"\s+", " ", _cmp_chars(t))
+        # круг 4 (R3-03): длинный текст приводится к виду для сравнения один раз (память — по самому объекту строки).
+        # Раньше «стало» заново приводилось на КАЖДУЮ сущность списка: карточка и сдаточные на сбойном тексте с сотнями
+        # сущностей росли как «сущности × длина» — 240 тыс. знаков: 52 + 25 с на ответ при каждом показе списка
+        if len(t) < _ENT_W_BIG:
+            return re.sub(r"\s+", " ", _cmp_chars(t))
+        hit = _ENT_W_MEMO.get(id(t))
+        if hit is not None and hit[0] is t:
+            return hit[1]
+        r = re.sub(r"\s+", " ", _cmp_chars(t))
+        if len(_ENT_W_MEMO) >= 16:
+            _ENT_W_MEMO.clear()
+        _ENT_W_MEMO[id(t)] = (t, r)
+        return r
     label, shall = _w(label), _w(shall)
     bl = b_label_split(label)          # v0.62, B-03: «№ 7794 от 04.12.2025 (дата не подтверждена)» — по самой записи
     if bl:
@@ -6979,6 +7180,7 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
             a2 = dict(a)
             a2["edit_location"] = ve.get("edit_location") or a.get("edit_location", "")
             a2["edit_was"] = ve.get("edit_was") or ""
+            a2["_top_shall"] = str(a.get("edit_shall") or "")     # круг 4 (R3-02): верхнее «стало» — текст ИИ для req_by_expert
             a2["edit_shall"] = ve["edit_shall"]
             if has_fill:
                 a2["_filled"] = list(fvv.get(tok) or [])
@@ -8267,6 +8469,7 @@ _B63_MQUOTE_BEFORE_RX = re.compile(
 
 
 _B63_SCAN_FAST, _B63_SCAN_EXTRA = 1500, 120000
+_B63_MAX_TITLES = 60      # названий методик без источника на один текст; больше — текст сбойный (круг 4, R3-03)
 
 
 def _b63_title_known(content: list[str], span: int, pools: tuple, budget: "_BBudget") -> bool:
@@ -8358,6 +8561,14 @@ def _b63_method_titles(s: str, pools: tuple, out: list, budget: "_BBudget") -> l
         span = len(" ".join(words)) + 80
         if budget.costly(("mtitle", " ".join(content)), lambda: _b63_title_known(content, span, pools, budget)) is False:
             res.append(lab)
+            # круг 4 (R3-03): названия, которые отличаются только цифрами («…пособия … номер 17», «… номер 18»), сверяются
+            # одной проверкой (ключ — слова без цифр), и предел дорогих проверок их не ограничивал: сбойный текст в 240
+            # тыс. знаков давал 1098 сущностей, а карточка и сдаточные растут как «сущности × длина текста». Больше
+            # _B63_MAX_TITLES названий без источника в одном тексте — текст сбойный: «реквизиты в части текста не
+            # проверены», правка только вручную (как при любом другом пределе сторожа)
+            if len(res) - len(out) >= _B63_MAX_TITLES:
+                budget.hit = True
+                break
     return res
 
 

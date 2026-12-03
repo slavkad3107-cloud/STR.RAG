@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import bisect
 import re
 from datetime import datetime
 from pathlib import Path
@@ -243,10 +244,19 @@ def _occurrences(t: str, ents: list[str]) -> list[tuple[int, int, int, str]]:
     """Все места сущностей и их коротких форм без перекрытий: длинная форма раньше вложенной («ООО «ЭкоТех»»
     раньше «ЭкоТех»», «Протокол № 12 от …» раньше «№ 12 от …»). → [(начало, конец, место пометки, вид)]."""
     occ: list[tuple[int, int, int, str]] = []
+    # v0.63, круг 4 (R3-03): принятые места не пересекаются, поэтому новое место может пересечься только с соседями по
+    # началу — они ищутся делением пополам. Раньше каждое место сверялось со ВСЕМИ принятыми: одна пометка с тысячами
+    # вхождений в сбойном тексте (название методики, повторённое в каждой фразе) давала квадратичное время сдаточных
+    starts: list[int] = []
+    ends: list[int] = []
     for v in sorted({v for e in ents for v in _variants(e)}, key=len, reverse=True):
         for s, e, p, kind in _ent_spans(t, v):
-            if not any(s < oe and os_ < e for os_, oe, _p, _k in occ):
-                occ.append((s, e, p, kind))
+            i = bisect.bisect_right(starts, s)
+            if (i > 0 and ends[i - 1] > s) or (i < len(starts) and starts[i] < e):
+                continue
+            starts.insert(i, s)
+            ends.insert(i, e)
+            occ.append((s, e, p, kind))
     return sorted(occ)
 
 
@@ -306,8 +316,24 @@ def _mark_unconfirmed(body: str, a: dict) -> str:
         occ = _occurrences(t, ents)             # что осталось после замены: нормативы, составные, метки
         conf = _confirmed_spans(t, ents, a)
         own = _expert_spans(t, ents, a)
+    # v0.63, круг 4 (R3-03): пометки ставятся с конца, и каждая вставка копировала ВЕСЬ текст — тысячи вхождений одной
+    # пометки в сбойном тексте давали время «вхождения × длина». Теперь работа идёт в окне: full[:cut] — ещё не тронутое
+    # начало текста (не копируется), t — рабочее окно от позиции cut (места в нём — относительно cut), tail — готовые
+    # куски правее окна. Окну хватает _MARK_LEFT знаков левее записи (обычная сущность, накрывающая запись с меткой,
+    # — _plain_end) и _MARK_LOOK знаков правее (пометка у того же места, уже стоящая пометка длиной до 600 знаков)
+    full, cut, tail = t, len(t), []
+    t = ""
     for _s, _e, p, _k in sorted(occ, key=lambda o: o[2], reverse=True):
         ok = MARK_CONF_TAIL if _span_in((_s, _e), conf) else ""
+        mine = _span_in((_s, _e), own)
+        lo = max(0, min(_s, p) - _MARK_LEFT)
+        if lo < cut:
+            t = full[lo:cut] + t
+            cut = lo
+        if len(t) > 2 * _MARK_LOOK:
+            tail.append(t[_MARK_LOOK:])
+            t = t[:_MARK_LOOK]
+        _s, _e, p = _s - cut, _e - cut, p - cut
         if _k.startswith("b:"):
             # v0.62, аудит B: дата документа/акта не подтверждена — заглушка только на дате (не в тексте эксперта) и пометка
             # «[⚠ дата не подтверждена]»; шифр документа — пометка с обоими шифрами, запись остаётся
@@ -315,7 +341,7 @@ def _mark_unconfirmed(body: str, a: dict) -> str:
             if ok:
                 t = _put_mark(t, p, f"[⚠ {note}{ok}]")
                 continue
-            if a.get("status") != "edited" and note.startswith("дата") and t[p:p + 3] != " [⚠" and not _span_in((_s, _e), own):
+            if a.get("status") != "edited" and note.startswith("дата") and t[p:p + 3] != " [⚠" and not mine:
                 try:
                     from .docx_writer import b_defuse_record
                     new = b_defuse_record(t[_s:_e], note)
@@ -342,10 +368,11 @@ def _mark_unconfirmed(body: str, a: dict) -> str:
             t = _put_mark(t, p, f"[⚠ {note}]")
             continue
         t = _put_mark(t, p, MARK_ENT[:-1] + ok + "]" if ok else MARK_ENT)   # с конца: места пометок впереди не сдвигаются
-    return t
+    return full[:cut] + t + "".join(reversed(tail))
 
 
 MARK_CONF_TAIL = " — реквизит подтверждён экспертом"
+_MARK_LEFT, _MARK_LOOK = 1024, 8192
 
 
 def _confirmed_spans(t: str, ents: list[str], a: dict) -> list[tuple[int, int]]:

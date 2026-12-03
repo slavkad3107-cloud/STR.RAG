@@ -3102,6 +3102,18 @@ def _edit_answer(project: str, number: str, fields: dict) -> dict:
     _prev_expert = set(a.get("expert_fields") or [])
     _old_shall = {"edit_shall": _before.get("edit_shall")}
     _old_shall.update({f"volume_edits.{t}.edit_shall": v for t, v in _ve_changed.items()})
+    # круг 4 (R3-02, решение координатора): реквизит «от ИИ», если он есть в ЛЮБОМ тексте ИИ ответа, — поэтому и текст ИИ
+    # остальных полей сохраняется при их первой правке экспертом (ai_text): реквизит, перенесённый в «стало» из текста
+    # ответа ИИ, «исправления», «не хватает», «что приложить», «где» или «было», остаётся «от ИИ» и после того, как эксперт
+    # поправил само это поле (docx_writer._req_ai_texts). Поле, правленное до этой версии, — текст ИИ неизвестен:
+    # не записывается, и нынешний текст такого поля считается текстом ИИ
+    for _k in ("answer", "correction", "missing_data", "attachments", "edit_location", "edit_was"):
+        if _k in _changed_f and _k not in _prev_expert:
+            _at = a.get("ai_text") if isinstance(a.get("ai_text"), dict) else {}
+            if _k not in _at:
+                _v = _before.get(_k)
+                _at[_k] = "; ".join(str(x) for x in _v) if isinstance(_v, list) else str(_v or "")
+                a["ai_text"] = _at
     for _f in _changed_f:
         if _f in _old_shall and _f not in _prev_expert:
             _ai = a.get("ai_shall") if isinstance(a.get("ai_shall"), dict) else {}
