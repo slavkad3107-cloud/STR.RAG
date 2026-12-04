@@ -2772,6 +2772,88 @@ def _reflag_t13(project: str | None, a: dict, texts: dict[str, str], toks: list[
     return n
 
 
+# ─────────── v0.63, круг 7: сбой защитной проверки = «проверка не выполнена», а не «чисто» ───────────
+# Перепроверка оборачивала каждую защитную проверку ответа в «except Exception: pass» («проверка вторична»): если
+# проверка падала на необычном тексте, список пометок ответа оставался прежним (у ни разу не проверенного — пустым), и
+# план мог дать замену с непроверенным текстом. Теперь сбой записывается в поле ответа checks_failed — список названий
+# проверок, которые не выполнены: такой ответ в плане идёт только вручную (и по отметке «Проверено — внести»), пометка
+# видна в карточке, списке и сдаточных. Поле считается заново на каждой перепроверке: проверка прошла — название ушло.
+# Старые answers.json без поля читаются как раньше.
+CHECKS_FAILED = "checks_failed"
+CHECK_FAIL_PREFIX = "[сбой проверки]"            # одинаковое начало строки консоли о сбое — по нему её найдёт журнал
+CHECK_CATEGORY = "вид замечания (расчётное или нет)"
+CHECK_NUMBERS = "числа «стало»"
+CHECK_SAME = "«стало» против «было» и тома"
+CHECK_PK = "показатели другого пускового комплекса"
+CHECK_ENTITIES = "реквизиты и ссылки"
+CHECK_WAS_PAGE = "страница «было»"
+CHECK_LOCATION = "адрес правки"
+CHECK_FVOL = "ссылки на другие тома"
+CHECK_T13 = "заглушки и подмены реквизитов"
+CHECK_READY = "готовность правки"
+CHECK_PRIMARY = "реквизиты ответа при получении от ИИ"   # первичный детектор: идёт только при получении ответа
+CHECK_WRITE = "правка перед записью в том"                # сторож и защиты «стало» на пути плана и записи тома
+# проверки, которые выполняет перепроверка: их названия она ставит и снимает сама; остальные (сбой при получении ответа
+# от ИИ) остаются, пока замечание не переспросят
+REVERIFY_CHECKS = (CHECK_CATEGORY, CHECK_NUMBERS, CHECK_SAME, CHECK_PK, CHECK_ENTITIES, CHECK_WAS_PAGE, CHECK_LOCATION,
+                   CHECK_FVOL, CHECK_T13, CHECK_READY)
+
+
+def check_fail_log(number, check: str, ex: BaseException, where: str = "перепроверка") -> None:
+    """Сбой защитной проверки — строкой в консоль (журнал программы подключается здесь): где, номер ответа, какая
+    проверка, тип и текст исключения."""
+    print(f"{CHECK_FAIL_PREFIX} {where}, ответ №{number}: проверка «{check}» не выполнена — "
+          f"{type(ex).__name__}: {str(ex)[:300]}", flush=True)
+
+
+def checks_failed(a) -> list[str]:
+    """Названия проверок ответа, не выполненных из-за сбоя программы ([] — все выполнены или поля нет)."""
+    v = a.get(CHECKS_FAILED) if isinstance(a, dict) else None
+    return [str(x) for x in v if str(x).strip()] if isinstance(v, (list, tuple)) else []
+
+
+def checks_failed_hint(names, todo: str = "") -> str:
+    """Причина для ручного файла, сводки, отказа и карточки: «проверка «…» не выполнена из-за сбоя программы — запустите
+    перепроверку ещё раз; если повторится — см. Журнал» («» — проверки выполнены)."""
+    names = list(dict.fromkeys(str(x) for x in (names or []) if str(x).strip()))
+    if not names:
+        return ""
+    if not todo:
+        if set(names) <= {CHECK_PRIMARY}:
+            todo = "переспросите это замечание"
+        elif set(names) <= {CHECK_WRITE}:
+            todo = "запустите запись томов ещё раз"
+        else:
+            todo = "запустите перепроверку ещё раз" + (
+                " (а проверку при получении ответа повторит переспрос замечания)" if CHECK_PRIMARY in names else "")
+    one = len(names) == 1
+    return (("проверка " if one else "проверки ") + ", ".join(f"«{n}»" for n in names)
+            + (" не выполнена" if one else " не выполнены") + f" из-за сбоя программы — {todo}; если повторится — см. Журнал")
+
+
+def _check_fail(a: dict, failed: list, check: str, ex: BaseException) -> None:
+    """Перепроверка: проверка check ответа a упала — в консоль и в список несделанных проверок этого ответа."""
+    check_fail_log(a.get("number"), check, ex)
+    if check not in failed:
+        failed.append(check)
+
+
+def _set_checks_failed(a: dict, failed: list) -> int:
+    """Записать итог перепроверки в поле checks_failed: названия проверок перепроверки — заново (прошла — названия нет),
+    чужие (сбой при получении ответа) — как были. → 1, если поле изменилось."""
+    keep = [x for x in checks_failed(a) if x not in REVERIFY_CHECKS]
+    new = list(dict.fromkeys(keep + [str(x) for x in failed]))
+    if new:
+        if a.get(CHECKS_FAILED) != new:
+            a[CHECKS_FAILED] = new
+            return 1
+        return 0
+    if CHECKS_FAILED in a:
+        a.pop(CHECKS_FAILED, None)
+        return 1
+    return 0
+
+
 def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
     """ПЕРЕПРОВЕРКА ФЛАГОВ готовых ответов без ИИ (раунд 4, тестировщик №4): числа
     «стало» сверяются с ПОЛНЫМ текстом тома-адресата + фрагментами-источниками +
@@ -2781,30 +2863,39 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
     «уже есть в томе» и «ПРАВКА НЕ ЗАВЕРШЕНА» снимаются, когда причины больше нет (эксперт
     поправил «стало» или ответ); пустое «стало» тоже перепроверяется (флаги старого текста уходят)."""
     use_project(project)          # v0.62 (A-10): ПК томов — по титулам проекта (и из правки эксперта, и из интерфейса)
+    # v0.63, круг 7: сбой подготовки, без которой защитная проверка не идёт, — её название получает КАЖДЫЙ ответ
+    setup_fail: list = []                             # (проверка, исключение)
     try:
         from ..output.docx_writer import _same_text
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 — защитная: без сверки текстов «стало» = «было» не видно
         _same_text = lambda a, b: False      # noqa: E731
+        setup_fail.append((CHECK_SAME, e))
     try:
         from .block1_answers import recheck_overclaim
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 — защитная: «правка не завершена» не считается
         recheck_overclaim = None
+        setup_fail.append((CHECK_READY, e))
     try:
         from .block1_answers import recheck_category
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 — защитная: расчётное замечание не узнаётся
         recheck_category = None
+        setup_fail.append((CHECK_CATEGORY, e))
     try:
         passport_txt = passport_text(project, oos_volumes(project, "OOS"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 — вторичная: без справки по ПК числа подтверждаются реже (строгая сторона)
         passport_txt = ""
     try:
         oos_files = set(oos_volumes(project, "OOS").values())
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 — защитная: без списка томов ООС их фрагменты подтверждали бы «стало»
         oos_files = set()
+        setup_fail += [(CHECK_NUMBERS, e), (CHECK_ENTITIES, e)]
     try:
         pp_all = passport(project)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 — защитная: показатели чужого пускового комплекса не сверяются
         pp_all = None
+        setup_fail.append((CHECK_PK, e))
+    for _c, _e in setup_fail:
+        check_fail_log("все", _c, _e)
     vol_tok_cache: dict[str, str] = {}
     app_ranges: dict | None = None
     sheet_offs: dict = {}
@@ -2813,12 +2904,14 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
     for a in answers:
         # Т9: категория и шаблонное «Задание расчётчику» — по текущему классификатору (без ИИ), иначе исправленный
         # классификатор не доходил до готовых ответов (Т9-А: на данных 33 из 34 и 6 лишних при 34 из 34 в коде)
+        failed: list[str] = list(dict.fromkeys(c for c, _e in setup_fail))   # круг 7: несделанные проверки ЭТОГО ответа
         cat_state = ""
         if recheck_category is not None:
             try:
                 cat_state = recheck_category(a)
-            except Exception:  # noqa: BLE001 — проверка вторична
+            except Exception as e:  # noqa: BLE001 — защитная: от вида замечания зависят «расчётные числа до расчёта»
                 cat_state = ""
+                _check_fail(a, failed, CHECK_CATEGORY, e)
             if cat_state:
                 changed += 1
         # v0.59 (fill): заглушки ИИ, для которых значение есть в «было» или в источниках ответа, заполняются ДО
@@ -2828,10 +2921,11 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         try:
             _nf, fill_ctx = fill_placeholders(project, a, texts)
             changed += _nf
-        except Exception:  # noqa: BLE001 — подстановка вторична, флаги считаются по тому, что есть
+        except Exception:  # noqa: BLE001 — вторичная: подстановка значений; без неё заглушки остаются (правка вручную)
             fill_ctx = []
         shall = (a.get("edit_shall") or "").strip()
         if not shall and a.get("needs_ai"):
+            changed += _set_checks_failed(a, failed)
             continue                                        # заглушка «ИИ не ответил» — флагов нет
         # Т9fix (проверка Y1, №31, 54, 70): верхнее «стало» ИИ в тома не идёт, а всё, что идёт, написал эксперт, —
         # флаги считаются по его правкам по томам (checked_shalls), а не по оставшемуся «лицу» ИИ
@@ -2857,142 +2951,153 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                        if not _is_oos_source(x, oos_files)]
         ctx = "\n".join(near_parts) + "\n" + (a.get("remark") or "") + "\n" + passport_txt + "\n" + \
             "\n".join(str(x.get("snippet") or "") for x in ext_sources) + "\n" + "\n".join(fill_ctx)
-        old = list(a.get("unsupported_numbers") or [])
-        new = unsupported_numbers(shall, ctx, project=project) if shall else []
-        # v0.59 (fill): число, подставленное из страницы-источника, подтверждено ею по построению (единица на странице
-        # может стоять в скобках — «0.213467 [м3/с]», детектор пары её не видит)
-        _fsrc = {_cn(_NUM_TOK_RX.match(str(r.get("value") or "")).group(0)) for r in filled_records(a)
-                 if r.get("how") == FILL_HOW_SRC and _NUM_TOK_RX.match(str(r.get("value") or ""))}
-        if _fsrc:
-            new = [x for x in new if not (_NUM_TOK_RX.match(x) and _cn(_NUM_TOK_RX.match(x).group(0)) in _fsrc)]
-        if new:
-            # приёмка, рек. 7: 78 % флагов были ложными — число есть в томе, но дальше 1500
-            # знаков. Окрестность обязательна только когда «стало» МЕНЯЕТ число из «было»
-            # (в «было» есть значение той же единицы); иначе том-адресат подтверждает число,
-            # но только ХАРАКТЕРНОЕ (≥ 4 значащих цифр): «0,2 м» или «5 м/с» в длинном томе
-            # найдутся всегда (приёмка Т7: «20 °C», «5 м/с», «0,2 м» не ловились)
-            _, was_pairs = _num_unit_pairs(a.get("edit_was") or "")
-            was_fams = {f for _, f in was_pairs}
-            whole_nums, whole_pairs = _num_unit_pairs("\n".join(texts[t] for t in toks))
-            _tv = list(a.get("target_volumes") or [])
-            pk_ans = pk_of(str(_tv[0]), project) if len(_tv) == 1 else None
-            kept = []
-            for label in new:
-                # пикет — в томе-адресате или в базе своего ПК; число с подписью — рядом с той же подписью
-                # в томе или в базе своего ПК (Т8, Б-Т8-5: №27, №28)
-                if _PICKET_LABEL_RX.search(label):
-                    if not _picket_confirmed(label, toks, texts, project, pk_ans):
-                        kept.append(label)
-                    continue
-                _lt = _LABELLED_TAG.match(label)
-                if _lt:
-                    if not (any(_labelled_near(_lt.group(1), _lt.group(2), texts.get(t) or "") for t in toks)
-                            or _labelled_in_project(project, _lt.group(1), _lt.group(2), pk_ans)):
-                        kept.append(label)
-                    continue
-                head = _num_head(label)
-                canon = head.rstrip("0").rstrip(".") if "." in head else head
-                _nm = _NUM_TOK_RX.match(label)
-                um = _UNIT_AFTER_RX.match(label[_nm.end():]) if _nm else None
-                fam = (um.lastgroup or "") if um else ""
-                if fam and _nm and not specific_number(canon) and \
-                        _project_context_confirms(project, canon, fam, _nm.group(0), shall, pk_ans):
-                    continue                                # в базе проекта (своего ПК) в том же окружении
-                if fam and fam in was_fams:
-                    kept.append(label)                      # меняет значение из «было» — строго
-                elif fam and specific_number(canon) and (canon, fam) in whole_pairs:
-                    continue                                # есть в томе — не выдумка (с единицей — только характерное)
-                elif not fam and canon in whole_nums:
-                    # число без единицы есть в томе; из строки таблицы — только рядом с подписью строки
-                    # или заголовком столбца (Т8, B5: «Высота источника | 0,2 | 5» подтверждалось любым «0,2»)
-                    if specific_number(canon) or _table_num_in_volume(canon, label, shall, toks, texts):
+        # v0.63, круг 7: числа «стало», задания расчётчику и расчётные числа — одна защитная проверка. Раньше она шла без
+        # «try»: сбой на одном ответе ронял перепроверку всех; теперь ответ помечен, остальные проверяются
+        calc_now = list(a.get("calc_numbers") or [])
+        try:
+            old = list(a.get("unsupported_numbers") or [])
+            new = unsupported_numbers(shall, ctx, project=project) if shall else []
+            # v0.59 (fill): число, подставленное из страницы-источника, подтверждено ею по построению (единица на странице
+            # может стоять в скобках — «0.213467 [м3/с]», детектор пары её не видит)
+            _fsrc = {_cn(_NUM_TOK_RX.match(str(r.get("value") or "")).group(0)) for r in filled_records(a)
+                     if r.get("how") == FILL_HOW_SRC and _NUM_TOK_RX.match(str(r.get("value") or ""))}
+            if _fsrc:
+                new = [x for x in new if not (_NUM_TOK_RX.match(x) and _cn(_NUM_TOK_RX.match(x).group(0)) in _fsrc)]
+            if new:
+                # приёмка, рек. 7: 78 % флагов были ложными — число есть в томе, но дальше 1500
+                # знаков. Окрестность обязательна только когда «стало» МЕНЯЕТ число из «было»
+                # (в «было» есть значение той же единицы); иначе том-адресат подтверждает число,
+                # но только ХАРАКТЕРНОЕ (≥ 4 значащих цифр): «0,2 м» или «5 м/с» в длинном томе
+                # найдутся всегда (приёмка Т7: «20 °C», «5 м/с», «0,2 м» не ловились)
+                _, was_pairs = _num_unit_pairs(a.get("edit_was") or "")
+                was_fams = {f for _, f in was_pairs}
+                whole_nums, whole_pairs = _num_unit_pairs("\n".join(texts[t] for t in toks))
+                _tv = list(a.get("target_volumes") or [])
+                pk_ans = pk_of(str(_tv[0]), project) if len(_tv) == 1 else None
+                kept = []
+                for label in new:
+                    # пикет — в томе-адресате или в базе своего ПК; число с подписью — рядом с той же подписью
+                    # в томе или в базе своего ПК (Т8, Б-Т8-5: №27, №28)
+                    if _PICKET_LABEL_RX.search(label):
+                        if not _picket_confirmed(label, toks, texts, project, pk_ans):
+                            kept.append(label)
                         continue
-                    kept.append(label)
-                elif fam and (canon, fam) in whole_pairs and _nm and \
-                        _same_context_in_volume(canon, fam, _nm.group(0), shall, toks, texts):
-                    continue                                # скопировано из тома вместе с окружением («(7‑23 ч)»)
-                else:
-                    kept.append(label)
-            new = kept
-        # ЧИСЛА В ЗАДАНИИ РАСЧЁТЧИКУ И В ТЕКСТЕ ОТВЕТА (приёмка Т7, находка 14: запрет чисел в «стало»
-        # обходился — «0,2 м» уходило в calc_task и correction, где не проверялось): помечаем, не блокируем
-        _side = {}
-        for _k in ("calc_task", "correction"):
-            _t = (a.get(_k) or "").strip()
-            if _t:
-                _u = unsupported_numbers(_t, ctx, project=project)
-                if _u:
-                    _side[_k] = _u
-        if _side != (a.get("unsupported_numbers_side") or {}):
-            # v0.59c, Т14в (ревизия, для сведения): опустевший список — null, как у ответа, где меток не было никогда
-            # (иначе №21 после пути «без кэша страниц → кэш появился» нёс {} против null в проде — одно и то же пусто,
-            # но результат перепроверки зависел от пути)
-            a["unsupported_numbers_side"] = _side or None
-            changed += 1
-        # РАСЧЁТНЫЕ ЧИСЛА (узел 4) перепроверкой не снимаются, пока стоят в правке: в расчётном ответе
-        # любое число с единицей — догадка ИИ до расчёта (ревью кода Т7, дефект 4: _reflag стирал метку
-        # «(расчётное значение без расчёта)» у 8 из 9 ответов и снимал запрет внесения). Т8, B1(1): но
-        # число, которого в «стало»/правках по томам уже нет (эксперт заменил «0,2 м» на «7 м»), и
-        # «стало», написанное экспертом, — не догадка ИИ: метка и запрет по ним снимаются. Т9: и число, которое
-        # уже стоит рядом с тем же смыслом в контексте ответа, томе-адресате или базе проекта (calc_known) —
-        # ИИ переписал существующий текст, а не угадал результат (приёмка Т9-А: №34, 35, 55, 61, 62, 70)
-        calc_old = list(a.get("calc_numbers") or [])
-        if str(a.get("calc_task") or "").strip() and not calc_real(a.get("calc_task")):
-            # Т9: расчётность — по ОДНОМУ правилу (docx_writer.calc_task_real): задание не по существу («Нет
-            # расчётных задач…», 6.3 №66) — чисел «до расчёта» нет (шаблонное задание, снятое классификатором,
-            # recheck_category снимает вместе с ними). Пустое задание при уже помеченных числах (старые данные) —
-            # метки держатся, как раньше, пока числа стоят в «стало»
-            calc_now = []
-        else:
-            _ctext = _calc_text(a)
-            # задание только что поставлено классификатором (замечание стало расчётным) — числа ищутся заново, как
-            # при генерации; иначе — только те, что ИИ уже пометил и что ещё стоят в его «стало» (Т8, B1(1))
-            calc_now = calc_candidates(_ctext) if cat_state == "set" else _calc_still_present(calc_old, a)
-            # Т9: число из контекста ответа, тома-адресата или базы проекта рядом с тем же смыслом — не догадка ИИ
-            _known = ctx + "\n" + (a.get("edit_was") or "") + "\n" + "\n".join(
-                str(ed.get("edit_was") or "") for ed in (a.get("volume_edits") or {}).values() if isinstance(ed, dict))
-            _tv1 = list(a.get("target_volumes") or [])
-            calc_now = [x for x in calc_now if not calc_known(
-                x, _ctext, known=_known, toks=toks, texts=texts, project=project,
-                pk=pk_of(str(_tv1[0]), project) if len(_tv1) == 1 else None)]
-        if calc_now != calc_old:
-            a["calc_numbers"] = calc_now
-            changed += 1
-        for x in calc_now:
-            lab = f"{x} (расчётное значение без расчёта)"
-            if lab not in new:
-                new.append(lab)
-        if sorted(_num_head(x) for x in old) != sorted(_num_head(x) for x in new):
-            new_heads = {_num_head(x) for x in new}
-            old_heads = {_num_head(x) for x in old}
-            cleared += len(old_heads - new_heads)
-            added += len(new_heads - old_heads)
-            a["unsupported_numbers"] = new
-            changed += 1
+                    _lt = _LABELLED_TAG.match(label)
+                    if _lt:
+                        if not (any(_labelled_near(_lt.group(1), _lt.group(2), texts.get(t) or "") for t in toks)
+                                or _labelled_in_project(project, _lt.group(1), _lt.group(2), pk_ans)):
+                            kept.append(label)
+                        continue
+                    head = _num_head(label)
+                    canon = head.rstrip("0").rstrip(".") if "." in head else head
+                    _nm = _NUM_TOK_RX.match(label)
+                    um = _UNIT_AFTER_RX.match(label[_nm.end():]) if _nm else None
+                    fam = (um.lastgroup or "") if um else ""
+                    if fam and _nm and not specific_number(canon) and \
+                            _project_context_confirms(project, canon, fam, _nm.group(0), shall, pk_ans):
+                        continue                                # в базе проекта (своего ПК) в том же окружении
+                    if fam and fam in was_fams:
+                        kept.append(label)                      # меняет значение из «было» — строго
+                    elif fam and specific_number(canon) and (canon, fam) in whole_pairs:
+                        continue                                # есть в томе — не выдумка (с единицей — только характерное)
+                    elif not fam and canon in whole_nums:
+                        # число без единицы есть в томе; из строки таблицы — только рядом с подписью строки
+                        # или заголовком столбца (Т8, B5: «Высота источника | 0,2 | 5» подтверждалось любым «0,2»)
+                        if specific_number(canon) or _table_num_in_volume(canon, label, shall, toks, texts):
+                            continue
+                        kept.append(label)
+                    elif fam and (canon, fam) in whole_pairs and _nm and \
+                            _same_context_in_volume(canon, fam, _nm.group(0), shall, toks, texts):
+                        continue                                # скопировано из тома вместе с окружением («(7‑23 ч)»)
+                    else:
+                        kept.append(label)
+                new = kept
+            # ЧИСЛА В ЗАДАНИИ РАСЧЁТЧИКУ И В ТЕКСТЕ ОТВЕТА (приёмка Т7, находка 14: запрет чисел в «стало»
+            # обходился — «0,2 м» уходило в calc_task и correction, где не проверялось): помечаем, не блокируем
+            _side = {}
+            for _k in ("calc_task", "correction"):
+                _t = (a.get(_k) or "").strip()
+                if _t:
+                    _u = unsupported_numbers(_t, ctx, project=project)
+                    if _u:
+                        _side[_k] = _u
+            if _side != (a.get("unsupported_numbers_side") or {}):
+                # v0.59c, Т14в (ревизия, для сведения): опустевший список — null, как у ответа, где меток не было никогда
+                # (иначе №21 после пути «без кэша страниц → кэш появился» нёс {} против null в проде — одно и то же пусто,
+                # но результат перепроверки зависел от пути)
+                a["unsupported_numbers_side"] = _side or None
+                changed += 1
+            # РАСЧЁТНЫЕ ЧИСЛА (узел 4) перепроверкой не снимаются, пока стоят в правке: в расчётном ответе
+            # любое число с единицей — догадка ИИ до расчёта (ревью кода Т7, дефект 4: _reflag стирал метку
+            # «(расчётное значение без расчёта)» у 8 из 9 ответов и снимал запрет внесения). Т8, B1(1): но
+            # число, которого в «стало»/правках по томам уже нет (эксперт заменил «0,2 м» на «7 м»), и
+            # «стало», написанное экспертом, — не догадка ИИ: метка и запрет по ним снимаются. Т9: и число, которое
+            # уже стоит рядом с тем же смыслом в контексте ответа, томе-адресате или базе проекта (calc_known) —
+            # ИИ переписал существующий текст, а не угадал результат (приёмка Т9-А: №34, 35, 55, 61, 62, 70)
+            calc_old = list(a.get("calc_numbers") or [])
+            if str(a.get("calc_task") or "").strip() and not calc_real(a.get("calc_task")):
+                # Т9: расчётность — по ОДНОМУ правилу (docx_writer.calc_task_real): задание не по существу («Нет
+                # расчётных задач…», 6.3 №66) — чисел «до расчёта» нет (шаблонное задание, снятое классификатором,
+                # recheck_category снимает вместе с ними). Пустое задание при уже помеченных числах (старые данные) —
+                # метки держатся, как раньше, пока числа стоят в «стало»
+                calc_now = []
+            else:
+                _ctext = _calc_text(a)
+                # задание только что поставлено классификатором (замечание стало расчётным) — числа ищутся заново, как
+                # при генерации; иначе — только те, что ИИ уже пометил и что ещё стоят в его «стало» (Т8, B1(1))
+                calc_now = calc_candidates(_ctext) if cat_state == "set" else _calc_still_present(calc_old, a)
+                # Т9: число из контекста ответа, тома-адресата или базы проекта рядом с тем же смыслом — не догадка ИИ
+                _known = ctx + "\n" + (a.get("edit_was") or "") + "\n" + "\n".join(
+                    str(ed.get("edit_was") or "") for ed in (a.get("volume_edits") or {}).values() if isinstance(ed, dict))
+                _tv1 = list(a.get("target_volumes") or [])
+                calc_now = [x for x in calc_now if not calc_known(
+                    x, _ctext, known=_known, toks=toks, texts=texts, project=project,
+                    pk=pk_of(str(_tv1[0]), project) if len(_tv1) == 1 else None)]
+            if calc_now != calc_old:
+                a["calc_numbers"] = calc_now
+                changed += 1
+            for x in calc_now:
+                lab = f"{x} (расчётное значение без расчёта)"
+                if lab not in new:
+                    new.append(lab)
+            if sorted(_num_head(x) for x in old) != sorted(_num_head(x) for x in new):
+                new_heads = {_num_head(x) for x in new}
+                old_heads = {_num_head(x) for x in old}
+                cleared += len(old_heads - new_heads)
+                added += len(new_heads - old_heads)
+                a["unsupported_numbers"] = new
+                changed += 1
+        except Exception as e:  # noqa: BLE001 — защитная: пометки чисел остаются прежними, ответ — «не проверено»
+            calc_now = list(a.get("calc_numbers") or [])
+            _check_fail(a, failed, CHECK_NUMBERS, e)
         # «СТАЛО» = «БЫЛО» — считается заново (Т8, B1(2): флаг только ставился и не снимался)
         _was = (a.get("edit_was") or "").strip()
         _ve0 = a.get("volume_edits") or {}
-        if top_stale:
+
+        def _was_of(t: str, _ve0=_ve0, _was=_was) -> str:
             # Т9fix: правки по томам эксперта — каждая со своим «было» (или верхним, если своего нет)
-            def _was_of(t: str) -> str:
-                _e = _ve0.get(t)
-                return ((_e.get("edit_was") or "").strip() if isinstance(_e, dict) else "") or _was
-            nc = any(s.strip() and _was_of(t) and (normalize(s) == normalize(_was_of(t)) or _same_text(s, _was_of(t)))
-                     for t, s, _f in chk_parts)
-        else:
-            nc = bool(shall) and bool(_was) and (normalize(shall) == normalize(_was) or _same_text(shall, _was))
+            _e = _ve0.get(t)
+            return ((_e.get("edit_was") or "").strip() if isinstance(_e, dict) else "") or _was
+        try:
+            if top_stale:
+                nc = any(s.strip() and _was_of(t) and (normalize(s) == normalize(_was_of(t)) or _same_text(s, _was_of(t)))
+                         for t, s, _f in chk_parts)
+            else:
+                nc = bool(shall) and bool(_was) and (normalize(shall) == normalize(_was) or _same_text(shall, _was))
+        except Exception as e:  # noqa: BLE001 — защитная (круг 7): прежнее значение, ответ — «не проверено»
+            nc = bool(a.get("no_change")) and not bool(a.get("already_in_volume"))
+            _check_fail(a, failed, CHECK_SAME, e)
         # показатели чужого пускового комплекса (приёмка, рек. 6) — без ИИ, по паспорту ПК
         try:
-            if pp_all is None:
-                raise ValueError("нет паспорта ПК")
-            fp = foreign_pk_flags(a, pp_all, project)
-            if fp != list(a.get("foreign_pk_values") or []):
-                a["foreign_pk_values"] = fp
-                changed += 1
-                if fp and a.get("confidence") != "low":
-                    a["confidence"] = "low"
-        except Exception:  # noqa: BLE001 — проверка вторична
-            pass
+            if pp_all is not None:                          # паспорт не загрузился — проверка названа в setup_fail
+                fp = foreign_pk_flags(a, pp_all, project)
+                if fp != list(a.get("foreign_pk_values") or []):
+                    a["foreign_pk_values"] = fp
+                    changed += 1
+                    if fp and a.get("confidence") != "low":
+                        a["confidence"] = "low"
+        except Exception as e:  # noqa: BLE001 — защитная (круг 7): пометки прежние, ответ — «не проверено»
+            _check_fail(a, failed, CHECK_PK, e)
         # НЕЧИСЛОВЫЕ ВЫДУМКИ (приёмка: «Полигон № 12», ФГАУ «Рыболовство», ПП № 881 с выдуманным
         # названием — детектор чисел их не видит): нормативы, статьи, названия документов и
         # организации из «стало» и текста ответа, которых нет в замечании, источниках и томе
@@ -3059,8 +3164,8 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                 changed += 1
             if ents and a.get("confidence") != "low":
                 a["confidence"] = "low"
-        except Exception:  # noqa: BLE001 — проверка вторична
-            pass
+        except Exception as e:  # noqa: BLE001 — защитная (круг 7): список сущностей прежний, ответ — «не проверено»
+            _check_fail(a, failed, CHECK_ENTITIES, e)
         # «СТАЛО» УЖЕ ЕСТЬ В ТОМЕ — вне места самого «было» (Т8, B2) и тоже заново на каждой перепроверке
         try:
             _ve = a.get("volume_edits") or {}
@@ -3071,8 +3176,9 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                           for t, s, _f in chk_parts)
             else:
                 aiv = bool(shall) and _already_in_volume(shall, was_by_tok, toks, texts)
-        except Exception:  # noqa: BLE001 — проверка вторична
+        except Exception as e:  # noqa: BLE001 — защитная (круг 7): прежнее значение, ответ — «не проверено»
             aiv = bool(a.get("already_in_volume"))
+            _check_fail(a, failed, CHECK_SAME, e)
         new_nc = nc or aiv
         if new_nc != bool(a.get("no_change")) or aiv != bool(a.get("already_in_volume")):
             if new_nc and not a.get("no_change"):
@@ -3101,8 +3207,9 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                 changed += 1
             if _was_src_normalize(project, a):        # v0.62 (A-13): «том 6.1» без страницы → файл тома и страница
                 changed += 1
-        except Exception as e:  # noqa: BLE001 — проверка вторична
+        except Exception as e:  # noqa: BLE001 — защитная (круг 7): ответ — «не проверено»
             print(f"[перепроверка] №{a.get('number')}: страница «было» не сверена: {e}", flush=True)
+            _check_fail(a, failed, CHECK_WAS_PAGE, e)
         # МЕСТО ПРАВКИ ПРОТИВ АДРЕСА ЗАМЕЧАНИЯ (v0.58) — заново на каждой перепроверке: чужой том (location_mismatch) и
         # пункт/таблица/приложение/страница вне адреса замечания (location_item_mismatch) с причиной; эксперт поправил
         # «где править» — флаг и причина уходят
@@ -3125,8 +3232,8 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             if (vol_mm or why) and a.get("confidence") == "high":
                 a["confidence"] = "medium"
                 changed += 1
-        except Exception:  # noqa: BLE001 — проверка вторична
-            pass
+        except Exception as e:  # noqa: BLE001 — защитная (круг 7): место правки против адреса замечания не сверено
+            _check_fail(a, failed, CHECK_LOCATION, e)
         # v0.62 (A-04): «где править» против САМОГО ТОМА (пункта/таблицы нет, таблица вне пункта, «было» вне пункта) —
         # заново на каждой перепроверке; эксперт поправил адрес — причина уходит
         try:
@@ -3140,8 +3247,9 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             if st and a.get("confidence") == "high":
                 a["confidence"] = "medium"
                 changed += 1
-        except Exception as e:  # noqa: BLE001 — проверка вторична
+        except Exception as e:  # noqa: BLE001 — защитная (круг 7): адрес правки не сверен с томом
             print(f"[перепроверка] №{a.get('number')}: адрес правки не сверен с томом: {e}", flush=True)
+            _check_fail(a, failed, CHECK_LOCATION, e)
         # v0.62 (A-03): ссылка на ДРУГОЙ том ООС в текстах ответа (не том-адресат и не том из замечания); доработка по
         # проверке (R-A-07): том другого ПК — пометка и правка вручную; ПК томов по титулам не известен — мягкая пометка
         # (foreign_volume_soft), правка не переводится в ручные; том того же ПК (книга того же ПК) — не пометка
@@ -3149,7 +3257,7 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             if oos_toks is None:
                 try:
                     oos_toks = set(texts) | set(oos_volumes(project, "OOS"))
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001 — вторичная: тома ООС берутся из загруженных томов
                     oos_toks = set(texts)
             fv, fsoft = foreign_volume_split(a, oos_toks, project)
             for key, val in (("foreign_volume_refs", fv), ("foreign_volume_soft", fsoft)):
@@ -3162,19 +3270,24 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             if fv and a.get("confidence") == "high":
                 a["confidence"] = "medium"
                 changed += 1
-        except Exception as e:  # noqa: BLE001 — проверка вторична
+        except Exception as e:  # noqa: BLE001 — защитная (круг 7): ссылки на другие тома не проверены
             print(f"[перепроверка] №{a.get('number')}: ссылки на другие тома не проверены: {e}", flush=True)
+            _check_fail(a, failed, CHECK_FVOL, e)
         # v0.58b (приёмка Т13) — заново на каждой перепроверке, до «ПРАВКА НЕ ЗАВЕРШЕНА» (её причина их называет):
         # заглушка «стало» вместо значения «было» (п. 2), данные для заглушки в источниках ответа и «не хватает данных»
         # против них (п. 3), замена реквизита «было» неподтверждённым, параметр ИЗА в ответе против строки ИЗА тома,
         # вывод «не относится / не требуется» без опоры (п. 1, 4)
         try:
             changed += _reflag_t13(project, a, texts, toks)
-        except Exception:  # noqa: BLE001 — проверка вторична
-            pass
+        except Exception as e:  # noqa: BLE001 — защитная (круг 7): заглушки на месте значений и подмены реквизитов
+            _check_fail(a, failed, CHECK_T13, e)
         # «ПРАВКА НЕ ЗАВЕРШЕНА» — по общему правилу (Т8, B3) после всех флагов: ставится и снимается
-        if recheck_overclaim is not None and recheck_overclaim(a):
-            changed += 1
+        try:
+            if recheck_overclaim is not None and recheck_overclaim(a):
+                changed += 1
+        except Exception as e:  # noqa: BLE001 — защитная (круг 7; раньше без «try» — падала вся перепроверка)
+            _check_fail(a, failed, CHECK_READY, e)
+        changed += _set_checks_failed(a, failed)
     return {"changed": changed, "cleared": cleared, "added": added, "no_change": nochange}
 
 

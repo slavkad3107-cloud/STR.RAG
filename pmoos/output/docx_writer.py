@@ -2183,10 +2183,19 @@ def _force_shall_view(a: dict, texts: "dict[str, str] | None", project: str, key
             return []                        # служебная пометка вместо текста — отказ по другой причине
         return list(prep[key])
     top = str(a.get("edit_shall") or a.get("correction") or "")
+
+    def view_failed(ex: BaseException) -> None:
+        # v0.63, круг 7: расчёт предупреждения упал (сторож или подготовка «стало») — карточка не молчит: под ключом «!»
+        # причина «не удалось проверить»; при записи тот же сбой даст отказ (см. _force_rows)
+        from ..pipeline.volumes import CHECK_WRITE, check_fail_log
+        check_fail_log(a.get("number"), CHECK_WRITE, ex, "карточка ответа")
+        out["!"] = [_checks_hint([CHECK_WRITE], "по отметке «Проверено — внести» правка не внесётся; запустите "
+                                               "перепроверку ещё раз")]
     try:
         out["*"] = one(top, was_top, toks[0] if len(toks) == 1 else "")
-    except Exception:  # noqa: BLE001 — предупреждение в карточке вторично
+    except Exception as ex:  # noqa: BLE001 — защитная (круг 7): заглушки — по сырому тексту, и причина под ключом «!»
         out["*"] = shall_placeholders(top) if key == "placeholders" else []
+        view_failed(ex)
     for t in toks:
         ve = ve_all.get(t) if isinstance(ve_all.get(t), dict) else {}
         own = str(ve.get("edit_shall") or "").strip()
@@ -2195,8 +2204,9 @@ def _force_shall_view(a: dict, texts: "dict[str, str] | None", project: str, key
         try:
             out[t] = one(shall_t, decode_garbled(was_t), t,
                          f"volume_edits.{t}.edit_shall" if (own and not _SVC_NOTE_RX.search(own)) else "edit_shall")
-        except Exception:  # noqa: BLE001
+        except Exception as ex:  # noqa: BLE001 — защитная (круг 7): см. выше
             out[t] = shall_placeholders(shall_t) if key == "placeholders" else []
+            view_failed(ex)
     return out
 
 
@@ -2300,6 +2310,34 @@ def _unconf_hint(blocked: list) -> str:
     return f"{B_UNCONF_REASON}: {_ents_text(blocked)} — {B_DEFUSED_ADVICE}" if blocked else ""
 
 
+# ─────────── v0.63, круг 7: сбой защитной проверки — «не проверено», а не «чисто» ───────────
+FORCE_UNCHECKED_KIND = "правка не проверена"
+
+
+def _answer_checks_failed(a) -> list:
+    """Проверки ответа, не выполненные при перепроверке из-за сбоя программы (volumes.checks_failed)."""
+    from ..pipeline.volumes import checks_failed
+    return checks_failed(a)
+
+
+def _checks_hint(names: list, todo: str = "") -> str:
+    from ..pipeline.volumes import checks_failed_hint
+    return checks_failed_hint(names, todo)
+
+
+def _write_check_failed(e: dict, ex: BaseException, where: str) -> str:
+    """Сторож реквизитов упал на пути плана или записи тома: строка плана остаётся ручной (никогда не замена), сбой — в
+    консоль (журнал). → причина «проверка «правка перед записью в том» не выполнена из-за сбоя программы — …»."""
+    from ..pipeline.volumes import CHECK_WRITE, check_fail_log
+    check_fail_log(e.get("number"), CHECK_WRITE, ex, where)
+    e["mode"] = "manual"
+    e["suspect"] = True
+    e["checks_failed"] = list(dict.fromkeys(list(e.get("checks_failed") or []) + [CHECK_WRITE]))
+    for k in ("forced", "forced_warn"):
+        e.pop(k, None)
+    return _checks_hint([CHECK_WRITE])
+
+
 def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[list[dict], "_Index"]:
     """ПЛАН правок для одного тома: где и что менять. Общий для preview и записи.
     Элемент: {number, mode: replace|insert|manual|skip, idx, k, score,
@@ -2389,6 +2427,15 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
                 e["hint"] = FILLED_SKIP_HINT
             else:
                 e["hint"] = "нет текста правки («стало»)" if not shall else "«стало» совпадает с «было» — менять нечего"
+            plan.append(e)
+            continue
+        _cf = _answer_checks_failed(a)
+        if _cf:
+            # v0.63, круг 7: защитная проверка этого ответа при перепроверке не выполнена (сбой программы) — «чистым» он
+            # не считается: правка только вручную, во всех томах, и по отметке «Проверено — внести» (см. _force_one)
+            e["suspect"] = True
+            e["checks_failed"] = _cf
+            e["hint"] = _checks_hint(_cf)
             plan.append(e)
             continue
         _fs = foreign_script(shall)
@@ -2501,7 +2548,12 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             novel = [x for x in (a.get("unsupported_entities_shall") or [])
                      if _entity_in(str(x), shall) and not _entity_in(str(x), was)]
         else:
-            novel = _novel_index(shall, was, e["basis"], ix)   # v0.59c: общий с force-путём (_force_one)
+            try:
+                novel = _novel_index(shall, was, e["basis"], ix)   # v0.59c: общий с force-путём (_force_one)
+            except Exception as ex:  # noqa: BLE001 — защитная (круг 7): сторож упал — не «чисто», а вручную с причиной
+                e["hint"] = _write_check_failed(e, ex, "план правок")
+                plan.append(e)
+                continue
         if B_LONG_LABEL in novel or B_LONG_LABEL in (a.get("unsupported_entities_shall") or []):
             # v0.62, R_B (R-07): предел сторожа сработал — реквизиты «стало» проверены не полностью: только вручную
             e["suspect"] = True
@@ -3162,8 +3214,12 @@ def _force_rows(plan: list[dict], ix: "_Index", own_pk: str, used: set[int]) -> 
             continue
         try:
             _force_one(e, ix, own_pk, used)
-        except Exception as ex:  # noqa: BLE001 — сбой одной строки не роняет план тома: строка остаётся ручной
-            print(f"[m5] №{e.get('number')}: «Проверено — внести» не применено: {ex}", flush=True)
+        except Exception as ex:  # noqa: BLE001 — защитная (круг 7): сбой одной строки не роняет план тома; строка
+            # остаётся ручной, но не молча: отказ с причиной (раньше — только строка в консоли, причина строки прежняя)
+            h0 = (e.get("hint") or "").rstrip("; ")
+            why = _write_check_failed(e, ex, "запись по отметке «внести»")
+            e["force_failed"] = True
+            e["hint"] = f"отмечено «внести», но {FORCE_UNCHECKED_KIND}: {why}" + (f"; {h0}" if h0 and why not in h0 else "")
 
 
 def _drop_repeated_reason(hint0: str, why: str) -> str:
@@ -3231,6 +3287,10 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
             e.pop("candidate", None)
             e["candidate_blocked"] = e["hint"]
 
+    if e.get("checks_failed"):
+        # v0.63, круг 7: защитная проверка ответа не выполнена из-за сбоя программы — непроверенный текст и по отметке
+        # эксперта в том не идёт (как «реквизиты проверены не полностью»)
+        return fail(FORCE_UNCHECKED_KIND, _checks_hint(e["checks_failed"]))
     if e.get("stamp"):
         return fail("замена небезопасна", f"в «стало» штамп/колонтитул листа («{e['stamp'][:50]}») — это не текст тома")
     _fs = foreign_script(shall)

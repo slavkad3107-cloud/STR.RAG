@@ -1322,6 +1322,11 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
     if a.get("status") == "rejected" and not any_status:
         return []
     out: list[str] = []
+    _cf = _checks_failed(a)
+    if _cf:
+        # v0.63, круг 7: защитная проверка не выполнена из-за сбоя программы — ответ не «чистый»: бейдж в списке, строка
+        # в сдаточных, «Принять все» его не принимает
+        out.append("проверка не выполнена (сбой программы): " + ", ".join(_cf))
     if edit_incomplete(a, any_status=True):
         out.append("правка не завершена")
         if needs_data(a):
@@ -1457,6 +1462,7 @@ def _edit_block(a: dict) -> str:
     parts += stale_notes(a)                     # v0.62, аудит B-09: норматив по справочнику программы заменён/отменён
     parts += foreign_notes(a)                   # v0.62, аудит B-12: посторонние символы в любом поле ответа
     parts += unchecked_notes(a)                 # v0.62, R_B (R-07): реквизиты проверены не полностью
+    parts += check_fail_notes(a)                # v0.63, круг 7: проверка не выполнена из-за сбоя программы
     cn = [str(x) for x in (a.get("_corr_notes") or [])]
     if cn and a.get("status") != "rejected":
         # v0.58, Т13в, п.2: то же, что в перечне корректировки и ТАБЛИЦЕ изменений
@@ -1962,6 +1968,22 @@ def stale_notes(a: dict) -> list[str]:
             if note not in seen:
                 seen.append(note)
     return [f"⚠ ПО СПРАВОЧНИКУ ПРОГРАММЫ: {n}" for n in seen[:4]]
+
+
+def _checks_failed(a: dict) -> list[str]:
+    """Проверки ответа, не выполненные при перепроверке из-за сбоя программы (volumes.checks_failed)."""
+    from ..pipeline.volumes import checks_failed
+    return checks_failed(a)
+
+
+def check_fail_notes(a: dict) -> list[str]:
+    """v0.63, круг 7: защитная проверка ответа не выполнена из-за сбоя программы — отдельной строкой сдаточных и
+    карточки: что не проверено и что делать; правка такого ответа вносится только вручную."""
+    cf = _checks_failed(a)
+    if not cf:
+        return []
+    from ..pipeline.volumes import checks_failed_hint
+    return ["⚠ ПРОВЕРКА НЕ ВЫПОЛНЕНА: " + checks_failed_hint(cf) + "; до этого правка в том вносится только вручную"]
 
 
 def unchecked_notes(a: dict) -> list[str]:
