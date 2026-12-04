@@ -592,8 +592,8 @@ def _force_placeholders(a: dict, project: str = "", texts: "dict | None" = None)
     try:
         from pmoos.output.docx_writer import force_shall_placeholders
         return force_shall_placeholders(a, texts, project)
-    except Exception:  # noqa: BLE001 — предупреждение в карточке вторично
-        return {}
+    except Exception as e:  # noqa: BLE001 — защитная (круг 7): карточка говорит «не удалось проверить», а не молчит
+        return _view_check_failed(a, e)
 
 
 def _card_texts(project: str) -> "dict | None":
@@ -704,6 +704,10 @@ def api_answers(q, body):
                # v0.62, R_B (R-07): сторож сверил реквизиты не полностью — своя строка карточки, не «нет в источниках»
                "unchecked_reqs": _unchecked_reqs(a),
                "unchecked_shall": _unchecked_reqs({"unsupported_entities_shall": a.get("unsupported_entities_shall")}),
+               # v0.63, круг 7: защитные проверки, не выполненные из-за сбоя программы (названия), и готовая причина —
+               # ответ не «чистый»: только вручную, и по отметке «Проверено — внести»
+               "checks_failed": _checks_failed(a),
+               "checks_failed_note": _checks_failed_note(a),
                # v0.62, R_B (R-03): нормативы, которые справочник программы числит заменёнными/отменёнными (мягко)
                "stale_notes": _stale_notes(a),
                "unsupported_numbers_side": a.get("unsupported_numbers_side") or {},
@@ -827,6 +831,28 @@ def _stale_notes(a: dict) -> list[str]:
         return stale_notes(a)
     except Exception:  # noqa: BLE001 — пометка вторична, карточка важнее
         return []
+
+def _checks_failed(a: dict) -> list:
+    """v0.63, круг 7: названия защитных проверок ответа, не выполненных из-за сбоя программы (поле checks_failed)."""
+    from pmoos.pipeline.volumes import checks_failed
+    return checks_failed(a)
+
+
+def _checks_failed_note(a: dict) -> str:
+    """Причина для карточки: «проверка «…» не выполнена из-за сбоя программы — запустите перепроверку ещё раз; если
+    повторится — см. Журнал» («» — все проверки выполнены)."""
+    from pmoos.pipeline.volumes import checks_failed, checks_failed_hint
+    return checks_failed_hint(checks_failed(a))
+
+
+def _view_check_failed(a: dict, ex: BaseException) -> dict:
+    """v0.63, круг 7: расчёт предупреждения у галочки упал целиком — карточка не молчит: под ключом «!» причина «не
+    удалось проверить» (то же, что отдаёт docx_writer._force_shall_view при сбое одного тома); сбой — в журнал."""
+    from pmoos.pipeline.volumes import CHECK_WRITE, check_fail_log, checks_failed_hint
+    check_fail_log(a.get("number"), CHECK_WRITE, ex, "карточка ответа")
+    return {"!": [checks_failed_hint([CHECK_WRITE], "по отметке «Проверено — внести» правка не внесётся; запустите "
+                                                   "перепроверку ещё раз")]}
+
 
 def _unchecked_reqs(a: dict) -> bool:
     """v0.62, R_B (R-07): реквизиты ответа проверены не полностью (сработал предел сторожа) — как в «Ответах»."""
@@ -998,9 +1024,8 @@ def _force_blocked(a: dict, project: str, texts: dict | None = None) -> dict:
     try:
         from pmoos.output.docx_writer import force_shall_blocked
         return force_shall_blocked(a, texts, project)
-    except Exception as e:  # noqa: BLE001
-        _log(f"[answers] №{a.get('number')}: записи без подтверждения для карточки: {e}")
-        return {}
+    except Exception as e:  # noqa: BLE001 — защитная (круг 7): карточка говорит «не удалось проверить», а не молчит
+        return _view_check_failed(a, e)
 
 
 def _requisite_checks(a: dict) -> list:

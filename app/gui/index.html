@@ -942,9 +942,13 @@ function forceBox(a) {
   // v0.59c, Т14в, п.5б: у ответа «предложен» галочка недоступна — в том идут только принятые и исправленные ответы, отметка
   // молча ничего не давала (тост обещал «правка встанет в том»); сервер такую отметку тоже не принимает
   const dis = a.status === "proposed" || !a.status;
+  // v0.63, круг 7: расчёт предупреждения у галочки упал (сервер кладёт причину под ключ «!») — не молчать
+  const viewFail = ((a.force_placeholders || 0)["!"] || (a.force_blocked || 0)["!"] || [])[0] || "";
   return `<div class="mut" style="margin-top:4px"><b>ПРОВЕРЕНО — ВНЕСТИ</b> (ваше решение: правка вносится в том при записи, даже если программа увела её вручную — чужой ПК, противоречие с другой правкой, косметика, подставленные значения; защиты структуры тома и запрет на заглушки «<…>»/«____»/«{…}» и служебный текст в «стало» остаются; в документах — «⚠ внесено по решению эксперта»):</div>` +
     (dis ? `<div class="warn">сначала примите ответ (кнопка «✅ Принять») — отметка «Проверено — внести» действует только у принятого или исправленного ответа</div>` : "") +
     (a.unchecked_shall ? `<div class="warn">реквизиты «стало» проверены не полностью — по отметке правка не внесётся, только вручную</div>` : "") +
+    (a.checks_failed_note ? `<div class="warn">проверка ответа не выполнена из-за сбоя программы — по отметке правка не внесётся, только вручную (запустите перепроверку ещё раз)</div>` : "") +
+    (viewFail ? `<div class="warn">⚠ не удалось проверить «стало» перед записью: ${esc(viewFail)}</div>` : "") +
     toks.map(t => `<label style="display:inline-block;margin-right:12px"><input type="checkbox" data-force="${esc(t)}" ${forceOn(a, t) ? "checked" : ""}${dis ? " disabled" : ""}> внести в ${t === "*" ? "все тома" : "том " + esc(t)}</label>` +
                   (t === "*" ? "" : placeholderWarn(forcePlaceholders(a, t), forceShall(a, t), (a.force_blocked || {})[t]))).join("") +
     (toks.length === 1 && toks[0] === "*" ? placeholderWarn(forcePlaceholders(a, "*"), String(a.edit_shall || ""), (a.force_blocked || {})["*"]) : "");
@@ -1051,6 +1055,11 @@ function candScoreWarn(c) {
 /* v0.62, R_B (R-04): метки «<запись> (дата не подтверждена | дата акта не подтверждена | шифр документа не подтверждён…)» —
    номер есть в источниках, не подтверждена дата/шифр: своя строка карточки, не «возможна выдумка ИИ» */
 const B_SOFT_RX = /\s\((?:дата не подтверждена|дата акта не подтверждена|шифр документа не подтверждён[^()]*)\)$/, B_ORG_RX = /\s\(номер есть в источниках, но у другого органа:[^()]*\)$/, B_TITLE_RX = /\s\((?:дата акта не подтверждена; )?название акта не совпадает:[^()]*\)$/;
+/* v0.63, круг 7: защитная проверка не выполнена из-за сбоя программы — ответ не «чистый». Строка карточки: что не
+   проверено и что делать (строка у галочки «Проверено — внести» — в forceBox) */
+function checkFailNote(a) {
+  return a.checks_failed_note ? `<div class="warn">⚠ Проверка не выполнена: ${esc(a.checks_failed_note)}. До этого правка в том вносится только вручную — и по отметке «Проверено — внести» тоже.</div>` : "";
+}
 function bHard(xs) { return (xs || []).filter(x => !B_SOFT_RX.test(String(x)) && !B_ORG_RX.test(String(x)) && !B_TITLE_RX.test(String(x))); }
 function bSoft(a) { return [...new Set([...(a.unsupported_entities || []), ...(a.unsupported_entities_att || [])].map(String).filter(x => B_SOFT_RX.test(x)))]; }
 /* v0.63 (B, п. 1; проверка R63-07): один реквизит — одна строка карточки и один приговор. «<запись> (номер есть в источниках,
@@ -1130,6 +1139,7 @@ function showAns(i) {
     ${reqChecksHtml(a)}
     ${bHard(a.unsupported_entities_att).length ? `<div class="warn">⚠ В «что приложить» организации и реквизиты, которых нет в источниках (в сдаточные документы уйдут как «____ (уточнить)», в тексте, исправленном вручную, — с пометкой «[⚠ нет в источниках]»): ${esc(bHard(a.unsupported_entities_att).join("; "))}</div>` : ""}
     ${(a.stale_notes||[]).length ? `<div class="warn">${esc(a.stale_notes.join("; "))} (правку не блокирует)</div>` : ""}
+    ${checkFailNote(a)}
     ${a.unchecked_reqs ? `<div class="warn">⚠ Реквизиты проверены не полностью: в тексте слишком много номеров и записей — программа сверила с источниками не все. Проверьте по источникам${a.unchecked_shall ? "; «стало» с таким текстом в том вносится только вручную («Проверено — внести» не сработает)" : ""}.</div>` : ""}
     ${Object.keys(a.unsupported_numbers_side||{}).length ? `<div class="warn">⚠ Числа без источника ${a.unsupported_numbers_side.calc_task ? "в задании расчётчику: " + esc(a.unsupported_numbers_side.calc_task.join("; ")) : ""}${a.unsupported_numbers_side.correction ? " в описании правки: " + esc(a.unsupported_numbers_side.correction.join("; ")) : ""} — проверить по тому/изысканиям.</div>` : ""}
     ${a.calc_task ? `<div class="warn">📐 Задание расчётчику (ИИ расчёт не выполняет, числа в «стало» заменены полями): ${longText(a.calc_task, 600)}</div>` : ""}

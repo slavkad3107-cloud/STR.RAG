@@ -9864,6 +9864,9 @@ def number_ai_tables(results: list[dict], target: str = "OOS") -> list[dict]:
 _B10_POOL: dict = {}
 _B10_MASK_RX = re.compile(r"\[[^\[\]\n]{0,400}\]")
 _B10_PARTIAL = "◈ ПРОВЕРИТЬ: реквизиты в части текста не проверены — в тексте слишком много номеров и записей."
+# v0.63, круг 7: сторож реквизитов упал на строке подраздела (или не загрузился) — подраздел не «чистый»
+_B10_FAILED = ("◈ ПРОВЕРИТЬ: реквизиты подраздела не проверены из-за сбоя программы — сформируйте подраздел ещё раз; если "
+               "повторится — см. Журнал.")
 _B10_HINT_RX = re.compile(r"\d|[«»\"“”„‟‘‚‛‹]|(?<![А-Яа-яЁё])(?:ООО|ОАО|ЗАО|ПАО|АО|ИП|ФГБУ|ФГУП|ГУП|МУП|ГБУ|Департамент|Управлени|Комитет|"
                           r"Министерств|Служб|Инспекци|[Оо]тдел|[А-ЯЁ][а-яё]*надзор|предприяти|лаборатори|завод|полигон)")
 
@@ -9888,12 +9891,17 @@ def mark_unsupported_requisites(text: str, context: str, *, pages: "dict | None"
     «…» не найден в исходных данных» (у записи с неподтверждённой датой/шифром — что именно не подтверждено)."""
     if not text or not (context or "").strip():
         return text
+    def _failed(ex: BaseException) -> None:
+        from .volumes import CHECK_ENTITIES, check_fail_log
+        check_fail_log("—", CHECK_ENTITIES, ex, "генерация раздела")
     try:
         from ..output.docx_writer import B_LONG_LABEL, _BBudget, _novel_entities, b_label_split
-    except Exception:  # noqa: BLE001 — без сторожа: как раньше
-        return text
-    tok, key = _b10_pool(pages)
+        tok, key = _b10_pool(pages)
+    except Exception as e:  # noqa: BLE001 — защитная (круг 7): без сторожа текст не «чистый» — пометка подраздела
+        _failed(e)
+        return text if _B10_FAILED in text else text.rstrip("\n") + "\n" + _B10_FAILED
     out: list[str] = []
+    crashed = False
     # R_B (R-07, допроверка): обычная проверка — каждой строки целиком; дорогие проверки (номера документов, записи,
     # названия, токены) — общий счётчик РАЗНЫХ проверок на подраздел (сбойный ответ ИИ из тысяч кодов, дат, «АО …»);
     # сработал — одна строка-пометка в конце. Без предела по времени: итог не зависит от скорости машины.
@@ -9902,7 +9910,7 @@ def mark_unsupported_requisites(text: str, context: str, *, pages: "dict | None"
     same_line: dict = {}
     for line in text.split("\n"):
         core = line.split("◈")[0]
-        if not core.strip() or "◈ ПРОВЕРИТЬ: реквизит" in line or line.strip() == _B10_PARTIAL or \
+        if not core.strip() or "◈ ПРОВЕРИТЬ: реквизит" in line or line.strip() in (_B10_PARTIAL, _B10_FAILED) or \
                 core.lstrip().startswith(("Подраздел ", "#")):
             out.append(line)
             continue
@@ -9914,9 +9922,12 @@ def mark_unsupported_requisites(text: str, context: str, *, pages: "dict | None"
         if ents is None:
             try:
                 ents = _novel_entities(core, context, extra_key=key, extra_tokens=tok, budget=budget)
-            except Exception as e:  # noqa: BLE001 — сбой проверки строки не роняет подраздел, но не молча
+            except Exception as e:  # noqa: BLE001 — защитная (круг 7): сбой строки не роняет подраздел, но подраздел
+                # помечается «реквизиты не проверены» (раньше — только строка в консоли, текст выглядел проверенным)
                 print(f"[gen] сторож реквизитов: строка не проверена — {type(e).__name__}: {e}", flush=True)
+                _failed(e)
                 ents = []
+                crashed = True
             same_line[core] = ents
         if B_LONG_LABEL in ents:              # предел дорогих проверок подраздела — общая пометка в конце
             ents, partial = [e for e in ents if e != B_LONG_LABEL], True
@@ -9929,6 +9940,8 @@ def mark_unsupported_requisites(text: str, context: str, *, pages: "dict | None"
         out.append(line)
     if partial:
         out.append(_B10_PARTIAL)
+    if crashed and _B10_FAILED not in out:
+        out.append(_B10_FAILED)
     return "\n".join(out)
 
 

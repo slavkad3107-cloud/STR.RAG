@@ -2456,9 +2456,18 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                                   and (h.get("payload") or {}).get("file", "") not in _oos_files)) \
             + "\n" + passport
         from .volumes import requisite_pools     # v0.63 (B, п. 3): и база проекта, и том-адресат — свидетели реквизита
-        unsupported = unsupported_requisites(
-            " ".join([answer_text, data.get("edit_shall", ""), data.get("correction", "")]), _ctx_full,
-            requisite_pools(project, tv_by_idx.get(idx, [])))
+        # v0.63, круг 7: сбой защитной проверки при получении ответа — не «чисто» и не потеря всей пачки ответов: ответ
+        # помечается «проверка не выполнена» (checks_failed), остальные замечания пачки обрабатываются
+        from .volumes import CHECK_PK, CHECK_PRIMARY, check_fail_log
+        gen_failed: list[str] = []
+        try:
+            unsupported = unsupported_requisites(
+                " ".join([answer_text, data.get("edit_shall", ""), data.get("correction", "")]), _ctx_full,
+                requisite_pools(project, tv_by_idx.get(idx, [])))
+        except Exception as e:  # noqa: BLE001 — защитная: первичный детектор реквизитов идёт только здесь
+            unsupported = []
+            gen_failed.append(CHECK_PRIMARY)
+            check_fail_log(getattr(r, "number", "?"), CHECK_PRIMARY, e, "получение ответа")
         # ЧИСЛА В «СТАЛО» БЕЗ ИСТОЧНИКА и режим «нет данных» (тестировщик №2, рек. 1–2):
         # если ответ говорит «Требуется…»/не хватает данных, а в «стало» стоят
         # числа, которых нет ни во фрагментах, ни в паспорте, — это сочинённые
@@ -2474,8 +2483,10 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             foreign_pk = foreign_pk_flags({"target_volumes": tv_by_idx.get(idx, []),
                                            "edit_shall": data.get("edit_shall", ""),
                                            "volume_edits": clean_vol_edits}, _passport(project), project)
-        except Exception:  # noqa: BLE001 — проверка вторична
+        except Exception as e:  # noqa: BLE001 — защитная (круг 7): показатели чужого ПК не сверены — ответ помечен
             foreign_pk = []
+            gen_failed.append(CHECK_PK)
+            check_fail_log(getattr(r, "number", "?"), CHECK_PK, e, "получение ответа")
         shall_unverified = bool(unsupported_nums) and requires_docs
         _cat_post = getattr(r, "category", "") or _classify_remark(r.text)
         calc_task = str(data.get("calc_task") or "").strip()
@@ -2665,6 +2676,10 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                 answers[-1]["ai_fallback"] = f"основной ИИ ({_ai.get('primary')}) недоступен: {_ai.get('reason') or '—'}"
         if (_col.get("gaps") or {}).get(idx):
             answers[-1]["context_gaps"] = list(dict.fromkeys(_col["gaps"][idx]))
+        if gen_failed:
+            # v0.63, круг 7: защитная проверка этого ответа при получении упала — «чистым» он не считается (поля нет у
+            # ответа, проверенного без сбоев: обычный прогон не меняется)
+            answers[-1]["checks_failed"] = list(dict.fromkeys(gen_failed))
         if progress:
             progress(idx + 1, len(remarks), f"Замечание {r.number}")
 
