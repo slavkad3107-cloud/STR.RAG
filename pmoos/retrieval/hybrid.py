@@ -67,6 +67,26 @@ GRID_POOL = 8          # сколько таблиц сетки оценивае
 GRID_FETCH_MAX = 1000  # запас запроса к векторной базе: таблицы сетки мест кандидатов не занимают (v0.63)
 
 
+_BAD_SETTINGS: set = set()
+
+
+def _num_setting(cfg, key: str, default, cast=float):
+    """Числовая настройка поиска из config. Проверка R_C (круг 3): скрытые настройки таблиц сетки читались через
+    int() / float() как есть — «0,1» с запятой, пустое значение или слово роняли КАЖДЫЙ поиск (grid_tables_extra
+    читается в начале search, в том числе на базах без таблиц сетки). Теперь запятая читается как точка, а при
+    нечисловом значении берётся значение по умолчанию и в журнал пишется одна строка."""
+    v = cfg.get(key, default)
+    try:
+        if isinstance(v, str):
+            v = v.strip().replace(",", ".")
+        return int(float(v)) if cast is int else float(v)
+    except (TypeError, ValueError):
+        if key not in _BAD_SETTINGS:
+            _BAD_SETTINGS.add(key)
+            print(f"[retrieval] настройка {key} = {v!r} — не число; взято значение по умолчанию {default}", flush=True)
+        return default
+
+
 def _is_grid(pl) -> bool:
     """Кусок таблицы по линиям сетки (loaders._PdfGridTables): повторяет текст своей страницы."""
     return isinstance(pl, dict) and pl.get("table_src") == "grid"
@@ -133,7 +153,12 @@ def _grid_cont(pl, text: str = "") -> bool:
         return False
     if pl.get("table_head") or pl.get("row_cont"):
         return True
-    return bool(pl.get("table_cut")) and bool(text) and not _GRID_NAME_RX.match(text)
+    if not (pl.get("table_cut") and text):
+        return False
+    # проверка R_C (круг 3): название — строка без граф; строка таблицы «Таблица 3 | …» (перечень таблиц) — не название:
+    # иначе таблица с шапкой длиннее предела приклейки рвалась на каждом таком куске (1 кусок из 7)
+    first = text.split("\n", 1)[0]
+    return not (_GRID_NAME_RX.match(first) and " | " not in first)
 
 
 def _grid_piece_body(text: str, pl) -> str:
@@ -149,11 +174,17 @@ def _grid_piece_body(text: str, pl) -> str:
 GRID_TIE = 0.005       # оценки таблиц сетки «равны»: одноимённые таблицы разных расчётов (v0.63, круг 3)
 
 
-def _grid_near_text(extra: list[dict], text_hits: list[dict]) -> list[dict]:
+def _grid_near_text(extra: list[dict], text_hits: list[dict], prefer=None) -> list[dict]:
     """Таблицы сетки, прошедшие в выдачу, по убыванию оценки; среди РАВНЫХ лучшей (в пределах GRID_TIE) первой идёт
     ближайшая по страницам к лучшей текстовой находке того же файла. В приложениях тома три расчёта рассеивания, и в
     каждом своя таблица «Параметры источников выбросов» с той же шапкой — оценки равны до третьего знака (0,993), и
-    место «сверх мест» получала первая в пуле, не обязательно из того расчёта, который нашёл текстовый поиск."""
+    место «сверх мест» получала первая в пуле, не обязательно из того расчёта, который нашёл текстовый поиск.
+
+    prefer — [(файл, первая стр., последняя стр.)]: страницы, названные вызывающим (приложение из адреса замечания).
+    Проверка R_C (круг 3): среди равных сначала идёт таблица с этих страниц. Лучшая текстовая находка поиска темы сама
+    бывает из соседнего расчёта (три страницы с одной шапкой поиск различает на 0,0001–0,002), и по соседству с ней
+    таблица бралась не из того приложения, что названо в замечании: на Опочке у №12, 36, 59 (у №59 — хуже, чем без
+    правила). С названными страницами — 8 из 8."""
     if len(extra) < 2 or extra[0].get("rerank_score") is None:
         return extra
     best = extra[0]["rerank_score"]
@@ -164,13 +195,23 @@ def _grid_near_text(extra: list[dict], text_hits: list[dict]) -> list[dict]:
     def page(h):
         return _page_of(h.get("payload") or {})
 
+    def named(r) -> bool:
+        p, f = page(r), (r.get("payload") or {}).get("file")
+        return p is not None and any(f == pf and lo <= p <= hi for pf, lo, hi in (prefer or ()))
+
     f0 = (tie[0].get("payload") or {}).get("file")
     anchor = next((page(t) for t in text_hits
                    if page(t) is not None and (t.get("payload") or {}).get("file") == f0), None)
-    if anchor is None:
+    has_named = any(named(r) for r in tie)
+    if anchor is None and not has_named:
         return extra
-    near = sorted(tie, key=lambda r: (abs(page(r) - anchor) if page(r) is not None
-                                      and (r.get("payload") or {}).get("file") == f0 else 10 ** 9))
+
+    def far(r) -> int:
+        if anchor is None or page(r) is None or (r.get("payload") or {}).get("file") != f0:
+            return 10 ** 9
+        return abs(page(r) - anchor)
+
+    near = sorted(tie, key=lambda r: (not named(r), far(r)) if has_named else (False, far(r)))
     return near + extra[len(tie):]
 
 
@@ -193,6 +234,84 @@ def _grid_span(index: dict, f, idx: int, pl) -> tuple[int, int]:
             and _grid_same_table(_cell_pl(index, f, hi + 1), pl):
         hi += 1
     return lo, hi
+
+
+_GRID_PREV_RX = re.compile(r"Продолжение таблицы \(начало на стр\. (\d+)\)")
+
+
+def _grid_table_spans(index: dict, f, idx: int, pl) -> list[tuple[int, int]]:
+    """Части ОДНОЙ таблицы сетки по страницам, по порядку: [(первый кусок, последний кусок), …]. Проверка R_C (круг 3):
+    единица-таблица — часть таблицы на одной странице; её продолжение на следующей — отдельная единица с названием
+    «Продолжение таблицы (начало на стр. N): …» (так её подписывает загрузчик, _PdfGridTables). В томах Опочки так
+    устроены 63 таблицы из 299 (82 продолжения): находка приносила одну страницу таблицы, и у первой страницы не было
+    никакого признака, что строки идут дальше. Часть следующей страницы — та же таблица, если она стоит сразу за этой,
+    названа продолжением с той же страницы начала, у неё то же название и та же первая строка шапки."""
+    def _txt(i: int) -> str:
+        return str((index.get((f, i)) or {}).get("text") or "")
+
+    def _unit(i: int):
+        """(первый кусок, последний кусок, страница, страница начала таблицы, первая строка шапки) части с куском i."""
+        p = _cell_pl(index, f, i)
+        if not _is_grid(p):
+            return None
+        a, b = _grid_span(index, f, i, p)
+        page = _page_of(_cell_pl(index, f, a))
+        ls = _txt(a).split("\n", 2)
+        m = _GRID_PREV_RX.match(ls[0])
+        # название таблицы: у продолжения — после «…(начало на стр. N): », у начала — первая строка без «Над таблицей: »
+        name = ls[0][m.end():].lstrip(": ").strip() if m else re.sub(r"^\s*Над таблицей:\s*", "", ls[0]).strip()
+        return a, b, page, (int(m.group(1)) if m else page), (ls[1].strip() if len(ls) > 1 else ""), name
+
+    own = _unit(idx)
+    if own is None or own[2] is None or not own[4]:
+        return [_grid_span(index, f, idx, pl)]
+    spans = [(own[0], own[1])]
+    start, head = own[3], own[4]
+
+    def _same(name: str) -> bool:               # то же название (у продолжения без названия сверять нечем)
+        return not name or not own[5] or name == own[5]
+
+    cur = own
+    while start < cur[2]:                       # назад: до страницы, где таблица началась
+        prev = _unit(cur[0] - 1)
+        if prev is None or prev[2] != cur[2] - 1 or prev[3] != start or prev[4] != head or not _same(prev[5]):
+            break
+        spans.insert(0, (prev[0], prev[1]))
+        cur = prev
+    cur = own
+    while True:                                 # вперёд: пока следующая часть названа продолжением этой таблицы
+        nxt = _unit(cur[1] + 1)
+        if nxt is None or nxt[2] != cur[2] + 1 or nxt[3] != start or nxt[2] == nxt[3] or nxt[4] != head \
+                or not _same(nxt[5]):
+            break
+        spans.append((nxt[0], nxt[1]))
+        cur = nxt
+    return spans
+
+
+def _grid_part_note(pages: list, k: int) -> str:
+    """Признак НЕПОЛНОЙ таблицы (круг 4): таблица идёт на нескольких страницах и целиком в окно таблицы не помещается —
+    в выдачу идёт часть найденной страницы (pages[k]), и об этом сказано прямо: где начало и где продолжение. Иначе
+    ни ИИ, ни эксперт не видят, что строк больше, чем показано (Опочка, №42: одна страница таблицы 5.11 из четырёх)."""
+    def _rng(ps: list) -> str:
+        ps = [p for p in ps if p is not None]
+        return "" if not ps else f"стр. {ps[0]}" if ps[0] == ps[-1] else f"стр. {ps[0]}–{ps[-1]}"
+
+    here, before, after = _rng(pages[k:k + 1]), _rng(pages[:k]), _rng(pages[k + 1:])
+    bits = ([f"начало таблицы — на {before}"] if before else []) + ([f"таблица продолжается на {after}"] if after else [])
+    if not bits:
+        return ""
+    return "(таблица приведена не целиком" + (f", здесь только часть со {here}" if here else "") + ": " + "; ".join(bits) + ")"
+
+
+def _grid_next_page_body(text: str, first_text: str) -> str:
+    """Первый кусок части таблицы со следующей страницы без повтора шапки: название («Продолжение таблицы (начало на
+    стр. N): …») остаётся — по нему видна граница страниц, строки шапки, те же, что у начала таблицы, убираются."""
+    ls, fl = text.split("\n"), first_text.split("\n")
+    k = 1
+    while k < len(ls) - 1 and k < len(fl) and k <= 6 and ls[k].strip() == fl[k].strip():
+        k += 1
+    return "\n".join(ls[:1] + ls[k:])
 
 
 def _grid_distinct(extra: list[dict], index: dict, n: int) -> list[dict]:
@@ -239,6 +358,9 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
         if f is None or idx is None or (f, idx) not in index:
             out.append(h)
             continue
+        g_heads: set = set()      # первые куски частей таблицы сетки (по страницам): идут со своим названием
+        g_first = None            # первый кусок всей таблицы
+        g_note = ""               # признак неполной таблицы (части других страниц в окно не поместились)
         if _is_grid(pl):
             # v0.63: таблица по линиям сетки самодостаточна (название, шапка) и повторяет текст страницы; соседние
             # по номеру куски — другие таблицы тома. Берём только куски этой же таблицы: таблица, разрезанная по
@@ -250,6 +372,24 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
 
             lo, hi = _grid_span(index, f, idx, pl)
             want = set(range(lo, hi + 1))
+            g_heads, g_first = {lo}, lo
+            # проверка R_C (круг 3): таблица на нескольких страницах — все её части подряд, если вместе помещаются в
+            # окно таблицы; не помещаются — как раньше, часть своей страницы
+            _spans = _grid_table_spans(index, f, idx, pl)
+            if len(_spans) > 1:
+                _all = [i for a, b in _spans for i in range(a, b + 1)]
+                _st = {a for a, _b in _spans}
+                _first = _txt(_spans[0][0])
+                _tot = len(_all) - 1 + sum(
+                    len(_txt(i)) if i == _spans[0][0] else
+                    len(_grid_next_page_body(_txt(i), _first)) if i in _st else
+                    len(_grid_piece_body(_txt(i), _cell_pl(index, f, i))) for i in _all)
+                if _tot <= int(table_chars):
+                    want, g_heads, g_first = set(_all), _st, _spans[0][0]
+                else:
+                    # круг 4 (Р3-02): в окно таблица не помещается — идёт часть своей страницы, с явным признаком
+                    g_note = _grid_part_note([_page_of(_cell_pl(index, f, a)) for a, _b in _spans],
+                                             next((k for k, (a, b) in enumerate(_spans) if a <= idx <= b), 0))
         else:
             want = set(range(idx - neighbors, idx + neighbors + 1))
             if merge_tables and pl.get("is_table"):
@@ -276,21 +416,34 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
             # круг 3 (Р2-01): таблица сетки целиком с ОДНОЙ шапкой — если помещается в окно таблицы; длиннее окна —
             # куски остаются с приклеенными шапками (окно вокруг найденной строки должно нести шапку)
             _ws = sorted(want)
-            _len = len(_txt(_ws[0])) + sum(1 + len(_grid_piece_body(_txt(i), _cell_pl(index, f, i))) for i in _ws[1:])
+            _f0 = _txt(g_first) if g_first is not None else ""
+            _len = len(_ws) - 1 + sum(
+                len(_txt(i)) if i == g_first else
+                len(_grid_next_page_body(_txt(i), _f0)) if i in g_heads else
+                len(_grid_piece_body(_txt(i), _cell_pl(index, f, i))) for i in _ws)
             one_head = _len <= int(table_chars)
             if one_head:
                 sep = "\n"
+        seps: list[str] = []
         for i in sorted(want):
             cell = index.get((f, i))
             if not cell or cell["id"] in used:
                 continue
             if cell.get("text"):
-                if parts:
-                    off += len(sep)
+                _cpl = cell.get("payload") if isinstance(cell.get("payload"), dict) else (pl if i == idx else {})
+                _piece, _sep = cell["text"], sep
+                if one_head and parts:
+                    if i in g_heads:           # часть таблицы со следующей страницы: название — да, шапка — нет
+                        _piece = _grid_next_page_body(cell["text"], _txt(g_first))
+                    else:
+                        _piece = _grid_piece_body(cell["text"], _cpl)
+                        if (_cpl or {}).get("row_cont"):
+                            _sep = " "         # продолжение ОДНОЙ строки: части строки соединяет пробел (chunk_table_rows)
+                _sep = _sep if parts else ""
+                off += len(_sep)
                 if i == idx:
                     hit_off = off
-                _cpl = cell.get("payload") if isinstance(cell.get("payload"), dict) else (pl if i == idx else {})
-                _piece = _grid_piece_body(cell["text"], _cpl) if (one_head and parts) else cell["text"]
+                seps.append(_sep)
                 parts.append(_piece)
                 merged.append(cell["id"])
                 meta.append({"id": cell["id"], "loc": str((_cpl or {}).get("loc") or ""), "page": _page_of(_cpl or {}),
@@ -304,7 +457,9 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
             continue
         used.update(merged)
         new = dict(h)
-        joined = sep.join(parts)
+        joined = "".join(s + p for s, p in zip(seps, parts))
+        if g_note:
+            joined = joined.rstrip() + "\n" + g_note
         lead = len(joined) - len(joined.lstrip())
         new["text"] = joined.strip()
         new["expanded_from"] = merged
@@ -543,7 +698,7 @@ class HybridRetriever:
                 from rank_bm25 import BM25Okapi
                 # v0.63 (проверка R_C, круг 2): статистика слов — без таблиц сетки (см. _Bm25NoGridStats)
                 grid = [k for k, pl in enumerate(corp.payloads) if _is_grid(pl)]
-                if 0 < len(grid) < len(corp.tokens) and int(self.cfg.get("retrieval.grid_tables_extra", 1)) >= 0:
+                if 0 < len(grid) < len(corp.tokens) and _num_setting(self.cfg, "retrieval.grid_tables_extra", 1, int) >= 0:
                     corp.bm25 = _Bm25NoGridStats(corp.tokens, grid)
                 else:
                     corp.bm25 = BM25Okapi(corp.tokens)
@@ -799,16 +954,18 @@ class HybridRetriever:
                use_expansion: bool | None = None,
                expansions: list[str] | None = None,
                files: list[str] | None = None,
-               chunks=None) -> list[dict]:
+               chunks=None, grid_pages=None) -> list[dict]:
         """files — ограничить поиск конкретными файлами (payload.file): так
         берутся фрагменты ТОМА-АДРЕСАТА для контракта «было» (v0.55).
-        chunks — набор (file, chunk_index): искать только среди них (v0.58: приложение тома, лист по штампу)."""
+        chunks — набор (file, chunk_index): искать только среди них (v0.58: приложение тома, лист по штампу).
+        grid_pages — [(файл, первая стр., последняя стр.)]: страницы приложения, названного в замечании; среди равных
+        по оценке таблиц сетки первой идёт таблица с этих страниц (_grid_near_text). На текстовые находки не влияет."""
         top = top or int(self.cfg.get("retrieval.top_k", 8))
         self._files_filter = set(files) if files else None
         # v0.63: таблицы по линиям сетки повторяют текст своих страниц — мест текстовых находок не занимают.
         # retrieval.grid_tables_extra: сколько таких таблиц добавить СВЕРХ мест (0 — не добавлять; −1 — прежнее
         # поведение: таблицы сетки наравне с текстом). В базе без таблиц сетки поиск идёт прежним путём.
-        grid_extra = int(self.cfg.get("retrieval.grid_tables_extra", 1))
+        grid_extra = _num_setting(self.cfg, "retrieval.grid_tables_extra", 1, int)
         self._grid_on, self._grid_n = False, 0
         if grid_extra >= 0:
             try:
@@ -883,12 +1040,12 @@ class HybridRetriever:
                 # последней текстовой находки» этого не даёт, когда текстовые находки случайные (том-адресат всегда
                 # отдаёт три лучших, хотя бы с оценкой 0,002): на Опочке 9 из 29 добавленных таблиц имели оценку
                 # ниже 0,04 (треть знаков всех таблиц сетки в контексте). retrieval.grid_tables_min_score, 0 — без порога
-                g_min = float(self.cfg.get("retrieval.grid_tables_min_score", 0.1))
+                g_min = _num_setting(self.cfg, "retrieval.grid_tables_min_score", 0.1)
                 extra = [r for r in ranked if _is_grid(r.get("payload"))
                          and (floor is None or r.get("rerank_score") is None
                               or r["rerank_score"] >= floor)
                          and (r.get("rerank_score") is None or r["rerank_score"] >= g_min)]
-                results += self._grid_pick(project, _grid_near_text(extra, results), grid_extra)
+                results += self._grid_pick(project, _grid_near_text(extra, results, grid_pages), grid_extra)
             else:
                 results = self.reranker.rerank(query, pool, top=top)
         else:
@@ -906,8 +1063,8 @@ class HybridRetriever:
                 neighbors=int(self.cfg.get("retrieval.context_neighbors", 1)),
                 merge_tables=bool(self.cfg.get("retrieval.merge_tables", True)),
                 # окно фрагмента-таблицы в контексте ответа (block1._format_context): целая таблица сетки с одной шапкой
-                table_chars=(int(self.cfg.get("retrieval.table_snippet_chars", 0) or 0)
-                             or 2 * int(self.cfg.get("retrieval.snippet_chars", 3000))),
+                table_chars=(_num_setting(self.cfg, "retrieval.table_snippet_chars", 0, int)
+                             or 2 * _num_setting(self.cfg, "retrieval.snippet_chars", 3000, int)),
             )
         return results
 

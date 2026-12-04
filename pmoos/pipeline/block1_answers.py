@@ -2033,8 +2033,11 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
                         if _use is None:
                             _keys = _volume_app_keys(project, retr4, _files[0], _fc_cache)
                             if _keys:
+                                # проверка R_C (круг 3): приложение названо в замечании — среди равных по оценке
+                                # одноимённых таблиц сетки берётся таблица с его страниц (на текст не влияет)
+                                _gp = _named_app_pages(project, retr4, remarks[_k].text or "", _files[0], oos_map, _fc_cache)
                                 _hs = retr4.batch_search(project, [_q], chunks=_keys, top=_top, candidates=16,
-                                                         use_expansion=False)[0]
+                                                         use_expansion=False, **({"grid_pages": _gp} if _gp else {}))[0]
                             else:
                                 _hs = retr4.batch_search(project, [_q], files=_files, top=_top, candidates=16,
                                                          use_expansion=False)[0]
@@ -2134,6 +2137,24 @@ def _volume_app_keys(project: str, retr, fname: str, cache: dict) -> set | None:
     p0 = min(r[0] for r in rng.values())
     keys = {(fname, c["chunk_index"]) for c in ch if isinstance(c.get("page"), int) and c["page"] >= p0}
     return keys or None
+
+
+def _named_app_pages(project: str, retr, remark: str, fname: str, oos_map: dict, cache: dict) -> list[tuple]:
+    """[(файл, первая стр., последняя стр.)] приложений тома fname, названных в адресе замечания («Том 6.1, приложение
+    4.2»): подсказка поиску темы, из какого расчёта брать одноимённую таблицу сетки (hybrid._grid_near_text). В томе
+    три расчёта рассеивания, в каждом своя таблица «Параметры источников выбросов» с равной оценкой. Приложение не
+    названо или не найдено — [] (поиск идёт как раньше)."""
+    from .volumes import remark_appendices, appendix_ranges
+    tok = next((t for t, f in (oos_map or {}).items() if f == fname), None)
+    if not tok:
+        return []
+    try:
+        ch = _file_chunks(project, retr, fname, cache)
+        rng = appendix_ranges(ch) if ch else {}
+        return [(fname, int(rng[app][0]), int(rng[app][1])) for _t, app in remark_appendices(remark, [tok]) if app in rng]
+    except Exception as e:  # noqa: BLE001 — подсказка вторична: без неё таблица выбирается по соседству с текстом
+        print(f"[block1] страницы названного приложения ({fname}): {e}", flush=True)
+        return []
 
 
 def _regroup_pages(h: dict, chunks: list[dict], pages: set) -> dict:

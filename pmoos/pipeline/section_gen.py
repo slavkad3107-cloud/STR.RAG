@@ -975,6 +975,23 @@ def _hit_window(h: dict, per: int, per_table: int = 0) -> str:
     own = _norm_fragment(re.sub(r"\s+", " ", (pl.get("text") or ""))).strip()
     if not merged:
         return ""
+    if pl.get("table_src") == "grid":
+        # v0.63 (проверка R_C, круг 3): таблица по линиям сетки приходит целиком с ОДНОЙ шапкой (hybrid.expand_hits).
+        # Прежнее окно искало начало найденного куска по его первым знакам — а кусок-продолжение начинается с копии
+        # шапки, она находилась в начале таблицы, и окно показывало первые 1 500 знаков таблицы вместо найденных строк
+        # (в томах Опочки строки найденного куска не попадали в окно у 60 кусков из 227; до круга 3 — у 26). Теперь:
+        # таблица — до per_table знаков; длиннее — название и шапка из начала таблицы и строки с найденного места.
+        lim = max(int(per), int(per_table or 0))
+        if len(merged) <= lim:
+            return merged
+        raw = h.get("text") or ""
+        off = int(h.get("hit_offset") or 0)
+        key = _norm_fragment(re.sub(r"\s+", " ", raw[off:off + 240])).strip()[:120] if off > 0 else ""
+        pos = merged.find(key) if key else 0
+        if pos <= 0:
+            return merged[:lim]
+        head = min(600, pos)
+        return merged[:head].rstrip() + " … " + merged[pos:pos + lim - head - 3]
     start = 0
     if own and own != merged and len(merged) > per:
         pos = merged.find(own[:160])
