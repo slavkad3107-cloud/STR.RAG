@@ -134,7 +134,7 @@ _REQ_DATE_RX = re.compile(r"^((?:[А-ЯЁA-Zа-яёa-z]+\.?\s+){1,4})?((?:№|N)
 _REQ_NUM_RX = re.compile(r"^(?:[А-ЯЁA-Zа-яёa-z]+\.?\s+){1,4}((?:№|N)\s*[^\s,;]*\d[^\s,;]*)$")
 # v0.63, круг 5: организация в кавычках “…”, „…“, ‟…”, ‘…’, ‚…‘ — та же короткая форма (название в тех же кавычках)
 _ORG_FORM_RX = re.compile(r"^(?:ООО|ОАО|ЗАО|ПАО|АО|ФГБУ|ФГАУ|ФГБНУ|ФБУ|ФБУЗ|ФГУП|ГУП|МУП|ГБУ|ГКУ|ИП)\s*"
-                          r"([«\"“„‟‘‚‛][^«»\"“”„‟\n]{2,80}[»\"”“’‘])$")
+                          r"([«»\"“„‟‘‚‛‹][^«»\"“”„‟‹›\n]{2,80}[»«\"”“’‘›])$")
 # составное обозначение: «ФЗ № 7‑ФЗ», «№ 2409‑р» — буквенный хвост после дефиса часть обозначения: пометка
 # ставится после него, а не внутрь (перекрёстная проверка Т8: «ФЗ № 7 [⚠ …]-ФЗ»)
 _SUFFIX_RX = re.compile(rf"[\-–][A-Za-zА-Яа-яЁё]+(?![{_W}])")
@@ -181,11 +181,8 @@ def _qfold(t: str) -> str:
     же) — по ней ищется закрывающая кавычка названия. Последний текст — из памяти (одно поле — много пометок)."""
     if _QFOLD_LAST[0] is t:
         return _QFOLD_LAST[1]
-    try:
-        from .docx_writer import quote_fold
-        f = quote_fold(t)
-    except Exception:  # noqa: BLE001 — без свёртки: как раньше (только «…»)
-        f = t
+    from .docx_writer import quote_fold         # круг 6 (R4-07): без «except» — сбой свёртки не прячется
+    f = quote_fold(t)
     _QFOLD_LAST[0], _QFOLD_LAST[1] = t, f
     return f
 
@@ -330,11 +327,16 @@ def _mark_unconfirmed(body: str, a: dict) -> str:
     # «edited» (после правки эксперт принял место: accept_placement ставит «accepted»); пометка у него прежняя
     conf = _confirmed_spans(t, ents, a)
     own = _expert_spans(t, ents, a)
+    # третья допроверка (R4-06): каждое место сверялось со ВСЕМИ местами подтверждённых и вписанных экспертом записей
+    # (_span_in) — подтверждённая запись, повторённая в сбойном тексте тысячи раз, давала «места × места» (240 тыс.
+    # знаков — 38 с на одну разметку). Теперь места записей — карта знаков текста (_span_mask), сверка — по ней
     if a.get("status") != "edited":
-        t = _defuse(t, [o for o in occ if not _span_in(o, conf + own)])
+        keep = _span_mask(conf + own, len(t))
+        t = _defuse(t, [o for o in occ if not _in_mask(o, keep)])
         occ = _occurrences(t, ents)             # что осталось после замены: нормативы, составные, метки
         conf = _confirmed_spans(t, ents, a)
         own = _expert_spans(t, ents, a)
+    m_conf, m_own = _span_mask(conf, len(t)), _span_mask(own, len(t))
     # v0.63, круг 4 (R3-03): пометки ставятся с конца, и каждая вставка копировала ВЕСЬ текст — тысячи вхождений одной
     # пометки в сбойном тексте давали время «вхождения × длина». Теперь работа идёт в окне: full[:cut] — ещё не тронутое
     # начало текста (не копируется), t — рабочее окно от позиции cut (места в нём — относительно cut), tail — готовые
@@ -343,8 +345,8 @@ def _mark_unconfirmed(body: str, a: dict) -> str:
     full, cut, tail = t, len(t), []
     t = ""
     for _s, _e, p, _k in sorted(occ, key=lambda o: o[2], reverse=True):
-        ok = MARK_CONF_TAIL if _span_in((_s, _e), conf) else ""
-        mine = _span_in((_s, _e), own)
+        ok = MARK_CONF_TAIL if _in_mask((_s, _e), m_conf) else ""
+        mine = _in_mask((_s, _e), m_own)
         lo = max(0, min(_s, p) - _MARK_LEFT)
         if lo < cut:
             t = full[lo:cut] + t
@@ -436,6 +438,23 @@ def _expert_spans(t: str, ents: list[str], a: dict) -> list[tuple[int, int]]:
 
 def _span_in(o, spans: list[tuple[int, int]]) -> bool:
     return any(o[0] < e and s < o[1] for s, e in spans)
+
+
+def _span_mask(spans: list[tuple[int, int]], n: int) -> "bytearray | None":
+    """Карта знаков текста длиной n, занятых местами spans (None — мест нет): сверка места с тысячами мест без перебора."""
+    if not spans:
+        return None
+    m = bytearray(n + 1)
+    for s, e in spans:
+        s, e = max(0, s), min(n, e)
+        if s < e:
+            m[s:e] = b"\x01" * (e - s)
+    return m
+
+
+def _in_mask(o, mask: "bytearray | None") -> bool:
+    """Место o = (начало, конец, …) пересекается с одним из мест карты — то же, что _span_in по списку мест."""
+    return mask is not None and mask.find(1, max(0, o[0]), max(0, o[1])) >= 0
 
 
 def _plain_end(t: str, ents: list[str], s: int, e: int) -> int | None:

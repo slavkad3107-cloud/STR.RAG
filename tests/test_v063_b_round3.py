@@ -25,11 +25,43 @@ import json
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
-PAD = " Проектом предусмотрены мероприятия по охране окружающей среды в период строительства и эксплуатации объекта." * 5
+
+def _best(run, arg, repeat=3):
+    """Лучшее из repeat замеров времени run(arg), с."""
+    out = []
+    for _ in range(repeat):
+        t0 = time.perf_counter()
+        run(arg)
+        out.append(time.perf_counter() - t0)
+    return min(out)
+
+
+def _growth(run, small, big, ratio, floor=0.0, tries=3, repeat=3, what=""):
+    """Третья допроверка (R4-07): тест на время устойчив к занятой машине, смысл тот же — время run(big) растёт не
+    быстрее, чем в ratio раз от run(small) (либо меньше floor секунд). Каждое время — лучшее из repeat замеров; не
+    уложилось — замер повторяется (до tries раз): случайный всплеск проходит со следующей попытки, настоящий перебор
+    (×64 при длине ×8) не проходит ни разу."""
+    seen = []
+    for _ in range(tries):
+        ta, tb = _best(run, small, repeat), _best(run, big, repeat)
+        seen.append((round(ta, 4), round(tb, 4)))
+        if tb < max(floor, ta * ratio):
+            return ta, tb
+    raise AssertionError(f"время растёт быстрее длины {what}: {seen}")
+
+
+def _fast(run, limit, tries=3):
+    """Лучшее из tries замеров времени run() меньше limit секунд."""
+    best = _best(lambda _x: run(), None, tries)
+    assert best < limit, best
+
+
+PAD =" Проектом предусмотрены мероприятия по охране окружающей среды в период строительства и эксплуатации объекта." * 5
 REMARK = "Актуализировать сведения уполномоченных органов."
 
 
@@ -236,13 +268,8 @@ def test_r201_rules_linear_on_garbage(DW):
            "по методике " * 60 + "«Методика расчёта " + "от дорожной техники " * 8 + "» применена " * 30,
            "раздел 2.2.2 " * 80 + "«Методического пособия " + "по расчёту и нормированию " * 7 + "»",
            "табл. " * 200 + "«Инструкции " + "по охране труда и окружающей среды " * 5 + "»"]
-    ts = []
-    for k in (1, 8):
-        s = " ".join(bad) * k
-        t0 = time.perf_counter()
-        DW._b63_method_titles(s, (), [], DW._BBudget(n=10 ** 9))
-        ts.append(time.perf_counter() - t0)
-    assert ts[1] < max(0.5, ts[0] * 40), ts
+    s = " ".join(bad)
+    _growth(lambda t: DW._b63_method_titles(t, (), [], DW._BBudget(n=10 ** 9)), s, s * 8, ratio=40, floor=0.5)
 
 
 def test_r201_before_quote_regexes_linear(DW):
@@ -262,18 +289,10 @@ def test_r201_before_quote_regexes_linear(DW):
              ("search", DW._B_TERR_RX, lambda n: "управление " * n + "слово-слово " * n + "!"),
              ("search", DW._B_ACTTYPE_RX, lambda n: "приказом " * n + "постановлениех " * n)]
     for how, rx, gen in cases:
-        ts = []
-        for n in (2000, 16000):
-            s = gen(n)
-            t0 = time.perf_counter()
-            getattr(rx, how)(s)
-            ts.append(time.perf_counter() - t0)
-        assert ts[1] < max(0.25, ts[0] * 40), (rx.pattern[:60], ts)
+        _growth(getattr(rx, how), gen(2000), gen(16000), ratio=40, floor=0.25, what=rx.pattern[:60])
     # и функция об органе, издавшем акт, — на длинной полосе слов «управление … приказом …»
-    t0 = time.perf_counter()
-    for _ in range(300):
-        DW._b_act_organ("управление " * 30 + "приказом " * 30 + "Минприроды России от 01.12.2020 ")
-    assert time.perf_counter() - t0 < 3.0
+    _fast(lambda: [DW._b_act_organ("управление " * 30 + "приказом " * 30 + "Минприроды России от 01.12.2020 ")
+                   for _ in range(300)], 3.0)
 
 
 # ───────────── R2-02: слово «запрос / обращение» сверку органа не выключает ─────────────
@@ -395,13 +414,8 @@ def test_r203_name_after_non_form_or_absent_still_named(fpools, org):
 def test_r203_form_rx_linear():
     import time
     from pmoos.pipeline import volumes as V
-    ts = []
-    for k in (1, 8):
-        s = ("общество с ограниченной " * 400 + "ответственностью " + "акционерное " * 400 + "г " * 400) * k
-        t0 = time.perf_counter()
-        V._org_name_in_pools("чистый край", (s,))
-        ts.append(time.perf_counter() - t0)
-    assert ts[1] < max(0.5, ts[0] * 40), ts
+    s = "общество с ограниченной " * 400 + "ответственностью " + "акционерное " * 400 + "г " * 400
+    _growth(lambda pool: V._org_name_in_pools("чистый край", (pool,)), s, s * 8, ratio=40, floor=0.5)
 
 
 # ───────────── R2-04: «регион» — только орган, издавший акт ─────────────

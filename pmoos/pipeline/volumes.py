@@ -3017,13 +3017,27 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             ptok = project_text_tokens(project)
             vols_known = project_volume_tokens(project)
             vtoks = " ".join(vol_tok_cache.setdefault(t, tok_norm(texts[t])) for t in toks if t in texts)
+            # круг 6: исходный текст тех же томов — только для проверки «название организации целиком» (_pool_raw)
+            _pool_raw_register(vtoks, [texts[t] for t in toks if t in texts])
             _ne = lambda t: _novel_entities(t, basis, extra_key=pkey, extra_tokens=ptok,   # noqa: E731
                                             known_volumes=vols_known, volume_tokens=vtoks)
-            ents_shall = _ne(shall) if shall else []
+            def _ne_shall(t: str) -> list:
+                """Сущности «стало» — по тексту, как он записан, И по тексту, каким его увидят план и запись
+                (docx_writer.req_text: без разметки «**…**», «`…`», «__…__»). Третья допроверка v0.63 (R4-04): сторож
+                называл «ООО «**ЭкоТранс-Сервис**»» со значками разметки, запись значки снимала — и названной сущности
+                в «стало» уже «не было»: правка с выдуманной организацией шла в том заменой БЕЗ отметки эксперта;
+                «ООО **ЭкоТранс-Сервис**» и «ООО «__ЭкоТранс__»» сторож не называл вовсе (так же и в main)."""
+                from ..output.docx_writer import req_text
+                e = _ne(t)
+                ct = req_text(t)
+                if ct and ct != str(t).strip():
+                    e = e + [x for x in _ne(ct) if x not in e]
+                return e
+            ents_shall = _ne_shall(shall) if shall else []
             # правки по томам тоже уходят в тома (приёмка Т7: «ЭкоПолигон» в volume_edits №20)
             for _tok, _ed in (a.get("volume_edits") or {}).items():
                 if isinstance(_ed, dict) and (_ed.get("edit_shall") or "").strip():
-                    ents_shall += [x for x in _ne(_ed["edit_shall"]) if x not in ents_shall]
+                    ents_shall += [x for x in _ne_shall(_ed["edit_shall"]) if x not in ents_shall]
             # и «Задание расчётчику»: оно уходит расчётчику как исходные данные (приёмка Т7, №14:
             # «Том 8, стр. 38» — такого тома нет; №59/№66: выдуманные исходные числа)
             ents = ents_shall + [x for x in _ne(re.sub(r"^ПРАВКА НЕ ЗАВЕРШЕНА[^\n]*\n", "", a.get("answer") or "")
@@ -3236,20 +3250,144 @@ _REQ_FORM_BEFORE_RX = re.compile(
 _REQ_NAME_SCAN = 50000      # мест названия в одном пуле; дальше — не подтверждено (организация остаётся названной)
 
 
-def _org_name_in_pools(t: str, pools: tuple) -> bool:
-    """Название организации t (слова по tok_norm) стоит в одном из пулов после формы собственности."""
+# Круг 6: название должно стоять в источнике ЦЕЛИКОМ. Пул слов не показывает, где название кончается: «ооо чистый город»
+# подтверждал и «ООО «Чистый»», и «ООО Чистый Регион» (по первому слову). Конец названия виден в ИСХОДНОМ тексте пула:
+# закрывающая кавычка сразу за названием, а у названия без кавычек — следующее слово не с заглавной буквы (тем же
+# правилом, каким сторож берёт название без кавычек). Судим только то, что видно: если исходного текста пула нет или
+# название в нём не нашлось в том написании, какое можно проверить, — остаётся прежнее правило «после формы»
+_ORG_RAW_SCAN = 4000        # мест первого слова названия в исходном тексте; дальше — «проверить нечем»
+_ORG_WHOLE_MEMO: dict = {}
+_ORG_AL = "0-9A-Za-zА-Яа-яЁё"
+_ORG_QOPEN_RX = re.compile(r"[«\"“„‟‘‚‹][ \t]*$")
+_ORG_QREST_RX = re.compile(r"\s*(?:([»\"”“’‘›])|[-‐‑–]\s*[" + _ORG_AL + r"]|[" + _ORG_AL + r"])")
+_ORG_QTAIL_RX = re.compile(r"([^«»\"“”„‟‹›\n]{1,70})[»\"”“’‘›]")
+_ORG_CONT_RX = re.compile(
+    r"[-‐‑–][" + _ORG_AL + r"]|[ \t\u00a0\u202f]+"
+    r"(?!(?:Согласно|Договор|Письмо|Справка|Приложение|Таблица|Том|Раздел)(?![а-яё]))"
+    r"(?!(?:ИНН|ОГРН|ОГРНИП|КПП|ОКПО|ОКАТО|ОКТМО|ОКВЭД|БИК|ФИО|ЕГРЮЛ|ЕГРИП|РФ)(?![" + _ORG_AL + r"]))"
+    r"(?![А-ЯЁ][а-яё]+[ \t]+(?:области|района|края|округа|республики)(?![а-яё]))"
+    r"(?![А-ЯЁ]\.)[А-ЯЁA-Z][" + _ORG_AL + r"]")
+
+
+def _org_name_whole_in_raw(t: str, name: str, raw: str, after: str = "") -> "bool | None":
+    """Название t (слова tok_norm; name — как оно написано в проверяемом тексте) стоит в исходном тексте источника после
+    формы собственности ЦЕЛИКОМ → True; стоит только началом более длинного названия («Чистый» в «ООО «Чистый город»»)
+    → False; после формы собственности не нашлось в написании, которое можно проверить, → None.
+    after — проверяемый текст сразу за названием (у названия без кавычек): если он продолжается теми же словами, что и
+    название источника («ООО Чистый город по договору» — правило взяло «Чистый», «город» со строчной стоит за ним), это
+    то же название целиком."""
+    aft = tok_norm(after[:160]) if after else ""
+    # итог — из памяти: одна и та же организация проверяется в каждом ответе проекта, а исходный текст базы один
+    mk = (id(raw), t, name, aft[:60])
+    hit = _ORG_WHOLE_MEMO.get(mk)
+    if hit is not None and hit[0] is raw:
+        return hit[1]
+    r = _org_name_whole_scan(t, name, raw, aft)
+    if len(_ORG_WHOLE_MEMO) >= 4000:
+        _ORG_WHOLE_MEMO.clear()
+    _ORG_WHOLE_MEMO[mk] = (raw, r)
+    return r
+
+
+def _org_name_whole_scan(t: str, name: str, raw: str, aft: str) -> "bool | None":
+    words = t.split()
+    if not words or not raw:
+        return None
+    rx = re.compile((r"[^" + _ORG_AL + r"]{1,6}").join(re.escape(w).replace("е", "[её]") for w in words)
+                    + r"(?![" + _ORG_AL + r"])", re.I)
+    first = re.split(r"[^" + _ORG_AL + r"]+", (name or "").strip(" \t«»\"“”„‟‘’‚‛‹›"))[0] if name else ""
+    w0 = words[0]
+    seen: set = set()
+    hits = examined = 0
+    for v in dict.fromkeys(x for x in (first, first.upper(), first.capitalize(), w0.capitalize(), w0.upper(), w0) if x):
+        p = raw.find(v)
+        while p >= 0:
+            hits += 1
+            if hits > _ORG_RAW_SCAN:
+                return None
+            if p not in seen and (p == 0 or not raw[p - 1].isalnum()):
+                seen.add(p)
+                mm = rx.match(raw, p)
+                if mm and _REQ_FORM_BEFORE_RX.search(tok_norm(raw[max(0, p - 130): p])):
+                    examined += 1
+                    rest = raw[mm.end(): mm.end() + 80]
+                    if _ORG_QOPEN_RX.search(raw, max(0, p - 4), p):
+                        mc = _ORG_QREST_RX.match(rest)
+                        if mc is None or mc.group(1):
+                            return True               # за названием — закрывающая кавычка (или знак): название целиком
+                        if aft:
+                            mt = _ORG_QTAIL_RX.match(rest)        # хвост названия источника до закрывающей кавычки
+                            tail = tok_norm(mt.group(1)) if mt else ""
+                            if tail.strip() and aft.startswith(tail):
+                                return True           # проверяемый текст продолжается тем же хвостом названия
+                    elif not _ORG_CONT_RX.match(rest):
+                        return True                   # без кавычек: дальше не слово с заглавной буквы
+            p = raw.find(v, p + 1)
+    return False if examined else None
+
+
+def _org_name_state(t: str, pools: tuple, raws: tuple = (), name: str = "", after: str = "") -> str:
+    """Название организации t (слова по tok_norm) в пулах: «whole» — стоит после формы собственности целиком (или конец
+    названия проверить нечем — как раньше); «prefix» — после формы собственности стоит только началом более длинного
+    названия; «none» — после формы собственности не стоит. raws — исходные тексты пулов в том же порядке («» — нет)."""
     if not t:
-        return False
+        return "none"
     pat = " " + t + " "
-    for pl in pools:
+    state = "none"
+    for k, pl in enumerate(pools):
         i = pl.find(pat) if pl else -1
         n = 0
+        hit = False
         while i >= 0 and n < _REQ_NAME_SCAN:
             if _REQ_FORM_BEFORE_RX.search(pl[max(0, i - 110): i + 1]):
-                return True
+                hit = True
+                break
             i = pl.find(pat, i + 1)
             n += 1
-    return False
+        if not hit:
+            continue
+        raw = (raws[k] if k < len(raws) else "") or _pool_raw(pl)
+        if not raw or _org_name_whole_in_raw(t, name, raw, after) is not False:
+            return "whole"
+        state = "prefix"
+    return state
+
+
+def _org_name_in_pools(t: str, pools: tuple, raws: tuple = (), name: str = "") -> bool:
+    """Название организации t (слова по tok_norm) стоит в одном из пулов после формы собственности — и целиком, если
+    передан исходный текст пулов (raws)."""
+    return _org_name_state(t, pools, raws, name) == "whole"
+
+
+_ORG_POOL_RAWS: dict = {}       # id(пул слов) → [пул слов, исходный текст или его части] — тома-адресаты перепроверки
+
+
+def _pool_raw_register(pl: str, parts: list) -> None:
+    """Запомнить исходный текст пула слов pl (части — тексты томов в том же порядке; склеиваются при первой нужде)."""
+    if not pl:
+        return
+    if len(_ORG_POOL_RAWS) >= 16:
+        _ORG_POOL_RAWS.clear()
+    _ORG_POOL_RAWS[id(pl)] = [pl, parts]
+
+
+def _pool_raw(pl: str) -> str:
+    """Исходный текст пула слов: база проекта (кэш _PROJECT_KEYS), том-адресат первичного детектора (кэш
+    requisite_pools) или тома-адресаты перепроверки (_pool_raw_register); иначе «»."""
+    if not pl:
+        return ""
+    for _mt, rec in list(_PROJECT_KEYS.values()):
+        if rec.get("tokens") is pl:
+            return rec.get("text") or ""
+    for txt, toks in list(_REQ_VOL_TOKS.values()):
+        if toks is pl:
+            return txt
+    hit = _ORG_POOL_RAWS.get(id(pl))
+    if hit is not None and hit[0] is pl:
+        if not isinstance(hit[1], str):
+            hit[1] = " ".join(hit[1])
+        return hit[1]
+    return ""
 
 
 def _req_in_pools(tok: str, text: str, a: int, b: int, pools: tuple) -> bool:
@@ -3271,7 +3409,7 @@ def _req_in_pools(tok: str, text: str, a: int, b: int, pools: tuple) -> bool:
             return any(DW._b_in_pools(f, pools) for f in forms)
         name = re.search(r"[«\"]([^»\"]+)[»\"]", tok)
         if name:
-            return _org_name_in_pools(DW._tok_norm(name.group(1)).strip(), pools)
+            return _org_name_in_pools(DW._tok_norm(name.group(1)).strip(), pools, (), name.group(1))
         mn = re.search(r"(?:№|N)\s*\S", tok)
         if mn:
             if re.fullmatch(r"(?:19[5-9]\d|20[0-4]\d)", tok[mn.end() - 1:].strip().rstrip(".,;:-–/")):
@@ -3287,12 +3425,11 @@ def _req_in_pools(tok: str, text: str, a: int, b: int, pools: tuple) -> bool:
 
 def _qfold(s: str) -> str:
     """v0.63, круг 5: копия текста для проверок — парные “…”, „…“, ‘…’ записаны как «…» (docx_writer.quote_fold; длина и
-    места знаков те же). Сам текст не меняется: найденное возвращается так, как написано в тексте."""
-    try:
-        from ..output.docx_writer import quote_fold
-        return quote_fold(s or "")
-    except Exception:  # noqa: BLE001 — без свёртки: как раньше (видны только «…» и "…")
-        return s or ""
+    места знаков те же). Сам текст не меняется: найденное возвращается так, как написано в тексте.
+    Круг 6 (R4-07): без «except» — сбой свёртки не должен молча вернуть проверку к виду «только «…» и "…"»; модуль
+    docx_writer импортируется здесь, а не в начале файла, только из-за взаимного импорта."""
+    from ..output.docx_writer import quote_fold
+    return quote_fold(s or "")
 
 
 def unsupported_requisites(text: str, context: str, pools: tuple = ()) -> list[str]:

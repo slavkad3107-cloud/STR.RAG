@@ -24,6 +24,36 @@ from pathlib import Path
 
 import pytest
 
+
+def _best(run, arg, repeat=3):
+    """Лучшее из repeat замеров времени run(arg), с."""
+    out = []
+    for _ in range(repeat):
+        t0 = time.perf_counter()
+        run(arg)
+        out.append(time.perf_counter() - t0)
+    return min(out)
+
+
+def _growth(run, small, big, ratio, floor=0.0, tries=3, repeat=3, what=""):
+    """Третья допроверка (R4-07): тест на время устойчив к занятой машине, смысл тот же — время run(big) растёт не
+    быстрее, чем в ratio раз от run(small) (либо меньше floor секунд). Каждое время — лучшее из repeat замеров; не
+    уложилось — замер повторяется (до tries раз): случайный всплеск проходит со следующей попытки, настоящий перебор
+    (×64 при длине ×8) не проходит ни разу."""
+    seen = []
+    for _ in range(tries):
+        ta, tb = _best(run, small, repeat), _best(run, big, repeat)
+        seen.append((round(ta, 4), round(tb, 4)))
+        if tb < max(floor, ta * ratio):
+            return ta, tb
+    raise AssertionError(f"время растёт быстрее длины {what}: {seen}")
+
+
+def _fast(run, limit, tries=3):
+    """Лучшее из tries замеров времени run() меньше limit секунд."""
+    best = _best(lambda _x: run(), None, tries)
+    assert best < limit, best
+
 LONG = "Текст раздела с описанием проектных решений и мероприятий, достаточно длинный для тела тома. "
 W = "Отходы передаются специализированной организации по договору на оказание услуг по обращению с отходами."
 REQ, ORG = "№ 77-О от 01.02.2025", "ООО «ЭкоТранс-Сервис»"
@@ -399,36 +429,38 @@ def test_r303_card_and_deliverables_time_linear(DW):
     сотнями названий в кавычках: время растёт не быстрее длины (на 02d53cd 240 тыс. знаков — 52 + 25 с на ответ; main —
     0,7 с). И с текстом ИИ, сохранённым при правке эксперта (сверка каждой записи со всеми текстами ИИ)."""
     from pmoos.output import answers_table as AT
-    ts = []
-    for n in (500, 2000):                                             # ≈ 60 и 240 тыс. знаков
+
+    def card(n):                                                      # 500 и 2000 — ≈ 60 и 240 тыс. знаков
         text = _titles_text(n)
         ents = _novel(DW, text)
-        a = {"number": "1", "status": "accepted", "edit_shall": text, "edit_was": "", "target_volumes": ["6.1"], "remark": "",
-             "unsupported_entities_shall": ents, "unsupported_entities": ents}
-        t0 = time.perf_counter()
+        return text, {"number": "1", "status": "accepted", "edit_shall": text, "edit_was": "", "target_volumes": ["6.1"],
+                      "remark": "", "unsupported_entities_shall": ents, "unsupported_entities": ents}
+
+    def show(ta):
+        text, a = ta
         DW.force_shall_placeholders(a)
         DW.requisite_checks(a)
         DW.force_shall_blocked(a)
         AT.mark_text(text, a)
-        ts.append(time.perf_counter() - t0)
-    assert ts[1] < 30.0 and ts[1] < max(4.0, ts[0] * 12), ts
+    _ta, tb = _growth(show, card(500), card(2000), ratio=12, floor=4.0, repeat=1)
+    assert tb < 30.0, tb
     # организации (их сторож заменяет заглушками): 250 записей × тексты ИИ ответа — без «записи × длина»
     orgs = "".join(f"Отходы передаются ООО «ЭкоТранс-{i}» по договору на вывоз. " for i in range(250))
     ents = [f"ООО «ЭкоТранс-{i}»" for i in range(250)]
     pad = "Текст ответа ИИ о мероприятиях по охране окружающей среды. "
-    ts = []
-    for k in (200, 1600):                                             # тексты ИИ ≈ 12 и 95 тыс. знаков каждый
+
+    def states(k):                                                    # 200 и 1600 — тексты ИИ ≈ 12 и 95 тыс. знаков каждый
         a = _edited(orgs, ents, ai=pad * k, answer=pad * k, correction=pad * k, calc_task=pad * k + "ООО «ЭкоТранс-7»")
-        t0 = time.perf_counter()
         st = _states(DW, a)
-        ts.append(time.perf_counter() - t0)
         assert st["ООО «ЭкоТранс-7»"] == "ai" and st["ООО «ЭкоТранс-8»"] == "expert" and len(st) == 250
-    assert ts[1] < 30.0 and ts[1] < max(4.0, ts[0] * 12), ts
+    _ta, tb = _growth(states, 200, 1600, ratio=12, floor=4.0, repeat=1)
+    assert tb < 30.0, tb
     # _entity_in на длинном тексте: 400 сущностей × 300 тыс. знаков — доли секунды
     big = _titles_text(900) * 3
-    t0 = time.perf_counter()
-    assert not any(DW._entity_in(f"ООО «Выдумка-{i}»", big) for i in range(400)) and DW._entity_in("номер 17»", big)
-    assert time.perf_counter() - t0 < 5.0
+
+    def many():
+        assert not any(DW._entity_in(f"ООО «Выдумка-{i}»", big) for i in range(400)) and DW._entity_in("номер 17»", big)
+    _fast(many, 5.0)
 
 
 M_LAB_O = "№ пр-05-6132 от 08.12.2025 (номер есть в источниках, но у другого органа: министерство природных ресурсов)"
@@ -509,14 +541,10 @@ def test_r303_mark_time_one_label_thousands_of_places():
     unit = "Расчёт выполнен по «Методике расчёта выбросов автомобильных дорог строительных материалов вариант {i}» и разделу {i}. "
     a = {"number": "1", "status": "accepted",
          "unsupported_entities": ["название документа «Методике расчёта выбросов автомобильных дорог строительных материалов вариа»"]}
-    ts = []
-    for n in (1000, 8000):
+    def mark(n):
         text = "".join(unit.format(i=i) for i in range(n))
-        t0 = time.perf_counter()
-        r = AT.mark_text(text, a)
-        ts.append(time.perf_counter() - t0)
-        assert r.count("[⚠ нет в источниках]") == n
-    assert ts[1] < max(4.0, ts[0] * 24), ts
+        assert AT.mark_text(text, a).count("[⚠ нет в источниках]") == n
+    _growth(mark, 1000, 8000, ratio=24, floor=4.0, repeat=1)
 
 
 def test_r303_new_regexes_linear(DW):
@@ -530,18 +558,13 @@ def test_r303_new_regexes_linear(DW):
              (DW._REQ_QUOTED_RX, lambda n: ("« " + "а" * 90 + " ") * (n // 16)),
              (DW._REQ_DATE_NUM_RX, lambda n: "1 . 2 . " * n + "01.02." * n),
              (DW._REQ_DATE_WORD_RX, lambda n: "1 февраля " * n + "12   " * n)]
+    # третья допроверка (R4-07): замер — лучший из трёх с повтором (_growth): под нагрузкой единственный замер давал
+    # 1,55 с вместо 0,04 и ронял тест; порог роста прежний (×40 при длине ×8, перебор даёт ×64)
     for rx, gen in cases:
-        ts = []
-        for n in (4000, 32000):
-            s = gen(n)
-            t0 = time.perf_counter()
-            list(rx.finditer(s))
-            ts.append(time.perf_counter() - t0)
-        assert ts[1] < max(0.4, ts[0] * 40), (rx.pattern[:50], ts)
-    t0 = time.perf_counter()
-    DW._req_cores("№ " + "77-О " * 20000 + "от 01.02.2025")
-    DW._req_in_ai("№ 15 от 10.03.2026", ["15 от " * 60000, "№ 1 " * 60000, "от 10.03.2026 " * 30000])
-    assert time.perf_counter() - t0 < 4.0
+        _growth(lambda s, rx=rx: list(rx.finditer(s)), gen(4000), gen(32000), ratio=40, floor=0.4, what=rx.pattern[:50])
+    rec = "№ " + "77-О " * 20000 + "от 01.02.2025"
+    ai = ["15 от " * 60000, "№ 1 " * 60000, "от 10.03.2026 " * 30000]
+    _fast(lambda: (DW._req_cores(rec), DW._req_in_ai("№ 15 от 10.03.2026", ai)), 4.0)
 
 
 # ───────────── R3-04, R3-05: тексты причин ─────────────
