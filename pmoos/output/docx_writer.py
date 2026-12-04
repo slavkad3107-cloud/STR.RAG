@@ -1624,11 +1624,15 @@ FILLED_SKIP_HINT = ("менять нечего: после подстановк�
 # же, что у «ПРАВКА НЕ ЗАВЕРШЕНА» (block1_answers._PLACEHOLDER_RX: «<…>», «____», «ХХ», «[Название …]»), плюс
 # «[… уточнить …]» и «(уточнить)» (сторож новизны ставит «____ (уточнить)» вместо неподтверждённого реквизита)
 _PH_EXTRA_RX = re.compile(r"\[[^\[\]\n]{0,60}уточнить[^\[\]\n]{0,60}\]|\(\s*уточнить\s*\)", re.I)
+_PH_TAIL_RX = re.compile(r"\s*\(\s*уточнить\s*\)")
 
 
 def shall_placeholders(shall: str) -> list[str]:
     """v0.59b, Т14а, п.1: заглушки, оставшиеся в «стало» (после подстановок программы): «<5920 м>», «____ (уточнить)»,
-    «[Название документа]» — без повторов, в порядке текста; [] — заглушек нет."""
+    «[Название документа]» — без повторов, в порядке текста; [] — заглушек нет.
+    Третья допроверка v0.63 (R4-06): время линейно. Раньше каждое «(уточнить)» сверялось со ВСЕМИ найденными заглушками,
+    а хвост текста копировался на каждую заглушку: «стало» сбойного ответа, где сторож заменил заглушками тысячи мест
+    (60 выдуманных организаций по кругу, 240 тыс. знаков), — 43 с из 48 с карточки на один показ (так же и в main)."""
     t = shall or ""
     if not t:
         return []
@@ -1639,13 +1643,23 @@ def shall_placeholders(shall: str) -> list[str]:
     spans: list[tuple[int, int]] = []
     for m in rx.finditer(t):
         s, e = m.span()
-        tail = re.match(r"\s*\(\s*уточнить\s*\)", t[e:])
+        tail = _PH_TAIL_RX.match(t, e)
         if tail:
-            e += tail.end()
+            e = tail.end()
         spans.append((s, e))
+    # заглушки первого прохода идут по возрастанию начала: «(уточнить)» внутри одной из них — если наибольший конец
+    # среди начавшихся не позже лежит правее (то же условие, что прежний перебор всех заглушек)
+    import bisect
+    starts = [s for s, _e in spans]
+    ends: list[int] = []
+    for _s, e in spans:
+        ends.append(e if not ends or e > ends[-1] else ends[-1])
+    extra: list[tuple[int, int]] = []
     for m in _PH_EXTRA_RX.finditer(t):
-        if not any(s <= m.start() < e for s, e in spans):
-            spans.append(m.span())
+        i = bisect.bisect_right(starts, m.start()) - 1
+        if i < 0 or ends[i] <= m.start():
+            extra.append(m.span())
+    spans += extra
     out: list[str] = []
     for s, e in sorted(spans):
         tok = re.sub(r"\s+", " ", t[s:e]).strip()
@@ -1807,7 +1821,11 @@ _REQ_DATE_WORD_RX = re.compile(r"(?<!\d)\d{1,2}[ \t\n]+[а-яё]{3,9}[ \t\n]+\d{
 # поля ответа с текстом ИИ (кроме «стало»): эксперт правит часть из них (edit_answer), остальные всегда текст ИИ
 _REQ_AI_FIELDS = ("answer", "correction", "missing_data", "calc_task", "edit_location", "edit_was", "edit_was_unverified",
                   "edit_shall_ai")
-_REQ_AI_VE_FIELDS = ("edit_shall", "edit_shall_ai", "edit_was", "edit_location")
+# третья допроверка (R4-05): и «было» ИИ без подтверждения по тому (edit_was_unverified в правке по тому) — текст ИИ
+_REQ_AI_VE_FIELDS = ("edit_shall", "edit_shall_ai", "edit_was", "edit_was_unverified", "edit_location")
+# организация без кавычек после формы собственности: отличительная часть — название без формы (как у названия в кавычках)
+_REQ_UNQ_ORG_RX = re.compile(r"^(?:ООО|ОАО|ЗАО|ПАО|НАО|АО|ИП|ФГБУ|ФГАУ|ФГБНУ|ФБУЗ|ФБУ|ФГУП|ГУП|МУП|ГБУ|ГКУ)\s+(?=[А-ЯЁA-Z])"
+                             r"([^«»\"“”„‟\n]{2,80})$")
 _REQ_VIEW_BIG = 2000
 _REQ_VIEW_MEMO: dict = {}
 
@@ -1843,6 +1861,14 @@ def _req_cores(ent: str) -> "list[tuple[str, str]]":
     for m in _REQ_QUOTED_RX.finditer(rec):
         w = _req_words(m.group(1)).strip()
         if w and ("name", w) not in out:
+            out.append(("name", w))
+    if not out:
+        # третья допроверка (R4-05): «АО ЭкоТранс-Сервис» без кавычек — то же название, что «ООО «ЭкоТранс-Сервис»» в
+        # тексте ИИ (эксперт снял кавычки и сменил форму): раньше запись сверялась целиком с формой («ао экотранс
+        # сервис») и становилась «вписанной экспертом», тогда как «АО «ЭкоТранс-Сервис»» в кавычках — «от ИИ»
+        mu = _REQ_UNQ_ORG_RX.match(rec.strip())
+        w = _req_words(mu.group(1)).strip() if mu else ""
+        if w:
             out.append(("name", w))
     mn = _REQ_DOCNUM_RX.search(rec)
     if mn and _req_docnum(mn.group(1)):
@@ -4646,8 +4672,12 @@ def _cmp_chars(t: str) -> str:
 # дальше идут обычным путём: заглушка при записи, состояния «от ИИ / вписан экспертом / подтверждён», пометки.
 # Заменяются только ПАРЫ в пределах строки: одиночная „ («не менее 3„» — промилле из PDF), апостроф («д’Арк») и кавычка
 # без пары остаются как есть. “ бывает открывающей (английский набор) и закрывающей (немецкий „…“) — решает пара.
-_TQ_RX = re.compile("[“”„‟‘’‚‛]")
-_TQ_SCAN_RX = re.compile("[“”„‟‘’‚‛\"\n]")
+# круг 6: и одинарные «ёлочки» ‹…›; «»» сразу перед буквой — открывающая пары »…« (немецкий и датский набор)
+_TQ_RX = re.compile("[“”„‟‘’‚‛‹›]|»[0-9A-Za-zА-Яа-яЁё]")
+_TQ_SCAN_RX = re.compile("[«»“”„‟‘’‚‛‹›\"\n]")
+# кавычка вплотную к форме собственности («ООО“Ромашка”», «ООО‘Ромашка’», «ООО"Ромашка”») — открывающая
+_TQ_INNER_RX = re.compile("[“”„‟\"]")
+_TQ_FORM_END_RX = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё])(?:ООО|ОАО|ЗАО|ПАО|НАО|АО|ИП|ФГБУ|ФГАУ|ФГБНУ|ФБУЗ|ФБУ|ФГУП|ГУП|МУП|ГБУ|ГКУ)$")
 _TQ_MAX = 320                # длина названия в кавычках (самое длинное правило — название акта до 300 знаков)
 _TQ_OPEN_PREV = "([«\"„“‟—–-"
 _TQ_TITLE_LABEL = "название документа «"
@@ -4661,7 +4691,8 @@ def quote_fold(s: str) -> str:
     как вложенные «ёлочки»). Прямая кавычка закрывает ждущую типографскую («„Ромашка"»), если у неё нет своей пары.
     Длинный текст сворачивается один раз (память — по самому объекту строки): карточка и сдаточные спрашивают копию того
     же «стало» на каждую сущность списка."""
-    if not s or not _TQ_RX.search(s):
+    # круг 6 (R4-03): пара бывает и без типографского знака — «ёлочка» с прямой кавычкой («полигон «Красный Бор"»)
+    if not s or not (_TQ_RX.search(s) or ('"' in s and ("«" in s or "»" in s))):
         return s
     if len(s) < _TQ_BIG:
         return _quote_fold(s)
@@ -4675,12 +4706,26 @@ def quote_fold(s: str) -> str:
     return r
 
 
+def _tq_own_close(s: str, j: int, i: int) -> bool:
+    """У «ёлочки», открытой в j, есть своя закрывающая после места i (в той же строке, в пределах длины названия, без
+    новой открывающей между ними): знак ”, “ или " в i — не её пара («Труба 5” стальная», «Группа „Ромашка“ и партнёры»)."""
+    k = s.find("»", i + 1, j + _TQ_MAX + 1)
+    if k < 0 or s.find("«", i + 1, k) >= 0 or s.find("\n", i + 1, k) >= 0:
+        return False
+    # между знаком и той «»» открыта ещё одна кавычка без пары («Красный Бор" и "Лютик») — «»» закрывает её, а не «ёлочку»
+    return len(_TQ_INNER_RX.findall(s, i + 1, k)) % 2 == 0
+
+
 def _quote_fold(s: str) -> str:
     n = len(s)
     fix: list = []                           # (место, знак)
-    sd: list = []                            # открывающие двойные, ждущие пары
-    ss: list = []                            # открывающие одинарные, ждущие пары
-    sq = False                               # открыта прямая кавычка со своей парой: "…"
+    # открывающие двойные, ждущие пары: (место, вид) — «g» ёлочка, «t» типографская, «s» прямая, «r» — «»» в начале слова
+    # (пара »…«). Третья допроверка (R4-03): пара бывает СМЕШАННОЙ — «…”, “…», "…”, „…", «…", "…» (правка руками поверх
+    # вставки из Word, автозамена половины кавычек): раньше такая пара не складывалась, и организация в ней не
+    # называлась вовсе (в «…» и в “…” — называется)
+    sd: list = []
+    ss: list = []                            # открывающие одинарные ‘ ‚ ‛, ждущие пары
+    sa: list = []                            # открывающие ‹
     for m in _TQ_SCAN_RX.finditer(s):
         i, ch = m.start(), m.group(0)
         if ch == "\n":
@@ -4688,43 +4733,82 @@ def _quote_fold(s: str) -> str:
                 sd = []
             if ss:
                 ss = []
-            sq = False
+            if sa:
+                sa = []
             continue
         prev = s[i - 1] if i else ""
         nxt = s[i + 1] if i + 1 < n else ""
         can_open = bool(nxt) and not nxt.isspace() and nxt not in ".,;:!?)]»"
         can_close = bool(prev) and not prev.isspace() and prev not in "([«"
-        if ch in "„‟":
-            if can_open:
-                sd.append(i)
+        # в начале слова: после пробела, скобки, тире, другой открывающей — или вплотную к форме собственности
+        start = not prev or prev.isspace() or prev in _TQ_OPEN_PREV or \
+            (prev.isupper() and _TQ_FORM_END_RX.search(s, max(0, i - 6), i) is not None)
+        # пробел внутри кавычек («“ Ромашка ”» — как «« Ромашка »»): за открывающей один пробел и буква
+        sp_open = start and nxt == " " and i + 2 < n and s[i + 2].isalnum()
+        top = sd[-1] if sd else None
+        if ch == "«":
+            if top and top[1] == "r" and can_close and not nxt.isalnum():
+                sd.pop()
+                if i - top[0] <= _TQ_MAX:
+                    fix += [(top[0], "«"), (i, "»")]          # »Ромашка« — пара наоборот
+            else:
+                sd.append((i, "g"))
+        elif ch == "»":
+            if top and top[1] != "r":
+                sd.pop()
+                if top[1] != "g" and i - top[0] <= _TQ_MAX:
+                    fix.append((top[0], "«"))                # «“Ромашка»», «"Ромашка»» — открывающая другого вида
+            elif start and nxt.isalnum():
+                sd.append((i, "r"))                          # «»» в начале слова, открытой «ёлочки» нет: »Ромашка«
+        elif ch in "„‟":
+            if can_open or sp_open:
+                sd.append((i, "t"))
         elif ch in "“”":
-            if sd and can_close:
-                j = sd.pop()
+            # закрывает: перед ней не пробел — либо пробел, если и открывающая стоит с пробелом («“ Х ”», «« Х ”»)
+            closes = top is not None and top[1] != "r" and (
+                can_close or (prev == " " and i >= 2 and not s[i - 2].isspace() and s[top[0] + 1: top[0] + 2] == " "
+                              and not nxt.isalnum() and (ch == "”" or s[top[0]] in "„‟")))
+            if closes and not (top[1] == "g" and _tq_own_close(s, top[0], i)):
+                sd.pop()
+                if i - top[0] <= _TQ_MAX:
+                    fix.append((i, "»"))
+                    if top[1] != "g":
+                        fix.append((top[0], "«"))
+            elif (can_open and (ch == "“" or start)) or (ch == "“" and sp_open):
+                sd.append((i, "t"))
+        elif ch == '"':
+            if not can_close or (can_open and start and prev.isupper() and not (top and top[1] == "s")):
+                sd.append((i, "s"))          # прямая открывающая: её закроет своя прямая, типографская или «ёлочка»
+            elif top and top[1] == "s":
+                sd.pop()                     # своя пара "…" — остаётся как есть
+            elif top and top[1] == "t":
+                sd.pop()
+                if i - top[0] <= _TQ_MAX:
+                    fix += [(top[0], "«"), (i, "»")]   # «„Ромашка"» — закрывает прямая кавычка: в копии это пара «…»
+            elif top and top[1] == "g" and not _tq_own_close(s, top[0], i):
+                sd.pop()
+                if i - top[0] <= _TQ_MAX:
+                    fix.append((i, "»"))     # ««Ромашка"» — «ёлочку» без своей закрывающей закрывает прямая кавычка
+        elif ch == "‹":
+            if start and can_open:
+                sa.append(i)
+        elif ch == "›":
+            if sa and can_close:
+                j = sa.pop()
                 if i - j <= _TQ_MAX:
                     fix += [(j, "«"), (i, "»")]
-            elif can_open and (ch == "“" or not prev or prev.isspace() or prev in _TQ_OPEN_PREV):
-                sd.append(i)
-        elif ch == '"':
-            if not can_close:
-                sq = True                    # прямая открывающая: её закроет своя прямая
-            elif sq:
-                sq = False
-            elif sd:
-                j = sd.pop()
-                if i - j <= _TQ_MAX:
-                    fix.append((j, "«"))     # «„Ромашка"» — закрывает прямая кавычка: она остаётся
         else:
-            start = (not prev or prev.isspace() or prev in _TQ_OPEN_PREV) and nxt.isalnum()   # в начале слова
+            first = start and nxt.isalnum()                  # в начале слова («‘Ромашка’»), не внутри него
             if ch in "‚‛":
-                if start:
+                if first:
                     ss.append(i)
             elif ss and can_close and not nxt.isalnum():
                 j = ss.pop()                 # ‘ или ’ закрывает: перед ней не пробел, после — не буква и не цифра
                 if i - j <= _TQ_MAX:
                     fix += [(j, "«"), (i, "»")]
-            elif start:
+            elif first:
                 if ch == "‘":
-                    ss.append(i)             # одинарная открывающая — только в начале слова («‘Ромашка’»)
+                    ss.append(i)             # одинарная открывающая — только в начале слова
                 else:
                     ss = []                  # апостроф в начале слова («’n’») — ждущая ‘ остаётся одиночной
     if not fix:
@@ -5199,13 +5283,23 @@ def _ref_confirmed(ref: str, shall: str, pos: int, pools: tuple, requisite: bool
     return any(_tok_near(p, th, before=rx_t, win_b=100) for p in pools)
 
 
-def _org_confirmed(org: str, pools: tuple) -> bool:
+def _org_confirmed(org: str, pools: tuple, raws: tuple = ()) -> bool:
     """Организация из «стало» есть в источниках: название в кавычках — дословно по словам,
-    иначе («Департамент транспорта Псковской области») — по основам слов (падежи)."""
+    иначе («Департамент транспорта Псковской области») — по основам слов (падежи).
+    Круг 6: название в кавычках, которое источники пишут только НАЧАЛОМ более длинного названия организации («ООО
+    «Чистый»» при «ООО «Чистый город»», «ООО «Газпром»» при «АО «Газпром нефть»»), — не подтверждение (raws — исходный
+    текст пулов: по нему видно, где название кончается); в замечании, «было» и источниках самого ответа — дословно."""
     q = re.search(r"[«\"]([^»\"]+)[»\"]", org)
     if q:
         t = _tok_norm(q.group(1)).strip()
-        return not t or any(_tok_near(p, t) for p in pools)
+        if not t:
+            return True
+        if not any(_tok_near(p, t) for p in pools):
+            return False
+        if raws and not _b_in_pools(t, pools[:1]):
+            from ..pipeline.volumes import _org_name_state
+            return _org_name_state(t, pools, raws, q.group(1)) != "prefix"
+        return True
     words = [w for w in _tok_norm(org).split() if len(w) >= 3]
     if not words:
         return True
@@ -5214,6 +5308,14 @@ def _org_confirmed(org: str, pools: tuple) -> bool:
 
 
 _QNAME_RX = re.compile(r"«([^«»\n]{2,60})»")
+# Третья допроверка v0.63 (R4-02): то же название в ПАРЕ ПРЯМЫХ кавычек — «полигон "Красный Бор"», «лаборатория
+# "ЭкоТест-Аналитика"», «Общество с ограниченной ответственностью "ЭкоТранс-Сервис"». С короткой формой («ООО "…"») прямые
+# кавычки видел _ORG_RX, без неё — никто: выдуманное название в «…» и в “…” называлось, а в "…" шло в том по отметке
+# «внести» без «реквизит верен». Пара — в пределах строки: открывающая не после буквы, цифры и кавычки, сразу за ней —
+# буква или цифра; закрывающая — сразу после буквы, цифры или знака конца и не перед буквой, цифрой и кавычкой (дюйм
+# «5" труба» и пустые «""» парой не считаются). Дальше — те же условия, что у «…»: _orgish и сверка с базой
+_QNAME_STR_RX = re.compile(r'(?<![0-9A-Za-zА-Яа-яЁё"])"(?=[0-9A-Za-zА-Яа-яЁё«])([^"\n«»]{2,60}?)'
+                           r'(?<=[0-9A-Za-zА-Яа-яЁё»!?.)])"(?![0-9A-Za-zА-Яа-яЁё"])')
 _ORG_CTX_RX = re.compile(
     r"(?:(?<![А-ЯЁA-Za-zа-яё])(?:ООО|ОАО|ЗАО|ПАО|АО|ИП|ФГБУ|ФГАУ|ФГУП|ГУП|МУП|ГБУ|ГКУ|НКО|ОРО)|организаци\w*|"
     r"предприяти\w*|компани\w*|фирм\w*|завод\w*|полигон\w*|лаборатори\w*|центр\w*|обществ\w*|подрядчик\w*|"
@@ -5408,9 +5510,12 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
         _org_at[m.start(): m.end()] = b"\x01" * (m.end() - m.start())
         if "<" in org or "_" in org:
             continue
-        if len(_alnum_key(org)) >= 6 and budget.costly(("org", org), lambda: _org_confirmed(org, pools_req)) is False:
+        if len(_alnum_key(org)) >= 6 and budget.costly(("org", org), lambda: _org_confirmed(org, pools_req, raws_req)) is False:
             out.append(org[:80])
-    for m in _QNAME_RX.finditer(s):
+    _qnames = list(_QNAME_RX.finditer(s))
+    if '"' in s:
+        _qnames += list(_QNAME_STR_RX.finditer(s))             # R4-02: название в паре прямых кавычек
+    for m in _qnames:
         if _org_at[m.start()]:
             continue
         name = m.group(1).strip()
@@ -8776,7 +8881,7 @@ def _b_more(s: str, pools: tuple, pools_req: tuple, out: list, raws_req: tuple =
     pools_a = pools + _raw_t[:2]
     pools_d = pools_req + _raw_t
     budget = budget if budget is not None else _BBudget(chars=len(s))
-    out = _b_tokens(s, s2, pos, pools, pools_req, out, budget)
+    out = _b_tokens(s, s2, pos, pools, pools_req, out, budget, raws_req)
     out = _b_famtitles(s, pools_req, out)                  # B-08: «СП 51.13330.2011 «Строительная климатология»»
     out = _b_shifr(s, pools, pools_req, out)               # B-07: шифр документа = имя файла базы, а в документе другой
     # v0.63 (B, п. 1в): методика / рекомендации в кавычках, которых нет в источниках, базе, томе и справочнике
@@ -8870,14 +8975,26 @@ _B_SUBST_RX = re.compile(r"(?<![А-Яа-яЁё])(?i:код\w*)[ \t]+(?:(?i:ве�
 # v0.63, круг 5: название после формы собственности — ЦЕЛИКОМ: слитное с заглавными внутри («ЭкоТранс»), через дефис и с
 # цифрами («ЭкоТранс-Сервис», «Эко-2000»), до двух следующих слов с заглавной («Чистый Город»). Раньше бралось только
 # начало («ООО Эко» из «ООО ЭкоТранс-Сервис»): такую сущность заглушка заменить не могла (за ней — буквы названия), и
-# правка с выдуманной организацией шла по отметке «внести» как «ссылка без источника», минуя «реквизит верен». Первое
-# слово правила (group «head») — прежнее: по нему название по-прежнему подтверждается базой, как раньше
+# правка с выдуманной организацией шла по отметке «внести» как «ссылка без источника», минуя «реквизит верен».
+# Третья допроверка (R4-01): название подтверждается ЦЕЛИКОМ (_unq_org_known), а не первым словом правила (круг 5
+# подтверждал его началом первого слова — «Эко» из «ЭкоТранс-Сервис»: на базе Опочки не называлось 10 выдумок из 19)
 _B_ORG_W = r"[А-ЯЁA-Z][0-9A-Za-zА-Яа-яЁё]+(?:[-‐‑–][0-9A-Za-zА-Яа-яЁё]+){0,3}"
-_B_ORG_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:ООО|ОАО|ЗАО|ПАО|АО|ИП|ФГБУ|ФГУП|ГУП|МУП|ГБУ|ГКУ|ФБУ)[ \t]+"
-                       r"(?P<name>(?P<head>[А-ЯЁ][а-яё]{2,}(?:-[А-ЯЁа-яё][а-яё]+)?)(?P<rest>[0-9A-Za-zА-Яа-яЁё]*"
-                       r"(?:[-‐‑–][0-9A-Za-zА-Яа-яЁё]+){0,3}(?:[ \t](?!(?:Согласно|Договор|Письмо|Справка|Приложение|Таблица|Том|Раздел)"
-                       r"(?![а-яё]))" + _B_ORG_W + r"(?![0-9A-Za-zА-Яа-яЁё])(?![ \t]+(?:области|района|края|округа|республики)(?![а-яё]))){0,2})"
-                       r"(?:[ \t]+[А-ЯЁ]\.[ \t]?[А-ЯЁ]\.)?)")
+# третья допроверка (R4-01): между формой и названием и между словами названия — пробел ЛЮБОГО вида («ООО ЭкоТранс-Сервис»
+# с U+00A0 или U+202F: так набирают Word и модели; организация в кавычках с таким пробелом и раньше была видна — _ORG_RX
+# берёт «\s*»). Круг 6: название прописными («ООО ВЕКТОР», «ООО ЭКОТРАНС-СЕРВИС») и латиницей («ООО EcoTrans Service») —
+# тоже название (прописными — от трёх букв: две прописные после формы — обычно регион или вид, «ГБУ ПО «…»», «ООО ТК «…»»);
+# реквизитное слово после названия («ИНН», «ОГРН», «КПП»…) — не его часть (и не название само: «ООО ИНН …»);
+# между формой и названием — и один перенос строки («ООО\nЭкоТранс-Сервис»: у названия в кавычках так было всегда)
+_B_SP = "[ \t\u00a0\u202f\u2009\u2007]"
+_B_ORG_STOP = r"(?:Согласно|Договор|Письмо|Справка|Приложение|Таблица|Том|Раздел)(?![а-яё])"
+_B_ORG_REQW = r"(?:ИНН|ОГРН|ОГРНИП|КПП|ОКПО|ОКАТО|ОКТМО|ОКВЭД|БИК|ФИО|ЕГРЮЛ|ЕГРИП|РФ)(?![0-9A-Za-zА-Яа-яЁё])"
+_B_ORG_RX = re.compile(
+    r"(?<![А-Яа-яЁёA-Za-z])(?:ООО|ОАО|ЗАО|ПАО|НАО|АО|ИП|ФГБУ|ФГАУ|ФГБНУ|ФБУЗ|ФБУ|ФГУП|ГУП|МУП|ГБУ|ГКУ)(?:" + _B_SP + r"+|" + _B_SP + r"*\n" + _B_SP + r"*)"
+    r"(?P<name>(?P<head>[А-ЯЁ][а-яё]{2,}(?:-[А-ЯЁа-яё][а-яё]+)?|(?!" + _B_ORG_REQW + r")[А-ЯЁ]{3,}|[A-Z][A-Za-z]{2,})"
+    r"(?P<rest>[0-9A-Za-zА-Яа-яЁё]*(?:[-‐‑–][0-9A-Za-zА-Яа-яЁё]+){0,3}"
+    r"(?:" + _B_SP + r"(?!" + _B_ORG_STOP + r")(?!" + _B_ORG_REQW + r")" + _B_ORG_W + r"(?![0-9A-Za-zА-Яа-яЁё])"
+    r"(?!" + _B_SP + r"+(?:области|района|края|округа|республики)(?![а-яё]))){0,2})"
+    r"(?:" + _B_SP + r"+[А-ЯЁ]\." + _B_SP + r"?[А-ЯЁ]\.)?)")
 _B_LAW1_RX = re.compile(r"(?<![\d\-‐‑–./])(?P<n>\d)[ \t]*[-‐‑–][ \t]*ФЗ(?![А-Яа-яЁё])")
 _B_IDW_RX = re.compile(r"(?<![а-яё])(?:сертификат|лицензи|свидетельств|паспорт|аттестат|реестр|регистрационн)[а-яё]*", re.I)
 _B_IDTOK_RX = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё])(?=[0-9A-Za-zА-Яа-яЁё]*\d)[0-9A-Za-zА-Яа-яЁё]{2,}(?:[./:\-‐‑–][0-9A-Za-zА-Яа-яЁё]+)+")
@@ -8913,6 +9030,33 @@ def _b_in_pools(tok: str, pools: tuple) -> bool:
     return False
 
 
+_B_ORG_LOW_RX = re.compile(_B_SP + r"+[а-яёa-z]")
+_B_ORG_TAIL_RX = re.compile(r"(?:" + _B_SP + r"+[А-ЯЁA-Z]{2,12}(?![0-9A-Za-zА-Яа-яЁё]))+$")
+
+
+def _unq_org_known(tok: str, core: str, pools: tuple, raws: tuple = (), name: str = "", after: str = "") -> bool:
+    """Организация БЕЗ кавычек («ООО ЭкоТранс-Сервис», слова tok) есть в источниках: название целиком (либо core — оно же
+    без слов прописными в хвосте: «мостострой» из «Мостострой СРО») стоит в одном из пулов как название организации —
+    сразу после формы собственности (volumes._org_name_state: «ооо экотранс сервис», «общество с ограниченной
+    ответственностью …») и ЦЕЛИКОМ. Название из двух и более слов («кузнецов а в», «экотранс сервис») — и просто дословно,
+    если источники не пишут его началом более длинного названия; в замечании, «было» и источниках самого ответа
+    (pools[0]) — дословно любое. Одно расхожее слово («мост», «гранит», «вектор») где-то в базе проекта или в томе
+    названием организации не считается — как у организации в кавычках (R63-03); начало чужого названия («Чистый» из
+    «ООО «Чистый город»» для «ООО Чистый» и «ООО Чистый Регион») — тоже (круг 6: raws — исходный текст пулов, по нему
+    видно, где название кончается; name — название, как оно написано в тексте; after — текст сразу за ним: «ООО Чистый
+    город по договору» — то же название, что «ООО «Чистый город»», хотя правило взяло только «Чистый»)."""
+    if not tok:
+        return True
+    from ..pipeline.volumes import _org_name_state
+
+    def one(t: str, aft: str) -> bool:
+        if _b_in_pools(t, pools[:1]):
+            return True
+        st = _org_name_state(t, pools, raws, name, aft)
+        return st == "whole" or (st == "none" and " " in t and _b_in_pools(t, pools[1:]))
+    return one(tok, after) or (bool(core) and core != tok and one(core, ""))
+
+
 def _b_reg_pool() -> str:
     """Справочник нормативов словами (_tok_norm) — тот же кэш, что у _code_in_registry."""
     _code_in_registry("")
@@ -8920,7 +9064,7 @@ def _b_reg_pool() -> str:
 
 
 def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: list,
-              budget: "_BBudget | None" = None) -> list:
+              budget: "_BBudget | None" = None, raws_req: tuple = ()) -> list:
     """B-01: токены-реквизиты, которые не нашлись дословно ни в источниках, ни в базе, ни в томе, ни в справочнике."""
     res = list(out)
     covered = " " + " ".join(_tok_norm(x).strip() for x in res) + " "
@@ -8965,13 +9109,28 @@ def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: l
         tok = _tok_norm(m.group("name")).strip()
         if " " + tok + " " in covered:
             continue
-        # круг 5: название подтверждается, как раньше, по первому слову (group «head» — прежнее правило целиком) либо
-        # целиком; сущность — всё название (его заменит заглушка, хвост в тексте не останется)
-        head = tok if not m.group("rest") else _tok_norm(m.group("head")).strip()
-        if " " + head + " " in covered:
+        # круг 5: сущность — всё название (его заменит заглушка, хвост в тексте не останется).
+        # Третья допроверка (R4-01): подтверждение — по названию ЦЕЛИКОМ (без слов прописными в хвосте, которые правило
+        # захватило следом: «Мостострой ИНН», «Ромашка ОГРН»), и там, где база пишет его как название организации, — после
+        # формы собственности и ЦЕЛИКОМ (_unq_org_known). Раньше хватало НАЧАЛА первого слова до первой заглавной буквы или цифры
+        # (group «head» — «Эко» из «ЭкоТранс-Сервис», «Техно» из «ТехноСтройИнвест», «Гранит» из «Гранит-2000») либо
+        # одного первого слова («Чистый» из «Чистый Регион») где угодно в базе: слово «эко» в базе Опочки стоит 8 раз, и
+        # выдуманная «ООО ЭкоТранс-Сервис» не называлась вовсе — ни сторожем, ни первичным детектором (он без кавычек
+        # организацию не видит); в «ёлочках» она же называется
+        # у названия прописными («ООО ВЕКТОР ПЛЮС») слова прописными в хвосте — само название, а не захваченное следом
+        core = tok if m.group("head").isupper() else _tok_norm(_B_ORG_TAIL_RX.sub("", m.group("name"))).strip()
+        if core and " " + core + " " in covered:
             continue
-        if budget.costly(("b01q", head), lambda: _b_in_pools(head, pools_req)) is False \
-                and (head == tok or budget.costly(("b01q", tok), lambda: _b_in_pools(tok, pools_req)) is False):
+        _nm = m.group("name")
+        known = budget.costly(("b01q", tok), lambda: _unq_org_known(tok, core, pools_req, raws_req, _nm))
+        if known is False:
+            # круг 6: за названием — слово со строчной («ООО Чистый город по договору»): правило взяло «Чистый», а база
+            # пишет «ООО «Чистый город»» — то же название целиком, не начало чужого
+            _aft = s2[m.end(): m.end() + 160]
+            _a3 = " ".join(_tok_norm(_aft).split()[:3])
+            if _a3 and _B_ORG_LOW_RX.match(_aft):
+                known = budget.costly(("b01q+", tok, _a3), lambda: _unq_org_known(tok, core, pools_req, raws_req, _nm, _aft))
+        if known is False:
             add(span(m.start(), m.end()), tok)
     for m in _B_LAW1_RX.finditer(s2):
         tok = m.group("n") + " фз"
