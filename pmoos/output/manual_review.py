@@ -156,6 +156,8 @@ def _view(project, events):
         old = previous.get(slot)
         if old and slots[slot] == 1:
             row["previous_review"] = {"note": old["note"], "at": old["at"]}
+    from .returned_docx import annotate
+    annotate(project, out)
     return out
 
 
@@ -226,13 +228,17 @@ def export_review(project, body):
         book = Workbook()
         sheet = book.active
         sheet.title = "Ручной разбор"
-        sheet.merge_cells("A1:L1")
+        sheet.merge_cells("A1:W1")
         sheet["A1"] = f"Рабочий список от {rep.get('at', '')}. Отметки специалиста не подтверждают изменение файла."
         sheet["A1"].font = Font(bold=True, color="173F55")
         sheet.row_dimensions[1].height = 25
         sheet.append(["№", "Том", "Состояние", "Комментарий специалиста", "Результат записи",
-                      "Место", "Было", "Предложено", "Причина", "Лист PDF", "Пометка в PDF", "Обновлено"])
-        for col, width in enumerate((8, 36, 22, 46, 26, 34, 52, 52, 48, 12, 24, 26), 1):
+                      "Место", "Было", "Предложено", "Причина", "Лист PDF", "Пометка в PDF", "Обновлено",
+                      "Возвращённый Word", "Сверка текста", "Расположение в Word", "Исходный абзац",
+                      "Задание специалиста", "Фактический абзац", "Решение по абзацу", "Комментарий к решению",
+                      "Дата решения", "Версия файла (SHA-256)", "Статус файла"])
+        widths = (8, 36, 22, 46, 26, 34, 52, 52, 48, 12, 24, 26, 35, 44, 32, 52, 52, 52, 24, 46, 26, 35, 42)
+        for col, width in enumerate(widths, 1):
             sheet.column_dimensions[get_column_letter(col)].width = width
             cell = sheet.cell(2, col)
             cell.font = Font(bold=True, color="FFFFFF")
@@ -245,10 +251,18 @@ def export_review(project, body):
                     if str(v.get("number")) == str(row["number"])]
             unique = sum(str(r.get("number")) == str(row["number"]) for r in vol["rows"]) == 1
             pin = pins[0] if unique and len(pins) == 1 and vol.get("from_pdf", True) else {}
+            ret = vol.get("returned") or {}
+            cmp = row.get("comparison") or {}
+            target = row.get("target") or {}
+            decision = ("Принято" if cmp.get("accepted") else
+                        "Отозвано" if cmp.get("decision_revision") else "Нет решения")
             values = [row["number"], vol["volume"], LABELS[rev["state"]], rev["note"],
                       row.get("status"), row.get("location") or row.get("where"),
                       row.get("was") or row.get("found"), row.get("shall"), row.get("note"),
-                      pin.get("page"), pin.get("status"), rev["at"]]
+                      pin.get("page"), pin.get("status"), rev["at"], ret.get("name"),
+                      cmp.get("reason"), cmp.get("place") or target.get("place"),
+                      target.get("before") or cmp.get("before"), target.get("after"), cmp.get("after"),
+                      decision, cmp.get("comment"), cmp.get("decided_at"), ret.get("sha256"), ret.get("warning")]
             pos = sheet.max_row + 1
             sheet.row_dimensions[pos].height = 87
             for col, value in enumerate(values, 1):
@@ -260,7 +274,7 @@ def export_review(project, body):
                 if pos % 2:
                     cell.fill = PatternFill("solid", fgColor="EFF6F9")
         sheet.freeze_panes = "C3"
-        sheet.auto_filter.ref = f"A2:L{sheet.max_row}"
+        sheet.auto_filter.ref = f"A2:W{sheet.max_row}"
         if sheet.max_row == 2:
             raise ValueError("Нет строк для ручного разбора.")
         dest = project_paths(project)["out"] / "РАБОЧИЙ_СПИСОК_ПРАВОК.xlsx"

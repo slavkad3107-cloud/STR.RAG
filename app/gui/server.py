@@ -1796,6 +1796,25 @@ def api_corr_review(q, body):
             return {"review": save_review(project, body)}
 
 
+def _returned_action(body, raw=None):
+    from pmoos.output.returned_docx import process
+    project = body.get("project")
+    if not isinstance(project, str) or not project.strip():
+        raise ValueError("Выберите объект.")
+    project = project.strip()
+    with (_single("corr_write", project, "Идёт работа с томами. Дождитесь её окончания."),
+          _corr_file_lock(project)):
+        return process(project, body, raw)
+
+
+def api_corr_return(q, body):
+    return _returned_action(body)
+
+
+def api_corr_compare(q, body_bytes):
+    return _returned_action(q, body_bytes)
+
+
 def api_corr_delete(q, body):
     project = body["project"]
     name = body.get("name")
@@ -2228,12 +2247,14 @@ ROUTES_JSON = {
     "corr_list": api_corr_list, "corr_preview": api_corr_preview,
     "corr_write": api_corr_write, "corr_delete": api_corr_delete,
     "corr_review": api_corr_review,
+    "corr_return": api_corr_return,
     "project_delete": api_project_delete, "project_export": api_project_export,
     "versions": api_versions, "version_set": api_version_set,
     "ai_options": api_ai_options, "ai_probe": api_ai_probe, "ai_select": api_ai_select,
     "gen": api_gen, "gen_state": api_gen_state, "object_type": api_object_type,
 }
 ROUTES_RAW = {"upload": api_upload, "remarks_upload": api_remarks_upload,
+              "corr_compare": api_corr_compare,
               "uprza_import": api_uprza_import, "corr_upload": api_corr_upload,
               "project_import": api_project_import}
 def api_correction_page(q, body):
@@ -2329,6 +2350,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "Откройте программу в её собственном окне."}, 403)
         if name == "ai_select" and method != "POST":
             return self._json({"error": "Настройки меняются только из формы."}, 405)
+        if name in ("corr_compare", "corr_return") and method != "POST":
+            return self._json({"error": "Действие доступно через форму сверки Word."}, 405)
         body = None
         try:
             # эндпоинты с проектом в query: пустой проект → понятная ошибка,
@@ -2346,9 +2369,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, ctype, data)
             if name in ROUTES_RAW:
                 n = int(self.headers.get("Content-Length") or 0)
+                if name == "corr_compare":
+                    from pmoos.output.returned_docx import check_size
+                    check_size(n)
                 if n > 3_000_000_000:
                     raise ValueError("файл слишком большой")
                 raw = self.rfile.read(n) if n else b""
+                if name == "corr_compare" and len(raw) != n:
+                    raise ValueError("Загрузка DOCX прервана. Выберите сохранённый файл ещё раз.")
                 res = ROUTES_RAW[name](q, raw)
                 _log_api_ok(name, q, None, res)
                 return self._json(res)

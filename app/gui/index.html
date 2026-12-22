@@ -124,7 +124,7 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .reviewText{padding:12px;background:#f2f5f7;border-radius:6px;margin:7px 0 15px;max-height:37vh;overflow:auto}
 .reviewText.next{background:#e8f6f1;border-left:3px solid #258470}
 .reviewRows{max-height:55vh;overflow:auto;border-bottom:1px solid var(--line)}
-.reviewRows table{margin:0;min-width:730px}
+.reviewRows table{margin:0;min-width:840px}
 .reviewRows thead th{position:sticky;top:0;z-index:1;background:#e8f0f3;color:#193e51}
 .reviewRows td{vertical-align:top;overflow-wrap:anywhere}
 .reviewRows button{white-space:nowrap;margin:0}
@@ -139,7 +139,29 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .reviewState.reviewed,.reviewState.verified{color:#14624e;background:#def4e9}
 .reviewSheet .reviewImageBox{overflow:auto;max-height:72vh}
 .reviewImageBox.zoom img{width:auto;max-width:none}
-@media(max-width:850px){.reviewContent{display:block}}
+.returnPanel{margin:12px 0;padding:12px 14px;border:1px solid #bfd4e4;border-radius:8px;background:#f6f9fc;overflow-wrap:anywhere}
+.returnPanel h3{margin:0 auto 0 0}
+.returnPanel select{font:inherit;max-width:min(100%,520px);padding:5px;border:1px solid #adc8ce;border-radius:5px}
+.returnPanel .msg{margin:5px 0}
+.returnHistory{max-height:34vh;overflow:auto;background:white;border-radius:6px;margin-top:8px}
+.returnHistory>div{padding:9px 12px;border-top:1px solid var(--line)}
+.returnHistory summary{cursor:pointer;color:var(--b)}
+.returnHistory li{white-space:pre-wrap;overflow-wrap:anywhere}
+.returnSteps{display:grid;grid-template-columns:1.35fr 1fr 1fr;gap:14px;margin:10px 0 6px}
+.returnSteps>div{border-left:2px solid #abc8dd;padding:0 10px;min-width:0}
+.returnSteps b{display:block;font-size:14px;color:#214562;margin-bottom:3px}
+.returnSteps button,.returnPanel button{font-size:14px}
+.returnPanel button:disabled,.reviewForm button:disabled,#corrReport[inert] .returnPanel button{opacity:.6;cursor:default}
+.returnCheck{margin-bottom:14px;background:#f6f9fc;border-color:#acc8df}
+.returnCheck h3,.returnCheck p,.returnCheck .reviewText{margin:0}
+.returnCheck .reviewText{max-height:23vh}
+.reviewRows button.returnState{font:inherit;font-weight:600;white-space:normal;text-align:left;border:0;cursor:pointer}
+.reviewRows button.returnState:hover{text-decoration:underline}
+.reviewRows button.returnState:focus-visible{outline:2px solid #12486d}
+.reviewRows .returnState.match{color:#184e7c;background:#e5f1ff}
+.reviewRows .returnState.accepted{color:#15634f;background:#def4e9}
+.reviewRows .returnState.missing{color:#8f4807;background:#fef0da}
+@media(max-width:850px){.reviewContent{display:block}.returnSteps{grid-template-columns:1fr;gap:8px}}
 </style>
 </head>
 <body>
@@ -1961,6 +1983,204 @@ function corrPdfShown(v) {
   return !!(v.pdf && v.pdf.output) && v.from_pdf !== false;
 }
 const reviewStates = {todo:"К разбору", working:"В работе", blocked:"Нужны данные", reviewed:"Проверено специалистом"};
+function reviewTime(value) {
+  return String(value||"").replace(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$/, "$3.$2.$1 $4");
+}
+function returnCurrent(view) {
+  return window._releaseReport===view && corrCurrent(view.screen,view.project);
+}
+function returnAvailable(view,v) {
+  return view.writable && !!v.output_path && !v.error && !v.returned?.broken;
+}
+function returnParams(view,vi) {
+  const v=view.rep.volumes[vi];
+  return {project:view.project,release:view.rep.review_release,volume:v.volume,
+    volume_index:vi,revision:v.returned?.revision||""};
+}
+function returnReport(data,view,vi) {
+  const rep=data?.report;
+  if(!rep || rep.project!==view.project || rep.review_release!==view.rep.review_release ||
+      rep.volumes?.[vi]?.volume!==view.rep.volumes[vi].volume)
+    throw new Error("Нет подтверждения для выбранного тома. Обновите список и проверьте результат.");
+  return rep;
+}
+function returnError(e) {
+  if(e instanceof TypeError || e instanceof SyntaxError)
+    return "Не удалось получить подтверждение от программы. Перед повтором обновите список и проверьте результат.";
+  return e.message||String(e);
+}
+function returnPanel(volumes) {
+  if(!volumes.some(v=>v.output_path)) return "";
+  return `<div class="returnPanel">
+    <div class="reviewBtns"><h3>Сверка исправленного Word</h3>
+      <label for="returnVolume">Том для сверки</label>
+      <select id="returnVolume">${volumes.map((v,i)=>v.output_path?
+        `<option value="${i}">${esc(v.volume)}${v.returned?.warning?" · проверьте файл":v.returned?.name?" · загружен":""}</option>`:"").join("")}</select>
+    </div><div id="returnSteps"></div>
+    <div class="msg">Сверка и решения относятся только к загруженной копии. Ответы, сдаточные документы и рабочие отметки сохраняются без изменений.</div>
+    <div role="status" id="returnMessage" class="msg"></div>
+  </div>`;
+}
+function bindReturnVolume(view,selected) {
+  const {rep}=view, first=rep.volumes.findIndex(v=>v.output_path);
+  if(first<0) return;
+  const select=$("returnVolume");
+  select.value=String(rep.volumes[selected]?.output_path?selected:first);
+  const draw=()=>{
+    if(!returnCurrent(view) || view.returning) return;
+    const vi=Number(select.value), v=rep.volumes[vi];
+    if(!v?.output_path) return;
+    view.returnVi=vi;
+    const controls=view.returnControls={};
+    const current=()=>returnCurrent(view) && view.returnControls===controls;
+    const ret=v.returned||{}, targets=(v.rows||[]).filter(r=>r.target).length;
+    const available=returnAvailable(view,v), disabled=available?"":"disabled";
+    const loaded=!!(ret.name && ret.revision), checked=loaded && !ret.warning && !ret.broken;
+    const manual=(v.rows||[]).some(r=>r.mode==="manual");
+    const message=(text,error=false)=>{
+      if(!current()) return;
+      $("returnMessage").className=error?"warn":"msg";
+      $("returnMessage").textContent=text;
+    };
+    message("");
+    $("returnSteps").innerHTML=`<div class="returnSteps">
+      <div><b>1. Подготовьте копию</b>
+        <button id="returnCopy" class="sec" ${disabled}>Создать рабочую копию</button>
+        ${targets?`<button id="returnDraft" class="sec" ${disabled}>Подставить выбранные правки в копию (${targets})</button>`:""}
+        <div class="msg">При необходимости сначала откройте номер замечания и уточните абзац и текст ручной правки.</div>
+      </div>
+      <div><b>2. Внесите правки в Word</b>
+        <button id="returnUpload" class="act" ${disabled}>${loaded?"Загрузить новую редакцию":"Загрузить исправленный DOCX"}</button>
+        <input id="returnInput" type="file" hidden accept=".docx" ${disabled}>
+        <div class="msg">Проверьте текст и сохраните копию. Изменение файла в выпущенном комплекте заблокирует сверку.</div>
+      </div>
+      <div><b>3. Сверьте каждую правку</b>
+        <button id="returnRows" class="sec" ${checked && manual?"":"disabled"}>Показать строки сверки</button>
+        <div class="msg">${manual?"Откройте строку по номеру. Совпадение текста требует вашего решения.":"В этом томе нет строк для ручной сверки."}</div>
+      </div></div>
+      ${ret.broken||ret.warning?`<div class="warn" role="alert">${esc(ret.warning||"Журнал сверки повреждён. Действия с томом заблокированы.")}</div>`:""}
+      ${!view.writable?'<div class="warn">Сверка недоступна. Проверьте комплект и сообщения выше.</div>':""}
+      <div class="reviewBtns">
+        ${checked?`<b>${esc(ret.name)}</b> <span class="msg">${esc(reviewTime(ret.at))} · Изменено абзацев ${esc(ret.changes)} из ${esc(ret.blocks)} · Совпадений ${esc(ret.matches)} · Принято ${esc(ret.accepted)}</span>
+        <button class="sec" id="returnOpen" ${disabled}>Открыть отдельную копию для правок</button>`:""}
+        <button class="sec" id="returnHistory" aria-controls="returnHistoryBox" aria-expanded="false" ${disabled}>История копий</button>
+      </div>
+      <div id="returnHistoryBox" class="returnHistory" hidden></div>`;
+    const showRows=()=>{
+      if(!current() || !checked || !manual || view.returning) return;
+      $("reviewVolume").value=String(vi);
+      $("reviewMode").value="returned";
+      $("reviewSearch").value="";
+      view.draw();
+      $("reviewVolume").scrollIntoView({block:"center"});
+    };
+    $("returnRows").onclick=showRows;
+    const history=$("returnHistory"), historyBox=$("returnHistoryBox");
+    let historyItems=[];
+    function showHistory(items) {
+      if(!Array.isArray(items)) throw new Error("Не удалось прочитать историю копий. Обновите список.");
+      historyItems=items;
+      historyBox.innerHTML=items.length?`<div class="msg">Показаны решения для каждой сохранённой редакции. Открытие создаёт отдельную копию. Прежние решения не переносятся в текущую сверку.</div>`+
+        items.map((item,i)=>`<div><div class="reviewBtns">
+          <b>${esc(item.name)}</b><span>${esc(reviewTime(item.at))} · ${item.current?"Текущая редакция":"Предыдущая редакция"}</span>
+          <button class="sec" data-history-item="${i}" ${item.warning || (ret.warning && item.current)?"disabled":""}>Открыть копию</button></div>
+          ${item.warning?`<div class="warn">${esc(item.warning)}</div>`:""}
+          <div class="msg">Изменений ${esc(item.changes)} · Совпадений ${esc(item.matches)} · Принято ${esc(item.accepted)}</div>
+          ${item.comments?.length?`<details><summary>Комментарии к решениям (${item.comments.length})</summary>
+            <ul>${item.comments.map(s=>`<li>${esc(s)}</li>`).join("")}</ul></details>`:""}</div>`).join(""):
+        '<div class="msg">Для этого тома ещё нет сохранённых копий.</div>';
+      historyBox.hidden=false;
+      history.textContent="Скрыть историю";
+      history.setAttribute("aria-expanded","true");
+      historyBox.querySelectorAll("[data-history-item]").forEach(b=>{
+        const item=items[Number(b.dataset.historyItem)];
+        b.onclick=()=>{
+          if(!item || item.warning || (ret.warning && item.current) || historyItems!==items || historyBox.hidden) return;
+          return run("history_open",null,item.id);
+        };
+      });
+    }
+    const run=async(action,file,historyId)=>{
+      if(!current() || !available || view.returning || view.screen?.pending) return;
+      if((action==="open" && !checked) || (action==="draft" && !targets)) return;
+      if(action==="history_open" && !historyId) return;
+      if(action==="compare" && (!/\.docx$/i.test(file?.name||"") || file.name.startsWith("~$"))) {
+        message("Выберите исправленный документ Word в формате DOCX.",true); return;
+      }
+      const unload=e=>{e.preventDefault();e.returnValue="";};
+      view.returning=true;
+      corrPending(view.screen,true);
+      try {
+        if(action==="compare" && loaded) {
+          if(await askEntry("Заменить исправленный Word?",null,
+            "Том «"+v.volume+"». Решения по прошлой сверке этого тома будут сброшены. Прежняя копия останется в истории.",
+            "Загрузить новую редакцию")===null || !current()) return;
+        }
+        const args=returnParams(view,vi);
+        if(action==="compare") {
+          window.addEventListener("beforeunload",unload);
+          message("Сравниваю текст исправленной копии с выпущенным Word…");
+          const data=await apiRaw("corr_compare",{...args,name:file.name},file);
+          if(!current()) return;
+          const next=returnReport(data,view,vi);
+          window._reviewFilter={mode:manual?"returned":"",volume:String(vi),search:"",project:view.project,
+            release:rep.review_release,returnVi:vi};
+          renderCorrReport(next);
+          toast(manual?"Сверка загружена. Откройте строки и проверьте изменения.":"Копия сохранена. Строк для ручной сверки нет.");
+        } else if(action==="history") {
+          message("Читаю историю копий…");
+          const data=await api("corr_return",{...args,action});
+          if(!current()) return;
+          showHistory(data.items);
+          message("");
+        } else {
+          message("Готовлю отдельную рабочую копию…");
+          const data=await api("corr_return",{...args,action,history_id:historyId});
+          if(!current()) return;
+          if(!data?.path) throw new Error("Не получен путь к рабочей копии. Проверьте папку результатов.");
+          message((action==="draft"?"Проверьте подстановки в Word и загрузите исправленный файл. ":"Откройте и сохраните правки в копии. ")+data.path);
+          await openPath(data.path);
+        }
+      } catch(e) {message(returnError(e),true);}
+      finally {
+        if(action==="compare") window.removeEventListener("beforeunload",unload);
+        view.returning=false;
+        corrPending(view.screen,false);
+      }
+    };
+    history.onclick=()=>{
+      if(!current() || !available || view.returning || view.screen?.pending) return;
+      if(!historyBox.hidden) {
+        historyBox.hidden=true;historyItems=[];
+        history.textContent="История копий";
+        history.setAttribute("aria-expanded","false");
+        return;
+      }
+      return run("history");
+    };
+    historyBox.hidden=true;
+    $("returnCopy").onclick=()=>run("copy");
+    if(targets) $("returnDraft").onclick=()=>run("draft");
+    if(checked) $("returnOpen").onclick=()=>run("open");
+    const picker=$("returnInput");
+    $("returnUpload").onclick=()=>{
+      if(!current() || !available || view.returning || view.screen?.pending) return;
+      picker.value=""; picker.click();
+    };
+    picker.onchange=()=>picker.files?.[0] && run("compare",picker.files[0]);
+  };
+  select.onchange=()=>{draw();if(returnCurrent(view)) view.draw();};
+  draw();
+}
+function returnBadge(x) {
+  if(x.r.mode!=="manual") return "—";
+  const c=x.r.comparison;
+  if(!c) return x.r.target?"Уточнён абзац":"—";
+  const state=c.accepted?"accepted":c.match?"match":"missing";
+  const text=c.accepted?"Принято":c.match?"Совпадение":"Не подтверждено";
+  return `<button class="reviewState returnState ${state}" data-inspect="${x.vi},${x.ri}">${text}</button>
+    <div class="reason">${reviewShort(c.place||c.reason,75)}</div>`;
+}
 function reviewItems(rep) {
   const all=[];
   for(const [vi,v] of (rep.volumes||[]).entries()) {
@@ -1992,9 +2212,14 @@ function reviewFilter(rows,mode,volume,search) {
     if(mode==="manual" && x.proof) return false;
     if(mode==="skip" && x.r.mode!=="skip") return false;
     if(mode==="loose" && x.pin?.page && x.pin.status==="аннотация") return false;
-    if(mode && !["open","manual","skip","loose"].includes(mode) && x.state!==mode) return false;
+    const c=x.r.mode==="manual"?x.r.comparison:null;
+    if(mode==="returned" && !c) return false;
+    if(mode==="matches" && !c?.match) return false;
+    if(mode==="accepted" && !c?.accepted) return false;
+    if(mode==="undecided" && (!c || c.accepted)) return false;
+    if(mode && !["open","manual","skip","loose","returned","matches","accepted","undecided"].includes(mode) && x.state!==mode) return false;
     return !q || (num ? x.n===num[1] : [x.r.remark,x.r.was,x.r.shall,x.r.where,x.r.note,x.r.location,
-      x.r.review?.note,x.v.volume].some(s=>String(s||"").toLocaleLowerCase().includes(q)));
+      x.r.review?.note,x.v.volume,x.r.target?.after,c?.before,c?.after,c?.place,c?.comment].some(s=>String(s||"").toLocaleLowerCase().includes(q)));
   });
 }
 function reviewShort(s,length=130) {
@@ -2017,16 +2242,18 @@ function renderCorrReport(rep) {
   if(rep.broken) {box.innerHTML=`<div class="warn">⚠ Перечень изменений повреждён. ${esc(rep.error)} Сформируйте раздел заново.</div>`;return;}
   if(!rep.volumes) {box.innerHTML="";return;}
   const rows=reviewItems(rep), project=P;
-  const model={rep,project,rows,visible:rows};
+  const model={rep,project,rows,visible:rows,screen:corrView};
   window._releaseReport=model;
   const st=rep.stats||{}, manual=rows.filter(x=>!x.proof);
   const writable=!rep.stale && !!rep.review_release && !rep.review_error && !rep.report_error;
   const old=window._reviewFilter;
   const keep=old && old.project===project && old.release===rep.review_release;
   const states=[["","Все строки"],["open","Осталось разобрать"],["manual","Без подтверждения записи"],
-    ...Object.entries(reviewStates),["skip","Пропуски"],["loose","Без точной выноски"],["verified","Запись сверена"]];
+    ...Object.entries(reviewStates),["skip","Пропуски"],["loose","Без точной выноски"],["verified","Запись сверена"],
+    ["returned","Word · все строки сверки"],["matches","Word · совпадения"],["accepted","Word · принято"],
+    ["undecided","Word · без решения"]];
   box.innerHTML=`<h3>Разбор правок по томам</h3>
-    <div class="msg">Комплект ${esc(rep.at||"")} · замечаний ${new Set(rows.map(x=>x.n)).size} · назначений в тома ${rows.length}</div>
+    <div class="msg">Комплект ${esc(reviewTime(rep.at))} · замечаний ${new Set(rows.map(x=>x.n)).size} · назначений в тома ${rows.length}</div>
     ${rep.stale?`<div class="nextAction" role="alert"><b>Комплект устарел.</b> ${esc(rep.stale_note)} Сформируйте раздел заново. Отметки показаны для прежней редакции.</div>`:""}
     ${rep.report_error||rep.review_error?`<div class="warn">${esc(rep.report_error || rep.review_error)}</div>`:""}
     <div class="reviewSummary"><b id="reviewCounts"></b>
@@ -2037,8 +2264,9 @@ function renderCorrReport(rep) {
     <div class="warn">${esc(rep.report_warning||"")}</div>
     <div class="msg">Рабочие отметки сохраняются для этого комплекта. Они не меняют текст тома и решение по ответу. Выноски PDF служат для сверки.</div>
     ${(rep.missing_volumes||[]).concat(rep.unrecognized_files||[]).map(m=>`<div class="warn">${esc(m.text)}</div>`).join("")}
+    ${returnPanel(rep.volumes)}
     <details><summary>Файлы комплекта и выноски PDF</summary>
-      <p class="msg">Для ручной правки откройте Word и выберите «Сохранить как». Изменение файла в комплекте заблокирует запись отметок до повторного выпуска.</p>
+      <p class="msg">Документы комплекта открывайте для просмотра. Рабочую копию для правок создайте в блоке «Сверка исправленного Word».</p>
       ${rep.volumes.map((v,vi)=>`<p>${corrVolTitle(v)}
       ${v.error?`<span class="warn">${esc(v.error)}</span>`:""}
       ${v.output_path?`<button class="sec" data-file="output_path" data-vi="${vi}">Открыть Word</button>`:""}
@@ -2051,7 +2279,7 @@ function renderCorrReport(rep) {
       <label>Поиск<input id="reviewSearch" type="text" placeholder="№ или текст правки"></label>
       <button class="sec" id="reviewReset">Сбросить</button><span class="msg" id="reviewN" role="status"></span>
     </div>
-    <div class="reviewRows"><table><thead><tr><th>№</th><th>Том</th><th>Замечание и результат записи</th><th>Пометка в PDF</th><th>Разбор</th></tr></thead>
+    <div class="reviewRows"><table><thead><tr><th>№</th><th>Том</th><th>Замечание и результат записи</th><th>Пометка в PDF</th><th>Разбор</th><th>Исправленный Word</th></tr></thead>
       <tbody id="reviewList"></tbody></table></div>`;
   if(keep) {
     $("reviewVolume").value=old.volume; $("reviewMode").value=old.mode; $("reviewSearch").value=old.search;
@@ -2059,23 +2287,29 @@ function renderCorrReport(rep) {
   model.draw=()=>{
     if(window._releaseReport!==model || project!==P) return;
     const mode=$("reviewMode").value,volume=$("reviewVolume").value,search=$("reviewSearch").value;
-    window._reviewFilter={mode,volume,search,project,release:rep.review_release};
+    window._reviewFilter={mode,volume,search,project,release:rep.review_release,returnVi:model.returnVi};
     const left=manual.filter(x=>x.state!=="reviewed").length;
     $("reviewCounts").textContent=rep.stale?"Просмотр предыдущего комплекта":
       `Сверено в файлах · ${rows.length-manual.length}    Без подтверждения записи · ${manual.length}`;
     $("reviewSummaryText").textContent=`Осталось разобрать · ${left}     Проверено специалистом · ${manual.length-left}     Нужны данные · ${manual.filter(x=>x.state==="blocked").length}     Пропуски · ${st.skip||0}`;
     model.visible=reviewFilter(rows,mode,volume,search);
     $("reviewN").textContent=`Показано ${model.visible.length} из ${rows.length}`;
-    const first=model.visible.find(x=>!x.proof && x.state!=="reviewed");
+    const wordMode=["returned","matches","accepted","undecided"].includes(mode);
+    const first=wordMode?model.visible.find(x=>!x.r.comparison?.accepted)||model.visible[0]:
+      model.visible.find(x=>!x.proof && x.state!=="reviewed");
     $("startReview").disabled=!first;
-    $("startReview").onclick=()=>first && inspectChange(first.vi,first.ri);
+    $("startReview").onclick=()=>first && returnCurrent(model) && inspectChange(first.vi,first.ri);
     $("reviewList").innerHTML=model.visible.map(x=>`<tr>
-      <td><button class="sec" onclick="inspectChange(${x.vi},${x.ri})">№ ${esc(x.n)}</button></td>
+      <td><button class="sec" data-inspect="${x.vi},${x.ri}">№ ${esc(x.n)}</button></td>
       <td>${esc(String(x.v.volume).replace(/\.docx$/i,x.v.from_pdf?".pdf":""))}</td>
       <td>${reviewShort(x.r.remark)}<div class="reason"><b>${esc(x.r.status)}</b> ${reviewShort(x.r.note,110)}</div></td>
       <td>${reviewPin(x)}</td>
       <td><span class="reviewState ${esc(x.state)}">${esc(reviewLabel(x,rep))}</span><div class="reason">${reviewShort(x.r.review?.note,90)}</div></td>
-      </tr>`).join("")||"<tr><td colspan=5>По этим условиям строк нет. Измените отбор или сбросьте фильтры.</td></tr>";
+      <td>${returnBadge(x)}</td>
+      </tr>`).join("")||"<tr><td colspan=6>По этим условиям строк нет. Измените отбор или сбросьте фильтры.</td></tr>";
+    $("reviewList").querySelectorAll("[data-inspect]").forEach(b=>b.onclick=()=>{
+      if(returnCurrent(model)) inspectChange(...b.dataset.inspect.split(",").map(Number));
+    });
   };
   const active=()=>P===project && window._releaseReport===model;
   if($("reviewDoc")) $("reviewDoc").onclick=()=>{if(active()) openPath(rep.report_docx);};
@@ -2096,15 +2330,19 @@ function renderCorrReport(rep) {
   $("reviewSearch").oninput=$("reviewMode").onchange=$("reviewVolume").onchange=model.draw;
   $("reviewReset").onclick=()=>{$("reviewMode").value=$("reviewVolume").value=$("reviewSearch").value="";model.draw();};
   model.writable=writable;
+  bindReturnVolume(model,keep?old.returnVi:undefined);
   model.draw();
 }
 function inspectChange(vi,ri) {
   const view=window._releaseReport;
-  if(!view || view.project!==P) return;
+  if(!view || !returnCurrent(view) || view.returning || view.screen?.pending) return;
   const {rep,project}=view, pos=view.visible.findIndex(t=>t.vi===vi && t.ri===ri);
   const x=view.visible[pos]; if(!x) return;
-  const {v,r,n,pin,idx}=x, rev=r.review||{state:"todo",note:"",revision:0};
+  const {v,r,n,pin,idx}=x, rev={state:"todo",note:"",revision:0,...r.review};
   const canEdit=view.writable && !x.proof && !v.error;
+  const c=r.mode==="manual"?r.comparison:null, target=r.target, ret=v.returned||{};
+  const canTarget=r.mode==="manual" && returnAvailable(view,v);
+  const canDecide=c?.match===true && returnAvailable(view,v) && !!(ret.revision && ret.name) && !ret.warning;
   const dlg=document.createElement("dialog");
   dlg.className="reviewSheet";
   dlg.setAttribute("aria-label","Проверка замечания №"+n);
@@ -2127,18 +2365,37 @@ function inspectChange(vi,ri) {
     <p class="reviewText next">${esc(r.shall||"Текст правки отсутствует. Откройте ответ, чтобы его составить.")}</p>
     <div class="reviewBtns">${r.shall?'<button class="sec" id="copyChange">Скопировать текст правки</button>':""}
     ${v.output_path?'<button class="sec" id="openResult">Открыть Word</button>':""}</div>
-    ${v.output_path?'<p class="msg">Для правок выберите в Word «Сохранить как». Изменение файла комплекта заблокирует отметки до повторного выпуска.</p>':""}
+    ${v.output_path?'<p class="msg">Файл комплекта предназначен для просмотра. Рабочую копию создайте в блоке «Сверка исправленного Word».</p>':""}
+    ${target?`<h3>Задание для рабочей копии</h3><div class="msg">${esc(target.place)}</div>
+      <p class="reviewText">${esc(target.before)}</p><p class="reviewText next">${esc(target.after)}</p>`:""}
+    ${canTarget?`<button class="sec" id="returnTarget">Уточнить абзац и текст</button>
+      ${ret.name?'<div class="msg">Изменение задания сбросит сверку и решения по этому тому. Копия останется в истории.</div>':""}`:""}
     <h3>Источники</h3><p>${esc((r.sources||[]).join("\n")||"Нет привязанных источников")}</p>
     ${r.attachments?.length?`<p><b>Приложить</b> · ${esc(r.attachments.join("; "))}</p>`:""}
     ${r.calc_task?`<p><b>Расчёты</b> · ${esc(r.calc_task)}</p>`:""}
     </article>
     <aside class="reviewAside">
+    ${c?`<div class="reviewForm returnCheck">
+      <h3>Сверка исправленного Word</h3>
+      <div class="msg">${esc(ret.name)} · ${esc(c.place||"Место не определено")}</div>
+      <b>${c.accepted?"Принято после сверки":c.match?"Совпадение найдено. Проверьте текст.":"Совпадение не подтверждено"}</b>
+      ${c.reason?`<div class="msg">${esc(c.reason)}</div>`:""}
+      <b>В выпущенном Word</b><p class="reviewText">${esc(c.before||"Фрагмент не определён")}</p>
+      <b>В исправленной копии</b><p class="reviewText ${c.match?"next":""}">${esc(c.after||"Фрагмент не определён")}</p>
+      ${c.comment?`<p><b>Комментарий к решению</b><br>${esc(c.comment)}</p>`:""}
+      ${canDecide?`<label>${c.accepted?"Причина отзыва":"Что вы сверили"} · обязательно
+        <textarea id="returnComment" maxlength="4000" rows="2" placeholder="${c.accepted?"Почему нужно пересмотреть решение":"Подтвердите место и содержание правки"}"></textarea></label>
+        <div class="reviewBtns">${c.accepted?'<button class="sec" id="returnRevoke">Отозвать принятие</button>':
+          '<button class="act" id="returnAccept">Принять после сверки</button>'}</div>
+        <div class="msg">Вы принимаете только этот фрагмент исправленного Word. Остальные требования замечания проверьте отдельно. Рабочая отметка и сдаточные документы не меняются.</div>
+        <div id="returnDecisionMessage" role="status" class="msg"></div>`:""}
+    </div>`:""}
     ${!x.proof ? `<div class="reviewForm">
       <label>Состояние разбора<select id="reviewState" ${canEdit?"":"disabled"}>
       ${Object.entries(reviewStates).map(([k,t])=>`<option value="${k}" ${k===rev.state?"selected":""}>${t}</option>`).join("")}</select></label>
       <label>Комментарий специалиста<textarea id="reviewNote" maxlength="4000" rows="3" ${canEdit?"":"disabled"} placeholder="Что сверили, где внесли правку или чего не хватает">${esc(rev.note)}</textarea></label>
       ${r.previous_review?`<details><summary>Комментарий к прошлой редакции</summary><p>${esc(r.previous_review.note)}</p></details>`:""}
-      <div class="msg">Рабочая отметка не подтверждает внесение в файл.${rev.at?" Обновлено "+esc(rev.at):""}</div>
+      <div class="msg">Рабочая отметка не подтверждает внесение в файл.${rev.at?" Обновлено "+esc(reviewTime(rev.at)):""}</div>
       ${canEdit?`<div class="reviewBtns"><button class="act" id="saveReviewNext">Сохранить и далее</button>
       <button class="sec" id="saveReview">Сохранить</button></div>`:""}</div>`:""}
     <div role="status" id="reviewMessage" class="msg"></div>
@@ -2151,13 +2408,16 @@ function inspectChange(vi,ri) {
     </aside></div>`;
   document.body.appendChild(dlg);
   const el=id=>dlg.querySelector("#"+id);
-  const current=()=>window._releaseReport===view && P===project;
+  let closed=false;
+  const current=()=>!closed && returnCurrent(view);
   const msg=(s,error=false)=>{el("reviewMessage").className=error?"warn":"msg";el("reviewMessage").textContent=s;};
   let saving=false;
-  const dirty=()=>canEdit && (rev.state!==el("reviewState").value || rev.note!==el("reviewNote").value);
+  const reviewDirty=()=>canEdit && (rev.state!==el("reviewState").value || rev.note!==el("reviewNote").value);
+  const decisionDirty=()=>canDecide && !!el("returnComment").value;
+  const dirty=()=>reviewDirty() || decisionDirty();
   const unload=e=>{if(dirty()||saving){e.preventDefault();e.returnValue="";}};
   window.addEventListener("beforeunload",unload);
-  const close=()=>{window.removeEventListener("beforeunload",unload);dlg.close();dlg.remove();};
+  const close=()=>{closed=true;window.removeEventListener("beforeunload",unload);dlg.close();dlg.remove();};
   function leave() {
     if(saving) return false;
     if(dirty() && !confirm("Изменения не сохранены. Отменить ввод и выйти из карточки?"))return false;
@@ -2173,16 +2433,63 @@ function inspectChange(vi,ri) {
     catch(e){msg("Выделите текст предложения и нажмите Ctrl+C.",true);}
   };
   if(el("openResult")) el("openResult").onclick=()=>current() && openPath(v.output_path);
+  if(canTarget) el("returnTarget").onclick=()=>{
+    if(current() && leave()) return chooseReturnTarget(view,x);
+  };
+  // Две независимые записи. Не теряем черновик второй формы при смене карточки.
+  const reviewFields=canEdit?["reviewState","reviewNote","saveReview","saveReviewNext"].map(el):[];
+  const decisionFields=canDecide?[el("returnComment"),el(c.accepted?"returnRevoke":"returnAccept")]:[];
+  const syncFields=()=>{
+    reviewFields.forEach(b=>b.disabled=saving || decisionDirty());
+    decisionFields.forEach(b=>b.disabled=saving || reviewDirty());
+    if(canTarget) el("returnTarget").disabled=saving;
+  };
+  if(canEdit && canDecide) {
+    el("reviewState").onchange=el("reviewNote").oninput=el("returnComment").oninput=()=>{
+      syncFields();
+      msg(decisionDirty()?"Сохраните решение по сверке или очистите его комментарий.":"");
+      el("returnDecisionMessage").textContent=reviewDirty()?"Сначала сохраните рабочую отметку или отмените её изменения.":"";
+    };
+  }
+  if(canDecide) {
+    const feedback=(text,error=false)=>{
+      const box=el("returnDecisionMessage");
+      box.className=error?"warn":"msg";box.textContent=text;
+    };
+    const decision=c.accepted?"revoke":"accept";
+    decisionFields[1].onclick=async()=>{
+      if(!current() || saving || reviewDirty() || view.returning || view.screen?.pending) return;
+      const comment=el("returnComment").value.trim();
+      if(!comment) {
+        feedback(c.accepted?"Укажите причину отзыва.":"Запишите, что именно вы сверили в исправленном Word.",true);
+        el("returnComment").focus();return;
+      }
+      if(c.accepted && !confirm("Отозвать принятие правки № "+n+" в томе «"+v.volume+"»? Причина останется в журнале.")) return;
+      saving=true;syncFields();feedback("Сохраняю решение…");
+      try {
+        const data=await api("corr_return",{...returnParams(view,vi),action:decision,row_index:ri,number:n,
+          decision_revision:c.decision_revision??0,comment});
+        if(!current()) return;
+        const next=returnReport(data,view,vi), row=next.volumes[vi].rows?.[ri];
+        if(String(row?.number)!==n || row?.comparison?.accepted!==(decision==="accept"))
+          throw new Error("Сохранение решения не подтверждено. Скопируйте комментарий и обновите список.");
+        window._reviewFilter={...window._reviewFilter,returnVi:vi};
+        close();
+        renderCorrReport(next);
+        toast(decision==="accept"?"Правка принята в исправленном Word.":"Принятие правки отозвано.");
+      } catch(e) {if(current()) feedback(returnError(e),true);}
+      finally {saving=false;syncFields();}
+    };
+  }
   if(canEdit) {
     const save=async advance=>{
-      if(!current()||saving)return;
+      if(!current()||saving||decisionDirty())return;
       const next=view.visible[pos+1], note=el("reviewNote").value;
       const state=el("reviewState").value;
       if(["reviewed","blocked"].includes(state)&&!note.trim()){
         msg("Запишите, чего не хватает или что именно вы проверили.",true);el("reviewNote").focus();return;
       }
-      const buttons=["reviewState","reviewNote","saveReview","saveReviewNext"].map(el);
-      saving=true;buttons.forEach(b=>b.disabled=true);msg("Сохраняю…");
+      saving=true;syncFields();msg("Сохраняю…");
       try{
         const data=await api("corr_review",{action:"save",project,release:rep.review_release,volume:v.volume,
           volume_index:vi,row_index:ri,number:n,state,note,revision:rev.revision});
@@ -2196,7 +2503,7 @@ function inspectChange(vi,ri) {
           else toast(advance?"Последняя строка в выборке. Отметка сохранена.":"Отметка сохранена. Отбор обновлён.");
         } else msg("Отметка сохранена.");
       }catch(e){msg(e.message||String(e),true);}
-      finally{saving=false;buttons.forEach(b=>b.disabled=false);}
+      finally{saving=false;syncFields();}
     };
     el("saveReview").onclick=()=>save(false);el("saveReviewNext").onclick=()=>save(true);
   }
@@ -2574,6 +2881,129 @@ function pollFail(e) {
     ? "⚠ Программа не отвечает (закрыта или перезапускается) — состояние на странице не обновляется и может быть устаревшим. Запустите СТРОЙРАГ.bat и обновите страницу."
     : "⚠ Состояние на странице не обновляется: " + (e.message || e) + " — подробности: кнопка «Журнал» (журнал программы).";
   box.style.display = "block";
+}
+
+function chooseReturnTarget(view,x) {
+  const {v,r,n,vi,ri}=x;
+  if(!returnCurrent(view)||!returnAvailable(view,v)||view.returning||r.mode!=="manual") return;
+  const dlg=document.createElement("dialog");
+  dlg.className="reviewSheet";
+  dlg.setAttribute("aria-label","Уточнение абзаца для замечания №"+n);
+  dlg.innerHTML=`<div class="actions">
+    <b>Точный абзац · № ${esc(n)} · ${esc(v.volume)}</b>
+    <button class="sec" id="targetClose">К карточке</button></div>
+    <p>${esc(r.remark||"")}</p>
+    <div class="reviewContent">
+    <article>
+      <h3>1. Найдите место в рабочем Word</h3>
+      <p class="msg">Ищите короткую фразу из одного абзаца. В копии из PDF отдельные строки таблицы могут стать абзацами. Сравните соседние строки с оригиналом.</p>
+      <form class="reviewBtns" id="targetFind">
+        <input style="flex:1;min-width:180px" type="search" aria-label="Фраза из абзаца" id="targetQuery" maxlength="500" placeholder="Например, питьевая вода">
+        <button class="act" type="submit" id="targetGo">Найти</button>
+      </form>
+      <p class="msg" role="status" id="targetHits"></p>
+      <div id="targetMatches" style="max-height:46vh;overflow:auto;overflow-wrap:anywhere"></div>
+      <button class="sec" id="targetMore" hidden>Ещё совпадения</button>
+    </article>
+    <aside class="reviewAside">
+      <h3>2. Укажите итоговый текст</h3>
+      <details><summary>Предложение из ответа</summary>
+      <p class="reviewText">${esc(r.shall||"Предложение отсутствует")}</p></details>
+      <h3 id="targetPlace">Выберите абзац в результатах поиска</h3>
+      <p class="reviewText" id="targetBefore"></p>
+      <label>Как должно быть в этом абзаце
+        <textarea id="targetAfter" rows="6" style="width:100%" disabled maxlength="32000"></textarea>
+      </label>
+      <p class="msg">Задание действует только в выбранном месте. Текст ответа и выпущенный том останутся прежними. После сохранения подставьте правки в копию или внесите их в Word вручную.</p>
+      ${v.returned?.name?'<p class="nextAction">Изменение задания сбросит сверку и решения для этого тома. Файл останется в истории. Загрузите исправленную копию повторно.</p>':""}
+      <p class="warn" role="alert" id="targetMessage"></p>
+      <div class="reviewBtns"><button class="act" id="targetSave" disabled>Сохранить задание</button>
+      ${r.target?'<button class="sec" id="targetClear">Снять задание</button>':""}</div>
+    </aside></div>`;
+  document.body.appendChild(dlg);
+  const el=id=>dlg.querySelector("#"+id);
+  const text=el("targetAfter"), query=el("targetQuery");
+  const args={...returnParams(view,vi),row_index:ri,number:n};
+  let selected=null, initial="", locked=false, closed=false, cursor=0, last="";
+  const active=()=>!closed && returnCurrent(view);
+  const dirty=()=>!!selected && text.value!==initial;
+  const unload=e=>{if(locked||dirty()){e.preventDefault();e.returnValue="";}};
+  window.addEventListener("beforeunload",unload);
+  const close=()=>{closed=true;window.removeEventListener("beforeunload",unload);dlg.close();dlg.remove();};
+  const leave=()=>{
+    if(locked || (dirty()&&!confirm("Вернуться без сохранения введённого текста?"))) return;
+    close();if(returnCurrent(view)) inspectChange(vi,ri);
+  };
+  dlg.oncancel=e=>{e.preventDefault();leave();};
+  el("targetClose").onclick=leave;
+  const showError=s=>{el("targetMessage").textContent=s;};
+  function busy(value) {
+    locked=value;
+    for(const id of ["targetGo","targetMore","targetClear","targetClose","targetQuery"]) if(el(id)) el(id).disabled=value;
+    text.disabled=el("targetSave").disabled=value||!selected;
+  }
+  function choose(hit,init) {
+    if(locked||!active() || (dirty()&&!confirm("Выбрать другой абзац и отменить ввод?"))) return;
+    selected=hit; showError("");
+    el("targetPlace").textContent=hit.place;
+    el("targetBefore").textContent=hit.text;
+    initial=text.value=init??hit.text;
+    busy(false);
+    if(init===undefined) text.focus();
+  }
+  async function search(more=false) {
+    if(!active()||locked) return;
+    const q=query.value.trim(),start=more&&last===q?cursor:0;
+    const list=el("targetMatches"), label=el("targetHits");
+    if(!start) list.innerHTML="";
+    el("targetMore").hidden=true;
+    busy(true);showError("");label.textContent="Ищу в рабочем Word…";
+    try {
+      const result=await api("corr_return",{...args,action:"search",query:q,start});
+      if(!active()) return;
+      last=q;cursor=result.next;
+      for(const hit of result.hits) {
+        const b=document.createElement("button");
+        b.className="sec";b.style.cssText="text-align:left;white-space:normal;width:100%;margin-bottom:8px;line-height:1.45;overflow-wrap:anywhere";
+        b.innerHTML=`<b>${esc(hit.place)}</b><div class="msg">${esc(hit.prev)}</div><div style="white-space:pre-wrap">${esc(hit.text)}</div><div class="msg">${esc(hit.next)}</div>`;
+        b.onclick=()=>choose(hit);
+        list.appendChild(b);
+      }
+      el("targetMore").hidden=!cursor;
+      label.textContent=list.children.length?"Показано абзацев · "+list.children.length+(cursor?" · есть ещё":""):
+        "Точного совпадения нет. Попробуйте несколько слов из одной строки.";
+    } catch(e) {label.textContent="";showError(returnError(e));}
+    finally{if(!closed)busy(false);}
+  }
+  el("targetFind").onsubmit=e=>{e.preventDefault();search();};
+  el("targetMore").onclick=()=>search(true);
+  async function submit(action) {
+    if(!active()||locked||!selected||view.returning||view.screen?.pending) return;
+    const removing=action==="clear";
+    if(!removing && (!text.value.trim()||text.value.trim()===selected.text.trim()||/[\r\n]/.test(text.value))){
+      showError("Введите исправленный текст одного абзаца без переноса строк.");text.focus();return;
+    }
+    if((removing||v.returned?.name) && !confirm((removing?"Снять задание? ":"Сохранить новое задание? ")+
+        (v.returned?.name?"Прежняя сверка и решения этого тома будут сброшены.":""))) return;
+    busy(true);showError("Сохраняю…");view.returning=true;
+    try{
+      const data=await api("corr_return",{...args,action,index:selected.index,before:selected.text,after:text.value});
+      if(!active()) return;
+      const rep=returnReport(data,view,vi);
+      window._reviewFilter={...window._reviewFilter,returnVi:vi};
+      close();renderCorrReport(rep);
+      toast(removing?"Задание снято.":"Задание сохранено. Подставьте выбранные правки в копию Word.");
+      $("returnVolume")?.scrollIntoView({block:"center"});
+    }catch(e){if(!closed)showError(returnError(e));}
+    finally{view.returning=false;if(!closed)busy(false);}
+  }
+  el("targetSave").onclick=()=>submit("target");
+  if(el("targetClear")) el("targetClear").onclick=()=>submit("clear");
+  if(r.target) choose({...r.target,text:r.target.before},r.target.after);
+  query.value=(r.target?.before||r.was||"").split(/[\r\n]/)[0].trim().slice(0,55);
+  dlg.showModal();
+  query.focus();query.select();
+  if(query.value) search();
 }
 
 boot();

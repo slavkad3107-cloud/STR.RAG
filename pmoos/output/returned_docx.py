@@ -1,0 +1,473 @@
+"""Обратная сверка DOCX. Выпуск, исходники и решения по ответам не изменяются."""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from ..paths import check_directory, project_paths
+from .docx_writer import _atomic_save, _file_key
+from .manual_review import STALE, _checked, _digest, _path, _read, _validate_note
+
+CHANGED = "Версия сверки Word изменилась в другой вкладке. Обновите список и проверьте том."
+DAMAGED = "Не удалось проверить журнал сверки Word. Он сохранён без изменений. Проверьте копию объекта."
+UNAVAILABLE = "Возвращённый Word изменён или недоступен. Загрузите файл для повторной сверки."
+MAX_DOCX = 256 * 1024**2
+
+
+def check_size(n):
+    if n <= 0 or n > MAX_DOCX:
+        raise ValueError("Выберите непустой DOCX размером до 256 МБ.")
+
+
+def _now():
+    return datetime.now().astimezone().isoformat(timespec="microseconds")
+
+
+def _directory(project, release, vi):
+    parent = project_paths(project)["root"] / "manual_returns"
+    folder = parent / (release[:20] + "_" + str(vi))
+    check_directory(parent)
+    check_directory(folder)
+    return folder
+
+
+def _read_state(folder, release, vol):
+    path = folder / "review.json"
+    try:
+        if path.is_symlink():
+            raise ValueError
+        if not path.exists():
+            if any(folder.glob("*.docx")):
+                raise ValueError(DAMAGED)
+            return dict(release=release, volume=vol["volume"], revision="", targets={}, events=[])
+        record = json.loads(path.read_text(encoding="utf-8"))
+        checksum = record.pop("checksum")
+        if (checksum != _digest(record) or record["release"] != release or record["volume"] != vol["volume"]
+                or not re.fullmatch("[0-9a-f]{32}", record["revision"])
+                or not isinstance(record["targets"], dict) or not isinstance(record["events"], list)):
+            raise ValueError
+        for ri, target in record["targets"].items():
+            if (not ri.isdecimal() or vol["rows"][int(ri)]["mode"] != "manual"
+                    or type(target["index"]) is not int or target["index"] < 0
+                    or any(not isinstance(target[k], str) for k in ("place", "before", "after"))):
+                raise ValueError
+        result = record.get("result")
+        if result:
+            if (not re.fullmatch("[0-9a-f]{32}", result["id"])
+                    or len(result["rows"]) != len(vol["rows"])
+                    or result["targets_key"] != _digest(record["targets"])
+                    or not re.fullmatch("[0-9a-f]{64}", result["sha256"])):
+                raise ValueError
+            for row, item in zip(vol["rows"], result["rows"]):
+                if (type(item["match"]) is not bool or type(item["accepted"]) is not bool
+                        or (item["match"] and row["mode"] != "manual")
+                        or (item["accepted"] and (not item["match"] or not item["comment"].strip()))):
+                    raise ValueError
+        return record
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError) as exc:
+        raise ValueError(DAMAGED) from exc
+
+
+def _returned_file(folder, result):
+    path = folder / (result["id"] + ".docx")
+    try:
+        if path.is_symlink() or _file_key(path) != result["sha256"]:
+            raise ValueError(UNAVAILABLE)
+    except OSError as exc:
+        raise ValueError(UNAVAILABLE) from exc
+    return path
+
+
+def annotate(project, rep):
+    """Только локальный журнал может добавлять состояния к отображаемым строкам."""
+    for vi, vol in enumerate(rep["volumes"]):
+        info = vol["returned"] = dict(revision="", at="", name="", matches=0, accepted=0,
+                                      changes=0, blocks=0, warning="")
+        for row in vol["rows"]:
+            row.pop("target", None)
+            row.pop("comparison", None)
+        if not vol.get("rows") or not vol.get("volume"):
+            continue
+        try:
+            folder = _directory(project, rep["review_release"], vi)
+            data = _read_state(folder, rep["review_release"], vol)
+            info["revision"] = data["revision"]
+            for ri, target in data["targets"].items():
+                vol["rows"][int(ri)]["target"] = target
+            result = data.get("result")
+            if not result:
+                continue
+            info.update({k: result[k] for k in ("name", "at", "changes", "blocks", "sha256")})
+            if rep.get("stale") or rep.get("report_error") or not vol.get("output_path"):
+                info["warning"] = STALE
+                continue
+            try:
+                _returned_file(folder, result)
+            except ValueError:
+                info["warning"] = UNAVAILABLE
+                continue
+            for row, item in zip(vol["rows"], result["rows"]):
+                row["comparison"] = item
+                info["matches"] += int(item["match"])
+                info["accepted"] += int(item["accepted"])
+        except (ValueError, OSError, TypeError, KeyError):
+            info.update(warning=DAMAGED, broken=True)
+
+
+def _context(project, body):
+    path = _path(project)
+    rep = _checked(project, body, _read(path))
+    vi = body.get("volume_index")
+    if isinstance(vi, str) and vi.isascii() and vi.isdecimal():
+        vi = int(vi)
+    if type(vi) is not int or not 0 <= vi < len(rep["volumes"]):
+        raise ValueError(STALE)
+    vol = rep["volumes"][vi]
+    if vol.get("volume") != body.get("volume") or vol.get("error") or not vol.get("output_path"):
+        raise ValueError(STALE)
+    if vol["returned"].get("broken"):
+        raise ValueError(DAMAGED)
+    if body.get("revision", "") != vol["returned"]["revision"]:
+        raise ValueError(CHANGED)
+    folder = _directory(project, rep["review_release"], vi)
+    return rep, vol, folder
+
+
+def _row(vol, body):
+    ri = body.get("row_index")
+    if type(ri) is not int or not 0 <= ri < len(vol["rows"]):
+        raise ValueError(STALE)
+    row = vol["rows"][ri]
+    if row["mode"] != "manual" or str(row["number"]) != str(body.get("number")):
+        raise ValueError(STALE)
+    return ri
+
+
+def _save(project, body, folder, state, event, upload=None):
+    """Повторная сверка после длинной операции. Указатель меняется последним."""
+    from ..pipeline.block1_answers import _ANSWERS_LOCK
+    from .manual_review import report_view
+    with _ANSWERS_LOCK:
+        _, current, _ = _context(project, body)
+        if event["action"] in ("accept", "revoke") and current["returned"]["warning"]:
+            raise ValueError(UNAVAILABLE)
+        folder.mkdir(parents=True, exist_ok=True)
+        state["revision"] = uuid4().hex
+        state["events"].append(dict(event, at=_now(), revision=state["revision"]))
+        data = dict(state, checksum=_digest(state))
+        payload = json.dumps(data, ensure_ascii=False, indent=1)
+        if upload:
+            result = state["result"]
+            target = folder / (result["id"] + ".docx")
+            if target.exists() or _file_key(upload) != result["sha256"]:
+                raise ValueError(CHANGED)
+            upload.rename(target)
+        try:
+            _atomic_save(folder / "review.json", lambda path: Path(path).write_text(payload, encoding="utf-8"))
+        except Exception:
+            if upload:
+                target.rename(upload)
+            raise
+        return {"report": report_view(project)}
+
+
+def _plan(vol):
+    result = []
+    for row in vol["rows"]:
+        copy = dict(row)
+        copy.pop("_target_index", None)
+        target = row.get("target")
+        if target:
+            copy.update(was=target["before"], shall=target["after"], _target_index=target["index"])
+        result.append(copy)
+    return result
+
+
+def _check_archive(path):
+    try:
+        with zipfile.ZipFile(path) as book:
+            files = book.infolist()
+            if len(files) > 16000 or sum(item.file_size for item in files) > 768 * 1024**2:
+                raise ValueError("Слишком большой объём распакованных данных Word.")
+            names = {item.filename.casefold() for item in files}
+            if (len(names) != len(files) or "word/document.xml" not in names
+                    or "[content_types].xml" not in names or any(item.flag_bits & 1 for item in files)):
+                raise ValueError("Нужен обычный DOCX без пароля и повторяющихся файлов.")
+            if any(name.endswith("vbaproject.bin") for name in names) or (
+                    b"macroenabled" in book.read("[Content_Types].xml").lower()):
+                raise ValueError("Сохраните копию Word без макросов в формате DOCX.")
+            if book.testzip():
+                raise ValueError("Повреждён документ Word. Сохраните его ещё раз.")
+    except (zipfile.BadZipFile, KeyError, NotImplementedError, RuntimeError) as exc:
+        raise ValueError("Не удалось прочитать DOCX. Проверьте, открывается ли документ без пароля.") from exc
+    try:
+        from docx import Document
+        document = Document(path)
+        if str(document.part.partname) != "/word/document.xml" or document.element.body is None:
+            raise ValueError
+    except Exception as exc:
+        raise ValueError("Word не удалось открыть как DOCX с основной частью документа. "
+                         "Сохраните файл в Word заново.") from exc
+
+
+def _search(blocks, body):
+    query = " ".join(str(body.get("query", "")).casefold().split())
+    start = body.get("start", 0)
+    if type(start) is not int or not 0 <= start <= len(blocks) or len(query) > 500:
+        raise ValueError("Проверьте запрос или начните поиск заново.")
+    hits = []
+    following = 0
+    for i in range(start, len(blocks)):
+        place, text = blocks[i]
+        if not text.strip() or query not in " ".join(text.casefold().split()):
+            continue
+        if len(hits) == 25:
+            following = i
+            break
+        # После разбора PDF каждая графа таблицы часто попадает в свой абзац.
+        prev = " · ".join(t for _, t in blocks[max(0, i-6):i] if t.strip())[-330:]
+        following_text = " · ".join(t for _, t in blocks[i+1:i+7] if t.strip())[:330]
+        hits.append(dict(index=i, place=place, text=text, prev=prev, next=following_text))
+    return {"hits": hits, "next": following, "blocks": len(blocks)}
+
+
+def _choose(project, body, vol, state, folder, src):
+    from .docx_compare import text_blocks
+    ri = _row(vol, body)
+    action = body["action"]
+    evt = dict(action=action, row=ri, number=body["number"])
+    if action == "clear":
+        if not state["targets"].pop(str(ri), None):
+            raise ValueError(CHANGED)
+    else:
+        blocks = text_blocks(src)
+        if action == "search":
+            return _search(blocks, body)
+        index, before, after = body.get("index"), body.get("before"), body.get("after")
+        if type(index) is not int or not 0 <= index < len(blocks) or blocks[index][1] != before:
+            raise ValueError("Исходный абзац изменился. Найдите его заново.")
+        if (not isinstance(after, str) or not before.strip() or not after.strip()
+                or len(after) > 32000 or any(ord(c) < 32 and c != "\t" for c in after)):
+            raise ValueError("Укажите текст одного абзаца до 32 000 знаков без переносов строк.")
+        if after.strip() == before.strip():
+            raise ValueError("Текст не изменился. Введите исправленный вариант абзаца.")
+        if any(t["index"] == index for key, t in state["targets"].items() if key != str(ri)):
+            raise ValueError("Для этого абзаца уже есть задание в другом замечании. Сверьте оба замечания.")
+        target = dict(index=index, place=blocks[index][0], before=before, after=after)
+        if state["targets"].get(str(ri)) == target:
+            raise ValueError("Это задание уже сохранено.")
+        state["targets"][str(ri)] = evt["target"] = target
+    previous = state.pop("result", None)
+    if previous:
+        evt["superseded"] = previous["id"]
+    return _save(project, body, folder, state, evt)
+
+
+def _draft(src, dst, plan):
+    """Только простой абзац. Внутренние файлы и форматирование Word не пересобираем."""
+    from lxml import etree
+    from .docx_compare import compare_docx
+
+    w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    targets = [row for row in plan if "_target_index" in row]
+    if not targets:
+        raise ValueError("Сначала выберите абзац и сохраните исправленный текст в карточке.")
+    with zipfile.ZipFile(src) as book:
+        tree = etree.fromstring(book.read("word/document.xml"), parser=etree.XMLParser(
+            resolve_entities=False, no_network=True, load_dtd=False))
+        paragraphs = list(tree.find(w+"body").iter(w+"p"))
+        for row in targets:
+            para = paragraphs[row["_target_index"]]
+            parts = list(para.iter(w+"t"))
+            before, after = row["was"], row["shall"]
+            failure = (f"№{row['number']}. В абзаце есть сложное оформление. "
+                       "Создайте обычную рабочую копию и внесите изменения в Word вручную.")
+            if (not parts or "".join(t.text or "" for t in parts) != before or "\t" in after
+                    or any(elem.tag not in (w+"r", w+"pPr") for elem in para)
+                    or any(child.tag not in (w+"t", w+"rPr") for run in para.findall(w+"r") for child in run)):
+                raise ValueError(failure)
+            # Участок между общими началом и концом должен лежать в одном w:t.
+            left = 0
+            while left < min(len(before), len(after)) and before[left] == after[left]:
+                left += 1
+            right = 0
+            while right < min(len(before), len(after)) - left and before[-right-1] == after[-right-1]:
+                right += 1
+            end = len(before) - right
+            offset = 0
+            for part in parts:
+                s = part.text or ""
+                if offset <= left <= end <= offset + len(s):
+                    part.text = s[:left-offset] + after[left:len(after)-right] + s[end-offset:]
+                    if part.text != part.text.strip():
+                        part.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                    break
+                offset += len(s)
+            else:
+                raise ValueError(failure)
+        with zipfile.ZipFile(dst, "w") as archive:
+            for info in book.infolist():
+                payload = (etree.tostring(tree, encoding="UTF-8", xml_declaration=True, standalone=True)
+                           if info.filename == "word/document.xml" else book.read(info))
+                archive.writestr(info, payload)
+    checked = compare_docx(src, dst, plan)
+    for row, item in zip(plan, checked["rows"]):
+        if "_target_index" in row and not item["match"]:
+            raise ValueError(f"№{row['number']}. {item['reason']} Внесите правку в отдельной копии вручную.")
+    if checked["changes"] != len(targets):
+        raise ValueError("Обнаружены незапланированные изменения. Проверьте копию вручную.")
+
+
+def _history(folder, vol, current_id):
+    """Поиск по тому внутри объекта, в том числе после импорта под новым именем."""
+    parent = folder.parent
+    if not parent.is_dir():
+        return []
+    items = []
+    for sub in parent.iterdir():
+        if not re.fullmatch(r"[a-f0-9]{20}_[0-9]+", sub.name):
+            continue
+        try:
+            check_directory(sub)
+            path = sub / "review.json"
+            if not path.is_file() or path.is_symlink():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+            checksum = data.pop("checksum")
+            if data["volume"] != vol["volume"] or checksum != _digest(data):
+                continue
+            versions = {}
+            for event in data["events"]:
+                fid = event.get("file", "")
+                if event["action"] == "compare" and re.fullmatch("[a-f0-9]{32}", fid):
+                    versions[fid] = dict(id=fid, at=event["at"], name=event["name"],
+                                         changes=event["changes"], matches=event["matches"],
+                                         comments=[], current=sub == folder and fid == current_id,
+                                         sha256=event["sha256"], folder=sub, decisions={})
+                elif event["action"] in ("accept", "revoke") and fid in versions:
+                    accepted = event["action"] == "accept"
+                    moment = datetime.fromisoformat(event["at"]).strftime("%d.%m.%Y %H:%M:%S")
+                    line = f"№{event['number']} · {moment} · " + ("принято" if accepted else "отозвано")
+                    versions[fid]["comments"].append(line + " · " + event["comment"])
+                    versions[fid]["decisions"][event["row"]] = accepted
+            for item in versions.values():
+                item["accepted"] = sum(item.pop("decisions").values())
+                item["warning"] = ""
+                try:
+                    _returned_file(sub, item)
+                except ValueError:
+                    item.update(current=False, warning=UNAVAILABLE)
+                items.append(item)
+        except (ValueError, KeyError, AttributeError, OSError, TypeError):
+            continue
+    return sorted(reversed(items), key=lambda h: (h["current"], h["at"]), reverse=True)
+
+
+def _copy(project, body, folder, state, vol, src):
+    action = body["action"]
+    digest = _file_key(src)
+    if action == "open":
+        if not state.get("result"):
+            raise ValueError("Сначала загрузите исправленный Word.")
+        src = _returned_file(folder, state["result"])
+        digest = state["result"]["sha256"]
+    if action in ("history", "history_open"):
+        items = _history(folder, vol, (state.get("result") or {}).get("id"))
+        if action == "history":
+            return {"items": [{k: v for k, v in h.items() if k != "folder"} for h in items]}
+        selected = [h for h in items if h["id"] == body.get("history_id")]
+        if len(selected) != 1:
+            raise ValueError("Копия не найдена в истории этого тома.")
+        src = _returned_file(selected[0]["folder"], selected[0])
+        digest = selected[0]["sha256"]
+    work = project_paths(project)["root"] / "Работа в Word"
+    check_directory(work)
+    work.mkdir(exist_ok=True)
+    label = {"copy": "Для правок", "draft": "Подстановка", "open": "После сверки",
+             "history_open": "Из истории"}[action]
+    name = Path(vol["volume"]).stem[:42].rstrip(". ")
+    path = work / f"{label} · {name} · {datetime.now():%y%m%d_%H%M%S_%f}.docx"
+    if path.exists() or path.is_symlink():
+        raise ValueError("Имя копии уже занято. Повторите создание.")
+    with TemporaryDirectory(dir=work, prefix=".word-") as tmp:
+        staged = Path(tmp) / "copy.docx"
+        if action == "draft":
+            _draft(src, staged, _plan(vol))
+        else:
+            shutil.copyfile(src, staged)
+            if _file_key(staged) != digest:
+                raise ValueError(CHANGED)
+        _check_archive(staged)
+        _context(project, body)
+        if _file_key(src) != digest:
+            raise ValueError(CHANGED)
+        staged.rename(path)
+    return {"path": str(path)}
+
+
+def _upload(project, body, raw, vol, folder, state, src):
+    from .docx_compare import compare_docx
+    name = body.get("name")
+    if (not isinstance(name, str) or Path(name).name != name or not name.lower().endswith(".docx")
+            or name.startswith("~$") or len(name) > 255 or any(ord(c) < 32 for c in name)):
+        raise ValueError("Выберите сохранённый документ Word с расширением .docx.")
+    check_size(len(raw))
+    folder.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=folder, prefix=".word-") as tmp:
+        incoming = Path(tmp) / "return.docx"
+        incoming.write_bytes(raw)
+        digest = _file_key(incoming)
+        old = state.get("result")
+        if old and old["sha256"] == digest and not vol["returned"]["warning"]:
+            raise ValueError("Эта редакция уже сверена. Прежние решения сохранены.")
+        _check_archive(incoming)
+        checked = compare_docx(src, incoming, _plan(vol))
+        if not checked["changes"]:
+            raise ValueError("Текст не изменился. Проверьте, что выбрана исправленная копия.")
+        for item in checked["rows"]:
+            item.update(accepted=False, decision_revision=0, comment="", decided_at="")
+        state["result"] = dict(checked, id=uuid4().hex, name=name, at=_now(), sha256=digest,
+                               targets_key=_digest(state["targets"]))
+        event = dict(action="compare", name=name, file=state["result"]["id"], sha256=digest,
+                     changes=checked["changes"], matches=sum(item["match"] for item in checked["rows"]))
+        return _save(project, body, folder, state, event, upload=incoming)
+
+
+def process(project, body, raw=None):
+    """Сервер сериализует изменения внутри объекта межпроцессным замком томов."""
+    rep, vol, folder = _context(project, body)
+    src = Path(vol["output_path"])
+    state = _read_state(folder, rep["review_release"], vol)
+    if raw is not None:
+        return _upload(project, body, raw, vol, folder, state, src)
+    action = body.get("action")
+    if action in ("copy", "open", "draft", "history", "history_open"):
+        return _copy(project, body, folder, state, vol, src)
+    if action in ("search", "target", "clear"):
+        return _choose(project, body, vol, state, folder, src)
+    if action not in ("accept", "revoke"):
+        raise ValueError("Неизвестное действие со сверкой Word.")
+    ri = _row(vol, body)
+    result = state.get("result")
+    if not result or vol["returned"]["warning"]:
+        raise ValueError(UNAVAILABLE)
+    item = result["rows"][ri]
+    if not item["match"]:
+        raise ValueError("Принять можно только точное совпадение в нужном месте.")
+    if (type(body.get("decision_revision")) is not int
+            or body["decision_revision"] != item["decision_revision"]
+            or item["accepted"] == (action == "accept")):
+        raise ValueError(CHANGED)
+    comment = body.get("comment")
+    _validate_note("reviewed", comment)
+    item.update(accepted=action == "accept", decision_revision=item["decision_revision"]+1,
+                comment=comment.strip(), decided_at=_now())
+    event = dict(action=action, row=ri, number=body["number"], file=result["id"],
+                 comment=item["comment"], decision_revision=item["decision_revision"])
+    return _save(project, body, folder, state, event)
