@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ..paths import project_paths
-from ..ingest.sections import classify_filename, detect_version_hint
+from ..ingest.sections import classify_filename, detect_version_hint, section_scheme
 from ..ingest.dedup import simhash_similarity, minhash_similarity
 
 
@@ -204,14 +204,21 @@ def analyze_versions(project: str, *, object_type: str = "площадной") -
     """
     paths = project_paths(project)
     up = paths["uploads"]
+    from ..ingest.inventory import load_inventory
+    from ..index.indexer import read_state
+    inv = load_inventory(project) or {}
+    scheme = section_scheme(read_state(project), inv)
+    overrides = inv.get("overrides") or {}
     groups: dict[str, dict[str, Any]] = {}
     if up.exists():
         for fp in sorted(up.rglob("*")):
             if not fp.is_file():
                 continue
             name = fp.name
-            cls = classify_filename(name, object_type, top=1)
-            section = cls[0]["code"] if cls else "UNKNOWN"
+            cls = classify_filename(name, object_type, top=1, scheme=scheme)
+            section = overrides.get(str(fp.relative_to(up)))
+            if not section or section == "UNKNOWN":
+                section = cls[0]["code"] if cls else "UNKNOWN"
             base = _base_name(name)
             gkey = f"{section}::{base}"
             rank, label = _version_rank(name)

@@ -377,7 +377,8 @@ class Config:
 
     # --- ИИ: маршрутизация провайдер/модель --------------------------------
     def default_provider(self) -> str:
-        return self.get("ai.default_provider", "deepseek")
+        from .core.local_ai import local_only
+        return "ollama" if local_only(self) else self.get("ai.default_provider", "deepseek")
 
     def resolve_provider(self, module: str | None = None) -> str:
         # ТЗ 31.07: «использовать 1 модель во всех местах, а то путаница и
@@ -482,7 +483,8 @@ def load_config() -> Config:
         tries = 1 if _sig is not None and _UNREAD_SIG.get(str(path)) == _sig else 6
         for attempt in range(tries):
             try:
-                raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+                content = path.read_text(encoding="utf-8")
+                raw = yaml.safe_load(content)
                 if raw is None:
                     if attempt < 3:             # пустой файл: возможно, его как раз переписывают — перечитать
                         time.sleep(0.1)
@@ -504,6 +506,10 @@ def load_config() -> Config:
             _UNREAD_SIG.pop(str(path), None)
     cfg = Config(_deep_merge(DEFAULT_CONFIG, user))
     cfg.unread = unread
+    cfg.policy_path = path  # фоновые задачи сверяют смену режима перед отправкой
+    if not unread and "content" in locals():
+        from hashlib import sha256
+        cfg.policy_signature = sha256(content.encode("utf-8")).digest()
     return cfg
 
 

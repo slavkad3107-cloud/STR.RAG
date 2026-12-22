@@ -1808,6 +1808,7 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
     реальной базе отдельно от генерации). → {hits_per, tv_by_idx, vol_hits_by_idx, oos_map, oos_files, oos_by_num,
     passport}; hits_per[k] — все найденные фрагменты замечания k с метками, в контекст ответа их отбирает
     _select_context."""
+    from ..retrieval.hybrid import _num_setting
     retr = HybridRetriever(cfg)
     global _GAPS_CUR
     gaps: dict[int, list[str]] = {}             # v0.62, D-16: сбои прицельного поиска по замечаниям
@@ -1828,7 +1829,7 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
         hits_per = retr.batch_search(project, queries,
                                      sections=(None if all_sections else (src_codes or None)),
                                      exclude_sections=[_target0] if all_sections else None,
-                                     top=int(cfg.get("retrieval.top_k", 8)))
+                                     top=_num_setting(cfg, "retrieval.top_k", 8, int))
         # №10-5: к какому ТОМУ ООС относится замечание — лёгкий поиск top-1
         # только по разделу OOS (томов может быть несколько). Расширение запроса
         # не нужно; пул реранка сжат 60→16: этот пасс выбирает ЛИШЬ файл-том
@@ -1838,7 +1839,7 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
             _target = str(cfg.get("target_section", "OOS") or "OOS")
             oos_per = retr.batch_search(
                 project, queries, sections=[_target], top=1, use_expansion=False,
-                candidates=int(cfg.get("retrieval.oos_candidates", 16)))
+                candidates=_num_setting(cfg, "retrieval.oos_candidates", 16, int))
         except Exception as e:  # noqa: BLE001
             oos_per = []
             for _k in range(len(remarks)):      # v0.62, D-16
@@ -1907,6 +1908,16 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
             if vh:
                 seen_ids = {str(h.get("id")) for h in vh}
                 hits_per[_k] = vh + [h for h in hits_per[_k] if str(h.get("id")) not in seen_ids]
+    # Имя тома может не содержать номера. Лучший фрагмент служит только для адреса
+    # и цитаты «было». Не подмешиваем его в список источников проектных значений.
+    for k, row in enumerate(oos_per):
+        if not row or tv_by_idx.get(k) or k >= len(hits_per):
+            continue
+        payload = row[0].get("payload") or {}
+        if (payload.get("file") and not oos_map and len(oos_per) == len(remarks)
+                and payload.get("section") == _target):
+            item = dict(row[0], payload=dict(payload, _tag="ТОМ-АДРЕСАТ без номера"))
+            vol_hits_by_idx.setdefault(k, {})[""] = [item]
     passport = passport_text(project, oos_map)
     # ОБЯЗАТЕЛЬНЫЕ ИСТОЧНИКИ ИЗ «ОСНОВАНИЯ» (тестировщик №2, рек. 3): том,
     # названный в замечании («Раздел 3, Том 3.1.2, лист ТКР.АД-ВР19»), ищется
@@ -2305,20 +2316,21 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
 
     # 3) формируем задания для ИИ (с few-shot из памяти прошлых проектов)
     use_mem = bool(cfg.get("memory.enabled", True))
-    mem_k = int(cfg.get("memory.k", 2))
+    from ..retrieval.hybrid import _num_setting
+    mem_k = _num_setting(cfg, "memory.k", 2, int)
     jobs, ctx_sources, ctx_sel = [], [], []
     for r, hits in zip(remarks, hits_per):
         # v0.58: отбор фрагментов — свой бюджет у тома-адресата, прицельные все, общий поиск ≥ 3 (_select_context)
-        _sel = _select_context(hits, int(cfg.get("retrieval.top_k", 8)),
-                               min_general=int(cfg.get("answers.context_min_general", 3)),
-                               targeted_max=int(cfg.get("answers.context_targeted_max", 8)))
-        _sel = _fit_budget(_sel, int(cfg.get("answers.context_max_chars", 50000)),
-                           max_chars=int(cfg.get("retrieval.snippet_chars", 3000)),
-                           table_chars=int(cfg.get("retrieval.table_snippet_chars", 0)) or None,
-                           min_general=int(cfg.get("answers.context_min_general", 3)))
+        _sel = _select_context(hits, _num_setting(cfg, "retrieval.top_k", 8, int),
+                               min_general=_num_setting(cfg, "answers.context_min_general", 3, int),
+                               targeted_max=_num_setting(cfg, "answers.context_targeted_max", 8, int))
+        _sel = _fit_budget(_sel, _num_setting(cfg, "answers.context_max_chars", 50000, int),
+                           max_chars=_num_setting(cfg, "retrieval.snippet_chars", 3000, int),
+                           table_chars=_num_setting(cfg, "retrieval.table_snippet_chars", 0, int) or None,
+                           min_general=_num_setting(cfg, "answers.context_min_general", 3, int))
         ctx, srcs = _format_context(_sel, limit=len(_sel),
-                                    max_chars=int(cfg.get("retrieval.snippet_chars", 3000)),
-                                    table_chars=int(cfg.get("retrieval.table_snippet_chars", 0)) or None)
+                                    max_chars=_num_setting(cfg, "retrieval.snippet_chars", 3000, int),
+                                    table_chars=_num_setting(cfg, "retrieval.table_snippet_chars", 0, int) or None)
         ctx_sources.append((srcs, hits))
         ctx_sel.append(_sel)
         _tv = tv_by_idx.get(len(jobs), [])
@@ -2337,6 +2349,13 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                 _vb += ("СЛУЖЕБНАЯ СПРАВКА ПО ПУСКОВЫМ КОМПЛЕКСАМ (значение · источник; в тексте ответа "
                         "ссылайся на сам источник, слов «паспорт проекта» и «справка» не пиши):\n"
                         + "\n".join(_pl) + "\n")
+        _unnum = (vol_hits_by_idx.get(len(jobs)) or {}).get("") or []
+        if _unnum:
+            old = _unnum[0]
+            _vb += ("Кандидат для проверки «было» — том без номера. Используй ТОЛЬКО для дословной цитаты "
+                    "и поиска адреса, данные для «стало» из него не брать. "
+                    + str((old.get("payload") or {}).get("file") or "") + "\n"
+                    + (old.get("text") or "")[:2200] + "\n")
         _cat0 = getattr(r, "category", "") or _classify_remark(r.text)
         _own_pk = None
         if len(_tv) == 1:
@@ -2351,8 +2370,10 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         if _sheet:
             _vb += ("ЛИСТ ИСХОДНЫХ ДАННЫХ (числа для «стало» — ТОЛЬКО отсюда и из фрагментов {ПО ТЕМЕ}, {ОСНОВАНИЕ …} "
                     "и {ПРИЛОЖЕНИЕ …}; числа другого пускового комплекса не брать):\n" + _sheet + "\n")
-        if _vb:
-            _vb += "\n"
+        _vb += ("Лист исходных данных — внутренняя подсказка, ссылаться на него запрещено. "
+                "Номер таблицы указывай только по явной подписи из фрагмента проекта. "
+                "Индекс фрагмента и порядок таблицы в файле не являются её номером. "
+                "Если подписи нет, запроси сверку вместо предположения о номере.\n")
         user_msg = _USER_TMPL.format(num=r.number, remark=r.text, context=ctx or "(не найдено)",
                                      volumes_block=_vb)
         if _cat0 == "Перерасчёт":
@@ -2837,29 +2858,33 @@ def reverify_answers_locked(project: str) -> dict:
     отметка «Проверено — внести» или правка «стало», поставленная в это окно, затиралась (ревизия R, apply:
     гонка_reverify.py — mark_lost). Теперь: под замком — копия ответов и снимок полей эксперта; перепроверка — вне замка
     на копии (reverify_answers(answers=…) файл не пишет); под замком — файл перечитывается, и в него сливаются только те
-    ответы, у которых поля эксперта и отметки (REVERIFY_KEEP_KEYS) с тех пор не менялись. Сводка — как у reverify_answers,
-    плюс merged/skipped."""
+    ответы, которые с тех пор не менялись. Возвращаем число слитых ответов и пропусков, а также
+    отпечаток проверенной редакции под тем же замком для сверки непосредственно перед сборкой."""
     import copy
+    from ..output.docx_writer import _answers_key
     from .volumes import reverify_answers
     with _ANSWERS_LOCK:
         data = load_answers(project) or {}
         work = copy.deepcopy(data.get("answers", []))
         orig = copy.deepcopy(work)
-        base = {str(a.get("number")): {k: copy.deepcopy(a.get(k)) for k in REVERIFY_KEEP_KEYS} for a in work}
+        numbers = {str(a.get("number")) for a in work}
     if not work:
-        return {"checked": 0, "verified": 0, "merged": 0, "skipped": 0}
+        return {"checked": 0, "verified": 0, "merged": 0, "skipped": 0, "verified_answers": _answers_key([])}
     rv = reverify_answers(project, work)             # долго — вне замка, на копии
     merged = skipped = 0
     with _ANSWERS_LOCK:
         data = load_answers(project) or {}
-        by = {str(a.get("number")): a for a in data.get("answers", [])}
+        current = data.get("answers", [])
+        by = {str(a.get("number")): a for a in current}
+        if len(by) != len(current) or len(numbers) != len(orig):
+            raise RuntimeError("В списке есть одинаковые номера замечаний. Уточните нумерацию перед записью.")
+        # Новые, удалённые или изменённые во время проверки записи относятся уже к другой редакции.
+        skipped = len(by.keys() - numbers)
         dirty = False
         for a, o in zip(work, orig):
             num = str(a.get("number"))
             cur = by.get(num)
-            if cur is None:
-                continue
-            if all(cur.get(k) == base[num].get(k) for k in REVERIFY_KEEP_KEYS):
+            if cur == o:
                 if a != o:
                     cur.clear()
                     cur.update(a)
@@ -2869,8 +2894,10 @@ def reverify_answers_locked(project: str) -> dict:
                 skipped += 1
         if dirty:
             _save(project, data)
+        revision = _answers_key(current)
     rv = dict(rv or {})
     rv["merged"], rv["skipped"] = merged, skipped
+    rv["verified_answers"] = revision
     return rv
 
 

@@ -19,10 +19,44 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
+import shutil
 import threading
 from pathlib import Path
 
 Page = dict  # {"loc": str, "text": str, "is_table": bool}
+
+
+class ScannedPages(list):
+    """Оценка полноты сканов. Номер относится к странице файла, а не к листу в штампе."""
+
+    def __init__(self, total_pages: int, kind: str = "PDF"):
+        super().__init__()
+        self.kind = kind
+        self.total_pages = total_pages
+        self.unread_pages: dict[int, str] = {}
+
+    def problem(self) -> str:
+        if not self.unread_pages:
+            return ""
+        nums = sorted(self.unread_pages)
+        short = ", ".join(str(n) for n in nums[:12]) + ("…" if len(nums) > 12 else "")
+        reasons = set(self.unread_pages.values())
+        hints = []
+        if "limit" in reasons:
+            hints.append("увеличьте лимит страниц")
+        if "disabled" in reasons:
+            hints.append("включите OCR")
+        if "render" in reasons:
+            hints.append("проверьте открытие страниц файла")
+        if "ocr" in reasons:
+            hints.append("проверьте распознавание OCR и языковые модели")
+        return (f"{self.kind} прочитан не полностью. Пропущено {len(nums)} из {self.total_pages} стр. "
+                f"(стр. {short}). Пожалуйста, " + ", ".join(hints) + ".")
+
+    def require_complete(self) -> None:
+        if self.unread_pages:
+            raise RuntimeError(self.problem())
+
 
 # --- дисковый кэш OCR (оптимизация М1) --------------------------------------
 # OCR (pytesseract) — самая дорогая операция ingest для сканов. Кэшируем по
@@ -87,17 +121,53 @@ def _ocr_cache_put(key: str, val: str) -> None:
 _OCR_WARNED = False  # v0.62, D-07
 
 
+def _local_tessdata(lang: str) -> Path | None:
+    """Модели из локальной установки STR.RAG. Сеть и глобальные настройки Tesseract не нужны."""
+    from ..paths import data_root
+    folder = data_root() / "models" / "tessdata"
+    names = lang.split("+")
+    if all(re.fullmatch(r"[a-zA-Z0-9_]+", n) and (folder / f"{n}.traineddata").is_file() for n in names):
+        return folder
+    return None
+
+
+def _external_ocr() -> bool:
+    try:
+        import pytesseract
+        return bool(shutil.which(pytesseract.pytesseract.tesseract_cmd))
+    except Exception:  # noqa: BLE001 — встроенный движок не зависит от pytesseract
+        return False
+
+
+def _ocr_png_local(pix_bytes: bytes, lang: str, folder: Path) -> str:
+    """Встроенный Tesseract в PyMuPDF. Используем уже отрисованный PNG без второго рендера."""
+    import fitz
+    pix = fitz.Pixmap(pix_bytes)
+    if pix.alpha:
+        pix = fitz.Pixmap(pix, 0)
+    if pix.n != 3:
+        pix = fitz.Pixmap(fitz.csRGB, pix)
+    data = pix.pdfocr_tobytes(compress=False, language=lang, tessdata=str(folder))
+    with fitz.open("pdf", data) as doc:
+        return doc[0].get_text("text") or ""
+
+
 def _ocr_page(pix_bytes: bytes, lang: str) -> str:
     key = hashlib.sha256(lang.encode("utf-8") + b"\x00" + pix_bytes).hexdigest()
     cached = _ocr_cache_get(key)
-    if cached is not None:
+    if cached:
         return cached
+    folder = _local_tessdata(lang)
     try:
-        import io
-        from PIL import Image
-        import pytesseract
-        img = Image.open(io.BytesIO(pix_bytes))
-        txt = pytesseract.image_to_string(img, lang=lang) or ""
+        if folder and not _external_ocr():
+            txt = _ocr_png_local(pix_bytes, lang, folder)
+        else:
+            import io
+            from PIL import Image
+            import pytesseract
+            with Image.open(io.BytesIO(pix_bytes)) as img:
+                options = {"config": f'--tessdata-dir "{folder}"'} if folder else {}
+                txt = pytesseract.image_to_string(img, lang=lang, **options) or ""
     except Exception as e:  # noqa: BLE001
         # v0.62, D-07: сбой распознавания — в журнал индексации (один раз за процесс), а не молча
         global _OCR_WARNED
@@ -105,7 +175,8 @@ def _ocr_page(pix_bytes: bytes, lang: str) -> str:
             _OCR_WARNED = True
             print(f"[loaders] распознавание (OCR) не работает: {type(e).__name__}: {str(e)[:200]}", flush=True)
         return ""
-    _ocr_cache_put(key, txt)
+    if txt.strip():
+        _ocr_cache_put(key, txt)
     return txt
 
 
@@ -152,9 +223,31 @@ def is_garbled(text: str, *, min_len: int = 80) -> bool:
     return False
 
 
+def _ocr_key(text: str) -> str:
+    return "".join(c for c in text.casefold() if c.isalnum())
+
+
+def _bad_layer(text: str) -> bool:
+    return is_garbled(text) or _ipa_ratio(text) > 0.05 or text.count("(cid:") >= 3
+
+
+def _needs_scan_text(page, text: str) -> bool:
+    """Скан без текста либо с коротким колонтитулом. Пустая страница и логотип не требуют OCR."""
+    try:
+        images = page.get_image_info()
+        if not text.strip():
+            return bool(images)
+        area = page.rect.width * page.rect.height
+        # Несколько полос растрового изображения на листе тоже встречаются.
+        covered = sum(max(0, x1 - x0) * max(0, y1 - y0)
+                      for x0, y0, x1, y1 in (i["bbox"] for i in images))
+        return area > 0 and covered >= 0.5 * area
+    except Exception:  # noqa: BLE001 — неопределённую пустую страницу проверяем как скан
+        return not text.strip()
+
+
 def extract_pdf(path: Path, *, ocr: bool = True, min_text_chars: int = 200,
-                lang: str = "rus+eng", max_pages: int = 0) -> list[Page]:
-    pages: list[Page] = []
+                lang: str = "rus+eng", max_pages: int = 0) -> ScannedPages:
     try:
         import fitz  # PyMuPDF
     except Exception as e:  # pragma: no cover
@@ -168,15 +261,35 @@ def extract_pdf(path: Path, *, ocr: bool = True, min_text_chars: int = 200,
     # тот же вывод), порядок страниц сохраняется, OCR-кэш потокобезопасен (_OCR_LOCK).
     doc = fitz.open(str(path))
     total = doc.page_count
+    pages = ScannedPages(total)
+    embedded = bool(ocr and _local_tessdata(lang) and not _external_ocr())
     page_text: dict[int, str] = {}
     ocr_jobs: list[tuple[int, bytes]] = []
     empty_text_pages: set[int] = set()  # чистые сканы (нет текстового слоя вовсе)
     decoded_pages: set[int] = set()     # страницы с восстановленной кодировкой шрифта
     grid_tables = _PdfGridTables(path.name)   # v0.63: таблицы таких страниц по линиям сетки (PyMuPDF)
+
+    def accept_ocr(num: int, found: str) -> None:
+        found_key = _ocr_key(found)
+        if not found_key or _bad_layer(found):
+            return
+        old = page_text[num].strip()
+        if num in pages.unread_pages and old and not _bad_layer(old):
+            # Скан с текстовым штампом. Совпадение одного штампа не подтверждает чтение листа.
+            old_key = _ocr_key(old)
+            if found_key in old_key:
+                return
+            if old_key not in found_key:
+                found = old + "\n" + found
+        if _bad_layer(old) or len(found.strip()) > len(old):
+            page_text[num] = found
+        pages.unread_pages.pop(num, None)
+
     try:
         for i, page in enumerate(doc, start=1):
             # защита от «зависания» на гигантских сканах: не рендерим больше лимита
-            if max_pages and i > max_pages:
+            if max_pages > 0 and i > max_pages:
+                pages.unread_pages.update((pg, "limit") for pg in range(i, total + 1))
                 print(f"[loaders] {path.name}: лимит {max_pages} стр. — остальные "
                       f"{total - max_pages} стр. пропущены (ocr.max_pages)", flush=True)
                 break
@@ -195,11 +308,23 @@ def extract_pdf(path: Path, *, ocr: bool = True, min_text_chars: int = 200,
             page_text[i] = text
             if i in decoded_pages:
                 grid_tables.add(page, i)
-            if ocr and (len(text.strip()) < min_text_chars or is_garbled(text)):
+            short = len(text.strip()) < min_text_chars
+            required = _bad_layer(text) or ((short or not text.strip()) and _needs_scan_text(page, text))
+            if required:
+                pages.unread_pages[i] = "ocr" if ocr else "disabled"
+            # Короткий лист без растров может содержать контуры букв вместо текста.
+            # Делаем прежнюю попытку OCR, не считая ошибкой отсутствие текста на пустом листе.
+            if ocr and (required or short):
                 try:
                     pix = page.get_pixmap(dpi=200)
-                    ocr_jobs.append((i, pix.tobytes("png")))
+                    png = pix.tobytes("png")
+                    if embedded:  # PyMuPDF не потокобезопасен. Не копим все PNG тома в памяти.
+                        accept_ocr(i, _ocr_page(png, lang))
+                    else:
+                        ocr_jobs.append((i, png))
                 except Exception as e:  # noqa: BLE001 — раньше молча глоталось
+                    if required:
+                        pages.unread_pages[i] = "render"
                     print(f"[loaders] рендер стр. {i} в {path.name}: {e}", flush=True)
     finally:
         doc.close()
@@ -223,12 +348,13 @@ def extract_pdf(path: Path, *, ocr: bool = True, min_text_chars: int = 200,
 
         with ThreadPoolExecutor(max_workers=workers) as ex:
             for i, ocr_text in ex.map(_job, ocr_jobs):
-                if len(ocr_text.strip()) > len(page_text.get(i, "").strip()):
-                    page_text[i] = ocr_text
+                accept_ocr(i, ocr_text)
                 done += 1
                 if done % 20 == 0:
                     print(f"[loaders] OCR {path.name}: {done}/{len(ocr_jobs)}…", flush=True)
 
+    if pages.unread_pages:
+        print(f"[loaders] {path.name}: {pages.problem()}", flush=True)
     for i in sorted(page_text):
         if page_text[i].strip():
             pages.append({"loc": f"стр. {i}", "text": page_text[i], "is_table": False})
@@ -242,7 +368,7 @@ def extract_pdf(path: Path, *, ocr: bool = True, min_text_chars: int = 200,
         import pdfplumber
         with pdfplumber.open(str(path)) as pdf:
             for i, page in enumerate(pdf.pages, start=1):
-                if max_pages and i > max_pages:
+                if max_pages > 0 and i > max_pages:
                     break
                 if i in empty_text_pages or i in decoded_pages:
                     # у страниц с битым шрифтом pdfplumber отдаёт ячейки как
@@ -427,16 +553,23 @@ def extract_file(path: Path, *, ocr: bool = True, min_text_chars: int = 200,
         try:
             import io as _io
             from PIL import Image, ImageSequence
-            pages_out: list[Page] = []
             with Image.open(str(path)) as im:
-                frames = list(ImageSequence.Iterator(im))
-                for fi, frame in enumerate(frames, start=1):
+                total = getattr(im, "n_frames", 1)
+                pages_out = ScannedPages(total, ext.lstrip(".").upper())
+                # PIL переиспользует один объект кадра. list(Iterator(...)) оставлял
+                # на каждой странице текст последнего листа многостраничного TIFF.
+                for fi, frame in enumerate(ImageSequence.Iterator(im), start=1):
+                    if max_pages > 0 and fi > max_pages:
+                        pages_out.unread_pages.update((pg, "limit") for pg in range(fi, total + 1))
+                        break
                     buf = _io.BytesIO()
                     frame.convert("RGB").save(buf, format="PNG")
                     txt = _ocr_page(buf.getvalue(), lang)
-                    if txt.strip():
-                        loc = (f"стр. {fi}" if len(frames) > 1 else "изображение")
+                    if _ocr_key(txt) and not _bad_layer(txt):
+                        loc = (f"стр. {fi}" if total > 1 else "изображение")
                         pages_out.append({"loc": loc, "text": txt, "is_table": False})
+                    else:
+                        pages_out.unread_pages[fi] = "ocr"
             return pages_out
         except Exception as e:  # noqa: BLE001
             print(f"[loaders] OCR изображения {path.name}: {e}", flush=True)

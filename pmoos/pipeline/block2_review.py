@@ -20,7 +20,7 @@ from ..config import Config, load_config
 from ..paths import project_paths
 from ..core.ai_providers import batch_chat
 from ..core.json_utils import extract_json_safe
-from ..normatives.engine import check_text
+from ..normatives.engine import answer_text, check_text
 from .block1_answers import load_answers
 from .consistency import extract_entities
 
@@ -96,9 +96,7 @@ def run_block2(project: str, cfg: Config | None = None, *, progress=None) -> dic
     # авто-проверка нормативов до запросов к ИИ
     jobs, prechecks = [], []
     for a in items:
-        # (a.get(...) or "") — в старых answers.json (до v0.26) поля могли быть null
-        text = ((a.get("user_answer") or a.get("answer") or "")
-                + "\n" + (a.get("correction") or ""))
+        text = answer_text(a)
         ncheck = check_text(text)
         prechecks.append(ncheck)
         jobs.append([

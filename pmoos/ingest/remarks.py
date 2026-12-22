@@ -169,10 +169,12 @@ def load_remarks(path: Path, cfg: Config) -> list[Remark]:
         return remarks
 
     # fallback: вытащить весь текст и разобрать через ИИ
-    from .loaders import extract_file
+    from .loaders import ScannedPages, extract_file
     pages = extract_file(path, ocr=bool(cfg.get("ocr.enabled", True)),
                          min_text_chars=int(cfg.get("ocr.min_text_chars", 200)),
                          lang=cfg.get("ocr.lang", "rus+eng"))
+    if isinstance(pages, ScannedPages):
+        pages.require_complete()
     full = "\n".join(p["text"] for p in pages)
     # пробуем простую нумерацию "1." / "1)" перед ИИ
     simple = _split_numbered(full)

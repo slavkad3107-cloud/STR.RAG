@@ -16,8 +16,10 @@ venv НЕ копируется: он общий (%USERPROFILE%\\.pmoos-rag\\venv
 """
 from __future__ import annotations
 
+import hashlib
 import shutil
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -25,23 +27,35 @@ APP = Path(__file__).resolve().parent.parent   # папка приложения
 sys.path.insert(0, str(APP))
 from pmoos import __version__, __codename__     # noqa: E402
 
-# каталоги/файлы, которые в релиз НЕ попадают
+# Поставляем только исходники и штатные ресурсы. Имя случайного документа,
+# копии ключей или выгрузки может быть любым, чёрного списка недостаточно.
+SOURCE_DIRS = {"app", "modules", "pmoos", "scripts", "tests"}
+ROOT_FILES = {
+    ".env.example", ".gitattributes", ".gitignore", "README.md", "config.example.yaml",
+    "docker-compose.yml", "install.bat", "install.sh", "requirements-dev.txt",
+    "requirements.txt", "run.sh", "run_module.bat", "run_tests.bat", "setup_models.py",
+    "СТРОЙРАГ.bat", "база_в_облако.bat", "база_из_облака.bat", "собрать_релиз.bat",
+}
+DATA_FILES = {"data/normatives.yaml", "data/entities/equipment.yaml",
+              "data/entities/pollutants.yaml", "data/entities/waste.yaml"}
 SKIP_DIRS = {"__pycache__", ".git", ".venv", "venv", "pip-cache", "releases",
-             ".pytest_cache", ".ruff_cache", "models"}
-SKIP_EXT = {".pyc", ".pyo", ".log", ".zip"}
-SKIP_NAMES = {".env"}  # ключи не распространяем (в релизе только .env.example)
+             ".pytest_cache", ".ruff_cache", "models", "_runtime_history",
+             ".pmoos-rag", "projects", "qdrant", "exports", ".hf", ".cache", "wheelhouse",
+             "out", "tmp_uploads", "corr_sources", "remarks", "backup", "_trash"}
 
 
 def _keep(p: Path) -> bool:
-    if any(part in SKIP_DIRS for part in p.parts):
+    if any(part.lower() in SKIP_DIRS for part in p.parts):
         return False
-    if p.suffix.lower() in SKIP_EXT or p.name in SKIP_NAMES:
+    if len(p.parts) == 1:
+        return p.name in ROOT_FILES
+    if p.name.startswith("."):
         return False
-    # любые копии файла ключей (.env.bak, .env.backup-2026-…, .env.local) — тоже ключи;
-    # в выпуск идёт только образец .env.example
-    if p.name.lower().startswith(".env") and p.name != ".env.example":
-        return False
-    return True
+    if p.as_posix() in DATA_FILES:
+        return True
+    if p.parts[:2] == ("app", "gui") and p.suffix in {".html", ".js", ".css", ".svg", ".png"}:
+        return True
+    return p.parts[0] in SOURCE_DIRS and p.suffix == ".py"
 
 
 def build() -> Path:
@@ -70,14 +84,43 @@ def build() -> Path:
     folder = rel_dir / top                 # РАСПАКОВАННАЯ папка релиза (запускать из неё)
     zip_out = rel_dir / f"{top}.zip"        # zip рядом (перенос/архив)
 
-    # 1) собрать файлы релиза (без мусора/venv/ключей)
-    files = [p for p in sorted(APP.rglob("*"))
-             if p.is_file() and _keep(p.relative_to(APP))]
+    # Не меняем рабочую папку до успешной проверки новой сборки и её ZIP.
+    with tempfile.TemporaryDirectory(prefix="_build-", dir=rel_dir) as work:
+        staged = Path(work) / top
+        archive = Path(work) / zip_out.name
+        count = _stage(showcase, staged, archive)
+        old = None
+        if folder.exists():
+            old = Path(tempfile.mkdtemp(prefix="_previous-", dir=rel_dir)) / top
+            folder.rename(old)
+        try:
+            staged.rename(folder)
+            try:
+                archive.replace(zip_out)
+            except OSError:
+                folder.rename(staged)
+                raise
+        except OSError:
+            if old is not None:
+                old.rename(folder)
+            raise
+    size_mb = zip_out.stat().st_size / 2**20
+    print(f"Собран релиз v{__version__} «{__codename__}» ({count} файлов):")
+    print(f"  папка (запускать отсюда): {folder}\\СТРОЙРАГ.bat")
+    print(f"  архив (перенос):          {zip_out.name}  ({size_mb:.1f} МБ)")
+    if old is not None:
+        print(f"  прежняя сборка:           {old}")
+    return folder
 
-    # 2) распакованная папка. НЕ сносим её целиком: OneDrive держит файлы, и
-    #    rmtree падал PermissionError ПОСРЕДИ удаления — оставался БИТЫЙ релиз
-    #    (пропадал app/hub.py, приложение не запускалось). Теперь копируем
-    #    поверх с повторами, а лишнее удаляем по одному файлу.
+
+def _stage(showcase: Path | None, folder: Path, zip_out: Path) -> int:
+    top = folder.name
+    candidates = (APP / name for name in sorted(ROOT_FILES | DATA_FILES))
+    sources = (p for d in sorted(SOURCE_DIRS) for p in (APP / d).rglob("*"))
+    files = [p for p in sorted([*candidates, *sources])
+             if p.is_file() and not p.is_symlink() and _keep(p.relative_to(APP))]
+
+    # Занятые OneDrive файлы копируем с повторами.
     import time as _t
     expected: set[Path] = set()
     failed: list[str] = []
@@ -108,20 +151,14 @@ def build() -> Path:
             summary = None
     else:
         summary = None
-    if folder.exists():                 # снести устаревшее из прошлой сборки
-        for old in sorted(folder.rglob("*"), reverse=True):
-            try:
-                rel_old = old.relative_to(folder)
-                if old.is_file() and rel_old not in expected:
-                    old.unlink()
-                elif old.is_dir() and not any(old.iterdir()):
-                    old.rmdir()
-            except OSError:
-                pass                    # занято — не критично, перезапишется
-
     # 3) ПРОВЕРКА ЦЕЛОСТНОСТИ: релиз без этих файлов не запустится
     must = ["app/gui/server.py", "app/gui/index.html", "pmoos/__init__.py",
-            "СТРОЙРАГ.bat"]
+            "СТРОЙРАГ.bat", "install.bat", "setup_models.py", "requirements.txt",
+            "scripts/check_install.py", "scripts/install_runtime.py", ".env.example",
+            "config.example.yaml", "pmoos/paths.py", "pmoos/projects.py",
+            "pmoos/core/local_ai.py", "pmoos/organization_names.py", "pmoos/table_refs.py",
+            "pmoos/pipeline/value_units.py", "pmoos/ingest/loaders.py",
+            "pmoos/output/uprza_import.py", *sorted(DATA_FILES)]
     missing = [m for m in must if not (folder / m).exists()]
     if missing or failed:
         print("ОШИБКА СБОРКИ: релиз НЕПОЛНЫЙ.")
@@ -138,18 +175,20 @@ def build() -> Path:
         print("  Пересохраните их с переводами строк Windows (CRLF) и соберите снова.")
         raise SystemExit(2)
 
-    # 3) zip рядом (та же структура, верхняя папка = имя версии)
+    # В архив попадают ровно проверенные копии. Исходники могут уже измениться.
+    manifest = Path("MANIFEST.sha256")
+    (folder / manifest).write_text("".join(
+        f"{hashlib.sha256((folder / p).read_bytes()).hexdigest()}  {p.as_posix()}\n"
+        for p in sorted(expected)
+    ), encoding="utf-8")
+    expected.add(manifest)
     with zipfile.ZipFile(zip_out, "w", zipfile.ZIP_DEFLATED) as z:
-        for p in files:
-            z.write(p, f"{top}/{p.relative_to(APP).as_posix()}")
-        if summary is not None:
-            z.write(summary, f"{top}/{summary.name}")
-
-    size_mb = zip_out.stat().st_size / 2**20
-    print(f"Собран релиз v{__version__} «{__codename__}» ({len(files)} файлов):")
-    print(f"  папка (запускать отсюда): {folder}\\СТРОЙРАГ.bat")
-    print(f"  архив (перенос):          {zip_out.name}  ({size_mb:.1f} МБ)")
-    return folder
+        for rel in sorted(expected):
+            z.write(folder / rel, f"{top}/{rel.as_posix()}")
+    with zipfile.ZipFile(zip_out) as z:
+        if z.testzip() is not None or len(z.namelist()) != len(expected):
+            raise RuntimeError("Архив выпуска не прошёл проверку.")
+    return len(expected)
 
 
 def bat_lf_problems(root: Path) -> list[str]:

@@ -1,156 +1,119 @@
 @echo off
+setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
-REM ---- Robust against slow / unreliable internet (pythonhosted read timeouts) ----
-set PIP_DEFAULT_TIMEOUT=120
-echo ============================================================
-echo   STR.RAG - install (Windows)
-echo ============================================================
-
+set "PYTHONHOME="
+set "PYTHONPATH="
+set "PYTHONNOUSERSITE=1"
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
+set "PYTHONDONTWRITEBYTECODE=1"
+set "PIP_DEFAULT_TIMEOUT=120"
+if "%~1"=="--worker" goto WORKER
+echo STR.RAG - ÑƒÑÑ‚Ð°Ð½Ð¾Ð²ÐºÐ° Ð¸ Ð¿Ñ€Ð¾Ð²ÐµÑ€ÐºÐ°
+echo ÐŸÐµÑ€ÐµÐ´ Ð¾Ð±Ð½Ð¾Ð²Ð»ÐµÐ½Ð¸ÐµÐ¼ Ð·Ð°ÐºÑ€Ð¾Ð¹Ñ‚Ðµ Ð·Ð°Ð¿ÑƒÑ‰ÐµÐ½Ð½ÑƒÑŽ Ð¿Ñ€Ð¾Ð³Ñ€Ð°Ð¼Ð¼Ñƒ.
 where python >nul 2>nul
 if errorlevel 1 goto NOPY
+python -B scripts\install_runtime.py %*
+set "RESULT=%ERRORLEVEL%"
+if not "%RESULT%"=="0" echo Ð£ÑÑ‚Ð°Ð½Ð¾Ð²ÐºÐ° Ð½Ðµ Ð·Ð°Ð²ÐµÑ€ÑˆÐµÐ½Ð°. ÐŸÑ€Ð¾Ð²ÐµÑ€ÑŒÑ‚Ðµ ÑÐ¾Ð¾Ð±Ñ‰ÐµÐ½Ð¸Ñ Ð²Ñ‹ÑˆÐµ.
+pause
+exit /b %RESULT%
 
-echo.
-echo [1/5] Shared environment in the DATA folder ...
+:NOPY
+echo Ð£ÑÑ‚Ð°Ð½Ð¾Ð²Ð¸Ñ‚Ðµ 64-Ñ€Ð°Ð·Ñ€ÑÐ´Ð½Ñ‹Ð¹ Python 3.10-3.12 Ñ python.org Ð¸ Ð¾Ñ‚Ð¼ÐµÑ‚ÑŒÑ‚Ðµ Add Python to PATH.
+pause
+exit /b 1
+
+:WORKER
+if not defined STRRAG_REUSE exit /b 1
 set "PMOOS_DATA=%PMOOS_DATA_DIR%"
 if "%PMOOS_DATA%"=="" set "PMOOS_DATA=%USERPROFILE%\.pmoos-rag"
-if not exist "%PMOOS_DATA%" mkdir "%PMOOS_DATA%"
-set "PIP_CACHE_DIR=%PMOOS_DATA%\pip-cache"
 set "VENV=%PMOOS_DATA%\venv"
-echo     venv:      %VENV%
-echo     pip cache: %PIP_CACHE_DIR%
-echo     New app versions REUSE this - nothing is downloaded twice.
-if exist "%VENV%\Scripts\activate.bat" goto VENVOK
-python -m venv "%VENV%"
-:VENVOK
+set "PIP_CACHE_DIR=%PMOOS_DATA%\pip-cache"
 set "VPY=%VENV%\Scripts\python.exe"
+echo [1/5] ÐžÐºÑ€ÑƒÐ¶ÐµÐ½Ð¸Ðµ STR.RAG Ð² "%VENV%"
+if "%STRRAG_REUSE%"=="1" goto MODELS
+python -m venv "%VENV%"
+if errorlevel 1 goto VENVFAIL
 if not exist "%VPY%" goto VENVFAIL
 "%VPY%" -c "import sys" >nul
 if errorlevel 1 goto VENVFAIL
-REM D-11: stamp is written again ONLY after a successful import check
-if exist "%VENV%\requirements.sha256" del "%VENV%\requirements.sha256" >nul 2>nul
-call "%VENV%\Scripts\activate.bat"
-
-echo.
-echo [2/5] Upgrading pip ...
-"%VPY%" -m pip install --upgrade pip --timeout 30 --retries 2
-
-echo.
-echo [3/5] Installing PyTorch (CPU build - works on any computer) ...
-echo     Small download, no NVIDIA drivers needed. GPU users: see README, section GPU.
-"%VPY%" -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu --timeout 180 --retries 10
+if "%STRRAG_OFFLINE_INSTALL%"=="1" goto LOCALPACKAGES
+echo [2/5] Ð£ÑÑ‚Ð°Ð½Ð¾Ð²ÐºÐ° PyTorch
+"%VPY%" -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu --timeout 180 --retries 3
 if not errorlevel 1 goto TORCHOK
-echo WARNING: CPU torch index failed. Trying default PyPI ...
-"%VPY%" -m pip install torch==2.6.0 --timeout 180 --retries 10
+"%VPY%" -m pip install torch==2.6.0 --timeout 180 --retries 3
+if errorlevel 1 goto PACKAGEFAIL
 :TORCHOK
-
-echo.
-echo [4/5] Installing dependencies (NumPy + the rest) ...
-echo     Attempt 1: default index, fail-fast ...
+echo [3/5] Ð£ÑÑ‚Ð°Ð½Ð¾Ð²ÐºÐ° Ð±Ð¸Ð±Ð»Ð¸Ð¾Ñ‚ÐµÐº
 "%VPY%" -m pip install --prefer-binary --timeout 60 --retries 2 -r requirements.txt
 if not errorlevel 1 goto DEPSOK
-
-echo.
-echo     Default index (pythonhosted) is unreliable on this network.
-echo     Switching to a reliable mirror for ALL remaining downloads ...
-set PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
-set PIP_TRUSTED_HOST=pypi.tuna.tsinghua.edu.cn
-
-echo     Attempt 2: same packages from the mirror ...
-"%VPY%" -m pip install --prefer-binary --timeout 120 --retries 10 -r requirements.txt
-if not errorlevel 1 goto DEPSOK
-
-echo.
-echo     Attempt 3: installing packages ONE BY ONE from the mirror (kept on success) ...
-for /f "usebackq eol=# tokens=1 delims= " %%P in ("requirements.txt") do (
-  echo        package: %%P
-  "%VPY%" -m pip install --prefer-binary --timeout 120 --retries 10 "%%P"
-)
+echo ÐŸÐ¾Ð²Ñ‚Ð¾Ñ€ Ñ Ð·ÐµÑ€ÐºÐ°Ð»Ð° PyPI
+"%VPY%" -m pip install --index-url https://pypi.tuna.tsinghua.edu.cn/simple --prefer-binary --timeout 120 --retries 3 -r requirements.txt
+if errorlevel 1 goto PACKAGEFAIL
+goto DEPSOK
+:LOCALPACKAGES
+if not defined STRRAG_WHEELHOUSE goto PACKAGEFAIL
+echo [2-3/5] Ð£ÑÑ‚Ð°Ð½Ð¾Ð²ÐºÐ° Ñ‚Ð¾Ð»ÑŒÐºÐ¾ Ð¸Ð· Ð»Ð¾ÐºÐ°Ð»ÑŒÐ½Ñ‹Ñ… Ñ„Ð°Ð¹Ð»Ð¾Ð² "%STRRAG_WHEELHOUSE%"
+"%VPY%" -m pip --disable-pip-version-check install --no-index --no-cache-dir --no-compile --only-binary=:all: --find-links "%STRRAG_WHEELHOUSE%" torch==2.6.0 -r requirements.txt
+if errorlevel 1 goto LOCALFAIL
 :DEPSOK
-echo.
-echo Checking that the key packages import ...
+echo [4/5] ÐŸÑ€Ð¾Ð²ÐµÑ€ÐºÐ° ÑÐ¾ÑÑ‚Ð°Ð²Ð°, Ð²ÐµÑ€ÑÐ¸Ð¹ Ð¸ ÑÐ¾Ð²Ð¼ÐµÑÑ‚Ð¸Ð¼Ð¾ÑÑ‚Ð¸ Ð±Ð¸Ð±Ð»Ð¸Ð¾Ñ‚ÐµÐº
 "%VPY%" -c "import torch, qdrant_client, fitz, docx, yaml, sentence_transformers, rank_bm25, openpyxl"
 if errorlevel 1 goto DEPSFAIL
-REM Ð¨Ñ‚Ð°Ð¼Ð¿ Ð·Ð°Ð²Ð¸ÑÐ¸Ð¼Ð¾ÑÑ‚ÐµÐ¹: STROYRAG.bat (the Cyrillic-named launcher in this folder) ÑÑ€Ð°Ð²Ð½Ð¸Ð²Ð°ÐµÑ‚ Ñ…ÑÑˆ requirements.txt Ñ ÑÑ‚Ð¸Ð¼ Ñ„Ð°Ð¹Ð»Ð¾Ð¼
-REM Ð¸ Ð¿Ñ€Ð¸ Ñ€Ð°ÑÑ…Ð¾Ð¶Ð´ÐµÐ½Ð¸Ð¸ Ð¿Ñ€ÐµÐ´ÑƒÐ¿Ñ€ÐµÐ¶Ð´Ð°ÐµÑ‚, Ñ‡Ñ‚Ð¾ Ð½ÑƒÐ¶ÐµÐ½ Ð¿Ð¾Ð²Ñ‚Ð¾Ñ€Ð½Ñ‹Ð¹ install.bat.
+"%VPY%" -m pip check
+if errorlevel 1 goto DEPSFAIL
+"%VPY%" -B scripts\check_install.py
+if errorlevel 1 goto DEPSFAIL
+:MODELS
+if "%STRRAG_PACKAGES_ONLY%"=="1" goto PACKAGESOK
+echo [5/5] ÐŸÑ€Ð¾Ð²ÐµÑ€ÐºÐ° Ð»Ð¾ÐºÐ°Ð»ÑŒÐ½Ñ‹Ñ… Ð¼Ð¾Ð´ÐµÐ»ÐµÐ¹ Ð¿Ð¾Ð¸ÑÐºÐ° Ð¸ ÑÐ·Ñ‹ÐºÐ¾Ð² Ñ€Ð°ÑÐ¿Ð¾Ð·Ð½Ð°Ð²Ð°Ð½Ð¸Ñ
+"%VPY%" -B setup_models.py --with-ocr --skip-download
+if not errorlevel 1 goto MODELSOK
+if "%STRRAG_OFFLINE_INSTALL%"=="1" goto MODELFAIL
+echo Ð”Ð»Ñ Ð¿Ð¾Ð´Ð³Ð¾Ñ‚Ð¾Ð²ÐºÐ¸ Ð¼Ð¾Ð´ÐµÐ»ÐµÐ¹ Ð¿Ð¾Ñ‚Ñ€ÐµÐ±ÑƒÐµÑ‚ÑÑ Ð¸Ð½Ñ‚ÐµÑ€Ð½ÐµÑ‚ Ð¸ Ð½ÐµÑÐºÐ¾Ð»ÑŒÐºÐ¾ Ð³Ð¸Ð³Ð°Ð±Ð°Ð¹Ñ‚ Ð½Ð° Ð´Ð¸ÑÐºÐµ.
+"%VPY%" -B setup_models.py --with-ocr
+if errorlevel 1 goto MODELFAIL
+goto MODELSOK
+:LOCALFAIL
+echo Ð£ÑÑ‚Ð°Ð½Ð¾Ð²ÐºÐ° Ð¸Ð· Ð»Ð¾ÐºÐ°Ð»ÑŒÐ½Ð¾Ð¹ Ð¿Ð°Ð¿ÐºÐ¸ Ð½Ðµ Ð·Ð°Ð²ÐµÑ€ÑˆÐµÐ½Ð°. ÐŸÑ€Ð¾Ð²ÐµÑ€ÑŒÑ‚Ðµ ÐºÐ¾Ð¼Ð¿Ð»ÐµÐºÑ‚ Ð¿Ð°ÐºÐµÑ‚Ð¾Ð² Ð¸ Ð²ÐµÑ€ÑÐ¸ÑŽ Python.
+exit /b 1
+
+:PACKAGESOK
+echo Ð‘Ð¸Ð±Ð»Ð¸Ð¾Ñ‚ÐµÐºÐ¸ ÑƒÑÑ‚Ð°Ð½Ð¾Ð²Ð»ÐµÐ½Ñ‹ Ð¸ Ð¿Ñ€Ð¾Ð²ÐµÑ€ÐµÐ½Ñ‹. ÐœÐ¾Ð´ÐµÐ»Ð¸ Ð½Ðµ Ð¿Ñ€Ð¾Ð²ÐµÑ€ÑÐ»Ð¸ÑÑŒ.
+exit /b 0
+
+:MODELSOK
+if "%STRRAG_OFFLINE_INSTALL%"=="1" exit /b 0
+if not exist "%PMOOS_DATA%\.env" if exist .env copy .env "%PMOOS_DATA%\.env" >nul
+if not exist "%PMOOS_DATA%\.env" copy .env.example "%PMOOS_DATA%\.env" >nul
+if not exist "%PMOOS_DATA%\.env" goto PACKAGEFAIL
 set "REQHASH="
-for /f "skip=1 tokens=1" %%h in ('certutil -hashfile requirements.txt SHA256 2^>nul') do if not defined REQHASH set "REQHASH=%%h"
+for /f "tokens=1" %%h in ('python -B scripts\check_install.py --hash') do set "REQHASH=%%h"
+if not defined REQHASH goto PACKAGEFAIL
 if defined REQHASH >"%VENV%\requirements.sha256" echo %REQHASH%
-
-echo.
-echo [5/5] Downloading AI models (bge-m3 + reranker, ~3.4 GB) and SELF-TEST ...
-echo     First install may take 10-30 minutes depending on the network.
-echo     Re-run resumes the download; progress bars are shown below.
-"%VPY%" setup_models.py
-if errorlevel 1 (
-  echo.
-  echo [WARNING] Model download or self-test failed. The app will still start.
-  echo Retry later with:   python setup_models.py
-  echo Or use the button "Download all models now" in Module 2.
-)
-
-echo.
-echo Verifying NumPy + GPU ...
-"%VPY%" -c "import numpy; print('NumPy:', numpy.__version__)"
-"%VPY%" -c "import torch; print('CUDA available:', torch.cuda.is_available())"
-
-echo.
-echo.
-echo Setting up the API keys file in the DATA folder ...
-copy /y .env.example "%PMOOS_DATA%\.env.example" >nul
-if exist "%PMOOS_DATA%\.env" goto ENVOK
-if not exist .env goto ENVNEW
-copy .env "%PMOOS_DATA%\.env" >nul
-echo     migrated legacy .env from the app folder
-goto ENVOK
-:ENVNEW
-copy .env.example "%PMOOS_DATA%\.env" >nul
-echo     created from .env.example
-:ENVOK
-echo     keys file: %PMOOS_DATA%\.env
-
-echo ============================================================
-echo   If a package was still missed, just run install.bat again
-echo   (it resumes from cache / mirror).
-echo   Start the UI:      STROYRAG.bat (the Cyrillic-named launcher in this folder)
-echo   Run one module:    run_module.bat modules\module1_inventory.py --project "Name"
-echo ------------------------------------------------------------
-echo   API keys file: %PMOOS_DATA%\.env  (or set keys in the app sidebar)
-echo   Old ".venv" folders inside previous app copies can be deleted.
-echo ============================================================
+if errorlevel 1 goto PACKAGEFAIL
 chcp 866 >nul
-echo   “áâ ­®¢ª  § ¢¥àè¥­  - £®â®¢®. ‡ ¯ãáª ¯à®£à ¬¬ë: ‘’Ž‰€ƒ.bat
-pause
-goto END
+echo “áâ ­®¢ª  § ¢¥àè¥­  - £®â®¢®. ‡ ¯ãáª ¯à®£à ¬¬ë: ‘’Ž‰€ƒ.bat
+chcp 65001 >nul
+exit /b 0
 
 :VENVFAIL
 chcp 866 >nul
-echo.
-echo [Ž˜ˆŠ€] Žªàã¦¥­¨¥ Python ¯à®£à ¬¬ë ­¥ á®§¤ ­® ¨«¨ ­¥ § ¯ãáª ¥âáï:
-echo     %VENV%
-echo “áâ ­®¢ª  … ¢ë¯®«­¥­ . —â® á¤¥« âì:
-echo   1) ãáâ ­®¢¨â¥ Python 3.10-3.12 á á ©â  python.org (£ «®çª  Add Python to PATH);
-echo   2) ã¤ «¨â¥ ¯ ¯ªã venv ¯® ¯ãâ¨ ¢ëè¥, ¥á«¨ ®­  ¥áâì, ¨ § ¯ãáâ¨â¥ install.bat ¥éñ à §.
-pause
+echo [Ž˜ˆŠ€] Žªàã¦¥­¨¥ Python ¯à®£à ¬¬ë ­¥ á®§¤ ñâáï ¨«¨ ­¥ § ¯ãáª ¥âáï.
+echo à®¢¥àìâ¥ ãáâ ­®¢ªã 64-à §àï¤­®£® Python 3.10-3.12 ¨ á¢®¡®¤­®¥ ¬¥áâ®.
+chcp 65001 >nul
 exit /b 1
-
+:PACKAGEFAIL
 :DEPSFAIL
 chcp 866 >nul
-echo.
-echo ============================================================
-echo [Ž˜ˆŠ€] “áâ ­®¢ª  … § ¢¥àè¥­ : ­ã¦­ë¥ ¯ ª¥âë ­¥ ãáâ ­®¢¨«¨áì.
-echo ‘âà®ª®© ¢ëè¥ Python ­ §¢ « ¯ ª¥â, ª®â®à®£® ­¥â (No module named ...).
-echo à®£à ¬¬  ¢ â ª®¬ ¢¨¤¥ à ¡®â âì ­¥ ¡ã¤¥â.
-echo à®¢¥àìâ¥ ¨­â¥à­¥â (VPN, ¯à®ªá¨) ¨ § ¯ãáâ¨â¥ install.bat ¥éñ à § -
-echo ã¦¥ áª ç ­­®¥ ¯®¢â®à­® ­¥ § £àã¦ ¥âáï.
-echo ============================================================
-pause
+echo [Ž˜ˆŠ€] “áâ ­®¢ª  … § ¢¥àè¥­ . à®¢¥àìâ¥ ¬¥áâ® ­  ¤¨áª¥, á¥âì ¨ á®®¡é¥­¨ï ¢ëè¥.
+echo ®¢â®à¨â¥ § ¯ãáª install.bat.  §  ®¡ê¥ªâ®¢ ­¥ ¨§¬¥­¥­ .
+chcp 65001 >nul
 exit /b 1
-
-:NOPY
-echo [ERROR] Python not found.
-echo Install Python 3.10-3.12 from https://python.org
-echo and enable "Add Python to PATH" during setup, then re-run install.bat
-pause
-
-:END
+:MODELFAIL
+chcp 866 >nul
+echo [Ž˜ˆŠ€] à®¢¥àª  ¬®¤¥«¥© ¨«¨ ï§ëª®¢ ­¥ ¯à®©¤¥­ . ®¤ª«îç¨â¥áì ª á¥â¨ ¨ ¯®¢â®à¨â¥ install.bat.
+chcp 65001 >nul
+exit /b 1

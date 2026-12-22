@@ -17,25 +17,26 @@ from pathlib import Path
 from typing import Any
 
 from docx import Document
-from docx.shared import Pt, Inches
+from docx.shared import Pt, Mm
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.section import WD_ORIENT
 
 from ..paths import project_paths
 from .common import (
     final_answer_text, source_ref, source_ref_lines, set_default_font,
-    add_title, shade_cell, set_repeat_header, set_col_widths, cell_text,
+    add_title, shade_cell, set_repeat_header, cell_text,
 )
 
 _STATUS_RU = {
     "accepted": "принято",
+    "draft": "черновик",
     "edited": "отредактировано",
     "rejected": "отклонено",
     "proposed": "предложено ИИ",
 }
 
 _HEADERS = ["№", "ТИП", "ТОМ ООС", "ЗАМЕЧАНИЕ", "ОТВЕТ", "ИСТОЧНИК", "СТАТУС"]
-_WIDTHS_IN = [0.45, 1.0, 1.15, 2.9, 3.55, 1.95, 0.8]  # сумма ≈ 11.8" (альбомная Letter, поля 1")
+_WIDTHS_MM = (24, 21, 20, 47, 82, 42, 37)  # 273 мм на альбомном A4 с полями по 12 мм
 _HEAD_FILL = "1F3B5B"
 
 
@@ -1385,6 +1386,10 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
     if a.get("status") == "rejected" and not any_status:
         return []
     out: list[str] = []
+    from ..table_refs import unconfirmed_tables
+    unverified = unconfirmed_tables(a)
+    if unverified:
+        out.append("нет подтверждения в выдержках: " + ", ".join(unverified))
     _cf = _checks_failed(a)
     if _cf:
         # v0.63, круг 7: защитная проверка не выполнена из-за сбоя программы — ответ не «чистый»: бейдж в списке, строка
@@ -1447,6 +1452,8 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
     # v0.62, D-02: правка эксперта без перепроверки пометок (томов не было или сбой) — пометки ниже могут быть неполными
     if a.get("flags_stale") and "пометки не перепроверены" not in out:
         out.append("пометки не перепроверены")
+    if a.get("_corr_unapplied"):
+        out.append("⚠ внесение правки в тома не подтверждено")
     # v0.58, Т13в, п.2: связи с другими правками тома из перечня корректировки (только в сдаточных — _with_corr)
     for x in a.get("_corr_notes") or []:
         lab = f"⚠ {x}"
@@ -1455,14 +1462,20 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
     return out
 
 
-def _corr_statuses(project: str) -> dict:
+def _corr_statuses(project: str, *, answers: list[dict] | None = None) -> dict:
     """v0.58, Т13в, п.2: статусы перечня корректировки по томам (docx_writer.volume_statuses — если перечень есть и
     относится к текущим ответам); нет — {}."""
     try:
-        from .docx_writer import volume_statuses
-        vst = volume_statuses(project)
+        from .docx_writer import volume_statuses, volume_statuses_meta
+        meta = volume_statuses_meta(project, answers=answers)
+        vst = volume_statuses(project, answers=answers, meta=meta)
     except Exception:  # noqa: BLE001 — без перечня сдаточные строятся по ответам, как раньше
         return {}
+    return _fresh_statuses(vst, meta)
+
+
+def _fresh_statuses(vst: dict, meta: dict) -> dict:
+    """Статусы, по которым можно судить о внесении текущего текста ответа."""
     # v0.59b, Т14а, п.6: строки перечня, устаревшие после правки ответа (d["stale"]), в «Ответы» не идут — как раньше,
     # когда весь перечень считался устаревшим; ТАБЛИЦА изменений показывает их с пометкой
     out: dict = {}
@@ -1470,6 +1483,11 @@ def _corr_statuses(project: str) -> dict:
         fresh = {t: d for t, d in (per or {}).items() if not d.get("stale")}
         if fresh:
             out[num] = fresh
+    if not meta.get("stale"):
+        # Ответ принят, но для него не оказалось ни одной строки, например
+        # если нужный том не загрузили или Word не дал его записать.
+        for num in (meta.get("report") or {}).get("accepted_keys") or {}:
+            out.setdefault(str(num), {})
     return out
 
 
@@ -1482,7 +1500,26 @@ def _with_corr(a: dict, vst: dict) -> dict:
         notes = corr_notes((vst or {}).get(str(a.get("number", ""))))
     except Exception:  # noqa: BLE001
         notes = []
-    return dict(a, _corr_notes=notes) if notes else a
+    result = dict(a, _corr_notes=notes) if notes else a
+    states = (vst or {}).get(str(a.get("number", "")))
+    if states is None or a.get("status") not in ("accepted", "edited"):
+        return result
+    if any(d.get("mode") in ("replace", "insert") and d.get("status")
+           and not d["status"].startswith("✗") and "не внесено" not in d["status"].lower()
+           for d in states.values()):
+        return result
+    from ..pipeline.block1_answers import _EDIT_MADE_RX, _has_claim
+    _, draft = _split_prefix(final_answer_text(a))
+    if not _has_claim(draft + "\n" + str(a.get("correction") or ""), _EDIT_MADE_RX, _ACTIVE_EDIT_RX):
+        return result
+    reason = ("Текст оставлен для ручного размещения." if any(
+        d.get("mode") == "manual" for d in states.values()) else "В перечне нет подтверждения внесения правки.")
+    return dict(result, _corr_unapplied=reason)
+
+
+_ACTIVE_EDIT_RX = re.compile(
+    r"\b(?:уточнили|скорректировали|откорректировали|исправили|внесли|заменили|"
+    r"дополнили|добавили|обновили|исправления\s+выполнены|правка\s+выполнена)\b", re.I)
 
 
 def _edit_block(a: dict) -> str:
@@ -1623,7 +1660,7 @@ def _number_mark(a: dict) -> str:
     принятые (Т8, C3: «Принять все» снимало «⚠НЕ ПРОВЕРЕН» вместе с выдумками)."""
     st = str(a.get("status") or "proposed")
     mark = ""
-    if st == "proposed":
+    if st in ("proposed", "draft"):
         mark = " ⚠НЕ ПРОВЕРЕН"
     elif st == "rejected":
         mark = " ✗ОТКЛОНЁН"
@@ -1647,6 +1684,9 @@ def _answer_body(a: dict) -> str:
         note = _incomplete_note(a)           # Т9, п. 2: причина видна и без подписи «Правка в ПМООС (…)»
         if note:
             body = f"{body}\n\n{note}" if body else note
+    if a.get("_corr_unapplied"):
+        body = ("⚠ ВНЕСЕНИЕ ПРАВКИ НЕ ПОДТВЕРЖДЕНО. " + a["_corr_unapplied"]
+                + " До отправки сверьте ответ с фактическим текстом тома.\n\nЧерновик ответа:\n" + body)
     return (body or "—") + _edit_block(a)
 
 
@@ -1797,16 +1837,17 @@ def _out(project: str, out_path: str | Path | None, name: str) -> Path:
 
 def build_answers_table_docx(project: str, *, out_path: str | Path | None = None) -> Path:
     data = _answers(project)
-    vst = _corr_statuses(project)                # v0.58, Т13в, п.2: противоречия правок тома — и в «Ответах»
+    vst = _corr_statuses(project, answers=data.get("answers", []))
     rows = [_with_corr(a, vst) for a in data.get("answers", [])]
 
     doc = Document()
     set_default_font(doc, "Arial", 10)
     sec = doc.sections[0]
     sec.orientation = WD_ORIENT.LANDSCAPE
-    sec.page_width, sec.page_height = sec.page_height, sec.page_width
+    sec.page_width, sec.page_height = Mm(297), Mm(210)
     for m in ("left_margin", "right_margin", "top_margin", "bottom_margin"):
-        setattr(sec, m, Inches(0.7))
+        setattr(sec, m, Mm(12))
+    doc.styles["Normal"].paragraph_format.space_after = Pt(3)
 
     add_title(doc, "ОТВЕТЫ НА ЗАМЕЧАНИЯ ГОСЭКСПЕРТИЗЫ К РАЗДЕЛУ ПМООС")
     meta = doc.add_paragraph()
@@ -1827,25 +1868,27 @@ def build_answers_table_docx(project: str, *, out_path: str | Path | None = None
     table = doc.add_table(rows=1, cols=len(_HEADERS))
     table.style = "Table Grid"
     table.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    table.autofit = False
+    for column, width in zip(table.columns, _WIDTHS_MM):
+        column.width = Mm(width)
     hdr = table.rows[0]
     set_repeat_header(hdr)
     for i, h in enumerate(_HEADERS):
+        hdr.cells[i].width = Mm(_WIDTHS_MM[i])
         shade_cell(hdr.cells[i], _HEAD_FILL)
-        cell_text(hdr.cells[i], h, bold=True, size=10, color=(255, 255, 255))
+        cell_text(hdr.cells[i], h, bold=True, size=9, color=(255, 255, 255))
 
     for a in rows:
         cells = table.add_row().cells
         # ПОМЕТКИ ДЛЯ ЧЕЛОВЕКА (аудит): непроверенные/отклонённые и ответы со
         # слабой опорой на источники должны быть видны в самом документе; Т8 — и принятые с пометками проверки
-        cell_text(cells[0], str(a.get("number", "")) + _number_mark(a), size=10)
+        cell_text(cells[0], str(a.get("number", "")) + _number_mark(a), size=8)
         cell_text(cells[1], a.get("category", "") or "—", size=8)
         cell_text(cells[2], oos_volume_label(a) or "—", size=8)          # v0.62 (A-07)
         cell_text(cells[3], a.get("remark", "") or "—", size=9)
         cell_text(cells[4], _answer_body(a), size=9)   # ответ / правка / ГДЕ / БЫЛО / СТАЛО / ПРИЛОЖИТЬ
         cell_text(cells[5], _sources_ru(a), size=8, color=(0x44, 0x44, 0x44))
         cell_text(cells[6], _status_ru(a), size=9)
-
-    set_col_widths(table, _WIDTHS_IN)
 
     out = _out(project, out_path, f"Ответы_на_замечания_{project}.docx")
     doc.save(str(out))
@@ -1858,7 +1901,7 @@ def build_answers_table_xlsx(project: str, *, out_path: str | Path | None = None
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
     data = _answers(project)
-    vst = _corr_statuses(project)                # v0.58, Т13в, п.2: противоречия правок тома — и в «Ответах»
+    vst = _corr_statuses(project, answers=data.get("answers", []))
     rows = [_with_corr(a, vst) for a in data.get("answers", [])]
 
     wb = Workbook()

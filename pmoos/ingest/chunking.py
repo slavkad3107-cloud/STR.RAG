@@ -169,7 +169,7 @@ def build_chunks(*, project: str, file_rel: str, section_code: str,
                  overlap: int = 200, min_chunk: int = 80,
                  doc_type: str | None = None, mode: str = "char",
                  target_tokens: int = 512, chars_per_token: float = 3.2,
-                 contextual: bool = False) -> list[dict]:
+                 contextual: bool = False, object_type: str = "", scheme: str = "") -> list[dict]:
     """Собирает чанки со всеми метаданными (payload) для индексации.
 
     pages — результат loaders.extract_file (список единиц с loc/text/is_table).
@@ -191,12 +191,12 @@ def build_chunks(*, project: str, file_rel: str, section_code: str,
     from pathlib import PurePath
 
     file_name = PurePath(file_rel).name
-    sec_num = section_num(section_code)
+    sec_num = section_num(section_code, object_type, scheme=scheme)
     if not doc_type:
         doc_type = section_short(section_code) if section_code and section_code != "UNKNOWN" else "—"
     ctx_prefix = ""
     if contextual:
-        _sec_h = (section_name(section_code)
+        _sec_h = (section_name(section_code, object_type, scheme=scheme)
                   if section_code and section_code != "UNKNOWN" else "")
         ctx_prefix = f"[{doc_type}{' · ' + _sec_h if _sec_h else ''} · {file_name}]"
 

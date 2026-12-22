@@ -364,7 +364,20 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
     обрабатываются заново (нужно при смене режима чанкинга — иначе дедуп по
     doc_sha пропустил бы все файлы, и новый чанкинг не применился бы).
     """
-    from ..ingest.sections import classify_filename, detect_version_hint
+    if reindex:
+        # Временный файл закрывается при любом исходе, включая отмену или сбой.
+        # Небольшой комплект остаётся в памяти, большие хранятся на диске с данными.
+        from tempfile import SpooledTemporaryFile
+        from ..paths import data_root
+        with SpooledTemporaryFile(max_size=4 << 20, dir=data_root()) as stage:
+            return _run_indexing(project, cfg, object_type, confirm_lost, stage)
+    return _run_indexing(project, cfg, object_type, confirm_lost, None)
+
+
+def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> dict:
+    reindex = stage is not None
+    from ..ingest.sections import classify_filename, detect_version_hint, section_scheme
+    from ..ingest.inventory import load_inventory
     from ..ingest.loaders import extract_file
     from ..ingest.dedup import doc_fingerprint
     from ..ingest.chunking import build_chunks
@@ -391,6 +404,9 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
     # возобновление всегда идёт с типом из состояния проекта; сменить тип может
     # только полная переиндексация (reindex=True).
     _stored_ot = state.get("object_type")
+    inventory = load_inventory(project) or {}
+    scheme = section_scheme(state, inventory)
+    overrides = inventory.get("overrides") or {}
     # Резолвим ТОЛЬКО переменную object_type для классификации; в state тип пишем
     # НИЖЕ (после префлайта диска / после drop_collection), чтобы не залочить тип,
     # если прогон оборвётся до какой-либо индексации (находка ревью).
@@ -438,6 +454,8 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
     # после drop_collection ниже.
     if not reindex and not state.get("object_type"):
         state["object_type"] = object_type
+    if not reindex:
+        state["section_scheme"] = scheme
     state.update({
         "status": "running", "pause_requested": False, "pid": os.getpid(),
         "total_files": len(files), "done_files": 0,
@@ -476,6 +494,81 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
     if reindex and not _reindex_allowed(project, cfg, state, confirm_lost):
         return state
 
+    def read_pages(fpath):
+        return extract_file(
+            fpath,
+            ocr=cfg.get("ocr.enabled", True),
+            min_text_chars=cfg.get("ocr.min_text_chars", 200),
+            lang=cfg.get("ocr.lang", "rus+eng"),
+            max_pages=int(cfg.get("ocr.max_pages", 0)),
+        )
+
+    def file_section(fpath, rel):
+        section = overrides.get(rel)
+        if not section or section == "UNKNOWN":
+            cls = classify_filename(fpath.name, object_type, top=1, scheme=scheme)
+            section = cls[0]["code"] if cls else "UNKNOWN"
+        return section
+
+    def prepare_chunks(rel, section, sha, pages):
+        vectors = None
+        chunks = build_chunks(
+            project=project, file_rel=rel, section_code=section,
+            object_type=object_type, scheme=scheme,
+            doc_sha=sha, pages=pages,
+            size=cfg.get("chunking.size", 1200),
+            overlap=cfg.get("chunking.overlap", 200),
+            min_chunk=cfg.get("chunking.min_chunk", 80),
+            mode=str(cfg.get("chunking.mode", "char")),
+            target_tokens=int(cfg.get("chunking.target_tokens", 512)),
+            chars_per_token=float(cfg.get("chunking.chars_per_token", 3.2)),
+            contextual=bool(cfg.get("chunking.contextual", False)),
+        )
+        if chunks:
+            # contextual retrieval: эмбеддится текст С префиксом раздела
+            # (embed_text), показ-текст payload["text"] остаётся чистым
+            vectors = embedder.embed_documents(
+                [c.get("embed_text") or c["text"] for c in chunks])
+        return chunks, vectors
+
+    prepared: dict[Path, tuple[str, int, int]] = {}
+
+    def prepare_reindex():
+        # Одного наличия файла мало. У скана может отсутствовать OCR, у нового
+        # тома — текст. Сохраняем именно проверенные фрагменты и векторы, чтобы
+        # после удаления старой коллекции не читать исходник и не запускать OCR заново.
+        for n, path in enumerate(files, 1):
+            rel = str(path.relative_to(upload_dir))
+            if read_state(project).get("pause_requested"):
+                raise RuntimeError("проверка остановлена пользователем")
+            state["message"] = f"Проверка перед переиндексацией {n}/{len(files)} — {rel}"
+            write_state(project, state)
+            try:
+                raw = _file_sha256(path)
+                if not raw:
+                    raise RuntimeError("файл недоступен")
+                pages = read_pages(path)
+                if getattr(pages, "unread_pages", None):
+                    raise RuntimeError(pages.problem())
+                section = file_section(path, rel)
+                chunks, vectors = prepare_chunks(rel, section, doc_fingerprint(pages), pages)
+                if not chunks:
+                    raise RuntimeError("В загруженной версии нет текста для поиска. Проверьте содержимое файла и OCR.")
+                if np.shape(vectors) != (len(chunks), embedder.dim) or not np.isfinite(vectors).all():
+                    raise RuntimeError("модель не вернула корректные векторы для всех фрагментов")
+                packed = zlib.compress(json.dumps([pages, chunks], ensure_ascii=False).encode("utf-8"), 1)
+                prepared[path] = raw, stage.tell(), len(packed)
+                stage.write(packed)
+                np.save(stage, vectors, allow_pickle=False)
+            except Exception as exc:
+                raise RuntimeError(f"«{rel}» — {exc}") from exc
+        stage.flush()
+        if _iter_source_files(upload_dir) != files or any(
+                _file_sha256(path) != info[0] for path, info in prepared.items()):
+            raise RuntimeError("состав или содержимое загруженных файлов изменились за время проверки")
+        if read_state(project).get("pause_requested"):
+            raise RuntimeError("проверка остановлена пользователем")
+
     # 2) Загрузка модели эмбеддингов и БД — в защите от ошибок (частая причина
     #    «зависания»: не доустановлены зависимости или первый раз качается модель).
     model_name = str(cfg.get("embedding.model", cfg.get("embeddings.model", "BAAI/bge-m3")))
@@ -511,6 +604,18 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
         _ = embedder.dim  # триггерим фактическую загрузку модели здесь, под try
         store = VectorStore(cfg, dim=embedder.dim)
         if reindex:
+            try:
+                import numpy as np
+                import zlib
+                prepare_reindex()
+            except Exception as e:  # noqa: BLE001 — любая неполнота до сброса оставляет прежнюю коллекцию
+                store.close()
+                state.update(status="paused", pid=0, current_file="",
+                             message=f"⚠ Переиндексация не начата, база не тронута. {e} "
+                                     "Проверьте исходники и повторите переиндексацию.")
+                print(f"[indexer] {state['message']}", flush=True)
+                write_state(project, state)
+                return state
             # повторная сверка тем же подключением: за время загрузки модели загрузки могли измениться
             if not _reindex_allowed(project, cfg, state, confirm_lost, store=store):
                 store.close()
@@ -544,6 +649,7 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
             # тип объекта фиксируется ровно в момент, когда старая разметка
             # реально уничтожена (см. комментарий у _stored_ot выше)
             state["object_type"] = object_type
+            state["section_scheme"] = scheme
             write_state(project, state)
         store.ensure_collection(project)
         # круг 3 (R2-01): реестр из zip ещё не сверен с базой либо файл реестра был повреждён — привести реестр к
@@ -619,15 +725,14 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
 
             try:
                 was_error = finfo.get("status") == "error"
-                cls = classify_filename(fpath.name, object_type, top=1)
-                section = cls[0]["code"] if cls else "UNKNOWN"
+                section = file_section(fpath, rel)
                 ver = detect_version_hint(fpath.name) or ""
                 # БЫСТРЫЙ ПУТЬ для побайтовых дубликатов (один том в разных папках,
                 # повторная загрузка): sha256 сырых байтов считается за мс, а полный
                 # парсинг+OCR дубля стоил от секунд до десятков минут (скан) — и лишь
                 # затем дедуп по doc_sha его отбрасывал. Побайтно идентичный файл даёт
                 # идентичное извлечение → тот же doc_sha → итог тот же «skipped».
-                raw_sha = _file_sha256(fpath)
+                raw_sha = prepared[fpath][0] if stage is not None else _file_sha256(fpath)
                 if not was_error and raw_sha:
                     _owner = _raw_sha_owner(state, raw_sha)
                     if _owner and _owner != rel:
@@ -638,13 +743,28 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
                         state["done_files"] += 1
                         write_state(project, state)
                         continue
-                pages = extract_file(
-                    fpath,
-                    ocr=cfg.get("ocr.enabled", True),
-                    min_text_chars=cfg.get("ocr.min_text_chars", 200),
-                    lang=cfg.get("ocr.lang", "rus+eng"),
-                    max_pages=int(cfg.get("ocr.max_pages", 0)),
-                )
+                if stage is None:
+                    pages = read_pages(fpath)
+                else:
+                    _, offset, size = prepared[fpath]
+                    stage.seek(offset)
+                    pages, chunks = json.loads(zlib.decompress(stage.read(size)))
+                    vectors = np.load(stage, allow_pickle=False)
+                if getattr(pages, "unread_pages", None):
+                    # Нельзя считать дубликатом или сохранить в поиске только доступную часть скана.
+                    # «error» и «empty» сохраняют загрузку и допускают повторную индексацию.
+                    info = {"chunks": 0, "section": section, "version": ver, "raw_sha": raw_sha,
+                            "total_pages": pages.total_pages,
+                            "unread_pages": {str(n): reason for n, reason in sorted(pages.unread_pages.items())}}
+                    if pages:
+                        info.update(status="error", error=pages.problem() + " Этот файл не добавлен в поиск.")
+                    else:
+                        info.update(status="empty", reason=EMPTY_REASON)
+                    state["files"][rel] = info
+                    state["done_files"] += 1
+                    state["current_file"] = ""
+                    write_state(project, state)
+                    continue
                 sha = doc_fingerprint(pages)
                 # подпись содержимого для контентного сравнения версий (пункт 4).
                 # Кэш по doc_sha: simhash+minhash — ~1 c чистого Python на файл,
@@ -679,22 +799,9 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
                     write_state(project, state)
                     continue
 
-                chunks = build_chunks(
-                    project=project, file_rel=rel, section_code=section,
-                    doc_sha=sha, pages=pages,
-                    size=cfg.get("chunking.size", 1200),
-                    overlap=cfg.get("chunking.overlap", 200),
-                    min_chunk=cfg.get("chunking.min_chunk", 80),
-                    mode=str(cfg.get("chunking.mode", "char")),
-                    target_tokens=int(cfg.get("chunking.target_tokens", 512)),
-                    chars_per_token=float(cfg.get("chunking.chars_per_token", 3.2)),
-                    contextual=bool(cfg.get("chunking.contextual", False)),
-                )
+                if stage is None:
+                    chunks, vectors = prepare_chunks(rel, section, sha, pages)
                 if chunks:
-                    # contextual retrieval: эмбеддится текст С префиксом раздела
-                    # (embed_text), показ-текст payload["text"] остаётся чистым
-                    vectors = embedder.embed_documents(
-                        [c.get("embed_text") or c["text"] for c in chunks])
                     try:
                         store.upsert_chunks(project, chunks, vectors)
                     except Exception:
@@ -752,7 +859,13 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
                                  + " (вкладка ДАННЫЕ).")
         except Exception as e:  # noqa: BLE001
             print(f"[indexer] сбор показателей: {e}", flush=True)
-        cleaned = _cleanup_sources(files, state, cfg)
+        # Если после проверки положили новую редакцию, не удалять её как уже обработанную.
+        if prepared and any(_file_sha256(f) != info[0] for f, info in prepared.items()):
+            cleaned = ""
+            state["message"] += (" Исходники сохранены. Файлы изменились во время переиндексации, "
+                                 "в поиске использована проверенная редакция.")
+        else:
+            cleaned = _cleanup_sources(files, state, cfg)
         if cleaned:
             state["message"] += f" Исходники удалены ({cleaned})."
         write_state(project, state)

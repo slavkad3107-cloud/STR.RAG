@@ -648,7 +648,7 @@ def _block_status(rows: list[dict], total: dict | None) -> str:
             return f"проверить: не у всех строк блока есть {label} для сверки с итогом тома"
         s = sum(vals, Decimal(0))
         diff = abs(s - tv)
-        if diff <= _half_unit(tv) * 2 * Decimal("1.01"):          # до единицы последнего знака итога
+        if diff <= min(_half_unit(tv) * 2, sum((_half_unit(v) for v in vals), _half_unit(tv))):          # до единицы последнего знака итога
             checked.append("Σ" + label)
             continue
         if diff <= sum((_half_unit(v) for v in vals), _half_unit(tv)):
@@ -659,7 +659,8 @@ def _block_status(rows: list[dict], total: dict | None) -> str:
                 f"{_num_text(str(total.get(fld)))} в итоге тома")
     if not checked:
         return f"сверено только число веществ ({len(rows)}) — сумм в итоге тома нет"
-    extra = "" if len(checked) == 2 else " (г/с в томе — прочерк)"
+    missing = "т/год" if checked[0].startswith("Σг/с") else "г/с"
+    extra = "" if len(checked) == 2 else f" ({missing} в томе — прочерк)"
     return f"сверено с итогом блока тома: веществ {len(rows)}, {', '.join(checked)}{extra}"
 
 

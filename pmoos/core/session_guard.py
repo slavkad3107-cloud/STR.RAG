@@ -39,7 +39,7 @@ def _cmdline(pid: int) -> str:
     )
     for cmd in attempts:
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True,
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
                                timeout=15, creationflags=_NOWIN)
             out = (r.stdout or "").strip()
             if out:
@@ -130,7 +130,7 @@ def _listening_ports(pid: int) -> list[int]:
         return []
     try:
         r = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True, text=True,
-                           timeout=10, creationflags=_NOWIN)
+                           errors="replace", timeout=10, creationflags=_NOWIN)
     except Exception:  # noqa: BLE001
         return []
     ports: list[int] = []

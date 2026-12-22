@@ -139,6 +139,37 @@ def _ot(project: str) -> str:
 
 
 # ─────────────────────────── API-обработчики ────────────────────────────────
+def _ai_mode(cfg):
+    import os
+    from pmoos.core.local_ai import local_only
+    return {"local_only": local_only(cfg), "allow_paid": cfg.get("ai.allow_paid", True) is not False,
+            "locked": os.getenv("STRRAG_LOCAL_ONLY") == "1" or bool(getattr(cfg, "unread", ""))}
+
+
+def _readiness():
+    import shutil
+    from pmoos.paths import data_root
+    models = data_root() / "models"
+    def cached(slug):
+        folder = models / "hub" / ("models--BAAI--" + slug) / "snapshots"
+        return any(f.is_file() for name in ("model.safetensors", "pytorch_model.bin")
+                   for f in folder.glob("*/" + name))
+    word = False
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Winword.exe") as k:
+                word = Path(winreg.QueryValue(k, None).strip('"')).is_file()
+        except OSError:
+            pass
+    return {"word":word, "search": all(cached(k) for k in ("bge-m3", "bge-reranker-v2-m3")),
+            "ocr": bool(shutil.which("tesseract")) or all((models / "tessdata" / (lang + ".traineddata")).is_file()
+                                                         for lang in ("rus", "eng")),
+            "office": bool(shutil.which("soffice") or any(
+                (Path(p) / "LibreOffice/program/soffice.exe").is_file()
+                for p in ("C:/Program Files", "C:/Program Files (x86)")))}
+
+
 def api_meta(q, body):
     from pmoos import VERSION
     from pmoos.projects import list_projects
@@ -148,6 +179,8 @@ def api_meta(q, body):
     return {
         "version": VERSION,
         "projects": list_projects(),
+        "mode": _ai_mode(cfg), "ready": _readiness(),
+        "keep_sources": bool(cfg.get("storage.keep_sources", False)),
         "targets": [{"code": t["code"], "label": f"{t['short']} — {t['name']}"}
                     for t in target_sections()],
         "target": str(cfg.get("target_section", "OOS") or "OOS"),
@@ -156,19 +189,9 @@ def api_meta(q, body):
 
 
 def api_project_new(q, body):
-    from pmoos.projects import register_project
+    from pmoos.projects import create_project
     name = str(body.get("name", "")).strip()
-    if not name:
-        raise ValueError("пустое имя проекта")
-    if name != name.rstrip(". "):               # круг 2 (R-D63-04): Windows отбрасывает точку в конце имени папки —
-        raise ValueError("название объекта не должно заканчиваться точкой: Windows не отличает папку «X.» от «X», "
-                         "и объект делил бы файлы и базу с объектом без точки")
-    # v0.62, D-14: новый объект с именем удалённого — его оставшиеся данные поиска удалить (или предупредить)
-    from pmoos.projects import _dir_nocreate, _read, drop_leftover_collection
-    from pmoos.paths import slugify
-    is_new = not _dir_nocreate(name).exists() and slugify(name) not in _read()
-    register_project(name)
-    warn = drop_leftover_collection(name) if is_new else ""
+    warn = create_project(name)
     return {"ok": True, "project": name} | ({"warning": warn} if warn else {})
 
 
@@ -650,13 +673,15 @@ def _location_struct_text(a: dict) -> str:
 
 def api_answers(q, body):
     from pmoos.pipeline.block1_answers import load_answers
-    from pmoos.output.answers_table import review_flags, ready_info
+    from pmoos.output.answers_table import review_flags, ready_info, _corr_statuses, _with_corr
     out = []
     answers = (load_answers(q["project"]) or {}).get("answers", [])
     # v0.59c (ревизия R, apply): тексты томов для заглушек карточки — один раз на запрос и только если есть ответы без
     # списка перепроверки (у перепроверенных сущности берутся из unsupported_entities_shall)
     texts = _card_texts(q["project"]) if any("unsupported_entities_shall" not in a for a in answers) else None
+    volumes = _corr_statuses(q["project"], answers=answers)
     for a in answers:
+        a = _with_corr(a, volumes)
         srcs = a.get("sources") or []
         unverified = False
         if not srcs:
@@ -1347,28 +1372,67 @@ def api_corr_upload(q, body_bytes):
     name = re.sub(_BAD_RX, "_", name)
     if Path(name).suffix.lower() not in WORD_FORMATS:
         raise ValueError("нужен docx / doc / pdf / rtf / odt")
-    cdir = _corr_dir(q["project"])
-    if name.lower().endswith(".docx"):
-        dest = cdir / name
-        dest.write_bytes(body_bytes)
-        # v0.58 (приёмки Т9–Т11: «PDF поверх оригинала» у тома .docx): том, раньше загруженный как PDF, заменили
-        # исходным Word — прежний PDF-оригинал в _orig больше не его оригинал. Иначе запись правок клала бы выноски
-        # на старый PDF и называла бы Word-том «_РАБОЧАЯ_КОПИЯ» (docx_writer смотрит _orig/<имя>.pdf). Оригинал не
-        # удаляется — уходит в _orig/_заменённые
-        moved = _retire_orig(cdir, dest.stem)
-        return {"saved": dest.name, "method": "copy",
-                "note": (f"прежний оригинал тома ({', '.join(moved)}) больше не используется — том теперь Word "
-                         f"(оригинал перенесён в corr_sources/_orig/_заменённые)" if moved else "")}
+    import tempfile
+    from docx import Document
+    project = q["project"]
+    cdir = _corr_dir(project)
     orig_dir = cdir / "_orig"
     orig_dir.mkdir(parents=True, exist_ok=True)
-    orig = orig_dir / name
-    orig.write_bytes(body_bytes)
-    res = to_docx(orig, cdir)
-    note = ("Исходник — PDF. Итог: «_ПРАВКИ.pdf» (форма тома сохранена, правки выносками) + «Перечень изменений»; "
-            "Word-файл «_РАБОЧАЯ_КОПИЯ.docx» — конверсия без рамок и штампов, только для работы с текстом. "
-            "Чтобы получить исправленный том в Word по форме, загрузите исходный .docx проектировщика. "
-            + (res["note"] or ""))
-    return {"saved": res["path"].name, "method": res["method"], "note": note.strip()}
+    with _single("corr_write", str(project), "Идёт запись тома. Дождитесь окончания и повторите загрузку."):
+        with tempfile.TemporaryDirectory(dir=cdir, prefix=".incoming-") as temp:
+            stage = Path(temp)
+            source = stage / name
+            source.write_bytes(body_bytes)
+            res = to_docx(source, stage / "converted")
+            prepared = res["path"]
+            try:
+                # Один битый файл при повторной загрузке не должен заменять ни
+                # проверенный Word, ни PDF-оригинал другой редакции.
+                Document(prepared)
+            except Exception as exc:
+                raise ValueError("Не удалось открыть том в формате Word. Прежняя версия сохранена.") from exc
+            dest = cdir / prepared.name
+            moved = _commit_volume_upload(cdir, dest, prepared, source)
+            note = res.get("note", "") or ""
+            if source.suffix.lower() == ".pdf":
+                note = ("Исходник — PDF. Правки на листах появятся в файле «_ПРАВКИ.pdf». "
+                        "В «_РАБОЧАЯ_КОПИЯ.docx» сохраняется текст без рамок и штампов. "
+                        "Для сохранения оформления Word загрузите исходный DOCX проектировщика. " + note)
+            if moved:
+                note += " Предыдущие исходники в corr_sources/_orig/_заменённые — " + ", ".join(moved)
+            return {"saved": dest.name, "method": res["method"], "note": note.strip()}
+
+
+def _commit_volume_upload(cdir, dest, prepared, source):
+    """После успешной проверки сохранить предыдущие файлы до замены, при отказе вернуть всю пару."""
+    archived, written = [], []
+    backup = cdir / "_orig" / "_заменённые"
+    old = [p for p in (cdir / "_orig").iterdir()
+           if p.is_file() and p.stem.casefold() == dest.stem.casefold()]
+    if dest.exists():
+        old.append(dest)
+    try:
+        for path in old:
+            backup.mkdir(exist_ok=True)
+            saved = backup / path.name
+            n = 2
+            while saved.exists():
+                saved = backup / f"{path.stem} ({n}){path.suffix}"
+                n += 1
+            path.replace(saved)
+            archived.append((path, saved))
+        if source.suffix.lower() != ".docx":
+            orig = cdir / "_orig" / source.name
+            source.replace(orig)
+            written.append((orig, source))
+        prepared.replace(dest)
+    except OSError as exc:
+        for target, temp in reversed(written):
+            target.replace(temp)
+        for previous, saved in reversed(archived):
+            saved.replace(previous)
+        raise RuntimeError("Замена тома отменена. Закройте открытые файлы и повторите загрузку.") from exc
+    return [path.name for path, _ in archived]
 
 
 def api_corr_list(q, body):
@@ -1459,33 +1523,48 @@ def api_corr_write(q, body):
 def _corr_write_do(q, body):
     """СФОРМИРОВАТЬ откорректированный раздел: *_КОРР.docx с правками
     («было»→«стало» по месту с жёлтой заливкой; остальное — по якорям)."""
-    from pmoos.output.docx_writer import write_corrected_volumes
+    from pmoos.output.docx_writer import _source_keys, write_corrected_volumes
     p = body["project"]
     srcs = sorted(_corr_dir(p).glob("*.docx"))
     if not srcs:
         raise FileNotFoundError("сначала загрузите исходные тома (.docx)")
     # как перед предпросмотром — перепроверка флагов по полному тексту томов (ревью кода Т7: запись
     # без предпросмотра брала флаги до ручных правок)
-    rv_err = ""
     try:
         from pmoos.pipeline.block1_answers import reverify_answers_locked
-        reverify_answers_locked(p)                  # v0.59c, Т14в, п.3: без потери отметок/правок за время перепроверки
+        source_keys = _source_keys(srcs)
+        rv = reverify_answers_locked(p)
+        if rv.get("skipped"):
+            raise RuntimeError("За время проверки изменились ответы или решения по замечаниям.")
+        if rv.get("error"):
+            raise RuntimeError(rv["error"])
+        if rv.get("note") and not rv.get("volumes"):
+            raise RuntimeError("Не удалось прочитать тексты томов. Проверьте, открываются ли файлы, "
+                               "и указан ли номер в их названиях, например «Том 6.1.docx».")
     except Exception as e:  # noqa: BLE001
         _log(f"corr_write: перепроверка не выполнена: {e}")
-        rv_err = str(e)[:200]                       # v0.62, D-05: и в ответ — страница пишет это в статусе
-    outs, failed = write_corrected_volumes(p, [str(s) for s in srcs])
+        # Сохранить последний комплект целиком. Старый перечень не выдаём за результат новой попытки.
+        return {"outputs": [], "names": [], "report": {}, "reverify_error": str(e)[:200] or type(e).__name__,
+                "failed": ["Файлы не изменены. Проверьте размещение и повторите формирование раздела."]}
+    outs, failed = write_corrected_volumes(p, [str(s) for s in srcs],
+                                          verified_sources=source_keys, verified_answers=rv["verified_answers"])
     from pmoos.output.docx_writer import last_written_report
     return {"outputs": [str(o) for o in outs],
             "names": [o.name for o in outs], "failed": failed,
             # v0.62, D-03: перечень этой записи (и с report_error, если файл не записался), а не прежний с диска
-            "report": last_written_report(p), "reverify_error": rv_err}
+            "report": last_written_report(p), "reverify_error": ""}
 
 
 def api_corr_report(q, body):
     """Последняя финал-проверка (перечень изменений) — вкладка ВЫГРУЗКА показывает её и после
     перезагрузки страницы (интерфейс Т7: отчёт пропадал)."""
-    from pmoos.output.docx_writer import last_report
-    return last_report(q.get("project") or (body or {}).get("project", "")) or {}
+    from pmoos.output.docx_writer import last_report, volume_statuses_meta
+    project = q.get("project") or (body or {}).get("project", "")
+    report = last_report(project) or {}
+    if report.get("volumes"):
+        meta = volume_statuses_meta(project)
+        report.update(stale=meta["stale"], stale_note=meta["note"], changed=meta["changed"])
+    return report
 
 
 def api_corr_delete(q, body):
@@ -1503,10 +1582,20 @@ def api_uprza_import(q, body_bytes):
     from pmoos.output.uprza_import import import_uprza_results
     from pmoos.paths import project_paths
     name = Path(urllib.parse.unquote(q.get("name", "результаты.csv"))).name
-    tmp = project_paths(q["project"])["out"] / f"уприза_вход_{re.sub(_BAD_RX, '_', name)}"
+    from uuid import uuid4
+    safe = re.sub(_BAD_RX, "_", Path(name).stem)[:80]
+    suffix = Path(name).suffix.lower()
+    if suffix not in (".xlsx", ".xlsm", ".csv", ".txt"):
+        raise ValueError("Для импорта нужен файл XLSX, CSV или TXT.")
+    tmp = project_paths(q["project"])["out"] / f"УПРЗА_{safe}_{uuid4().hex[:12]}{suffix}"
     tmp.parent.mkdir(parents=True, exist_ok=True)
-    tmp.write_bytes(body_bytes)
-    r = import_uprza_results(q["project"], tmp)
+    with tmp.open("xb") as dest:
+        dest.write(body_bytes)
+    try:
+        r = import_uprza_results(q["project"], tmp)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     # v0.63: число превышений — полное (раньше страница считала их по списку, обрезанному до 10)
     return {"rows": len(r["rows"]), "exceedances": r["exceedances"][:10], "exceedances_total": len(r["exceedances"])}
 
@@ -1532,6 +1621,8 @@ def api_open(q, body):
     root = data_root().resolve()
     if root not in p.parents and p != root:      # только внутри данных приложения
         raise PermissionError("путь вне каталога данных")
+    if body.get("folder") and p.is_file():
+        p = p.parent
     os.startfile(p)
     return {"ok": True}
 
@@ -1556,21 +1647,13 @@ def api_project_export(q, body):
 
 def api_project_import(q, body_bytes):
     """RAW: zip экспорта объекта → новый объект (без затирания существующих)."""
-    import tempfile
+    import io
     from pmoos.projects import import_project
     name = Path(urllib.parse.unquote(q.get("name", "объект.zip"))).name
     if not name.lower().endswith(".zip"):
         raise ValueError("нужен zip экспорта объекта")
-    with tempfile.NamedTemporaryFile("wb", suffix=".zip", delete=False) as f:
-        f.write(body_bytes)
-        tmp = f.name
-    try:
-        created = import_project(tmp)
-    finally:
-        try:
-            Path(tmp).unlink()
-        except OSError:
-            pass
+    with io.BytesIO(body_bytes) as archive:
+        created = import_project(archive)
     warn = _import_base_note(created)           # v0.63 (круг 2): базы поиска в zip нет — сказать и не врать «готово»
     return {"ok": True, "project": created} | ({"warning": warn} if warn else {})
 
@@ -1741,13 +1824,17 @@ def api_ai_options(q, body):
     cfg = _cfg()
     h = read_health()
     cur = cfg.default_provider()
+    from pmoos.core.local_ai import provider_allowed
+    h = {p: r for p, r in h.items() if provider_allowed(cfg, p, r.get("best_model", ""))}
     provs = []
     for p in TIERS:
+        if not provider_allowed(cfg, p):
+            continue
         r = h.get(p) or {}
-        models = r.get("models") or []
+        models = [m for m in r.get("models") or [] if provider_allowed(cfg, p, m)]
         provs.append({
             "name": p, "tier": TIER_RU.get(TIERS.get(p, 9), "?"),
-            "has_key": bool(cfg.has_key(p)) or p == "ollama",
+            "has_key": bool(cfg.has_key(p)) or p in ("ollama", "ollama_cloud", "ovh"),
             "ok": bool(r.get("ok")), "error": r.get("error", ""),
             "ms": r.get("ms"), "best_model": r.get("best_model", ""),
             "models": rank_models(p, models, top=12) if models else [],
@@ -1756,7 +1843,7 @@ def api_ai_options(q, body):
     ranked = [p for p, _ in rank_working(h)]
     with _JOBS_LOCK:
         job = dict(_JOBS.get("__probe__") or {})
-    return {"providers": provs, "current": cur, "current_model": cfg.model_for(cur, "answer"),
+    return {"mode": _ai_mode(cfg), "providers": provs, "current": cur, "current_model": cfg.model_for(cur, "answer"),
             "ranked": ranked, "single_model": bool(cfg.get("ai.single_model", True)),
             "auto_pick": bool(cfg.get("ai.auto_pick", True)), "startup": dict(_STARTUP),
             "probe": job,
@@ -1776,7 +1863,10 @@ def api_ai_probe(q, body):
         err = ""
         try:
             from pmoos.core.health import probe_all
-            probe_all(_cfg())
+            if (body or {}).get("apply_profile") is True:
+                startup_pick(_cfg())
+            else:
+                probe_all(_cfg())
         except Exception as e:  # noqa: BLE001
             err = str(e)[:200]
         with _JOBS_LOCK:
@@ -1790,7 +1880,41 @@ def api_ai_select(q, body):
     бесплатные → локальные → DeepSeek); mode=manual — провайдер и модель вручную."""
     from pmoos.core.health import auto_select, read_health
     cfg = _cfg()
+    from pmoos.core.local_ai import provider_allowed, local_only
     mode = body.get("mode", "auto")
+    if mode == "privacy":
+        policy = body.get("policy")
+        if _ai_mode(cfg)["locked"] or policy not in ("local", "free", "all"):
+            raise ValueError("Режим обработки изменить нельзя. Проверьте конфигурацию запуска.")
+        if policy != "local" and body.get("confirm_cloud") is not True:
+            raise ValueError("Подтвердите передачу фрагментов облачной модели.")
+        if policy == "all" and body.get("confirm_paid") is not True:
+            raise ValueError("Подтвердите возможность платных запросов.")
+        if _STARTUP.get("running"):
+            raise ValueError("Идёт проверка моделей. Дождитесь её завершения.")
+        with _JOBS_LOCK:
+            if any(j.get("running") for j in _JOBS.values()):
+                raise ValueError("Дождитесь окончания обработки перед сменой режима.")
+        cfg.set("ai.local_only", policy == "local")
+        cfg.set("ai.allow_paid", policy == "all")
+        cfg.set("ai.single_model", True)
+        cfg.set("ai.auto_pick", policy != "local")
+        if policy == "local":
+            cfg.set("ai.default_provider", "ollama")
+            from pmoos.core.local_ai import probe
+            info = probe(cfg)
+            if info.get("best_model") and cfg.model_for("ollama", "answer") not in info.get("models", []):
+                for role in ("answer", "review", "extract", "expand"):
+                    cfg.set("ai.providers.ollama." + role, info["best_model"])
+        elif not provider_allowed(cfg, cfg.default_provider(), cfg.model_for(cfg.default_provider())):
+            cfg.set("ai.default_provider", "ovh")
+        cfg.save()
+        _STARTUP.update(running=False, done_at="", chosen="", note="")
+        return _ai_mode(cfg)
+    if local_only(cfg):
+        # У старых профилей режим выводился из auto_pick. Установка галочки не
+        # должна расширять доступ до облака без переключения режима.
+        cfg.set("ai.local_only", True)
     if mode == "auto_pick":
         # галочка «проверять при каждом запуске и применять лучшую» (как в ЭКО.DOC);
         # снятая галочка закрепляет текущий выбор
@@ -1806,6 +1930,8 @@ def api_ai_select(q, body):
     model = str(body.get("model", "")).strip()
     if not provider:
         raise ValueError("не указан провайдер")
+    if not provider_allowed(cfg, provider, model or cfg.model_for(provider)):
+        raise ValueError("Выбранная модель исключена текущим режимом обработки.")
     cfg.set("ai.default_provider", provider)
     if model:
         # «одна модель во всех местах»: ВСЕ роли, включая extract/expand —
@@ -1876,7 +2002,40 @@ ROUTES_JSON = {
 ROUTES_RAW = {"upload": api_upload, "remarks_upload": api_remarks_upload,
               "uprza_import": api_uprza_import, "corr_upload": api_corr_upload,
               "project_import": api_project_import}
-ROUTES_BIN = {"scan": api_scan, "page_scan": api_page_scan}
+def api_correction_page(q, body):
+    """Показать конкретную выноску последней сборки. Клиент передаёт индексы, без путей к файлам."""
+    from pmoos.output.docx_writer import last_report
+    from pmoos.paths import project_paths
+    project = q.get("project", "").strip()
+    if not project:
+        raise ValueError("Выберите объект.")
+    report = last_report(project) or {}
+    vi, ri = int(q.get("v", -1)), int(q.get("r", -1))
+    volumes = report.get("volumes") or []
+    if not 0 <= vi < len(volumes):
+        raise ValueError("Не найден том. Обновите отчёт.")
+    if not report.get("at") or report["at"] != q.get("at"):
+        raise ValueError("Комплект уже изменился. Обновите вкладку выгрузки.")
+    pdf = volumes[vi].get("pdf") or {}
+    rows = pdf.get("rows") or []
+    if not 0 <= ri < len(rows) or str(rows[ri].get("number")) != q.get("number"):
+        raise ValueError("Для этой правки нет выноски.")
+    page = int(rows[ri].get("page") or 0)
+    root = project_paths(project)["out"].resolve()
+    file = (root / Path(pdf.get("output") or "").name).resolve()
+    if file.parent != root or file.suffix.lower() != ".pdf":
+        raise ValueError("Для тома нет PDF.")
+    import fitz
+    with fitz.open(file) as doc:
+        if not 1 <= page <= len(doc):
+            raise ValueError("Лист не найден. Проверьте актуальность PDF.")
+        sheet = doc[page - 1]
+        scale = min(2.4, 1950 / max(1, sheet.rect.width, sheet.rect.height))
+        pic = sheet.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False, annots=True)
+        return "image/png", pic.tobytes("png")
+
+
+ROUTES_BIN = {"scan": api_scan, "page_scan": api_page_scan, "correction_page": api_correction_page}
 ROUTES_JSON["answer_edit"] = api_answer_edit
 ROUTES_JSON["corr_report"] = api_corr_report
 ROUTES_JSON["corr_accept"] = api_corr_accept
@@ -1919,6 +2078,12 @@ class Handler(BaseHTTPRequestHandler):
         if not name.startswith("api/"):
             return self._send(404, "text/plain", b"not found")
         name = name[4:]
+        if method == "POST":
+            origin = self.headers.get("Origin")
+            if origin and origin != "http://" + self.headers.get("Host", ""):
+                return self._json({"error": "Откройте программу в её собственном окне."}, 403)
+        if name == "ai_select" and method != "POST":
+            return self._json({"error": "Настройки меняются только из формы."}, 405)
         body = None
         try:
             # эндпоинты с проектом в query: пустой проект → понятная ошибка,
@@ -1974,6 +2139,25 @@ class Handler(BaseHTTPRequestHandler):
         self._route("POST")
 
 
+def _initialize_profile():
+    """Только новый профиль. Старые настройки пользователя не перезаписываем."""
+    from pmoos.config import config_path
+    from pmoos.core.local_ai import local_only
+    if config_path().exists():
+        return
+    cfg = _cfg()
+    if cfg.unread:
+        return
+    private = local_only(cfg)
+    cfg.set("ai.default_provider", "ollama" if private else "ovh")
+    cfg.set("ai.allow_paid", False)
+    cfg.set("ai.local_only", private)
+    cfg.set("ai.single_model", True)
+    cfg.set("ai.auto_pick", True)
+    cfg.set("storage.keep_sources", True)
+    cfg.save()
+
+
 def startup_background():
     """Как при старте Streamlit-версии: закрыть застрявшие сеансы, подтянуть
     ключи из облака, в фоне проверить провайдеров."""
@@ -1984,7 +2168,10 @@ def startup_background():
         pass
     try:
         from pmoos.core.keysync import sync_keys_from_transfer
-        sync_keys_from_transfer()
+        from pmoos.core.local_ai import local_only
+        cfg = _cfg()
+        if not local_only(cfg) and cfg.get("ai.sync_keys", True):
+            sync_keys_from_transfer()
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -2021,7 +2208,13 @@ def startup_pick(cfg, *, probe=None, select=None) -> dict:
         else:
             p = cfg.default_provider()
             chosen = f"{p} · {cfg.model_for(p, 'answer') or '—'}"
-            if (h.get(p) or {}).get("ok"):
+            from pmoos.core.local_ai import local_only
+            if local_only(cfg):
+                available = (h.get("ollama") or {}).get("models") or []
+                note = ("Модель есть на компьютере. Облачный резерв выключен."
+                        if p == "ollama" and cfg.model_for(p, "answer") in available else
+                        "Выбранная модель недоступна. Выберите установленную модель Ollama в Сервисе. Облачный резерв выключен.")
+            elif (h.get(p) or {}).get("ok"):
                 note = "выбор закреплён вручную (галочка «при запуске» снята), провайдер работает"
             else:
                 note = (f"закреплённый провайдер «{p}» сейчас НЕ работает "
@@ -2311,7 +2504,7 @@ def _pid_on_port(port: int) -> int | None:
     import subprocess
     try:
         r = subprocess.run(["netstat", "-ano", "-p", "tcp"],
-                           capture_output=True, text=True, timeout=10,
+                           capture_output=True, text=True, errors="replace", timeout=10,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         for line in (r.stdout or "").splitlines():
             parts = line.split()
@@ -2335,7 +2528,7 @@ def _is_python_pid(pid: int) -> bool:
     import subprocess
     try:
         r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                           capture_output=True, text=True, timeout=10,
+                           capture_output=True, text=True, errors="replace", timeout=10,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return "python" in (r.stdout or "").lower()
     except Exception:  # noqa: BLE001
@@ -2424,6 +2617,7 @@ def main(open_browser: bool = True):
                       "Закройте лишние программы (или перезагрузите компьютер) и запустите "
                       "СТРОЙРАГ.bat снова.", 0x10)
         return
+    _initialize_profile()
     threading.Thread(target=startup_background, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     if open_browser:

@@ -79,8 +79,11 @@ def _num_setting(cfg, key: str, default, cast=float):
     try:
         if isinstance(v, str):
             v = v.strip().replace(",", ".")
-        return int(float(v)) if cast is int else float(v)
-    except (TypeError, ValueError):
+        r = float(v)
+        if r != r or r in (float("inf"), float("-inf")):   # итоговая проверка v0.63: «.inf», «1e400», «nan» — не число
+            raise ValueError("не конечное число")
+        return int(r) if cast is int else r
+    except (TypeError, ValueError, OverflowError):
         if key not in _BAD_SETTINGS:
             _BAD_SETTINGS.add(key)
             print(f"[retrieval] настройка {key} = {v!r} — не число; взято значение по умолчанию {default}", flush=True)

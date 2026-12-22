@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..paths import project_paths, APP_ROOT
+from .value_units import SCALED_LABELS, SCALED_UNITS
 
 _SYS = (
     "Ты — главный инженер проекта, пишешь ПОДРАЗДЕЛ раздела проектной документации "
@@ -969,6 +970,10 @@ def _tabular(s: str) -> bool:
     return len(_TBL_NUM_RX.findall(s)) >= max(6, len(s) // 40)
 
 
+_GRID_PART_NOTE_RX = re.compile(r"\(таблица приведена не целиком[^()]{0,200}\)\s*$")
+_GRID_CUT_NOTE = " … (таблица показана не вся: остальные строки — в томе)"
+
+
 def _hit_window(h: dict, per: int, per_table: int = 0) -> str:
     pl = h.get("payload") or {}
     merged = _norm_fragment(re.sub(r"\s+", " ", (h.get("text") or pl.get("text") or ""))).strip()
@@ -984,14 +989,24 @@ def _hit_window(h: dict, per: int, per_table: int = 0) -> str:
         lim = max(int(per), int(per_table or 0))
         if len(merged) <= lim:
             return merged
+        # итоговая проверка v0.63 (Н-3): признак поиска «(таблица приведена не целиком…)» стоит последней строкой и
+        # окном срезался, а обрезанная окном таблица кончалась посреди строки без знака — ИИ видел часть таблицы как
+        # целую. Признак поиска сохраняется, обрыв окна назван
+        tail = ""
+        mt = _GRID_PART_NOTE_RX.search(merged)
+        if mt:
+            tail, merged = " " + mt.group(0), merged[:mt.start()].rstrip()
+        room = lim - len(tail) - len(_GRID_CUT_NOTE)
         raw = h.get("text") or ""
         off = int(h.get("hit_offset") or 0)
         key = _norm_fragment(re.sub(r"\s+", " ", raw[off:off + 240])).strip()[:120] if off > 0 else ""
         pos = merged.find(key) if key else 0
         if pos <= 0:
-            return merged[:lim]
+            return merged[:room].rstrip() + (_GRID_CUT_NOTE if len(merged) > room else "") + tail
         head = min(600, pos)
-        return merged[:head].rstrip() + " … " + merged[pos:pos + lim - head - 3]
+        body = merged[pos:pos + room - head - 3]
+        return (merged[:head].rstrip() + " … " + body.rstrip()
+                + (_GRID_CUT_NOTE if pos + len(body) < len(merged) else "") + tail)
     start = 0
     if own and own != merged and len(merged) > per:
         pos = merged.find(own[:160])
@@ -1938,14 +1953,15 @@ def _sources_of(hits: list[dict], fs: "_Files | None" = None) -> list[str]:
 
 # ───────────── сторож чисел генерации ─────────────
 _G_FAMILIES = [
+    *SCALED_UNITS,
     ("avtday", r"авт\w*\.?\s*/\s*сут\w*"), ("avth", r"авт\w*\.?\s*/\s*ч\w*"), ("tday", r"т/сут\w*"),
-    ("m3year", r"м[³3]\s*/\s*год"), ("mgl", r"мг/л\b"), ("mgkg", r"мг/кг\b"), ("kw", r"[кМм]Вт\b"),
+    ("m3year", r"м[³3]\s*/\s*год"), ("mgl", r"мг/л\b"), ("mgkg", r"мг/кг\b"),
     ("t_m3", r"т/м[³3]"), ("kg_m3", r"кг/м[³3]"), ("mg_m3", r"мг/м[³3]"), ("mg_s", r"мг/с(?:ек\w*)?\b"),
     ("kg_year", r"кг\s*/\s*год"), ("g_s", r"г/с(?:ек\w*)?\b"), ("pdk", r"ПДК"),
-    ("t_year", r"т\s*/\s*год|тонн\w*\s*/\s*год|т\s*/\s*период"),
+    ("t_year", r"т\s*/\s*год|тонн\w*\s*/\s*год"),
     ("m3_s", r"м[³3]/с\b"), ("m3_h", r"м[³3]/ч\w*"), ("m3_day", r"м[³3]/сут\w*"), ("km_h", r"км/ч\w*"), ("l_s", r"л/с\b"),
-    ("ms", r"м/с(?:ек\w*)?\b"), ("rub_t", r"руб\w*\.?\s*/\s*т\b"), ("trub", r"тыс\.?\s*руб\w*"),
-    ("mlnrub", r"млн\.?\s*руб\w*"), ("mes", r"мес\w*"), ("mm", r"мм\b"), ("mg", r"мг\b"),
+    ("ms", r"м/с(?:ек\w*)?\b"), ("rub_t", r"руб\w*\.?\s*/\s*т\b"),
+    ("mes", r"мес\w*"), ("mm", r"мм\b"), ("mg", r"мг\b"),
     ("m3", r"м[³3]|куб\w*\.?\s*м\w*"), ("m2", r"м[²2]|кв\.?\s*м\w*"), ("km", r"км\b|километр\w*"),
     ("ha", r"га\b|гектар\w*"), ("db", r"дба?\b"), ("kg", r"кг\b"), ("permil", r"‰|промилле"),
     ("pct", r"%|процент\w*"), ("chel", r"чел\w*|человек\w*"), ("sht", r"шт\w*|штук\w*"), ("rub", r"руб\w*"),
@@ -2012,7 +2028,11 @@ _NUMCOL_SKIP_RX = re.compile(r"^\s*(?:№|N\b|номер\w*|п/п|код\w*|ши
 _G_DIM = {"m": ("len", 1.0), "km": ("len", 1e3), "mm": ("len", 1e-3), "m2": ("area", 1.0), "ha": ("area", 1e4),
           "t": ("mass", 1.0), "kg": ("mass", 1e-3), "g_s": ("rate", 1.0), "mg_s": ("rate", 1e-3),
           "t_year": ("myear", 1.0), "kg_year": ("myear", 1e-3), "rub": ("money", 1.0), "trub": ("money", 1e3),
-          "mlnrub": ("money", 1e6), "pdk": ("pdk", 1.0)}
+          "mlnrub": ("money", 1e6), "pdk": ("pdk", 1.0),
+          "kt": ("mass", 1e3), "mlnt": ("mass", 1e6), "kt_year": ("myear", 1e3),
+          "trub_year": ("money_year", 1e3), "mlnrub_year": ("money_year", 1e6), "rub_year": ("money_year", 1.0),
+          "kw": ("power", 1.0), "mw": ("power", 1e3), "milliwatt": ("power", 1e-6), "kgs": ("rate", 1e3),
+          "kgday": ("mday", 1e-3), "tday": ("mday", 1.0), "kgh": ("mhour", 1e-3), "thour": ("mhour", 1.0)}
 _CELL_MARK = "◈ число не найдено в источниках"
 
 
@@ -2092,13 +2112,12 @@ class _Ctx:
                 if f is not None:
                     fl.append(f)
             if fam:
-                base = fam.split("_")[0]
                 for c in with_unit:
                     self.pairs.add((c, fam))
-                    self.bases.setdefault(c, set()).add(base)
+                    self.bases.setdefault(c, set()).add(fam)
                     f = _num_f(c)
                     if f is not None:
-                        fl_base.setdefault(base, []).append(f)
+                        fl_base.setdefault(fam, []).append(f)
                 if fam in _G_DIM:
                     dim, k = _G_DIM[fam]
                     for c in with_unit:
@@ -2148,14 +2167,15 @@ class _Ctx:
 
     def ok(self, c: str, fam: str | None, *, table: bool) -> bool:
         if fam:
-            base = fam.split("_")[0]
-            if (c, fam) in self.pairs or base in self.bases.get(c, ()):
+            if (c, fam) in self.pairs:
                 return True
             if not table and (c, fam) in self.lpairs:
                 return True
-            if c in self.nums and (table or _specific(c)):
+            # Плоская таблица может не содержать обозначений в ячейках.
+            # При явно указанной другой размерности одинаковые цифры недостаточны.
+            if c in self.nums and c not in self.bases and (table or _specific(c)):
                 return True
-            return self._rounded(c, base) or self.converted(c, fam)
+            return self._rounded(c, fam) or self.converted(c, fam)
         return c in self.nums or (table and self._rounded(c, None))
 
 
@@ -2174,10 +2194,12 @@ def _unsupported(seg: str, ctx: _Ctx, *, table: bool) -> list[str]:
     for m in _GNUM_T.finditer(s):
         raw = m.group(0)
         c = _gcanon(raw)
-        if _sig_digits(raw) < 2 or re.fullmatch(r"(?:19|20)\d{2}", c):
+        if _sig_digits(raw) < 2:
             continue
         um = _GUNIT_RX.match(s[m.end(): m.end() + 16])
         fam = um.lastgroup if um else None
+        if not fam and re.fullmatch(r"(?:19|20)\d{2}", c):
+            continue
         if not table and not fam and not _specific(c):
             continue
         if ctx.ok(c, fam, table=table):
@@ -2206,7 +2228,8 @@ def _cited_ok(src: "_Src | None", refs: list, lbl: str) -> bool:
         f = src.resolve(f0)
         for p in pgs if f else []:
             ctx = src.near_ctx(f, p)
-            if ctx is not None and (ctx.ok(c, fam, table=False) or (c in ctx.nums and _sig_digits(c) >= 3)):
+            if ctx is not None and (ctx.ok(c, fam, table=False)
+                                    or (c in ctx.nums and c not in ctx.bases and _sig_digits(c) >= 3)):
                 return True
             # v0.58 (Т12): «источник выбросов № 5501-5510œ» — номер скрыт маской «№ …» у источника, а ИИ написал число
             # без «№»; от 3 значащих цифр без единицы — дословно на странице ссылки (±1) достаточно
@@ -2313,16 +2336,17 @@ _SRC_PERIOD_RX = re.compile(r"(?P<c>период\w*\s+(?:строительст�
 _TOTAL_RX = re.compile(r"(?<![А-Яа-яЁё])(?:Всего|Итого|в\s+том\s+числе|жидких|газообразн\w*|тв[её]рд\w*\s*:)", re.I)
 # единицы шапки PDF-таблицы, вытянутой в строку: «… Код Наименование г/с т/год», «Выброс, г/с Выброс, т/г», «м3 т»
 _HU_RX = re.compile(r"(?<![\w/])(г/сек\.?|г/с|т/год|т/г(?![а-яё])|т/период|мг/м[3³]|м[3³](?![/\w])|т(?![\w/.])|кг(?![\w/]))", re.I)
-_HU_FAM = {"г/с": "g_s", "г/сек": "g_s", "т/год": "t_year", "т/г": "t_year", "т/период": "t_year", "мг/м3": "mg_m3",
+_HU_FAM = {"г/с": "g_s", "г/сек": "g_s", "т/год": "t_year", "т/г": "t_year", "т/период": "t_period", "мг/м3": "mg_m3",
            "м3": "m3", "т": "t", "кг": "kg"}
 _ROW_TOK_RX = re.compile(r"[\s|]*(-|–|—|\d+(?:[.,]\d+)?(?:\s?[EЕeе]\s?[-−–+]?\s?\d{1,2})?)(?=[\s|]|$)")
-_FAM_GROUP = {"mg_m3": "conc", "mgl": "conc_w", "mgkg": "conc_s", "g_s": "rate", "mg_s": "rate", "t_year": "mass",
+_FAM_GROUP = {"t_period": "period_mass", "m3_period": "period_volume", "rub_period": "period_money",
+              "mg_m3": "conc", "mgl": "conc_w", "mgkg": "conc_s", "g_s": "rate", "mg_s": "rate", "t_year": "mass",
               "kg_year": "mass", "t": "mass", "kg": "mass", "m2": "area", "ha": "area", "m3": "vol", "m3year": "vol_y",
               "m3_day": "vol_d", "m3_h": "vol_h", "m3_s": "flow", "l_s": "flow", "avtday": "traffic", "avth": "traffic_h",
               "db": "noise", "pdk": "ratio", "ratio": "ratio", "pct": "pct", "permil": "permil", "deg": "deg",
               "km": "len", "m": "len", "mm": "len", "chel": "people", "sht": "pcs", "mes": "time", "rub": "money",
               "trub": "money", "mlnrub": "money", "ms": "speed", "km_h": "speed", "kw": "power"}
-_FAM_LABEL = {"mg_m3": "мг/м³", "g_s": "г/с", "mg_s": "мг/с", "t_year": "т/год", "kg_year": "кг/год",
+_FAM_LABEL = {**SCALED_LABELS, "mg_m3": "мг/м³", "g_s": "г/с", "mg_s": "мг/с", "t_year": "т/год", "kg_year": "кг/год",
               "t": "т", "kg": "кг", "m2": "м²", "ha": "га", "m3": "м³", "avtday": "авт./сут", "db": "дБА", "l_s": "л/с",
               "pdk": "доли ПДК", "ratio": "доли ПДК", "pct": "%", "deg": "°С", "km": "км", "m": "м", "m3_day": "м³/сут",
               # v0.58: «в источнике это mm, а не mgl» (Т12, ЛОС 6.2.3) — единицы словами, а не внутренними ключами
@@ -2814,7 +2838,7 @@ class _Src:
                 ctx = self._pctx.get((f, q))
                 if ctx is None:
                     ctx = self._pctx[(f, q)] = _Ctx(self.page_text(f, q))
-                if not ((c, fam) in ctx.pairs or (c, fam) in ctx.lpairs or fam.split("_")[0] in ctx.bases.get(c, ())):
+                if not ((c, fam) in ctx.pairs or (c, fam) in ctx.lpairs):
                     continue
             out.add(q)
         return sorted(out)
@@ -8042,6 +8066,9 @@ def _alt_providers(cfg, main: str) -> list[str]:
     два прогона подряд — 5 обращений к той же модели): ai.fallback_provider, затем проверенные (health) по рангу; без
     основного и без провайдеров без ключа. Выбор пользователя (module4) не меняется — это запасная модель только для
     этого подраздела."""
+    from ..core.local_ai import local_only
+    if local_only(cfg):
+        return []
     chain: list[str] = []
     fb = str(cfg.get("ai.fallback_provider", "") or "").strip()
     if fb:

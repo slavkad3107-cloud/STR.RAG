@@ -41,6 +41,8 @@ def _vol_status(st: dict | None) -> str:
     fill = _filled_src_note(st)
     # v0.59b, Т14а, п.6: перечень старше ответов — статус показывается с пометкой «по записи томов от …», а не прячется
     stale = f" ({st['stale']})" if st.get("stale") else ""
+    if stale and (s.startswith("✓") or st.get("mode") in ("replace", "insert")):
+        return "в томе: ⚠ внесение текущей редакции не подтверждено" + stale
     if s == "вручную":
         why = re.sub(r"^в разделе ручного размещения;?\s*", "", str(st.get("note") or "")).strip()
         # v0.58, Т13, п.2 (доработка): причина из частей («своя; противоречит правке №7 …») обрезалась на 220 знаках
@@ -69,14 +71,19 @@ def _vol_status(st: dict | None) -> str:
 def changes_rows(project: str) -> list[dict]:
     """Строки таблицы изменений из ответов Блока 1 (только где есть правка)."""
     from ..pipeline.block1_answers import load_answers
-    from .answers_table import (_mark_unconfirmed, _reason, _status_ru, edit_incomplete, fkko_not_number, mark_text,
+    from .answers_table import (_fresh_statuses, _mark_unconfirmed, _reason, _status_ru, _with_corr,
+                                edit_incomplete, fkko_not_number, mark_text,
                                 plain_md, review_flags, ru_sections, volume_parts)
     from .docx_writer import NO_PLACE_TEXT as _NO_PLACE         # v0.62 (A-13)
+    # Текст строки и её статус сверяем по одной редакции, даже если в другой вкладке сейчас правят ответ.
+    answers = (load_answers(project) or {}).get("answers", [])
     try:
-        from .docx_writer import volume_statuses
-        vst = volume_statuses(project)          # Т13, п.7: статус строки перечня — один источник истины
+        from .docx_writer import volume_statuses, volume_statuses_meta
+        meta = volume_statuses_meta(project, answers=answers)
+        vst = volume_statuses(project, answers=answers, meta=meta)
+        fresh = _fresh_statuses(vst, meta)
     except Exception:  # noqa: BLE001 — без перечня таблица строится по ответам, как раньше
-        vst = {}
+        vst, fresh = {}, {}
     try:                                       # v0.62 (проверка R_D, R-D-03): тома, не записанные / не загруженные
         from .docx_writer import unwritten_volumes
         unwr = unwritten_volumes(project)
@@ -84,9 +91,10 @@ def changes_rows(project: str) -> list[dict]:
         unwr = {}
         print(f"[таблица изменений] незаписанные тома не определены: {str(e)[:200]}", flush=True)
     rows: list[dict] = []
-    for a in (load_answers(project) or {}).get("answers", []):
+    for a in answers:
         if a.get("status") == "rejected":
             continue                      # отклонённое пользователем — не правка (ревью)
+        a = _with_corr(a, fresh)
         was, shall = (a.get("edit_was") or "").strip(), (a.get("edit_shall") or "").strip()
         corr = (a.get("correction") or "").strip()
         num = str(a.get("number", ""))
@@ -118,6 +126,8 @@ def changes_rows(project: str) -> list[dict]:
                     continue
                 for t in per:
                     st = in_rep.get(t) or {}
+                    if st.get("stale"):
+                        st = {}
                     # v0.58, Т13в, п.1: «где» — как в перечне этого тома (место, найденное в нём по «было», или «в ответе
                     # указан том 6.1 — место в томе 6.2 определить вручную»); перечень старой версии — по «где» ответа
                     loc_t = st.get("location") or (_loc_for_volume(p["location"], t) if p["location"] else "")
@@ -145,7 +155,7 @@ def changes_rows(project: str) -> list[dict]:
             # статус строки перечня ЭТОГО тома (ответ в одном томе — статус единственной строки перечня)
             per_vol = vst.get(num) or {}
             st_v = per_vol.get(vol_tok) if vol_tok else (next(iter(per_vol.values())) if len(per_vol) == 1 else None)
-            if st_v and st_v.get("filled") and shall_txt != "—":
+            if st_v and not st_v.get("stale") and st_v.get("filled") and shall_txt != "—":
                 # v0.59, п.4: у значений, подставленных программой, — «[◈ подставлено из …, стр. N — проверить]»
                 from .docx_writer import filled_mark
                 shall_txt = filled_mark(shall_txt, st_v["filled"])

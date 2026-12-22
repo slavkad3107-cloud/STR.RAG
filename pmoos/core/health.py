@@ -459,7 +459,8 @@ def probe_all(cfg, providers: list[str] | None = None) -> dict:
     """Опросить всех параллельно. Возвращает {провайдер: результат} + сохраняет."""
     from ..config import ENV_KEYS  # локальный импорт: избегаем цикла
     import os
-    provs = providers or list(TIERS)
+    from .local_ai import provider_allowed
+    provs = [p for p in (providers or list(TIERS)) if provider_allowed(cfg, p)]
     hosts = [h for h in (os.environ.get("OLLAMA_HOSTS")
                          or os.environ.get("OLLAMA_HOST")
                          or "http://localhost:11434").split(",") if h.strip()]
@@ -512,6 +513,8 @@ def probe_all(cfg, providers: list[str] | None = None) -> dict:
             # top=2: каждый лишний кандидат — ещё один таймаут в бюджете старта
             for cand in rank_models(p, res.get("models") or [],
                                     top=3 if p in ("gemini", "openrouter") else 2):
+                if not provider_allowed(cfg, p, cand):
+                    continue
                 ok_gen, err = _try_generate(p, gen_base or "", gen_key, cand)
                 if ok_gen:
                     res["best_model"] = cand
@@ -525,9 +528,13 @@ def probe_all(cfg, providers: list[str] | None = None) -> dict:
         return p, res
 
     out: dict[str, dict] = {}
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        for p, res in ex.map(one, provs):
-            out[p] = res
+    from .local_ai import local_only, probe
+    if local_only(cfg):
+        out = {"ollama": probe(cfg)} if "ollama" in provs else {}
+    else:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for p, res in ex.map(one, provs):
+                out[p] = res
     try:
         _health_path().write_text(json.dumps(out, ensure_ascii=False, indent=2),
                                   encoding="utf-8")
@@ -567,7 +574,12 @@ def auto_select(cfg, health: dict | None = None, *, force: bool = False) -> tupl
       • переопределение модуля снимаем ТОЛЬКО если его провайдер не работает.
     force=True — явное действие пользователя (кнопка «Выбрать лучший»)."""
     health = health or read_health() or probe_all(cfg)
-    ranked = rank_working(health)
+    from .local_ai import local_only, local_name
+    if local_only(cfg):
+        rec = health.get("ollama") or {}
+        health = {"ollama": rec} if local_name(rec.get("best_model", "")) else {}
+    from .local_ai import provider_allowed
+    ranked = [(p, r) for p, r in rank_working(health) if provider_allowed(cfg, p, r.get("best_model", ""))]
     if not ranked:
         return "", ""
     cur = cfg.default_provider()
@@ -583,7 +595,9 @@ def auto_select(cfg, health: dict | None = None, *, force: bool = False) -> tupl
     for mod in ("module1", "module3", "module4"):
         ov = cfg.get(f"ai.modules.{mod}.provider")
         if ov and not (health.get(ov) or {}).get("ok"):
-            cfg.set(f"ai.modules.{mod}", {})
+            settings = dict(cfg.get(f"ai.modules.{mod}") or {})
+            settings.pop("provider", None)
+            cfg.set(f"ai.modules.{mod}", settings)
             _cleaned.append(f"{mod}:{ov}")
     if _cleaned:
         cfg.save()
@@ -612,4 +626,8 @@ def auto_select(cfg, health: dict | None = None, *, force: bool = False) -> tupl
 
 def fallback_order(cfg, health: dict | None = None) -> list[str]:
     """Порядок запасных провайдеров для ai_providers.fallback."""
-    return [p for p, _ in rank_working(health or read_health())]
+    from .local_ai import local_only
+    if local_only(cfg):
+        return []
+    from .local_ai import provider_allowed
+    return [p for p, r in rank_working(health or read_health()) if provider_allowed(cfg, p, r.get("best_model", ""))]

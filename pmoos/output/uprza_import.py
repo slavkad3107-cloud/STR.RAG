@@ -2,15 +2,18 @@
 
 УПРЗА «Эколог» (ИНТЕГРАЛ) выгружает результаты рассеивания таблицами
 (txt/csv/xlsx): вещество (код + название), максимальная концентрация в долях
-ПДК, расчётная точка. Точный шаблон у версий разный, поэтому парсер ТЕРПИМЫЙ:
-ищет строки «4-значный код вещества + числа», а не жёсткие колонки.
+ПДК, расчётная точка. Для записи результата нужна однозначная
+колонка долей ПДК. Поиск без заголовков оставлен для предварительного разбора.
 
 Результат хранится в базе проекта (uprza_results.json) и виден в УПРЗА и в
 ответах: превышения (>1 ПДК) — готовый материал для замечаний по рассеиванию.
 """
 from __future__ import annotations
 
+import csv
 import json
+import math
+import tempfile
 import re
 from datetime import datetime
 from pathlib import Path
@@ -30,7 +33,10 @@ _NUM_RX = re.compile(r"\d+(?:[.,]\d+)?(?:[eEеЕ][-+]?\d+)?")
 # parse_uprza_file: менять вместе с ним.
 IMPORT_FORMAT: list[str] = [
     "Файл результатов расчёта рассеивания из УПРЗА: .txt, .csv или .xlsx (все листы); текст — в кодировке UTF-8,",
-    "Windows-1251 или DOS (866). Жёстких столбцов нет — программа читает каждую строку так:",
+    "Windows-1251 или DOS (866). Для импорта укажите заголовки «Код», «Вещество», «Макс. доля ПДК».",
+    "Порядок столбцов произвольный. Разделитель текста — точка с запятой, табуляция или |.",
+    "В долях ПДК допустимы ноль, целые числа и числа с дробной частью. Не указывайте проценты.",
+    "Без заголовка возможна только предварительная оценка по следующим признакам:",
     "  1) код вещества — первое отдельное четырёхзначное число строки («0301», «2902»), после него — разделитель",
     "     («;», табуляция, «|» или пробел); если первое такое число от 1900 до 2100 — это год, строка пропускается;",
     "  2) наименование — русские буквы после кода (необязательно); цифры и латиница входят в него только внутри",
@@ -49,32 +55,85 @@ def results_path(project: str) -> Path:
 
 
 def _decode(raw: bytes) -> str:
-    for enc in ("utf-8-sig", "cp1251", "cp866"):
-        try:
-            return raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", errors="replace")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        # Большинство байтов CP866 допустимо и в CP1251. Выбираем распознанный заголовок.
+        choices = [raw.decode(enc, errors="replace") for enc in ("cp1251", "cp866")]
+        return max(choices, key=lambda text: len(re.findall(r"код|пдк|веществ|доля|диоксид|оксид", text, re.I)))
 
 
-def parse_uprza_file(path: Path) -> list[dict]:
-    """Строки результатов: {code, name, max_pdk, raw}. Терпимо к формату."""
-    ext = path.suffix.lower()
-    lines: list[str] = []
-    if ext in (".xlsx", ".xlsm"):
+def _source_rows(path: Path):
+    if path.suffix.lower() in (".xlsx", ".xlsm"):
         from openpyxl import load_workbook
         wb = load_workbook(str(path), read_only=True, data_only=True)
-        for ws in wb.worksheets:
-            for row in ws.iter_rows(values_only=True):
-                cells = [("" if c is None else str(c)).strip() for c in row]
-                if any(cells):
-                    lines.append(";".join(cells))
-        wb.close()
-    else:                                     # txt / csv / выгрузка отчёта
-        lines = _decode(path.read_bytes()).splitlines()
+        try:
+            for ws in wb.worksheets:
+                for n, row in enumerate(ws.iter_rows(), 1):
+                    yield ws.title, n, [str(c.value).strip() if c.value is not None else "" for c in row], row
+        finally:
+            wb.close()
+    else:
+        for n, line in enumerate(_decode(path.read_bytes()).splitlines(), 1):
+            sep = next((v for v in (";", "\t", "|") if v in line), ";")
+            yield "", n, [c.strip() for c in next(csv.reader([line], delimiter=sep), [])], None
 
-    rows: list[dict] = []
-    for ln in lines:
+
+def _header(cells):
+    names = [" ".join(c.casefold().split()) for c in cells]
+    codes = [i for i, t in enumerate(names) if re.fullmatch(r"код(?:\s+(?:зв|в-ва|(?:загрязняющего )?вещества))?\.?", t)]
+    if not codes:
+        return None
+    # Явные единицы. Величина ПДК в мкг/м³ и число превышений не являются долями.
+    pdk_label = (r"(?:(?:макс(?:имальная|имум)?\.?|[сc][мm](?:ax|акс)?|концентрация)"
+                 r"[,.\s]+)*(?:в )?дол(?:я|и|ях|ей|\.?)\s*пдк\.?")
+    cols = [i for i, t in enumerate(names) if re.fullmatch(pdk_label, t)]
+    if "пдк" in names:  # единица неясна, даже если рядом есть второй кандидат
+        cols = []
+    titles = [i for i, t in enumerate(names) if i not in codes + cols and re.search("наименован|вещество|название", t)]
+    return codes[0], cols[0] if len(cols) == len(codes) == 1 else None, titles[0] if titles else None, len(cells)
+
+
+def parse_uprza_file(path: Path, *, strict=False) -> list[dict]:
+    """При импорте запрещено гадать о единицах. Старый разбор доступен лишь для предварительного просмотра."""
+    from openpyxl.utils import get_column_letter
+    rows = []
+    prev, header = None, None
+    for sheet, n, cells, excel in _source_rows(path):
+        if prev != sheet:
+            prev, header = sheet, None
+        if not any(cells):
+            continue
+        found = _header(cells)
+        if found:
+            header = found
+            continue
+        ln = ";".join(cells)
+        loc = f"Лист «{sheet}», строка {n}" if sheet else f"Строка {n}"
+        if header is not None:
+            code_col, pdk, title, size = header
+            raw_code = cells[code_col] if code_col < len(cells) else ""
+            if not re.fullmatch(r"\d{1,4}", raw_code):
+                if strict and (re.search(r"\d", raw_code) or any(re.fullmatch(r"\d{4}", c) for c in cells)
+                               or (pdk is not None and pdk < len(cells) and cells[pdk])):
+                    raise RuntimeError(f"{loc}. Проверьте столбец «Код». Импорт не изменён.")
+                continue
+            if pdk is None:
+                raise RuntimeError(f"{loc}. Укажите один столбец «Макс. доля ПДК» и один «Код». Импорт не изменён.")
+            if excel is not None or len(cells) == size:
+                raw = cells[pdk] if pdk < len(cells) else ""
+                value = raw.replace(",", ".").replace("е", "e").replace("Е", "E")
+                if (not re.fullmatch(r"\+?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", value)
+                        or not math.isfinite(float(value)) or (excel and "%" in (excel[pdk].number_format or ""))):
+                    raise RuntimeError(f"{loc}. В графе долей ПДК нужно неотрицательное число без процентов. Импорт не изменён.")
+                cell = get_column_letter(pdk + 1) + str(n)
+                rows.append(dict(code=raw_code.zfill(4), name=cells[title] if title is not None and title < len(cells) else "",
+                                 max_pdk=float(value), raw=ln[:200], source=f"{sheet} · {cell}" if sheet else f"{loc}, столбец {pdk + 1}"))
+                continue
+            if strict:
+                raise RuntimeError(f"{loc}. Число столбцов не совпадает с заголовком. Импорт не изменён.")
+        if strict and (any(re.fullmatch(r"\d{3,4}", c) for c in cells) or _CODE_RX.search(" " + ln)):
+            raise RuntimeError(f"{loc}. Нужна строка заголовков «Код;Вещество;Макс. доля ПДК». Импорт не изменён.")
         m = _CODE_RX.search(" " + ln)          # пробел: код может стоять с 0-й позиции
         if not m:
             continue
@@ -123,7 +182,7 @@ def parse_uprza_file(path: Path) -> list[dict]:
 
 
 def import_uprza_results(project: str, path: Path) -> dict[str, Any]:
-    rows = parse_uprza_file(path)
+    rows = parse_uprza_file(path, strict=True)
     if not rows:
         # НЕ затираем прежний корректный импорт пустым результатом (ревью)
         raise RuntimeError(
@@ -140,7 +199,9 @@ def import_uprza_results(project: str, path: Path) -> dict[str, Any]:
     }
     out = results_path(project)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    with tempfile.NamedTemporaryFile(dir=out.parent, suffix=".tmp", delete=False, mode="w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
+    Path(f.name).replace(out)
     return data
 
 

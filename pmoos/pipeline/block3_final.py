@@ -16,8 +16,10 @@ from typing import Any
 from ..config import Config, load_config
 from ..paths import project_paths
 from ..core.ai_providers import chat_json
-from ..normatives.engine import check_text
-from ..ingest.sections import required_sections
+from ..normatives.engine import answer_text, check_text
+from ..ingest.inventory import load_inventory
+from ..ingest.sections import LEGACY_SCHEME, missing_sections, required_sections, section_scheme
+from ..index.indexer import read_state
 from .block1_answers import load_answers
 from .consistency import extract_entities
 
@@ -74,7 +76,10 @@ def _global_entity_contradictions(answers: list[dict]) -> list[str]:
 
 def run_block3(project: str, cfg: Config | None = None, *, object_type: str | None = None) -> dict[str, Any]:
     cfg = cfg or load_config()
-    object_type = object_type or cfg.get("object_type", "площадной")
+    state = read_state(project)
+    inv = load_inventory(project) or {}
+    scheme = section_scheme(state, inv)
+    object_type = object_type or state.get("object_type") or inv.get("object_type") or cfg.get("object_type", "площадной")
     data = load_answers(project)
     if not data:
         raise FileNotFoundError("Нет результатов Блока 1.")
@@ -84,10 +89,13 @@ def run_block3(project: str, cfg: Config | None = None, *, object_type: str | No
         raise ValueError("Нет принятых ответов для финальной проверки.")
 
     # сводная проверка нормативов по всем ответам
-    all_text = "\n".join((a.get("user_answer") or a.get("answer") or "") + " " + (a.get("correction") or "")
-                         for a in answers)
+    all_text = "\n—\n".join(answer_text(a) for a in answers)
     norm = check_text(all_text)
-    norm_summary = "; ".join(p["recommendation"] for p in norm["problems"]) or "проблем не найдено"
+    findings = [p["recommendation"] for p in norm["problems"]]
+    if norm["unknown"]:
+        findings.append("Сверьте вручную ссылки вне реестра — " + ", ".join(norm["unknown"]))
+    norm_summary = "\n".join(findings) or (
+        "По внутреннему реестру замечаний нет." if norm["found"] else "Нормативные ссылки не распознаны.")
     contra = _global_entity_contradictions(answers)
 
     msg = [
@@ -102,9 +110,17 @@ def run_block3(project: str, cfg: Config | None = None, *, object_type: str | No
         verdict = {"ready": "", "summary": f"(ИИ недоступен: {e})",
                    "open_issues": [], "recommendations": []}
     verdict = verdict or {}
+    if findings:
+        # Ответ модели не отменяет обнаруженные локально проблемы.
+        if str(verdict.get("ready")).strip().lower() == "yes":
+            verdict["ready"] = "with_conditions"
+        issues = verdict.get("open_issues") or []
+        if not isinstance(issues, list):
+            issues = [str(issues)]
+        verdict["open_issues"] = issues + [f for f in findings if f not in issues]
 
     # полнота состава ПД (по инвентаризации) — какие обязательные разделы отсутствуют
-    missing = _missing_sections(project, object_type)
+    missing = _missing_sections(project, object_type, state=state, inv=inv)
 
     # КОНКРЕТНЫЙ реестр пробелов вместо общей фразы «не хватает исходных данных»
     # (жалоба пользователя: «надо точнее — чего не хватает, в каких разделах и
@@ -129,6 +145,12 @@ def run_block3(project: str, cfg: Config | None = None, *, object_type: str | No
         "normatives": norm,
         "entity_contradictions": contra,
         "missing_required_sections": missing,
+        "section_scheme": scheme,
+        "section_scope": ("Использована нумерация прежней версии программы. Сверьте состав по заданию и применимой редакции ПП №87."
+                          if scheme == LEGACY_SCHEME else
+                          "Базовый перечень для строительства по ПП №87. Для реконструкции и капремонта сверьте состав по заданию."),
+        "sections_conditional": {s["code"]: s["condition"] for s in required_sections(object_type, scheme=scheme)
+                                 if s.get("condition")},
         # ведомость пробелов: по типам, с номерами замечаний и томами
         "gaps_summary": gaps_summary,
         "gaps_by_kind": {k: sorted({i["number"] for i in v},
@@ -140,20 +162,19 @@ def run_block3(project: str, cfg: Config | None = None, *, object_type: str | No
     return out
 
 
-def _missing_sections(project: str, object_type: str) -> list[dict]:
-    inv_path = project_paths(project)["inventory"]
-    present = set()
-    if inv_path.exists():
-        try:
-            inv = json.loads(inv_path.read_text(encoding="utf-8"))
-            present = {i.get("section") for i in inv.get("files", []) if i.get("section")}
-        except Exception:
-            present = set()
-    missing = []
-    for s in required_sections(object_type):
-        if s["code"] not in present:
-            missing.append({"code": s["code"], "name": s.get("name", "")})
-    return missing
+def _missing_sections(project: str, object_type: str, *, state=None, inv=None) -> list[dict]:
+    state = read_state(project) if state is None else state
+    inv = (load_inventory(project) or {}) if inv is None else inv
+    catalog = required_sections(object_type, scheme=section_scheme(state, inv))
+    # В штатном интерфейсе inventory.json может содержать только тип и
+    # организацию. Тогда читаем разделы из реестра обработанных документов.
+    files = state.get("files") or {}
+    overrides = inv.get("overrides") or {}
+    present = {overrides.get(rel) or entry.get("section") for rel, entry in files.items()
+               if isinstance(entry, dict) and entry.get("status") == "done"}
+    if not files:
+        present = {i.get("section") for i in inv.get("files", []) if isinstance(i, dict)}
+    return [{"code": s["code"], "name": s["name"]} for s in missing_sections(catalog, present)]
 
 
 def _path(project: str) -> Path:

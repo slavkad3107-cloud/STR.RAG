@@ -110,6 +110,9 @@ def _ovh(base_url: str, model: str, messages: list[Message], temperature: float,
             base_url.rstrip("/") + "/chat/completions",
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
             headers={"Content-Type": "application/json", "User-Agent": USER_AGENT})
+        # Режим мог измениться и во время ожидания свободного окна OVH.
+        if getattr(_CALL_INFO, "ovh_guard", None):
+            _CALL_INFO.ovh_guard()
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 data = json.load(r)
@@ -117,8 +120,11 @@ def _ovh(base_url: str, model: str, messages: list[Message], temperature: float,
         except urllib.error.HTTPError as e:
             raw = e.read()[:400].decode("utf-8", "replace")
             if e.code == 429 and attempt == 1:
-                time.sleep(max(freellm.retry_after(e.headers, 5.0), 1.0))
-                continue
+                # Длительная пауза блокирует весь пакет. Дать шанс другой модели.
+                delay = max(freellm.retry_after(e.headers, 5.0), 1.0)
+                if delay <= 8:
+                    time.sleep(delay)
+                    continue
             raise LLMError("OVH: " + (freellm.diagnose(e.code, raw, e.headers, "ovh")
                                       or f"HTTP {e.code}")) from e
         except Exception as e:  # noqa: BLE001
@@ -265,6 +271,13 @@ def _chat_once(cfg: Config, messages: list[Message], *, provider: str, role: str
                json_mode: bool, use_cache: bool) -> str:
     """Одна попытка вызова конкретного провайдера (без fallback)."""
     model = model or cfg.model_for(provider, role)
+    from .local_ai import local_only, local_name
+    private = local_only(cfg)
+    if private and (provider != "ollama" or not local_name(model)):
+        raise LLMError("Разрешён только локальный ИИ. Выберите модель Ollama в Сервисе.")
+    from .local_ai import provider_allowed
+    if not provider_allowed(cfg, provider, model):
+        raise LLMError("Модель исключена текущим режимом обработки. Выберите другую в Сервисе.")
     if provider == "deepseek" and model in _DEEPSEEK_RENAMES:
         new_model = _DEEPSEEK_RENAMES[model]
         print(f"[ai] DeepSeek переименовал модели: {model} → {new_model} "
@@ -288,6 +301,11 @@ def _chat_once(cfg: Config, messages: list[Message], *, provider: str, role: str
         if cached is not None:
             return cached
 
+    from .local_ai import check_current_policy
+    try:
+        check_current_policy(cfg, provider, model)
+    except ValueError as exc:
+        raise LLMError(str(exc)) from exc
     api_key = cfg.api_key(provider)
     base = cfg.base_url(provider)
     if provider == "gemini":
@@ -314,12 +332,19 @@ def _chat_once(cfg: Config, messages: list[Message], *, provider: str, role: str
         out = _gemini(api_key, model, messages, temperature, max_tokens, json_mode)
     elif provider == "anthropic":
         out = _anthropic(api_key, model, messages, temperature, max_tokens, json_mode)
+    elif provider == "ollama" and private:
+        from .local_ai import generate
+        out = generate(cfg, model, messages, temperature, max_tokens, json_mode)
     elif provider == "ollama":
         out = _ollama(base, model, messages, temperature, max_tokens, json_mode)
     elif provider == "ollama_cloud":
         out = _ollama_cloud(base, model, messages, temperature, max_tokens, json_mode)
     elif provider == "ovh":
-        out = _ovh(base or freellm.OVH_BASE, model, messages, temperature, max_tokens)
+        _CALL_INFO.ovh_guard = lambda: check_current_policy(cfg, provider, model)
+        try:
+            out = _ovh(base or freellm.OVH_BASE, model, messages, temperature, max_tokens)
+        finally:
+            _CALL_INFO.ovh_guard = None
     else:
         raise LLMError(f"Неизвестный провайдер: {provider}")
 
@@ -344,7 +369,10 @@ def chat(cfg: Config, messages: list[Message], *, module: str | None = None,
     Модель резервного берётся его же настройкой той же роли. Явно заданный
     аргументом provider тоже страхуется (fallback — не для случая «нет ключа
     у самого fallback» и не когда fallback совпадает с основным)."""
+    from .local_ai import local_only
     provider = provider or cfg.resolve_provider(module)
+    if local_only(cfg) and provider != "ollama":
+        raise LLMError("Облачные запросы отключены. Выберите Ollama в Сервисе.")
     # ДОП. ЗАДАНИЕ ПОЛЬЗОВАТЕЛЯ для этого модуля (ТЗ 27.07: «окно в каждом
     # разделе для доп. задания ИИ — переформатируй так-то, добавь то-то»).
     # Подмешивается в системное сообщение, поэтому работает во ВСЕХ модулях.
@@ -370,13 +398,16 @@ def chat(cfg: Config, messages: list[Message], *, module: str | None = None,
                           temperature=temperature, max_tokens=max_tokens,
                           json_mode=json_mode, use_cache=use_cache)
     except Exception as e:  # noqa: BLE001
+        if local_only(cfg):
+            raise LLMError(f"Локальный ИИ не ответил. Облачный повтор отключён. {str(e)[:160]}") from e
         # ЦЕПОЧКА ЗАПАСНЫХ (v0.34): раньше был ОДИН резервный из конфига — если
         # у основного кончился лимит/умер ключ, все 75 ответов падали (реальный
         # случай: 401 у DeepSeek → пустые ответы). Теперь идём по проверенным
         # провайдерам в порядке ранжирования: локальные → бесплатные → платные.
         chain: list[str] = []
         fb = str(cfg.get("ai.fallback_provider", "") or "").strip()
-        if fb:
+        from .local_ai import provider_allowed
+        if fb and provider_allowed(cfg, fb):
             chain.append(fb)
         try:
             from .health import fallback_order
@@ -401,15 +432,26 @@ def chat(cfg: Config, messages: list[Message], *, module: str | None = None,
             bm = str((_health.get(p) or {}).get("best_model") or "").strip()
             if bm and bm != cfg.model_for(p, role) and bm != (model or ""):
                 out.append(bm)
+            if p == "ovh" and "лимит" in str(first_err).lower():
+                # Список получен с сервера при опросе. При квоте допустим один
+                # другой кандидат того же сервиса до перехода к резерву.
+                current = model or cfg.model_for(p, role)
+                known = (_health.get(p) or {}).get("models") or []
+                extra = next((name for name in known if name in freellm.OVH_MODELS
+                              and name != current and name not in out), "")
+                if extra and len(out) < 2:
+                    out.append(extra)
             return out
 
-        for fbp in [provider] + list(chain):
+        for fbp in dict.fromkeys([provider] + list(chain)):
             alts = _models_for(fbp)
             if not alts or (fbp != provider and (
                     fbp in seen or not (cfg.has_key(fbp) or fbp == "ollama"))):
                 continue
             seen.add(fbp)
             for alt in alts:
+                if not provider_allowed(cfg, fbp, alt or cfg.model_for(fbp, role)):
+                    continue
                 # v0.62, D-16: причина основного — его ошибка (раньше печаталась ошибка предыдущего запасного)
                 print(f"[ai] провайдер '{provider}' недоступен ({first_err}) — "
                       f"повтор через '{fbp}'" + (f" ({alt})" if alt else "")

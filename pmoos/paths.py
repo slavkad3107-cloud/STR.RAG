@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from pathlib import Path
 
 # Корень приложения (папка с кодом). Используется только для чтения шаблонов.
@@ -58,8 +59,44 @@ def slugify(name: str) -> str:
     return name[:120] or "project"
 
 
+def valid_component(part: str) -> bool:
+    """Одно имя файла или каталога, однозначное в Windows, включая зарезервированные устройства."""
+    return bool(part and part == part.rstrip(". ")
+                and not re.search(r'[\\/:*?"<>|\x00-\x1f]', part)
+                and not re.fullmatch(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]",
+                                     part.split(".", 1)[0].rstrip(" "), re.IGNORECASE))
+
+
+def project_slug(name: str) -> str:
+    """Старый ключ сохраняется. Проверяем также результат усечения до 120 символов."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("пустое имя проекта")
+    slug = slugify(name)
+    if name.strip().endswith(".") or slug.endswith("."):
+        raise ValueError("название объекта и первые 120 символов не должны заканчиваться точкой")
+    if not valid_component(slug) or re.search(r"[\x00-\x1f]", name):
+        raise ValueError("недопустимое название объекта для Windows — выберите другое имя")
+    return slug
+
+
+def check_directory(path: Path) -> None:
+    """Не использовать ссылку или соединение Windows в качестве каталога объекта."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISDIR(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError(f"путь «{path}» занят файлом или ссылкой — выберите другой каталог")
+
+
 def project_dir(project: str) -> Path:
-    d = data_root() / "projects" / slugify(project)
+    from .projects import check_project_owner
+    slug = project_slug(project)
+    d = data_root() / "projects" / slug
+    check_directory(d.parent)
+    check_directory(d)
+    check_project_owner(project, slug)
     d.mkdir(parents=True, exist_ok=True)
     return d
 

@@ -12,15 +12,89 @@
      эмбеддинг тестовой фразы и прогоняет реранкер на двух кандидатах.
 
 Коды возврата: 0 — скачано и проверено; 1 — ошибка (в тексте — что делать).
-Флаги: --skip-download / --skip-verify / --models "имя1,имя2".
+Распознавание сканов PyMuPDF: --ocr-only (только языки) или --with-ocr (вместе с моделями).
+Для проверки без сети добавьте --skip-download.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import os
 import sys
+import tempfile
 import traceback
+import urllib.request
+from pathlib import Path
 
 DEFAULT_MODELS = ["BAAI/bge-m3", "BAAI/bge-reranker-v2-m3"]
+OCR_BASE = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/"
+OCR_HASHES = {
+    "rus": "e16e5e036cce1d9ec2b00063cf8b54472625b9e14d893a169e2b0dedeb4df225",
+    "eng": "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2",
+}
+
+
+def _file_hash(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def setup_ocr(*, download: bool = True) -> Path:
+    """Сначала проверить весь комплект. При сбое замены вернуть прежние файлы."""
+    from pmoos.paths import data_root
+    directory = data_root() / "models" / "tessdata"
+    needed = {}
+    for language, checksum in OCR_HASHES.items():
+        file = directory / f"{language}.traineddata"
+        if not file.is_file() or _file_hash(file) != checksum:
+            needed[file] = checksum
+    if not needed:
+        print(f"[OCR] Языки rus и eng проверены: {directory}", flush=True)
+        return directory
+    if not download:
+        raise RuntimeError("отсутствуют или повреждены файлы OCR: " + ", ".join(p.name for p in needed))
+    directory.mkdir(parents=True, exist_ok=True)
+    from pmoos.core.filelock import file_lock
+    with tempfile.TemporaryDirectory(prefix="_ocr-", dir=directory) as work:
+        stage = Path(work)
+        for file, checksum in needed.items():
+            tmp = stage / file.name
+            print(f"[OCR] Загрузка {file.name}…", flush=True)
+            with urllib.request.urlopen(OCR_BASE + file.name, timeout=60) as response, tmp.open("xb") as dst:
+                for block in iter(lambda: response.read(1024 * 1024), b""):
+                    dst.write(block)
+                    if dst.tell() > 32 * 1024 * 1024:
+                        raise RuntimeError(f"слишком большой файл OCR {file.name}")
+            if _file_hash(tmp) != checksum:
+                raise RuntimeError(f"проверка SHA-256 не пройдена для {file.name}, прежние файлы сохранены")
+        with file_lock(directory / "languages.lock", what="языки OCR"):
+            backup = None
+            old = {}
+            try:
+                for file, checksum in needed.items():
+                    if file.exists():
+                        if _file_hash(file) == checksum:
+                            continue
+                        if backup is None:
+                            backup = Path(tempfile.mkdtemp(prefix="_ocr_backup-", dir=directory.parent))
+                            print(f"[OCR] Прежние языковые файлы сохранены в {backup}", flush=True)
+                        os.replace(file, backup / file.name)
+                        old[file] = backup / file.name
+                    else:
+                        old[file] = None
+                    os.replace(stage / file.name, file)
+            except OSError:
+                for file, saved in reversed(old.items()):
+                    if saved is not None:
+                        os.replace(saved, file)
+                    else:
+                        file.unlink(missing_ok=True)
+                raise
+    print(f"[OCR] Языки rus и eng проверены и установлены: {directory}", flush=True)
+    return directory
 
 
 def _models_from_config() -> list[str]:
@@ -104,7 +178,24 @@ def main(argv=None) -> int:
     ap.add_argument("--models", help="список моделей через запятую (по умолчанию — из config)")
     ap.add_argument("--skip-download", action="store_true", help="только проверка")
     ap.add_argument("--skip-verify", action="store_true", help="только скачивание")
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument("--with-ocr", action="store_true", help="также установить русский и английский для OCR")
+    group.add_argument("--ocr-only", action="store_true", help="только языки OCR, без BAAI")
     a = ap.parse_args(argv)
+    if a.skip_download and a.skip_verify and not a.ocr_only:
+        ap.error("нельзя одновременно отключить скачивание и проверку моделей")
+    if a.skip_download:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    ocr_failed = False
+    if a.ocr_only or a.with_ocr:
+        try:
+            setup_ocr(download=not a.skip_download)
+        except Exception as e:
+            print(f"[OCR] Не удалось подготовить языки: {e}. Повторите запуск setup_models.py --ocr-only.", flush=True)
+            ocr_failed = True
+        if a.ocr_only:
+            return int(ocr_failed)
     models = ([m.strip() for m in a.models.split(",") if m.strip()]
               if a.models else _models_from_config())
     print(f"[models] модели: {', '.join(models)}", flush=True)
@@ -118,11 +209,13 @@ def main(argv=None) -> int:
         print(f"\n[models] ОШИБКА: {e}\n"
               f"Что делать: 1) проверьте интернет и повторите запуск — докачка "
               f"продолжится с места обрыва; 2) если не хватает пакетов — запустите "
-              f"install.bat ещё раз; 3) скачать можно и из приложения: Модуль 2 → "
-              f"кнопка «Скачать все модели сейчас» (ход — в журнале).", flush=True)
+              f"install.bat ещё раз. Для проверки без сети используйте setup_models.py --skip-download.", flush=True)
         return 1
-    print("\n[models] Все модели скачаны и проверены ✅", flush=True)
-    return 0
+    if a.skip_verify:
+        print("\n[models] Функциональная проверка пропущена.", flush=True)
+    else:
+        print("\n[models] Локальные модели проверены.", flush=True)
+    return int(ocr_failed)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,18 @@
 @echo off
+setlocal
 chcp 866 >nul
 cd /d "%~dp0"
-set "PYTHONIOENCODING=utf-8"
+set "PYTHONIOENCODING=cp866:replace"
+set "PYTHONHOME="
+set "PYTHONPATH="
+set "PYTHONNOUSERSITE=1"
+set "PYTHONDONTWRITEBYTECODE=1"
 set "PMOOS_DATA=%PMOOS_DATA_DIR%"
 if "%PMOOS_DATA%"=="" set "PMOOS_DATA=%USERPROFILE%\.pmoos-rag"
 set "PYC=%PMOOS_DATA%\venv\Scripts\python.exe"
+if defined STRRAG_PYTHON set "PYC=%STRRAG_PYTHON%"
 if exist "%PYC%" goto RUN
+if defined STRRAG_PYTHON goto BROKEN
 set "PYC=.venv\Scripts\python.exe"
 if exist "%PYC%" goto RUN
 echo [ОШИБКА] Окружение программы не найдено. Сначала запустите install.bat - он в этой же папке.
@@ -15,12 +22,9 @@ exit /b 1
 :RUN
 "%PYC%" -c "import sys" >nul
 if errorlevel 1 goto BROKEN
-rem -- napominanie pro install (BEZ pause: ne blokiruet zapusk) --
-set "REQHASH="
-for /f "skip=1 tokens=1" %%h in ('certutil -hashfile requirements.txt SHA256 2^>nul') do if not defined REQHASH set "REQHASH=%%h"
-set "OLDHASH="
-if exist "%PMOOS_DATA%\venv\requirements.sha256" set /p OLDHASH=<"%PMOOS_DATA%\venv\requirements.sha256"
-if not "%REQHASH%"=="%OLDHASH%" echo [i] Sostav zavisimostey mog izmenitsya - esli chto-to ne rabotaet, zapustite install.bat.
+"%PYC%" -B scripts\check_install.py --launch
+if errorlevel 1 goto FAIL
+set "PYTHONIOENCODING=utf-8"
 rem -- server v OTDELNOM svyornutom okne; on SAM otkroet brauzer kogda
 rem -- budet gotov. Eto okno bat srazu zakryvaetsya.
 start "STROY.RAG" /min "%PYC%" app\gui\server.py
@@ -28,7 +32,7 @@ exit /b 0
 :BROKEN
 echo.
 echo [ОШИБКА] Python окружения программы не запускается:
-echo     %PYC%
+echo     "%PYC%"
 echo Обычно так бывает после удаления или обновления Python.
-echo Удалите папку venv (она в пути выше) и запустите install.bat.
+echo Запустите install.bat. Прежнее окружение сохранится отдельно.
 goto FAIL

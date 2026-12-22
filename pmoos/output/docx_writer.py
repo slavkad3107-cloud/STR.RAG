@@ -17,8 +17,10 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ from docx.shared import Pt, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 
 from ..paths import project_paths
+from ..organization_names import _QNAME_RX, _QNAME_STR_RX, named_organization
 from .common import clean_ctrl  # v0.62 (аудит, C-07)
 from .common import (
     accepted_answers, final_answer_text, source_ref, set_default_font,
@@ -823,7 +826,17 @@ INSERT_UNDER_HEADING = False
 REPLACE_MIN_SCORE = 0.80
 
 
-_PLAN_PROJECT: dict = {}     # имя проекта для сверки новых ссылок со всей базой (ставит write/preview)
+class _PlanContext(threading.local):
+    """Запись и предпросмотр из разных вкладок не должны делить имя проекта и набор томов."""
+
+    def get(self, key, default=None):
+        return vars(self).get(key, default)
+
+    def __setitem__(self, key, value):
+        vars(self)[key] = value
+
+
+_PLAN_PROJECT = _PlanContext()
 
 
 # ─────────────── v0.58b, Т13: автозамена — только безопасная ───────────────
@@ -1811,7 +1824,7 @@ def req_by_expert(a: dict, field: str, ent: str) -> bool:
 
 # латинские буквы-двойники кириллицы: «77-O» (латинская O) и «77-О», «ЭкоTранс» и «ЭкоТранс» — одна запись
 _REQ_FOLD = str.maketrans("ABCEHKMOPTXYaceopxyk", "АВСЕНКМОРТХУасеорхук")
-_REQ_QUOTED_RX = re.compile(r"[«\"“„][ \t]*([^«»\"“”„\n]{2,80}?)[ \t]*[»\"”“]")
+_REQ_QUOTED_RX = re.compile(r"[«\"“„][ \t]*([^«»\"“”„\n]{2,300}?)[ \t]*[»\"”“]")
 # знак номера: «№», «№№», латинские «N», «No», «N.» перед обозначением с цифрой («N 77-О», «No пр-05-6132»)
 _REQ_DOCNUM_RX = re.compile(
     r"(?:№|(?<![0-9A-Za-zА-Яа-яЁё])N[oо°º]?\.?(?=[ \t]{0,3}[0-9A-Za-zА-Яа-яЁё/.\-]{0,40}\d))[ \t\n]{0,3}"
@@ -1824,7 +1837,7 @@ _REQ_AI_FIELDS = ("answer", "correction", "missing_data", "calc_task", "edit_loc
 # третья допроверка (R4-05): и «было» ИИ без подтверждения по тому (edit_was_unverified в правке по тому) — текст ИИ
 _REQ_AI_VE_FIELDS = ("edit_shall", "edit_shall_ai", "edit_was", "edit_was_unverified", "edit_location")
 # организация без кавычек после формы собственности: отличительная часть — название без формы (как у названия в кавычках)
-_REQ_UNQ_ORG_RX = re.compile(r"^(?:ООО|ОАО|ЗАО|ПАО|НАО|АО|ИП|ФГБУ|ФГАУ|ФГБНУ|ФБУЗ|ФБУ|ФГУП|ГУП|МУП|ГБУ|ГКУ)\s+(?=[А-ЯЁA-Z])"
+_REQ_UNQ_ORG_RX = re.compile(r"^(?:ООО|ОАО|ЗАО|ПАО|НАО|АО|ИП|ФГБУ|ФГАУ|ФГБНУ|ФБУЗ|ФБУ|ФГУП|ГУП|МУП|ГБУ|ГКУ)\s+(?:[ТУС]К\s+)?(?=[А-ЯЁA-Z])"
                              r"([^«»\"“”„‟\n]{2,80})$")
 _REQ_VIEW_BIG = 2000
 _REQ_VIEW_MEMO: dict = {}
@@ -2361,6 +2374,11 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
     vol_token — номер тома («6.2»): по нему пусковой комплекс тома (Т13, п.1: «стало» с данными другого ПК не
     вносится); «» — без проверки ПК."""
     ix = _Index(doc)
+    from ..table_refs import unconfirmed_tables, table_labels
+    local_captions = set()
+    for paragraph in ix.text:
+        if re.match(r"^\s*(?:продолжение\s+)?табл(?:ица|ицы|\.)\s*", paragraph, re.I):
+            local_captions.update("таблица " + n for n in table_labels(paragraph.splitlines()[0]))
     own_pk = _own_pk(vol_token)
     used: set[int] = set()
     plan: list[dict] = []
@@ -2529,6 +2547,12 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             # заявление о работе, а не текст тома (через «Принять место» вставлялось в тело со «✓ вставлено»)
             e["hint"] = (f"в «стало» не текст тома, а заявление о сделанной работе или служебный текст: «{claim2[:70]}» — "
                          f"текст правки составить и внести вручную")
+            plan.append(e)
+            continue
+        missing_tables = [v for v in unconfirmed_tables(a, text=shall) if v not in local_captions]
+        if missing_tables:
+            e["hint"] = ("Проверьте ссылку по оригиналу и внесите вручную. В выдержках не подтверждены "
+                         + ", ".join(missing_tables))
             plan.append(e)
             continue
         docs = _DOCS_CLAIM_RX.search(shall)
@@ -3572,6 +3596,7 @@ _REL_MARK_RX = re.compile(r"(противоречит\s+правк\w*|та\s+ж�
 def _top_parts(s: str) -> list[str]:
     """Части через «; » вне скобок и кавычек «…» («(«I пусковой комплекс»; «ПК 0+00»)» — одна часть)."""
     parts, depth, q, cur = [], 0, 0, []
+    d0 = 0
     i = 0
     while i < len(s):
         ch = s[i]
@@ -3580,9 +3605,16 @@ def _top_parts(s: str) -> list[str]:
         elif ch == ")":
             depth = max(0, depth - 1)
         elif ch == "«":
+            if q == 0:
+                d0 = depth                      # скобки, открытые до цитаты
             q += 1
         elif ch == "»":
             q = max(0, q - 1)
+            if q == 0:
+                # итоговая проверка v0.63 (Н-6): скобка, открытая ВНУТРИ цитаты, наружу не выходит. Цитата «было»
+                # обрезается на 100 знаках («…несортированные (4 61»): незакрытая скобка склеивала все дальнейшие
+                # причины в одну часть, и она отбрасывалась как «часть о месте» вместе с причинами после неё
+                depth = d0
         if ch == ";" and depth == 0 and q == 0 and s[i + 1:i + 2].isspace():
             parts.append("".join(cur))
             cur = []
@@ -5367,15 +5399,6 @@ def _org_confirmed(org: str, pools: tuple, raws: tuple = ()) -> bool:
     return any(p and rx.search(p) for p in pools)
 
 
-_QNAME_RX = re.compile(r"«([^«»\n]{2,60})»")
-# Третья допроверка v0.63 (R4-02): то же название в ПАРЕ ПРЯМЫХ кавычек — «полигон "Красный Бор"», «лаборатория
-# "ЭкоТест-Аналитика"», «Общество с ограниченной ответственностью "ЭкоТранс-Сервис"». С короткой формой («ООО "…"») прямые
-# кавычки видел _ORG_RX, без неё — никто: выдуманное название в «…» и в “…” называлось, а в "…" шло в том по отметке
-# «внести» без «реквизит верен». Пара — в пределах строки: открывающая не после буквы, цифры и кавычки, сразу за ней —
-# буква или цифра; закрывающая — сразу после буквы, цифры или знака конца и не перед буквой, цифрой и кавычкой (дюйм
-# «5" труба» и пустые «""» парой не считаются). Дальше — те же условия, что у «…»: _orgish и сверка с базой
-_QNAME_STR_RX = re.compile(r'(?<![0-9A-Za-zА-Яа-яЁё"])"(?=[0-9A-Za-zА-Яа-яЁё«])([^"\n«»]{2,60}?)'
-                           r'(?<=[0-9A-Za-zА-Яа-яЁё»!?.)])"(?![0-9A-Za-zА-Яа-яЁё"])')
 _ORG_CTX_RX = re.compile(
     r"(?:(?<![А-ЯЁA-Za-zа-яё])(?:ООО|ОАО|ЗАО|ПАО|АО|ИП|ФГБУ|ФГАУ|ФГУП|ГУП|МУП|ГБУ|ГКУ|НКО|ОРО)|организаци\w*|"
     r"предприяти\w*|компани\w*|фирм\w*|завод\w*|полигон\w*|лаборатори\w*|центр\w*|обществ\w*|подрядчик\w*|"
@@ -5399,7 +5422,9 @@ _VOLREF_RX = re.compile(r"(?<![А-Яа-яЁё])[Тт]ом[аеу]?\s*№?\s*(\d+
 def _orgish(name: str, before: str) -> bool:
     """«…» похоже на название организации/объекта: стоит после «ООО», «полигоне», «лаборатория»…
     или само выглядит как фирменное («ЭкоТех», «Эко-Контроль», «Полигон‑IV»)."""
-    if len(name.split()) > 5:
+    if named_organization(before):
+        return True
+    if len(name) > 60 or len(name.split()) > 5:
         return False
     if _ORG_CTX_RX.search(before[-50:]):
         return True
@@ -5571,7 +5596,7 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
         if "<" in org or "_" in org:
             continue
         if len(_alnum_key(org)) >= 6 and budget.costly(("org", org), lambda: _org_confirmed(org, pools_req, raws_req)) is False:
-            out.append(org[:80])
+            out.append(org)
     _qnames = list(_QNAME_RX.finditer(s))
     if '"' in s:
         _qnames += list(_QNAME_STR_RX.finditer(s))             # R4-02: название в паре прямых кавычек
@@ -5579,7 +5604,7 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
         if _org_at[m.start()]:
             continue
         name = m.group(1).strip()
-        if "_" in name or "<" in name or not _orgish(name, s[:m.start()]):
+        if "_" in name or "<" in name or not _orgish(name, s[max(0, m.start() - 125):m.start()]):
             continue
         t = _tok_norm(name).strip()
         # v0.58 (Т11, №66): в томе-конверсии из PDF название бывает приклеено к слову перед ним («светильникВолна
@@ -6992,7 +7017,7 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
             else:
                 status, note = "⚠ дубль", f"метка правки встречается {cnt} раз"
         rows.append({"number": num, "mode": e["mode"], "status": status, "note": note,
-                     "remark": (e.get("remark") or "")[:700],
+                     "remark": e.get("remark") or "",
                      "where": where, "places": places_rows,
                      # v0.58, Т13в, п.1: «где» — по ЭТОМУ тому (часть «где» ответа про него или место, найденное в нём
                      # по «было»); как в ответе — location_answer
@@ -7000,18 +7025,18 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                      "vol_section": e.get("vol_section") or (e.get("section") or ""),
                      # Т13, п.7: для ТАБЛИЦЫ изменений по строке на том — пункт и текст, который в ЭТОМ томе заменён
                      "section": e.get("section") or "",
-                     "found": (e.get("found_text") or "")[:600] if e["mode"] == "replace" else "",
+                     "found": (e.get("found_text") or "") if e["mode"] == "replace" else "",
                      # Т8, Б-Т8-5: «стало», задание и приложения — с пометками у неподтверждённых значений
                      # v0.59, п.3: и «[◈ подставлено из …, стр. N — проверить]» у значений, подставленных программой
-                     "was": (e.get("was") or "")[:600],
-                     "shall": filled_mark(_marked(e.get("shall") or "", e), e.get("filled"))[:1300],
+                     "was": e.get("was") or "",
+                     "shall": filled_mark(_marked(e.get("shall") or "", e), e.get("filled")),
                      # v0.59, п.2/п.4: внесено по решению эксперта; отметка была, но внести не удалось; что подставлено
                      "forced": bool(e.get("forced")), "force_failed": bool(e.get("force_failed")),
                      "filled": list(e.get("filled") or []),
                      # ревью v0.59b (F2): пропуск после подстановки (п.4) — отдельным признаком, чтобы ТАБЛИЦА
                      # показывала причину только у него, а обычный пропуск — как раньше («в томе: пропуск»)
                      "filled_skip": bool(e.get("filled_skip")),
-                     "calc_task": _marked((e.get("calc_task") or "")[:900], e),
+                     "calc_task": _marked(e.get("calc_task") or "", e),
                      "sources": list(e.get("sources") or []),
                      "attachments": [_marked(_defuse_requisites(x, e.get("att_ents") or [])[0] if e.get("att_ents") else x,
                                              e, numbers=False)
@@ -7025,8 +7050,15 @@ def _write_report(project: str, report: dict) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     # v0.62, D-03: JSON перечня пишет _write_report_safe (после docx, через временный файл)
     doc = Document()
-    from .common import set_default_font, add_title, add_heading
-    set_default_font(doc)
+    from docx.enum.section import WD_ORIENT
+    from docx.shared import Mm
+    from .common import set_default_font, add_title, add_heading, set_repeat_header
+    set_default_font(doc, "Arial", 9)
+    page = doc.sections[0]
+    page.orientation = WD_ORIENT.LANDSCAPE
+    page.page_width, page.page_height = Mm(297), Mm(210)
+    page.left_margin = page.right_margin = page.top_margin = page.bottom_margin = Mm(12)
+    doc.styles["Normal"].paragraph_format.space_after = Pt(3)
     add_title(doc, "Финал-проверка откорректированного раздела")
     doc.add_paragraph(f"Объект: {project}. Сформировано: {report.get('at', '')}. "
                       f"Итог: заменено по месту {report['stats'].get('replace', 0)}, "
@@ -7034,10 +7066,16 @@ def _write_report(project: str, report: dict) -> Path:
                       # v0.59, п.2: из них по решению эксперта («Проверено — внести»)
                       + (f"из замен и вставок по решению эксперта («Проверено — внести») "
                          f"{report['stats'].get('forced', 0)}, " if report['stats'].get('forced') else "") +
-                      f"вручную {report['stats'].get('manual', 0)}, "
+                      f"оставлено для ручного размещения {report['stats'].get('manual', 0)}, "
                       f"пропущено (нет правки / без изменений) {report['stats'].get('skip', 0)}, "
-                      f"не внесено {report['stats'].get('missing', 0)}, "
+                      f"не найдено при проверке {report['stats'].get('missing', 0)}, "
                       f"приложений зарезервировано {report['stats'].get('reserved', 0)}.")
+    doc.add_paragraph("В графах «БЫЛО» и «СТАЛО» приведены полные тексты из перечня. "
+                      "Те же данные сохранены в файле " + _REPORT_NAME + ".json.")
+    if report["stats"].get("manual"):
+        doc.add_paragraph().add_run("⚠ Правки со статусом «вручную» в текст томов не внесены. "
+                                      "Сверьте их с исходниками и перенесите из файлов «РУЧНЫЕ_ПРАВКИ». "
+                                      "Выноски в PDF только показывают предложения.").bold = True
     # v0.62, D-01/D-04: незагруженные тома и тома, не записанные из-за открытого файла, — в начале перечня
     for _m in (report.get("missing_volumes") or []) + (report.get("unrecognized_files") or []):
         doc.add_paragraph(str(_m.get("text") or ""))
@@ -7063,13 +7101,21 @@ def _write_report(project: str, report: dict) -> Path:
             continue
         pdf_rows = {str(r.get("number")): r for r in (pdf.get("rows") or [])}
         tbl = doc.add_table(rows=1, cols=8)
+        tbl.autofit = False
+        widths = [Mm(mm) for mm in (10, 34, 24, 39, 52, 30, 54, 30)]
+        for col, width in zip(tbl.columns, widths):
+            col.width = width
         try:
             tbl.style = "Table Grid"
         except KeyError:
             pass
+        header = tbl.rows[0]
+        set_repeat_header(header)
         for j, hdr in enumerate(("№", "Замечание", "Где (том, пункт)", "БЫЛО", "СТАЛО",
                                  "Основание (источник в ПД)", "Способ внесения / что сделать", "Приложения")):
-            tbl.rows[0].cells[j].text = hdr
+            cell = header.cells[j]
+            cell.width = widths[j]
+            cell.paragraphs[0].add_run(hdr).bold = True
         for r in rows:
             c = tbl.add_row().cells
             pr = pdf_rows.get(str(r["number"]))
@@ -7077,10 +7123,10 @@ def _write_report(project: str, report: dict) -> Path:
             pages_ = (pr.get("pages") or ([pr["page"]] if pr.get("page") else [])) if pr else []
             way = r["status"] + (f"; в PDF: {pr['status']}" + (f" стр. {', '.join(map(str, pages_))}" if pages_ else "")
                                  if pr else "")
-            def _cut(t: str, n: int) -> str:
-                return t if len(t) <= n else t[:n].rstrip() + " … [обрезано, полностью — в ответе]"
+            for cell, width in zip(c, widths):
+                cell.width = width
             c[0].text = r["number"]
-            c[1].text = _cut(r.get("remark") or "—", 500)
+            c[1].text = clean_ctrl(r.get("remark") or "—")
             c[2].text = (r.get("location") or r.get("where") or NO_PLACE_TEXT)   # v0.62 (A-13)
             if len(r.get("places") or []) > 1:
                 # Т9: у правки в нескольких местах — каждое место со своим пунктом и страницей PDF (6.1 №7: п. 1 —
@@ -7089,11 +7135,11 @@ def _write_report(project: str, report: dict) -> Path:
                 c[2].text += "\nместа правки: " + "; ".join(
                     (x.get("label") or f"место {j + 1}") + (f" (стр. PDF {pp_[x['label']]})" if pp_.get(x.get("label") or "") else "")
                     for j, x in enumerate(r["places"]))
-            c[3].text = _cut(r.get("was") or "—", 590)
-            c[4].text = _cut(r.get("shall") or "—", 1190)
+            c[3].text = clean_ctrl(r.get("was") or "—")
+            c[4].text = clean_ctrl(r.get("shall") or "—")
             c[5].text = "; ".join(_human_source(x) for x in (r.get("sources") or [])) or "—"
-            c[6].text = (way + (f"\n{r['note']}" if r.get("note") else "")
-                         + (f"\nЗАДАНИЕ РАСЧЁТЧИКУ: {r['calc_task']}" if r.get("calc_task") else "")).strip()
+            c[6].text = clean_ctrl((way + (f"\n{r['note']}" if r.get("note") else "")
+                                   + (f"\nЗАДАНИЕ РАСЧЁТЧИКУ: {r['calc_task']}" if r.get("calc_task") else "")).strip())
             c[7].text = "; ".join(r["attachments"])
     p = out_dir / f"{_REPORT_NAME}.docx"
     _atomic_save(p, lambda t: doc.save(str(t)))          # v0.62, D-03: через временный файл
@@ -7130,7 +7176,8 @@ def _comments_status(out_path, rows: list[dict]) -> int:
     return n
 
 
-def volume_statuses(project: str) -> dict[str, dict[str, dict]]:
+def volume_statuses(project: str, *, answers: list[dict] | None = None,
+                    meta: dict | None = None) -> dict[str, dict[str, dict]]:
     """Т13, п.7: статусы финал-проверки по томам — ОДИН источник истины для сдаточных (ТАБЛИЦА изменений, Ответы):
     {номер замечания: {номер тома: {status, note, mode, found, section, where}}}. Перечень старше файла ответов (ответы
     менялись после корректировки) — {}: статусы устарели.
@@ -7143,7 +7190,8 @@ def volume_statuses(project: str) -> dict[str, dict[str, dict]]:
     «Ответы» (answers_table._corr_statuses) строки с пометкой не берут — как раньше при {}.
     Ревью v0.59b (F21): какие ответы менялись — по отпечатку ответа в строке перечня (answer_key), а не только по
     decisions.jsonl (перепроверка без ИИ в журнал не пишет)."""
-    meta = volume_statuses_meta(project)
+    if meta is None:
+        meta = volume_statuses_meta(project, answers=answers)
     rep = meta.get("report") or {}
     stale_all = bool(meta.get("stale")) and not meta.get("changed") and not meta.get("known")
     changed = set(meta.get("changed") or [])
@@ -7167,6 +7215,17 @@ def volume_statuses(project: str) -> dict[str, dict[str, dict]]:
             if stale_all or str(r.get("number")) in changed:
                 d["stale"] = note
             out.setdefault(str(r.get("number")), {})[tok] = d
+    # У принятой после записи правки ещё нет строки в перечне. Пустая
+    # ячейка в таблице скрывала, что требуется новая сборка.
+    for answer in answers or []:
+        num = str(answer.get("number"))
+        if num not in changed or answer.get("status") not in ("accepted", "edited"):
+            continue
+        volumes = answer.get("target_volumes") or list(answer.get("volume_edits") or {}) or [""]
+        for token in volumes:
+            out.setdefault(num, {}).setdefault(str(token), {
+                "status": "⚠ внесение текущей редакции не подтверждено", "stale": note,
+            })
     return out
 
 
@@ -7174,6 +7233,18 @@ def _changed_by_keys(rep: dict, cur_answers: list[dict]) -> tuple[list[str], boo
     """Ревью v0.59b (F21, п.6): ответы, изменённые после записи томов, — по отпечатку ответа в строках перечня
     (answer_key, пишется с v0.59b): отпечаток текущего ответа другой или ответа больше нет → менялся. → (номера, есть ли
     отпечатки в перечне вообще: у перечня до v0.59b их нет — тогда решает decisions.jsonl или «у всех»)."""
+    before = rep.get("accepted_keys")
+    if isinstance(before, dict):
+        # Отпечаток в самой строке обязателен. Если сведения в перечне
+        # неполны или противоречат друг другу, оставляем старый путь проверки
+        # по журналу решений с общей пометкой при отсутствии данных.
+        if any(not row.get("answer_key") or row["answer_key"] != before[str(row.get("number"))]
+               for vol in rep.get("volumes") or [] for row in vol.get("rows") or []
+               if isinstance(row, dict) and str(row.get("number")) in before):
+            return [], False
+        now = {str(a.get("number")): _answers_key([a])[1] for a in cur_answers
+               if isinstance(a, dict) and a.get("status") in ("accepted", "edited")}
+        return [n for n in dict.fromkeys([*before, *now]) if before.get(n) != now.get(n)], True
     cur = {str(a.get("number")): _answers_key([a])[1] for a in cur_answers if isinstance(a, dict)}
     changed: list[str] = []
     known = False
@@ -7188,7 +7259,7 @@ def _changed_by_keys(rep: dict, cur_answers: list[dict]) -> tuple[list[str], boo
     return changed, known
 
 
-def volume_statuses_meta(project: str) -> dict:
+def volume_statuses_meta(project: str, *, answers: list[dict] | None = None) -> dict:
     """v0.59b, Т14а, п.6: перечень корректировки и его свежесть: {report, at, stale, changed, known, note}. stale —
     перечень старше файла ответов или отпечаток ответов (answers_key) другой; changed — номера ответов, которые менялись
     после записи томов; known — изменённые определены по отпечаткам ответов в строках перечня (answer_key, ревью v0.59b
@@ -7213,22 +7284,38 @@ def volume_statuses_meta(project: str) -> dict:
     if rep.get("broken"):
         # v0.62, D-03: перечень повреждён — статусов нет, но и молчать нельзя: сдаточные ставят предупреждение
         return dict(empty, broken=True, note=REPORT_BROKEN_NOTE)
+    # Совпадение ответов ещё не означает, что исходники и записанные документы те же.
+    # Повторный импорт тома с тем же именем не должен сохранять «✓ заменено».
+    try:
+        managed = project_paths(project)["root"] / "corr_sources"
+        mismatch = ("source_keys" in rep and _source_keys(sorted(managed.glob("*.docx"))) != rep["source_keys"])
+        if not mismatch:
+            mismatch = any(Path(name).name != name or _file_key(p.parent / name) != key
+                           for name, key in (rep.get("output_keys") or {}).items())
+    except OSError:
+        mismatch = True
+    if mismatch:
+        return dict(empty, report=rep, at=rep.get("at", ""), stale=True,
+                    note="исходные или записанные тома изменены либо недоступны — проверьте и перезапишите тома")
     cur_all: list[dict] | None = None
     try:
-        cur_all = [x for x in (_load_answers(project).get("answers") or []) if isinstance(x, dict)]
+        if answers is None:
+            answers = _load_answers(project).get("answers") or []
+        cur_all = [x for x in answers if isinstance(x, dict)]
     except Exception:  # noqa: BLE001
         cur_all = None
     key = rep.get("answers_key")
-    if key and not stale:
-        if cur_all is None:
-            stale = True
-        else:
-            cur = [x for x in cur_all if x.get("status") in ("accepted", "edited")]
-            stale = _answers_key(cur)[1] != key
+    cur = [x for x in cur_all or [] if x.get("status") in ("accepted", "edited")]
+    key_changed = bool(key) and (cur_all is None or _answers_key(cur)[1] != key)
+    stale = stale or key_changed
     at = str(rep.get("at") or "")
     if not stale:
         return {"report": rep, "at": at, "stale": False, "changed": [], "known": False, "note": ""}
     changed, known = _changed_by_keys(rep, cur_all) if cur_all is not None else ([], False)
+    if known and not changed and "accepted_keys" in rep and key_changed:
+        # Повторный номер или смена порядка ответов. Общий отпечаток важнее
+        # неполной разбивки по номерам.
+        known = False
     if known and not changed:
         # файл ответов моложе по времени (сохранён заново), но ни один ответ из перечня не менялся — статусы верны
         return {"report": rep, "at": at, "stale": False, "changed": [], "known": True, "note": ""}
@@ -7327,38 +7414,40 @@ def repair_structure(doc) -> int:
 # кэш планов: предпросмотр и запись идут подряд, а разбор тома-конверсии
 # (60k строк) стоит ~13 с на том — не делаем его дважды
 _PLAN_CACHE: dict[tuple, tuple] = {}
+_PLAN_CACHE_LOCK = threading.Lock()
 _PLAN_TTL = 600.0
 
 
 def _answers_key(answers: list[dict]) -> tuple:
-    """Ключ кэша плана: любое изменение полей, влияющих на МЕСТО и ТЕКСТ правки
-    (ревью: раньше учитывались только длины «стало»/«правки», и после правки
-    «было»/«где править» пользователем предпросмотр показывал старый план)."""
-    import hashlib
-    h = hashlib.sha1()
-    for a in answers:
-        for f in ("number", "status", "edit_shall", "correction", "edit_was",
-                  "edit_location", "remark", "user_answer", "oos_volume",
-                  "unsupported_entities_shall", "unsupported_requisites", "shall_unverified",
-                  "foreign_pk_values", "location_mismatch", "already_in_volume", "no_change", "placements",
-                  "_insert_after", "calc_task", "calc_numbers", "unsupported_entities_att", "answer_overclaims",
-                  # Т8, A1(б)/A6: от них зависят кандидат места и «⚠ проверить числа»
-                  "unsupported_numbers", "requires_docs", "missing_data",
-                  # Т13: адрес замечания, тома одного верхнего «стало», заглушки вместо значений
-                  "location_item_mismatch", "location_mismatch_reason", "target_volumes", "_shared_top",
-                  "shall_placeholder_wipes"):
-            h.update(str(a.get(f) or "").encode("utf-8", "replace"))
-            h.update(b"\x1f")
-        # v0.59: решение эксперта «Проверено — внести» и значения, подставленные программой, — только если они есть
-        # (отпечаток ответов без них прежний: перечень прошлой версии не считается устаревшим)
-        for f in ("force_apply", "filled_values", "filled_values_volume", "_filled", "location_struct",
-                  "foreign_volume_refs", "foreign_volume_soft", "page_refs_unconfirmed"):
-            if a.get(f):
-                h.update(f"{f}=".encode() + json.dumps(a.get(f), ensure_ascii=False, sort_keys=True,
-                                                       default=str).encode("utf-8", "replace"))
-                h.update(b"\x1f")
-        h.update(b"\x1e")
-    return (len(answers), h.hexdigest())
+    """Версия полного ответа, включая правки каждого тома, атрибуцию и решения эксперта.
+
+    Прежний перечень полей пропускал volume_edits, confirmed_requisites и checks_failed.
+    Не учитываем только служебные времена и отсутствие необязательных пустых отметок.
+    """
+    optional = {"force_apply", "filled_values", "filled_values_volume", "_filled"}
+    rows = [{k: v for k, v in a.items() if k not in ("edited_at", "flags_rechecked_at")
+             and (k not in optional or v)} for a in answers]
+    raw = json.dumps(rows, sort_keys=True, separators=(",", ":"), default=str).encode("ascii")
+    return len(answers), "v2:" + hashlib.sha256(raw).hexdigest()
+
+
+def _file_key(path: Path) -> str:
+    """Проверяем содержимое, даже если исходник заменили с сохранением даты."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _source_keys(srcs: list[Path]) -> dict[str, str]:
+    result = {}
+    for src in srcs:
+        pdf = src.parent / "_orig" / f"{src.stem}.pdf"
+        for path in (src, pdf):
+            if path.exists():
+                result[path.name] = _file_key(path)
+    return result
 
 
 def _use_pk_scheme(project: str) -> None:
@@ -7415,20 +7504,28 @@ def _sheet_note(project: str, src, page) -> str:
         return ""
 
 
-def _plan_for(src, mine: list[dict]):
-    """(doc, plan, ix) для тома — из кэша, если том и ответы не менялись."""
+def _plan_for(src, mine: list[dict], *, fresh: bool = False):
+    """Кэш для предпросмотра. Запись строит независимый план и не меняет документ в кэше."""
     import time as _t
     from docx import Document
-    key = (str(src), src.stat().st_mtime, _answers_key(mine), _pk_mode_key())   # v0.62 (A-10): и схема ПК
-    hit = _PLAN_CACHE.get(key)
-    if hit and _t.time() - hit[3] < _PLAN_TTL:
-        return hit[0], hit[1], hit[2]
+    if fresh:
+        with _PLAN_CACHE_LOCK:
+            for old in [k for k in _PLAN_CACHE if k[0] == str(src)]:
+                _PLAN_CACHE.pop(old, None)
+    else:
+        key = (str(src), _file_key(src), _answers_key(mine), _pk_mode_key(), _PLAN_PROJECT.get("name"))
+        with _PLAN_CACHE_LOCK:
+            hit = _PLAN_CACHE.get(key)
+            if hit and _t.time() - hit[3] < _PLAN_TTL:
+                return hit[0], hit[1], hit[2]
     doc = Document(str(src))
     plan, ix = plan_corrections(doc, mine, _src_volume_token(Path(src)))      # Т13, п.1: ПК тома
     # держим не больше 3 томов (по 30 МБ каждый)
-    if len(_PLAN_CACHE) >= 3:
-        _PLAN_CACHE.pop(next(iter(_PLAN_CACHE)))
-    _PLAN_CACHE[key] = (doc, plan, ix, _t.time())
+    if not fresh:
+        with _PLAN_CACHE_LOCK:
+            if len(_PLAN_CACHE) >= 3:
+                _PLAN_CACHE.pop(next(iter(_PLAN_CACHE)))
+            _PLAN_CACHE[key] = (doc, plan, ix, _t.time())
     return doc, plan, ix
 
 
@@ -7737,18 +7834,142 @@ def _a4_like_volume(aux, vol_doc) -> None:
     sec.top_margin, sec.right_margin, sec.bottom_margin, sec.left_margin = marg
 
 
-def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], list[str]]:
-    """Откорректированные тома: план → применение → *_КОРР.docx."""
-    from docx import Document
+def _publish_volumes(dest: Path, publish: list[Path], report: dict, previous: dict) -> None:
+    """Замена комплекта с возвратом прежних файлов при ошибке на любом томе."""
+    import os
+    from tempfile import mkdtemp
+
+    names = {path.name for path in publish}
+    old_keys = previous.get("output_keys") or {}
+    # Удалять по маске опасно. По предыдущему перечню узнаём только
+    # одноимённые артефакты тех томов, которые сейчас записываем успешно.
+    completed = {v["volume"] for v in report["volumes"] if v.get("output")}
+    obsolete: set[str] = set()
+    for old in previous.get("volumes") or []:
+        if not isinstance(old, dict) or old.get("volume") not in completed:
+            continue
+        stem = Path(old["volume"]).stem
+        declared = {old.get("output"), old.get("aux"), Path((old.get("pdf") or {}).get("output") or "").name}
+        for ending in ("_КОРР.docx", "_РАБОЧАЯ_КОПИЯ.docx", "_РУЧНЫЕ_ПРАВКИ.docx", "_ПРАВКИ.pdf"):
+            name = stem + ending
+            if name in declared and name not in names and (dest / name).is_file():
+                obsolete.add(name)
+    targets = [dest / f.name for f in publish] + [dest / n for n in sorted(obsolete)]
+    busy = [f.name for f in targets if file_busy(f)]
+    if busy:
+        raise RuntimeError(busy_text(busy))
+    if any(f.is_symlink() or f.exists() and not f.is_file() for f in targets):
+        raise RuntimeError("Вместо файла результата найдена ссылка или папка. Проверьте папку выгрузки.")
+
+    # Архив живёт отдельно от временной сборки. Даже если восстановление
+    # заблокировано Word, прежние файлы остаются доступны специалисту.
+    backup = Path(mkdtemp(prefix="Архив_корректировок_", dir=dest))
+    saved, installed = [], []
+    try:
+        for target in targets:
+            if target.exists():
+                os.replace(target, backup / target.name)
+                saved.append(target)
+        for f in publish:
+            target = dest / f.name
+            f.replace(target)
+            installed.append(target)
+    except Exception as exc:
+        blocked = []
+        for item in reversed(installed):
+            if item not in saved:
+                try:
+                    item.unlink(missing_ok=True)
+                except OSError:
+                    blocked.append(item.name)
+        for item in reversed(saved):
+            try:
+                os.replace(backup / item.name, item)
+            except OSError:
+                blocked.append(item.name)
+        if blocked:
+            raise RuntimeError(f"Восстановлены не все файлы. Проверьте {', '.join(blocked)}. "
+                               f"Прежний комплект сохранён в {backup}.") from exc
+        backup.rmdir()
+        if isinstance(exc, PermissionError):
+            raise RuntimeError(busy_text([target.name])) from exc
+        raise
+    # Убираем лишь заменённую копию с известным отпечатком. Документы с
+    # ручными изменениями и более не нужные служебные файлы оставляем в архиве.
+    try:
+        for target in saved:
+            path = backup / target.name
+            if target.name not in obsolete and old_keys.get(target.name) == _file_key(path):
+                path.unlink()
+        if any(backup.iterdir()):
+            report["archive"] = str(backup)
+            report.setdefault("warnings", []).append(f"Предыдущие файлы сохранены в папке «{backup.name}».")
+        else:
+            backup.rmdir()
+    except OSError:
+        report["archive"] = str(backup)
+        report.setdefault("warnings", []).append(f"Предыдущие файлы сохранены в папке «{backup.name}».")
+
+
+def write_corrected_volumes(project: str, sources: list, *,
+                            verified_sources: dict | None = None,
+                            verified_answers: tuple[int, str] | None = None) -> tuple[list[Path], list[str]]:
+    """Готовим комплект отдельно. До замены файлов повторно сверяем решения и исходники."""
+    from tempfile import TemporaryDirectory
+    from ..pipeline.block1_answers import _ANSWERS_LOCK
+
+    pp = project_paths(project)
+    dest = pp["out"]
+    dest.mkdir(parents=True, exist_ok=True)
+    srcs = [Path(s) for s in sources if s]
+    managed = pp["root"] / "corr_sources"
+    local = bool(srcs) and all(src.parent == managed for src in srcs)
+    original = _source_keys(srcs)
+    if verified_sources is not None and verified_sources != original:
+        raise RuntimeError("За время проверки изменились исходные тома. Повторите запись после проверки.")
+    data = _load_answers(project)
+    revision = _answers_key(data.get("answers") or [])
+    if verified_answers is not None and verified_answers != revision:
+        raise RuntimeError("За время проверки изменились ответы. Повторите запись после проверки.")
+    # Сервер перепроверяет ответы перед вызовом. За время сборки (на крупных томах — минуты)
+    # эксперт может снять подтверждение или исправить текст в другой вкладке.
+    with TemporaryDirectory(prefix=".corr-", dir=dest) as tmp:
+        stage = Path(tmp)
+        outputs, failed, report = _prepare_volumes(project, srcs, data, stage, dest)
+        publish = []
+        for vol in report["volumes"]:
+            if not vol.get("output"):
+                continue
+            publish.append(stage / vol["output"])
+            if vol.get("aux"):
+                publish.append(stage / vol["aux"])
+            pdf = vol.get("pdf") or {}
+            if pdf.get("output") and not pdf.get("error"):
+                pdf_path = stage / Path(pdf["output"]).name
+                publish.append(pdf_path)
+                pdf["output"] = str(dest / pdf_path.name)
+        if local:
+            report["source_keys"] = original
+        report["output_keys"] = {out.name: _file_key(out) for out in publish}
+        with _ANSWERS_LOCK:
+            current = sorted(managed.glob("*.docx")) if local else srcs
+            if _source_keys(current) != original or _answers_key(_load_answers(project).get("answers") or []) != revision:
+                raise RuntimeError("За время формирования изменились исходные тома или решения по замечаниям. "
+                                   "Новые файлы не записаны. Проверьте размещение и сформируйте раздел заново.")
+            _publish_volumes(dest, publish, report, last_report(project))
+            _write_report_safe(project, report, failed)
+            _LAST_WRITTEN[project] = report
+        return [dest / f.name for f in outputs], failed
+
+
+def _prepare_volumes(project: str, srcs: list[Path], data: dict, out_dir: Path, dest: Path):
+    """Рабочие файлы до проверки, по-прежнему ли эксперт согласен с этой редакцией."""
     _PLAN_PROJECT["name"] = project
     _use_pk_scheme(project)                       # v0.62 (A-10): схема пусковых комплексов объекта
-    data = _load_answers(project)
     answers = [a for a in data.get("answers", [])
                if a.get("status") in ("accepted", "edited")]
     _PLAN_PROJECT["all_tv"] = (project, _all_target_tokens(data))   # R-D-07: тома-адресаты всех ответов
-    srcs = [Path(s) for s in sources if s]
-    out_dir = project_paths(project)["out"]
-    out_dir.mkdir(parents=True, exist_ok=True)
+    akeys = {str(a.get("number")): _answers_key([a])[1] for a in answers}
     outs: list[Path] = []
     failed: list[str] = []
     plan_failed: list[str] = []                     # v0.62, D-04: тома, которые не открылись (не «файл занят»)
@@ -7756,11 +7977,11 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
                     "stats": {"replace": 0, "insert": 0, "manual": 0, "skip": 0,
                               "missing": 0, "reserved": 0},
                     # v0.58, Т13в, п.2: отпечаток ответов — сдаточные берут статусы перечня, только если ответы те же
-                    "answers_key": _answers_key(answers)[1]}
+                    "answers_key": _answers_key(answers)[1], "accepted_keys": akeys}
     for si, src in enumerate(srcs):
         mine = _volume_answers(answers, srcs, si, src)
         try:
-            doc, plan, ix = _plan_for(src, mine)
+            doc, plan, ix = _plan_for(src, mine, fresh=True)
         except PermissionError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -7771,7 +7992,7 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
             continue
         # v0.62, D-04: файл результата тома открыт в Word/Excel/просмотрщике PDF — том целиком пропускается (его
         # прежние файлы остаются как были, без смеси старого и нового), остальные тома и перечень пишутся
-        _busy = _volume_busy_files(src, out_dir)
+        _busy = _volume_busy_files(src, dest)
         if _busy:
             _bmsg = busy_text(_busy)
             failed.append(f"{src.name}: {_bmsg}")
@@ -7779,11 +8000,6 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
                                       "from_pdf": (src.parent / "_orig" / f"{src.stem}.pdf").exists()})
             print(f"[m5] ПРОПУЩЕН {src.name}: {_bmsg}", flush=True)
             continue
-        # документ сейчас будет МУТИРОВАН — из кэша вон ДО применения (ревью:
-        # при сбое сохранения — том открыт в Word — изменённый doc оставался в
-        # кэше, и повторная запись вносила все правки второй раз)
-        for k in [k for k in _PLAN_CACHE if k[0] == str(src)]:
-            _PLAN_CACHE.pop(k, None)
         # ПРАВКИ ПОВЕРХ ОРИГИНАЛЬНОГО PDF — ДО записи docx: PDF-модуль находит место
         # точнее (тестировщик №4), его страницы идут в раздел ручного размещения
         pdf_rep = None
@@ -7840,10 +8056,6 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
                                       "busy": [_bname]})
             print(f"[m5] {src.name}: {_bmsg}", flush=True)
             continue
-        # документ мутирован — из кэша вон, иначе повторная запись легла бы
-        # поверх уже внесённых правок
-        for k in [k for k in _PLAN_CACHE if k[0] == str(src)]:
-            _PLAN_CACHE.pop(k, None)
         outs.append(out)
         # ФИНАЛ-ПРОВЕРКА записанного тома (ТЗ 08.09)
         try:
@@ -7854,7 +8066,6 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
         # ревью v0.59b (F21, п.6): отпечаток ОТВЕТА у каждой строки перечня (те же поля, что у answers_key) — чтобы
         # после любого изменения answers.json (правка, галочка, перепроверка без ИИ — она в decisions.jsonl не пишет)
         # volume_statuses_meta видел, КАКИЕ ответы менялись, а не полагался на журнал решений
-        akeys = {str(a.get("number")): _answers_key([a])[1] for a in answers}
         for r in rows:
             if str(r.get("number")) in akeys:
                 r["answer_key"] = akeys[str(r["number"])]
@@ -7919,9 +8130,7 @@ def write_corrected_volumes(project: str, sources: list) -> tuple[list[Path], li
     report["warnings"] = [m["text"] for m in report["unrecognized_files"]]
     # v0.62, D-03: перечень пишется через временный файл; сбой записи — в ответ (failed) и в report_error, а не только
     # в консоль (раньше: «✅ Готово», пустая панель и сдаточные без статусов «в томе»)
-    _write_report_safe(project, report, failed)
-    _LAST_WRITTEN[project] = report
-    return outs, failed
+    return outs, failed, report
 
 
 # ───────────── v0.62, D-01: тома-адресаты ответов, которых нет среди загруженных ─────────────
@@ -9050,6 +9259,7 @@ _B_ORG_STOP = r"(?:Согласно|Договор|Письмо|Справка|�
 _B_ORG_REQW = r"(?:ИНН|ОГРН|ОГРНИП|КПП|ОКПО|ОКАТО|ОКТМО|ОКВЭД|БИК|ФИО|ЕГРЮЛ|ЕГРИП|РФ)(?![0-9A-Za-zА-Яа-яЁё])"
 _B_ORG_RX = re.compile(
     r"(?<![А-Яа-яЁёA-Za-z])(?:ООО|ОАО|ЗАО|ПАО|НАО|АО|ИП|ФГБУ|ФГАУ|ФГБНУ|ФБУЗ|ФБУ|ФГУП|ГУП|МУП|ГБУ|ГКУ)(?:" + _B_SP + r"+|" + _B_SP + r"*\n" + _B_SP + r"*)"
+    r"(?:[ТУС]К" + _B_SP + r"+)?"
     r"(?P<name>(?P<head>[А-ЯЁ][а-яё]{2,}(?:-[А-ЯЁа-яё][а-яё]+)?|(?!" + _B_ORG_REQW + r")[А-ЯЁ]{3,}|[A-Z][A-Za-z]{2,})"
     r"(?P<rest>[0-9A-Za-zА-Яа-яЁё]*(?:[-‐‑–][0-9A-Za-zА-Яа-яЁё]+){0,3}"
     r"(?:" + _B_SP + r"(?!" + _B_ORG_STOP + r")(?!" + _B_ORG_REQW + r")" + _B_ORG_W + r"(?![0-9A-Za-zА-Яа-яЁё])"
@@ -9166,6 +9376,10 @@ def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: l
                              or _b_in_pools(tok.replace(" ", ""), pools_req)) is False:
                 add(lab, tok)
     for m in _B_ORG_RX.finditer(s2):
+        # У «ГБУ Псковской области „…“» и «АО НПП „…“» название уже сверено по кавычкам.
+        # Не выдавать регион или вид организации за второе самостоятельное название.
+        if re.match(r"(?:\s+(?:области|края|округа|района))?\s*[«\"]", s2[m.end():m.end() + 40]):
+            continue
         tok = _tok_norm(m.group("name")).strip()
         if " " + tok + " " in covered:
             continue
@@ -9526,6 +9740,11 @@ def stale_normatives_at(text: str) -> list[tuple[int, int, str, str]]:
         idx = _canon_index()
         for p in check_text(text).get("problems") or []:
             if p.get("status") not in ("replaced", "cancelled"):
+                continue
+            # Ссылку на акт с номером ниже проверяем по каждому вхождению
+            # с датой и органом. Не ставим вторую пометку на всю ссылку.
+            kind = _canon(p["ref"])[0]
+            if (kind in ("пп", "распоряжение") or kind.startswith("приказ ")) and _B_ACTNUM_RX.search(p["ref"]):
                 continue
             it = reg.get(_key(p["ref"])) or idx.get(_canon(p["ref"]))
             if it is None:

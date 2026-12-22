@@ -2,6 +2,7 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>СТРОЙ.RAG</title>
 <style>
 /* ванильный CSS, полностью оффлайн — без CDN и фреймворков (как в ЭКО.DOC) */
@@ -66,6 +67,52 @@ img.scan{max-width:100%;border:1px solid var(--line);border-radius:6px;margin-to
 .diffbox{white-space:pre-wrap;border:1px solid var(--line);border-radius:6px;padding:4px 6px;margin:2px 0;
          background:#fff;font-size:13.5px}
 .diffbox.clip{max-height:10em;overflow:hidden}
+/* Первая загрузка, ввод и отбор замечаний */
+:root{--b:#164e66;--line:#d5e0e6;--bg:#f0f4f6;--mut:#526777;--warn:#98450d}
+body{color:#193544}
+header{background:#12384b;gap:6px 12px}
+header select{max-width:min(315px,58vw)}
+header button.sec{background:#26556b;color:white;border:1px solid #477186;font-size:14px}
+header button.sec:hover{background:#386b82}
+#modeTag{margin-left:auto;font-size:13px;border-radius:20px;background:#d9f3ea;color:#075547;padding:5px 12px;border:0;cursor:pointer}
+#modeTag.cloud{background:#e8f1ff;color:#1f4b77}
+header a{color:#e2f1ff}
+button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid #e69b39;outline-offset:2px}
+nav{overflow-x:auto}nav button{min-width:105px}nav button:hover{background:#f3f8fa}
+.card{border-radius:11px;box-shadow:0 2px 3px #18394a05}
+button.act:hover:not(:disabled){background:#087667}
+button.sec:hover:not(:disabled){background:#dce7ed}
+#entry{width:min(490px,94vw);border:1px solid var(--line);border-radius:15px;padding:24px;color:inherit;box-shadow:0 24px 70px #092f4f33}
+#entry::backdrop{background:#0e2c40aa}
+#entryTitle{font-size:21px;margin:0 0 12px}
+#entryNote{white-space:pre-line;margin-bottom:12px}
+#entryError{color:var(--warn);padding-top:7px}
+.actions{display:flex;justify-content:flex-end;gap:6px;margin-top:16px}
+.welcome{max-width:920px;margin:5vh auto;padding:clamp(20px,4vw,48px)}
+.welcome h1{font-size:clamp(24px,3vw,34px);line-height:1.16;margin:9px 0 16px;letter-spacing:-.7px}
+.welcome p{max-width:650px;font-size:16px;color:#425f71}
+.welcome button.act{padding:10px 20px}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);margin:30px 0 22px;gap:20px}
+.steps div{border-top:2px solid #94b7c9;padding-top:12px;font-size:14px;color:#486172}
+.steps b{display:block;color:#19455f;font-size:16px;margin-bottom:5px}
+.ready{display:flex;flex-wrap:wrap;gap:6px 20px;margin-top:14px;font-size:14px}
+.ready span{display:inline-flex;align-items:center;gap:7px}
+.ready span:before{content:"";width:8px;height:8px;border-radius:50%;background:#c87623}
+.ready .ok:before{background:#16826a}
+.filters{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}
+.filters input[type=text]{max-width:320px}
+.filters select{padding:7px;font:inherit;border:1px solid var(--line);border-radius:6px}
+.nextAction{border-left:3px solid #d48731;background:#fff5e7;padding:9px 12px;margin:8px 0}
+#toast{pointer-events:none}
+@media(max-width:850px){.steps{grid-template-columns:1fr}.split{flex-direction:column}.split .l,.split .r{width:100%;min-width:0}header #modeTag{margin-left:0}main{padding:8px}}
+.reviewSheet{width:min(1350px,96vw);max-height:92vh;padding:0 20px 20px;border:0;border-radius:12px;color:#183748}
+.reviewSheet::backdrop{background:#102e41aa}
+.reviewSheet .actions{position:sticky;top:0;background:#fff;margin:0;padding:14px 0;align-items:center;z-index:2;border-bottom:1px solid var(--line)}
+.reviewSheet .actions b{margin-right:auto}
+.reviewContent{display:grid;grid-template-columns: minmax(0,4fr) minmax(0,6fr);gap:20px;margin-top:18px}
+.reviewContent p{white-space:pre-wrap;overflow-wrap:anywhere}
+.reviewContent img{width:100%;border:1px solid var(--line)}
+@media(max-width:850px){.reviewContent{display:block}}
 </style>
 </head>
 <body>
@@ -78,12 +125,23 @@ img.scan{max-width:100%;border:1px solid var(--line);border-radius:6px;margin-to
   <input type="file" id="impInp" hidden accept=".zip" onchange="importProject(this.files[0])">
   <button class="sec" onclick="delProject()" title="Удалить объект (папка уходит в _trash)">✖ Удалить</button>
   <label>Раздел: <select id="tgt" onchange="setTarget()"></select></label>
+  <button id="modeTag" type="button" onclick="showTab(6)" title="Выбрать режим ИИ">Настройки ИИ</button>
   <span class="mut" id="hdrInfo">—</span>
 </header>
 <nav id="nav"></nav>
 <div id="pollWarn" class="warn" style="display:none;padding:6px 14px;background:#fff3ea"></div>
 <main id="main"></main>
-<div id="toast"></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<dialog id="entry" aria-labelledby="entryTitle">
+  <form id="entryForm">
+    <h2 id="entryTitle"></h2>
+    <div id="entryNote" class="msg"></div>
+    <input id="entryValue" type="text" aria-labelledby="entryTitle" autocomplete="off">
+    <div id="entryError" role="alert"></div>
+    <div class="actions"><button type="button" class="sec" id="entryBack">Отмена</button>
+      <button class="act" type="submit" id="entryOk">Сохранить</button></div>
+  </form>
+</dialog>
 
 <script>
 "use strict";
@@ -150,11 +208,66 @@ function buildTabs() {
     `<button id="nb${i}" onclick="showTab(${i})">${t}</button>`).join("");
   $("main").innerHTML = TABS.map((t,i) => `<section id="tab${i}"></section>`).join("");
 }
+function askEntry(title, initial="", note="", ok="Сохранить", submit=null) {
+  const box=$("entry"), field=$("entryValue"), save=$("entryOk"), cancel=$("entryBack");
+  if (box.open) return Promise.resolve(null);
+  $("entryTitle").textContent=title;
+  $("entryNote").textContent=note;
+  $("entryError").textContent="";
+  save.textContent=ok;
+  field.hidden=initial===null;
+  field.value=initial ?? "";
+  save.disabled=cancel.disabled=false;
+  return new Promise(resolve => {
+    let result=null;
+    box.onclose=()=>resolve(result);
+    box.oncancel=e=>{if(save.disabled)e.preventDefault();};
+    cancel.onclick=()=>box.close();
+    $("entryForm").onsubmit=async e=>{
+      e.preventDefault();
+      if(save.disabled)return;
+      save.disabled=cancel.disabled=true;
+      try {
+        result=submit ? await submit(field.value.trim()) : field.value.trim();
+        box.close();
+      } catch(ex) {
+        $("entryError").textContent=ex.message;
+        field.focus();
+      } finally { save.disabled=cancel.disabled=false; }
+    };
+    box.showModal();
+    if(field.hidden) cancel.focus(); else {field.focus();field.select();}
+  });
+}
+function modeName(mode) {
+  return mode?.local_only ? "Только этот компьютер" : mode?.allow_paid === false ? "Облако и локальные · без платного резерва" : "Облако и локальные · возможна оплата";
+}
+function readyLine() {
+  const r=META.ready||{};
+  return '<div class="ready">' + [[r.search,"Модели поиска на диске","Нужно загрузить модели поиска"],
+    [r.ocr,"Распознавание сканов подключено","Проверьте распознавание сканов"],
+    [r.office||r.word,r.office?"LibreOffice найден":"Microsoft Word найден","Для старых DOC и XLS нужен конвертер"]].map(([ok,a,b])=>
+    '<span class="'+(ok?"ok":"")+'">'+(ok?a:b)+'</span>').join("")+'</div>';
+}
 function showTab(i) {
   TABS.forEach((_,k) => {
     $("nb"+k).classList.toggle("on", k===i);
     $("tab"+k).classList.toggle("on", k===i);
   });
+  if (!P && i!==6) {
+    $("tab"+i).innerHTML=`<div class="card welcome">
+      <div class="mut">${esc(META.version)}</div>
+      <h1>Ответы на замечания экспертизы</h1>
+      <p>Создайте объект для проектных томов и замечаний. У каждого объекта своя база, история решений и выгрузка.</p>
+      <button class="act" onclick="newProject()">Создать объект</button>
+      <button class="sec" onclick="$('impInp').click()">Открыть архив ZIP</button>
+      <div class="steps"><div><b>1. Загрузите тома</b>Добавьте документы и соберите базу поиска.</div>
+      <div><b>2. Проверьте ответы</b>Загрузите замечания. Сопоставьте предложения ИИ с источниками.</div>
+      <div><b>3. Выпустите комплект</b>Согласуйте правки, проверьте их внесение и откройте результат.</div></div>
+      ${readyLine()}<p class="msg">${esc(modeName(META.mode))} · <a href="#" onclick="showTab(6);return false">Настроить ИИ</a></p>
+    </div>`;
+    return;
+  }
   [renderUpload,renderIndex,renderData,renderAnswers,renderExport,renderUprza,renderService][i]();
 }
 
@@ -179,6 +292,11 @@ async function boot() {
   setInterval(pollGen, 3000);
 }
 async function refreshHeader() {
+  $("modeTag").textContent = modeName(META.mode);
+  $("modeTag").classList.toggle("cloud", !META.mode?.local_only);
+  $("prj").disabled=!P;
+  $("tgt").disabled=!P;
+  document.querySelectorAll("header button").forEach(b=>{ if (["delProject()","exportProject()"].includes(b.getAttribute("onclick"))) b.disabled=!P; });
   if (!P) { $("hdrInfo").textContent = "создайте объект («+ Новый»)"; return; }
   try {
     const i = await api("info");
@@ -192,7 +310,7 @@ async function refreshHeader() {
 async function switchProject() {
   const next = $("prj").value;
   if (next === P) return;
-  if (!confirm(`Перейти к объекту «${next}»?\nДанные во всех вкладках сменятся.`)) {
+  if (await askEntry(`Перейти к объекту «${next}»?`,null,"Данные во всех вкладках сменятся.","Перейти") === null) {
     $("prj").value = P; return;
   }
   P = next; localStorage.setItem("strrag_prj", P);
@@ -203,17 +321,16 @@ async function switchProject() {
   showTab(0);
 }
 async function newProject() {
-  const name = prompt("Название объекта/проекта:");
-  if (!name) return;
+  const pr = await askEntry("Новый объект", "", "Укажите название, по которому вы узнаете проект в списке.", "Создать", async name => {
+    if (!name) throw new Error("Введите название объекта.");
+    if (META.projects.includes(name)) throw new Error("Такой объект уже есть. Выберите его в списке или измените название.");
+    return await api("project_new", {name});
+  });
+  if (!pr) return;
   try {
-    const pr = await api("project_new", {name});
-    META = await api("meta");
-    $("prj").innerHTML = META.projects.map(p => `<option>${esc(p)}</option>`).join("");
-    $("prj").value = name.trim(); P = name.trim();
-    localStorage.setItem("strrag_prj", P);
-    await refreshHeader(); showTab(0);
-    if (pr && pr.warning) toast("⚠ " + pr.warning, true);          // v0.62, D-14
-  } catch (e) { err(e); }
+    await reloadProjects(pr.project);
+    toast(pr.warning ? "⚠ " + pr.warning : "Объект создан. Добавьте файлы проекта.", !!pr.warning);
+  } catch(e) { err(e); }
 }
 async function setTarget() {
   try { await api("target", {code: $("tgt").value}); toast("Раздел переключён."); }
@@ -221,7 +338,7 @@ async function setTarget() {
 }
 async function editOrg() {
   if (!P) return;
-  const v = prompt("Организация (заказчик / проектировщик):", (window._info||{}).organization || "");
+  const v = await askEntry("Организация заказчика или проектировщика", (window._info||{}).organization || "");
   if (v === null) return;
   try { await api("org", {project: P, organization: v.trim()}); toast("Организация сохранена."); await refreshHeader(); }
   catch (e) { err(e); }
@@ -239,6 +356,7 @@ async function reloadProjects(selectName) {
   P = META.projects.includes(selectName) ? selectName : (META.projects[0] || "");
   $("prj").value = P; localStorage.setItem("strrag_prj", P);
   remarksPath = "";
+  window._ans=[]; window._placement={}; window._upReport=""; window._reidx=null; window._info=null;
   window._placeWarn = ""; window._placeMissing = {};                    // проверка R_D, R-D-06
   await refreshHeader(); showTab(0);
 }
@@ -246,7 +364,7 @@ async function delProject() {
   if (!P) return toast("Объект не выбран.", true);
   if (!confirm(`Удалить объект «${P}»?\n\nПапка объекта уйдёт в _trash (её можно вернуть вручную).\n` +
       `Данные поиска (база объекта) удаляются НАСОВСЕМ: если вернуть папку из _trash, документы придётся загрузить и ` +
-      `проиндексировать заново — исходные файлы после индексации программа не хранит.`)) return;
+      `проиндексировать заново. Предварительно сохраните архив объекта и тома.`)) return;
   const victim = P;
   // опрос вкладок (каждые 2,5 с) пересоздавал папку удаляемого объекта —
   // на время удаления текущий объект снимаем
@@ -283,6 +401,7 @@ function renderUpload() {
   const i = window._info || {uploads: [], remarks: []};
   $("tab0").innerHTML = `
   <div class="card"><h3>Файлы проектной документации</h3>
+    <p class="msg">${META.keep_sources ? "Загруженные копии сохранятся для просмотра и повторного поиска." : "После индексации копии могут быть удалены из загрузок. Храните оригиналы отдельно."} После загрузки перейдите в раздел «База».</p>
     ${window._upReport || '<div id="upReport"></div>'}
     <div class="msg" id="upBusy"></div>
     <div class="drop" id="drop">Перетащите файлы сюда (pdf / docx / xlsx / jpg / png /
@@ -583,7 +702,7 @@ async function showLog(kind, boxId) {
 function idxReindex() {
   if (confirm("Стереть базу объекта и переиндексировать заново?\n\n" +
       "В поиске останутся только документы, файлы которых сейчас лежат в загрузках (вкладка ЗАГРУЗКА): " +
-      "исходные файлы после индексации программа не хранит.\n" +
+      "перед началом проверьте наличие оригиналов.\n" +
       "Если каких-то документов базы в загрузках нет, программа покажет их список и спросит ещё раз.\n\n" +
       "Нужно после обновлений с починкой распознавания (битые тома ООС)."))
     idx("reindex");
@@ -629,7 +748,7 @@ async function collect() {
 }
 async function editVal(key) {
   const row = (window._reg.rows || []).find(r => r.key === key);
-  const v = prompt(`${row.label} (${row.unit}):`, row.value || "");
+  const v = await askEntry(`${row.label} (${row.unit})`, row.value ?? "");
   if (v === null) return;
   try { await api("reg_set", {project: P, key, value: v.trim()}); renderData(); }
   catch (e) { err(e); }
@@ -698,7 +817,7 @@ async function renderAnswers() {
   let d;
   // v0.62, D-18: ошибка (например, повреждён answers.json) остаётся на вкладке, а не только во всплывающем
   try { d = await api("answers"); } catch (e) { err(e); $("tab3").innerHTML = `<div class="card warn">⚠ ${esc(e.message)}</div><div id="ansRestore"></div>`; answersRestoreBox(); return; }
-  const stRu = {proposed:"⚠ новый", accepted:"принят", edited:"правка", rejected:"отклонён"};
+  const stRu = {proposed:"⚠ новый", draft:"черновик", accepted:"принят", edited:"правка", rejected:"отклонён"};
   const task = await api("ai_task").catch(() => ({value: ""}));
   const noAi = d.answers.filter(a => a.needs_ai || !(a.answer||"").trim()).length;
   $("tab3").innerHTML = `
@@ -725,6 +844,15 @@ async function renderAnswers() {
       <button class="sec" onclick="saveTask()">Сохранить задание</button>
     </details>
   </div>
+  <div class="card filters">
+    <input type="text" id="ansQuery" aria-label="Поиск по замечаниям и ответам" placeholder="Номер, замечание или ответ" oninput="filterAnswers()">
+    <select id="ansFilter" aria-label="Показать ответы" onchange="filterAnswers()">
+      <option value="all">Все замечания</option><option value="warn">Нужна проверка</option>
+      <option value="held">Согласованы с пометками</option><option value="new">Ожидают решения</option>
+      <option value="empty">Нет ответа ИИ</option><option value="edits">Есть правка тома</option>
+    </select><span class="mut" id="ansCount">Всего ${d.answers.length} · с пометками ${d.answers.filter(flagged).length}</span>
+    <div class="msg">Принятие текста и внесение правки в том проверяются отдельно. Фильтр влияет только на отображение.</div>
+  </div>
   <div class="split">
     <div class="l card tscroll" style="max-height:78vh;overflow:auto;flex:1;padding-top:0">
       <table><thead><tr><th>№</th><th>Замечание</th><th>Ответ</th><th style="width:104px">Статус</th><th style="width:110px">Правка</th></tr></thead>
@@ -742,6 +870,12 @@ async function renderAnswers() {
     </div>
   </div>`;
   window._ans = d.answers; window._ansSel = -1; window._placement = window._placement || {};
+  if (window._requestedAnswer!=null) {
+    const idx=d.answers.findIndex(a=>String(a.number)===window._requestedAnswer);
+    window._requestedAnswer=null;
+    if(idx>=0) { showAns(idx); $("ansRow"+idx).scrollIntoView({block:"center"}); }
+    else toast("Ответ отсутствует в текущей редакции.",true);
+  }
   if (!d.answers.length) answersRestoreBox();            // круг 2 (R-D63-07): ответов нет, а в резервной копии они есть
   pollStates();
 }
@@ -749,6 +883,23 @@ async function renderAnswers() {
    документах), а не от статуса: «принят» с выдумкой или незавершённой правкой остаётся оранжевым.
    Сервер отдаёт пометки и отклонённого ответа: бейдж отклонённого их не показывает (в документах их нет),
    а принятие такого ответа спрашивает подтверждение (decideSel) */
+function filterAnswers(){
+  const q=$("ansQuery").value.toLocaleLowerCase().trim(), f=$("ansFilter").value;
+  let count=0;
+  window._ans.forEach((a,i)=>{
+    const cond={all:true,warn:flagged(a),held:flagged(a)&&a.status==="accepted",new:["proposed","draft"].includes(a.status),
+      empty:a.needs_ai||!(a.answer||"").trim(),edits:a.edit_shall||Object.keys(a.volume_edits||{}).length};
+    const id=q.match(/^(?:№|#)?\s*(\d{1,3})$/);
+    const show=!!cond[f] && (id ? String(a.number)===id[1] :
+      [a.number,a.remark,a.answer].some(x=>String(x??"").toLocaleLowerCase().includes(q)));
+    $("ansRow"+i).hidden=!show;
+    if(show)count++;
+  });
+  $("ansCount").textContent="Показано "+count+" из "+window._ans.length;
+  if(window._ansSel>=0 && $("ansRow"+window._ansSel).hidden) {
+    window._ansSel=-1; $("ansDetail").textContent="Выберите замечание из отфильтрованного списка.";
+  }
+}
 function flagged(a) { return (a.review_flags || []).length > 0 && a.status !== "rejected"; }
 function flagCls(a) { return flagged(a) ? "w" : a.status === "accepted" ? "g" : a.status === "proposed" ? "w" : ""; }
 /* бейдж статуса в СПИСКЕ ответов (v0.58, Т9–Т11: «высокий бейдж в узкой колонке» — «принят · ⚠ правка не завершена
@@ -1119,6 +1270,7 @@ function showAns(i) {
     <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${(a.target_volumes||[]).length > 1 ? ` <span class="mut">· тома: ${esc(a.target_volumes.join(", "))}</span>` : (a.oos_volume ? ` <span class="mut">· том: ${esc(a.oos_volume)}</span>` : "")}
       <span class="badge ${flagCls(a)}">${esc(({proposed:"новый", accepted:"принят", edited:"правка", rejected:"отклонён"})[a.status] || a.status)}${flagged(a) ? " · ⚠ " + esc(a.review_flags.join(" · ")) : ""}</span></h3>
     ${flagged(a) ? `<div class="warn">⚠ Пометки проверки (так же помечено в сдаточных документах; «Принять все» такой ответ не принимает): ${esc(a.review_flags.join("; "))}.</div>` : ""}
+    ${flagged(a) ? `<div class="nextAction"><b>${a.status==="accepted" ? "Текст принят. Остались вопросы к выпуску." : "Перед согласованием"}</b> Сверьте «${esc(a.review_flags[0])}» с источником. После исправления проверьте размещение правки.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>
     ${a.needs_ai && a.error ? `<div class="warn">ПРИЧИНА ОТКАЗА ИИ: ${esc(a.error)}</div>` : ""}
     ${a.ai_fallback ? `<div class="warn">Ответ дал запасной ИИ: ${esc(a.ai_model)} — ${esc(a.ai_fallback)}</div>` : (a.ai_model ? `<div class="mut">Ответ ИИ: ${esc(a.ai_model)}</div>` : "")}
@@ -1477,8 +1629,8 @@ async function renderExport() {
   setTimeout(() => { const b = $("corrReport");
     if (lastRep && ((lastRep.volumes || []).length || lastRep.broken) && b && !b.innerHTML.trim()) renderCorrReport(lastRep); }, 0);
   $("tab4").innerHTML = `
-  <div class="card"><h3>📝 ОТКОРРЕКТИРОВАННЫЙ РАЗДЕЛ (том с внесёнными правками)</h3>
-    <div class="msg">Загрузите исходные тома раздела ООС (Word или PDF). В том вносятся только надёжные правки
+  <div class="card"><h3>📝 Проверка и выпуск томов</h3>
+    <div class="msg">Добавьте исходные тома раздела в Word или PDF. Номер тома должен быть в имени файла, например «Том 8.1.docx». В том вносятся только надёжные правки
       из ПРИНЯТЫХ ответов: найденное дословно «БЫЛО» заменяется на «СТАЛО» (жёлтая заливка + № замечания).
       Всё остальное программа в том не вносит, а собирает в отдельный файл «…_РУЧНЫЕ_ПРАВКИ.docx» — с причиной,
       местом и страницей PDF.</div>
@@ -1537,7 +1689,16 @@ async function corrUpload(files) {
     const conv = !/\.docx$/i.test(f.name);
     if (conv) $("corrBox").textContent = `Конвертирую ${f.name} в .docx (PDF/DOC → секунды; скан с OCR — минуты)…`;
     try {
-      const r = await apiRaw("corr_upload", {name: encodeURIComponent(f.name)}, f);
+      let label=f.name;
+      if (!/том[аеу]?\s*№?\s*\d+|\d+\.\d+/i.test(label) && typeof askEntry==="function") {
+        const token=await askEntry("Укажите номер тома", "", "У файла «"+label+"» нет номера в названии. Он нужен для привязки правок. Оригинал на диске не изменится.", "Добавить", number=>{
+          if (!/^\d+(?:\.\d+){0,4}$/.test(number)) throw new Error("Введите номер из титульного листа, например 8.1.");
+          return number;
+        });
+        if(token===null){bad.push("Файл пропущен по отмене — "+label);continue;}
+        label=label.replace(/(\.[^.]+)$/, " том "+token+"$1");
+      }
+      const r = await apiRaw("corr_upload", {name: encodeURIComponent(label)}, f);
       n++;
       if (r.note) notes.push(`${r.saved}: ${r.note}`);
     } catch (e) { bad.push(`⚠ НЕ загружен: ${f.name} — ${e.message}`); }   // D-06: копим, не затираем успехом
@@ -1568,19 +1729,57 @@ function renderCorrReport(rep) {
   // v0.62, D-03: перечень повреждён — сказать, а не показать пустое место
   if (rep.broken) { box.innerHTML = `<div class="warn">⚠ Перечень изменений (КОРР_финал-проверка) повреждён: ${esc(rep.error || "")} — нажмите «📝 Сформировать откорректированный раздел» ещё раз.</div>`; return; }
   if (!rep.volumes) { box.innerHTML = ""; return; }
+  window._releaseReport=rep;
   const st = rep.stats || {};
-  box.innerHTML = `<h3>Финал-проверка откорректированного раздела</h3>
+  const todo=(st.manual||0)+(st.skip||0)+(st.missing||0);
+  const applied=(st.replace||0)+(st.insert||0);
+  box.innerHTML = `<h3>Сверка с выпущенными томами ${esc(rep.at||"")}</h3>
+    ${rep.stale?`<div class="nextAction" role="alert"><b>Комплект устарел.</b> ${esc(rep.stale_note||"После записи изменились исходные данные.")} Сформируйте раздел заново.</div>`:""}
+    <div class="${todo?"nextAction":"msg"}"><b>Внесено в текст томов — ${applied}. Осталось проверить — ${todo}.</b>
+    ${(st.pdf_annotated||st.pdf_at_heading||st.pdf_loose)?"Выноски в PDF показывают предложенные изменения. Текст под ними остаётся исходным.":""}
+    В одной строке отчёта показана правка одного тома. У замечания может быть несколько строк.</div>
     <div class="msg">заменено ${st.replace||0} · вставлено под заголовок ${st.insert||0} · вручную ${st.manual||0} · пропущено ${st.skip||0} · не внесено ${st.missing||0} ·
-      приложений зарезервировано ${st.reserved||0} ${rep.report_docx ? `<button class="sec" onclick="openPath(${JSON.stringify(rep.report_docx)})">Открыть отчёт</button>` : ""}</div>
+      приложений зарезервировано ${st.reserved||0} ${rep.report_docx ? `<button class="sec" data-path="${esc(rep.report_docx)}" onclick="openPath(this.dataset.path)">Открыть отчёт</button>` : ""}</div>
     ${rep.report_error ? `<div class="warn">⚠ Перечень изменений не записан: ${esc(rep.report_error)}</div>` : ""}
     ${(rep.missing_volumes || []).concat(rep.unrecognized_files || []).map(m => `<div class="warn">${esc(m.text)}</div>`).join("")}
-    ${rep.volumes.map(v => `${corrVolTitle(v)}${v.error ? ` <span class="warn">⚠ ${esc(v.error)}</span>` : ""}
+    <label class="msg"><input type="checkbox" onchange="document.querySelectorAll('#corrReport tr[data-done]').forEach(row=>row.hidden=this.checked)"> Показать только невнесённые правки</label>
+    ${rep.volumes.map((v,vi) => `${corrVolTitle(v)}${v.error ? ` <span class="warn">⚠ ${esc(v.error)}</span>` : ""}
       ${corrPdfShown(v) ? ` <span class="msg">· PDF поверх оригинала: по месту ${v.pdf.placed}, у пункта ${v.pdf.at_heading||0}, в сводке на стр. 1 — ${v.pdf.loose||0} (всего ${v.pdf.total})
-        <button class="sec" onclick="openPath(${JSON.stringify(v.pdf.output)})">Открыть PDF</button></span>` : (v.pdf && v.pdf.error ? ` <span class="warn">PDF: ${esc(v.pdf.error)}</span>` : "")}
+        <button class="sec" data-path="${esc(v.pdf.output)}" onclick="openPath(this.dataset.path)">Открыть PDF</button></span>` : (v.pdf && v.pdf.error ? ` <span class="warn">PDF: ${esc(v.pdf.error)}</span>` : "")}
       ${v.error && !(v.rows || []).length ? "" : `<table><thead><tr><th>№</th><th>Статус</th><th>Куда / способ</th><th>Приложения</th></tr></thead>
-      <tbody>${(v.rows||[]).map(r => `<tr><td>${esc(r.number)}</td><td>${esc(r.status)}</td>
+      <tbody>${(v.rows||[]).map((r,ri) => `<tr ${["replace","insert"].includes(r.mode)?"data-done":""}><td><button class="sec" title="Открыть текст правки и страницу" onclick="inspectChange(${vi},${ri})">№ ${esc(r.number)}</button></td><td>${esc(r.status)}</td>
         <td class="msg">${esc(r.note)}${r.where ? "<br>" + esc(r.where) : ""}</td><td class="msg">${esc((r.attachments||[]).join("; "))}</td></tr>`).join("") ||
         "<tr><td colspan=4 class='msg'>правок нет</td></tr>"}</tbody></table>`}`).join("")}`;
+}
+function inspectChange(vi,ri) {
+  const rep=window._releaseReport,v=rep.volumes[vi],r=v.rows[ri];
+  const pdf=v.pdf||{}, rows=pdf.rows||[];
+  const idx=rows.findIndex(x=>String(x.number)===String(r.number));
+  const pin=rows[idx];
+  const dlg=document.createElement("dialog");
+  dlg.className="reviewSheet";
+  dlg.setAttribute("aria-label","Проверка замечания №"+r.number);
+  dlg.innerHTML=`<div class="actions"><b>№ ${esc(r.number)} · ${esc(v.volume)}</b>
+    <button class="sec" id="toAnswer">К ответу</button><button class="act" id="closeReview">Закрыть</button></div>
+    ${rep.stale?'<div class="nextAction">Это материал предыдущей сборки. Сформируйте раздел повторно.</div>':""}
+    <div class="reviewContent"><article>
+    <h3>Замечание</h3><p>${esc(r.remark)}</p>
+    <h3>Было</h3><p>${esc(r.was||"Дословный фрагмент не определён")}</p>
+    <h3>Предложено</h3><p>${esc(r.shall||"Текст правки отсутствует")}</p>
+    <h3>Результат</h3><p>${esc(r.status)} · ${esc(r.note)}</p>
+    <h3>Источники</h3><p>${esc((r.sources||[]).join("\n")||"Нет привязанных источников")}</p></article>
+    <aside>${pin?.page?`<h3>Лист ${esc(pin.page)} · ${esc(pin.status)}</h3><div class="msg">${esc(pin.note||"")}</div>
+    <img alt="Лист PDF с выносками" id="reviewImage"><div class="warn" id="reviewError"></div>`:"<p>Для этой записи нет листа PDF. Откройте исходный том и сверьте адрес правки.</p>"}</aside></div>`;
+  document.body.appendChild(dlg);
+  dlg.onclose=()=>dlg.remove();
+  $("closeReview").onclick=()=>dlg.close();
+  $("toAnswer").onclick=()=>{ dlg.close(); window._requestedAnswer=String(r.number); showTab(3); };
+  if(pin?.page) {
+    const image=$("reviewImage");
+    image.onerror=()=>{image.hidden=true;dlg.querySelector("#reviewError").textContent="Лист недоступен. Обновите отчёт или откройте PDF отдельно.";};
+    image.src="/api/correction_page?"+new URLSearchParams({project:P,v:vi,r:idx,number:r.number,at:rep.at});
+  }
+  dlg.showModal();
 }
 async function corrWrite() {
   const unlock = busyStart("corrWrite", "corrWrite(");
@@ -1598,12 +1797,15 @@ async function corrWrite() {
     for (const w of ((r.report || {}).warnings || [])) t += "\n" + w;     // проверка R_D: номер тома по имени не опознан
     if (r.reverify_error) t += "\n⚠ перепроверка «было» и пометок перед записью не выполнена (" + r.reverify_error +
       ") — пометки могут быть устаревшими";
+    const counts=(r.report||{}).stats || {};
+    if(!bad.length && !r.reverify_error && (counts.manual||counts.skip||counts.missing))
+      t=t.replace("✅ Готово: ","Файлы сформированы. Остались правки для проверки. ");
     $("corrBox").textContent = t;
     renderCorrReport(r.report || {});
     if (r.outputs[0]) {
       const b = document.createElement("button");
       b.className = "sec"; b.textContent = "Открыть папку результатов";
-      b.onclick = () => openPath(r.outputs[0]);
+      b.onclick = () => openPath(r.outputs[0], true);
       $("corrBox").appendChild(document.createElement("br"));
       $("corrBox").appendChild(b);
     }
@@ -1636,8 +1838,8 @@ function placeHint(a) {
     return esc(`том ${mv.join(", ")} не загружен — правка не размещена; загрузите том во ВЫГРУЗКЕ и нажмите «🔎 Проверить размещение правок»`);
   return "нажмите «🔎 Проверить размещение правок» (нужны загруженные тома во ВЫГРУЗКЕ)";
 }
-async function openPath(p) {
-  try { await api("open", {path: p}); } catch (e) { err(e); }
+async function openPath(p, folder=false) {
+  try { await api("open", {path: p, folder}); } catch (e) { err(e); }
 }
 async function genStart() {
   if (!P) return toast("Объект не выбран.", true);
@@ -1694,10 +1896,10 @@ async function renderUprza() {
         `${esc(r.code)} ${esc(r.name||"")} — ${r.max_pdk.toFixed(2)}`).join(", ")}</div>` : ""}
     ${d.load_error ? `<div class="warn">⚠ ${esc(d.load_error)}</div>` : ""}
     ${(d.rows||[]).length ? `<div class="msg">Веществ в результатах: ${d.rows.length}</div>` : ""}
-    <div style="max-height:70vh;overflow:auto"><table><thead><tr><th>Код ЗВ</th><th>Вещество</th><th>Макс, доли ПДК</th></tr></thead>
+    <div style="max-height:70vh;overflow:auto"><table><thead><tr><th>Код ЗВ</th><th>Вещество</th><th>Макс, доли ПДК</th><th>Источник</th></tr></thead>
     <tbody>${(d.rows||[]).map(r =>
-      `<tr><td>${esc(r.code)}</td><td>${esc(r.name)||"—"}</td><td>${r.max_pdk}</td></tr>`).join("") ||
-      "<tr><td colspan=3>результаты не импортированы</td></tr>"}</tbody></table></div>
+      `<tr><td>${esc(r.code)}</td><td>${esc(r.name)||"—"}</td><td>${r.max_pdk}</td><td>${esc(r.source||"нет адреса — проверьте исходный файл")}</td></tr>`).join("") ||
+      "<tr><td colspan=4>результаты не импортированы</td></tr>"}</tbody></table></div>
   </div>`;
 }
 /* формат файла импорта результатов УПРЗА — справка с сервера (uprza_import.IMPORT_FORMAT: одно описание с ЗАДАНИЕМ;
@@ -1753,14 +1955,21 @@ async function renderService() {
       <td>${p.ms != null ? p.ms + " мс" : ""}</td></tr>`;
   }).join("");
   $("tab6").innerHTML = `
-  <div class="card"><h3>🤖 Модели ИИ — состояние и выбор лучшей</h3>
-    <div class="msg">Одна модель используется во всех местах программы (ответы, показатели,
-      генерация). Ранжирование по ТЗ: большие бесплатные → локальные → DeepSeek.
-      Ключи берутся из общих настроек (.env / config).
+  <div class="card"><h3>Где обрабатываются документы</h3>
+    <select id="privacy" class="inp" aria-label="Режим обработки" ${d.mode.locked?"disabled":""} onchange="changeMode(this.value)">
+      <option value="free" ${!d.mode.local_only&&!d.mode.allow_paid?"selected":""}>Бесплатные облачные модели, затем локальные · без платного резерва</option>
+      <option value="local" ${d.mode.local_only?"selected":""}>Только этот компьютер · Ollama</option>
+      <option value="all" ${!d.mode.local_only&&d.mode.allow_paid?"selected":""}>Облачные и локальные с платным резервом</option>
+    </select>
+    <p>${d.mode.local_only?"Фрагменты для ИИ остаются на компьютере. Если Ollama недоступна, задание остановится.":"Для подготовки ответа фрагменты документов передаются провайдеру. Классификация сервисов в программе не проверяет тариф вашего аккаунта. Сверьте его и лимиты у провайдера."}</p>
+    ${readyLine()}
+  </div>
+  <div class="card"><h3>Модели ИИ</h3>
+    <div class="msg">${d.mode.local_only?"Проверяются модели Ollama на этом компьютере.":"При автоматическом выборе первыми проверяются крупные бесплатные модели."}
       ${d.checked_at ? "Последняя проверка: " + esc(d.checked_at) : "Проверка ещё не выполнялась."}</div>
     <label style="display:block;margin:6px 0"><input type="checkbox" id="aiAutoPick" ${d.auto_pick ? "checked" : ""}
       onchange="aiAutoPickToggle(this.checked)"> <b>При каждом запуске проверять все модели и применять лучшую</b>
-      (как в ЭКО.DOC); снятая галочка закрепляет выбранную вручную модель</label>
+      Снимите отметку, чтобы сохранить ручной выбор.</label>
     <div class="msg">${d.startup && d.startup.done_at
       ? `Проверка при запуске (${esc(d.startup.done_at.replace("T"," "))}): ${esc(d.startup.chosen || "—")} — ${esc(d.startup.note || "")}`
       : (d.startup && d.startup.running ? "⏳ идёт проверка при запуске…" : "")}</div>
@@ -1782,6 +1991,21 @@ async function renderService() {
   </div>`;
   aiFillModels();
   if (probing) setTimeout(() => { if ($("tab6").classList.contains("on")) renderService(); }, 4000);
+}
+async function changeMode(policy) {
+  const local=policy==="local", paid=policy==="all";
+  const note=local ? "Все новые запросы ИИ останутся на этом компьютере." :
+    "Фрагменты документов могут передаваться внешним сервисам ИИ."+(paid?" Резервные запросы могут быть платными.":" Платный резерв будет отключён.");
+  const confirmed=await askEntry("Изменить режим обработки?",null,note,"Применить");
+  if(confirmed===null){renderService();return;}
+  try {
+    await api("ai_select",{mode:"privacy",policy,confirm_cloud:!local,confirm_paid:paid});
+    META=await api("meta"); await refreshHeader();
+    window._startupDone=false;
+    await api("ai_probe",{apply_profile:true});
+    toast("Режим сохранён. Проверяю доступные модели.");
+  } catch(e){err(e);}
+  renderService();
 }
 function aiFillModels() {
   const d = window._ai || {providers: []};
@@ -1834,6 +2058,7 @@ async function pollStartup() {
     }
     if (s.done_at) {
       window._startupDone = true;
+      META=await api("meta");
       await refreshHeader();
       toast(`Модели проверены: ${s.chosen || "—"}. ${s.note || ""}`, !s.chosen);
       if ($("tab6") && $("tab6").classList.contains("on")) renderService();

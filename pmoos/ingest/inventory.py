@@ -26,7 +26,7 @@ from typing import Any
 from ..paths import project_paths
 from .sections import (
     classify_filename, detect_version_hint, required_sections,
-    section_name, guess_object_type,
+    section_name, guess_object_type, section_scheme, missing_sections,
 )
 from .loaders import SUPPORTED_EXT
 
@@ -48,18 +48,20 @@ def build_inventory(project: str, *, uploads_dir: str | Path | None = None,
     files = _iter_files(up)
     names = [f.name for f in files]
 
-    if not object_type:
-        object_type = guess_object_type(names) if names else "площадной"
-
     # ранее заданные пользователем переопределения раздела/версии сохраняем
     prev = load_inventory(project) or {}
+    from ..index.indexer import read_state
+    state = read_state(project)
+    if not object_type:
+        object_type = state.get("object_type") or prev.get("object_type") or guess_object_type(names)
+    scheme = section_scheme(state, prev)
     overrides = prev.get("overrides", {})
     version_overrides = prev.get("version_overrides", {})
 
     file_items: list[dict] = []
     for f in files:
         rel = str(f.relative_to(up)) if up in f.parents or f.parent == up else f.name
-        cands = classify_filename(f.name, object_type, top=3)
+        cands = classify_filename(f.name, object_type, top=3, scheme=scheme)
         # override учитываем ТОЛЬКО если это реальный раздел; «UNKNOWN»-override
         # (мог остаться от прежнего типа объекта) игнорируем и классифицируем заново
         _ov = overrides.get(rel)
@@ -74,7 +76,7 @@ def build_inventory(project: str, *, uploads_dir: str | Path | None = None,
             "name": f.name,
             "rel": rel,
             "section": best,
-            "section_name": section_name(best) if best != "UNKNOWN" else "—",
+            "section_name": section_name(best, object_type, scheme=scheme) if best != "UNKNOWN" else "—",
             "candidates": cands,
             "object_type": object_type,          # тип объекта (для отображения в М1)
             "version_hint": vhint,               # авто-подсказка версии
@@ -86,19 +88,22 @@ def build_inventory(project: str, *, uploads_dir: str | Path | None = None,
         file_items.append(item)
 
     present = sorted({it["section"] for it in file_items if it["section"] and it["section"] != "UNKNOWN"})
-    req = required_sections(object_type)
-    req_codes = [r["code"] for r in req]
-    missing = [c for c in req_codes if c not in present]
+    req = required_sections(object_type, scheme=scheme)
+    req_codes = [s["code"] for s in missing_sections(req, set())]
+    missing = [s["code"] for s in missing_sections(req, set(present))]
 
     inv = {
+        **prev,
         "project": project,
         "object_type": object_type,
+        "section_scheme": scheme,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "files": file_items,
         "overrides": overrides,
         "version_overrides": version_overrides,
         "sections_present": present,
         "sections_required": req_codes,
+        "sections_conditional": {s["code"]: s["condition"] for s in req if s.get("condition")},
         "sections_missing": missing,
     }
     paths["inventory"].parent.mkdir(parents=True, exist_ok=True)
@@ -119,6 +124,8 @@ def load_inventory(project: str) -> dict[str, Any] | None:
 def set_file_section(project: str, file_rel: str, section_code: str) -> dict[str, Any]:
     """Переопределить раздел для файла (пользователь подтверждает/исправляет догадку)."""
     inv = load_inventory(project) or {"overrides": {}}
+    scheme = section_scheme(inv)
+    object_type = inv.get("object_type", "площадной")
     ov = inv.setdefault("overrides", {})
     # «UNKNOWN» как override бессмысленен и ВРЕДЕН: он навсегда перекрывал бы
     # авто-классификацию — в т.ч. после смены типа объекта (площадной→линейный),
@@ -130,11 +137,13 @@ def set_file_section(project: str, file_rel: str, section_code: str) -> dict[str
     for it in inv.get("files", []):
         if it["rel"] == file_rel:
             it["section"] = section_code
-            it["section_name"] = section_name(section_code) if section_code != "UNKNOWN" else "—"
+            it["section_name"] = section_name(section_code, object_type, scheme=scheme) if section_code != "UNKNOWN" else "—"
     # пересчёт присутствующих/отсутствующих
     present = sorted({it["section"] for it in inv.get("files", []) if it["section"] not in ("", "UNKNOWN")})
     inv["sections_present"] = present
-    inv["sections_missing"] = [c for c in inv.get("sections_required", []) if c not in present]
+    catalog = required_sections(object_type, scheme=scheme)
+    absent = {s["code"] for s in missing_sections(catalog, set(present))}
+    inv["sections_missing"] = [c for c in inv.get("sections_required", []) if c in absent]
     project_paths(project)["inventory"].write_text(
         json.dumps(inv, ensure_ascii=False, indent=2), encoding="utf-8")
     return inv
@@ -173,19 +182,25 @@ def section_overview(project: str, object_type: str | None = None) -> list[dict]
         by_sec.setdefault(it["section"], []).append(it)
 
     rows = []
-    for r in required_sections(object_type):
+    catalog = required_sections(object_type, scheme=section_scheme(inv))
+    for r in catalog:
         code = r["code"]
-        secfiles = by_sec.get(code, [])
+        secfiles = list(by_sec.get(code, []))
+        for sub in catalog:
+            if sub.get("parent") == code:
+                secfiles.extend(by_sec.get(sub["code"], []))
         rows.append({
             "code": code,
             "num": r.get("num", ""),
+            "condition": r.get("condition", ""),
+            "parent": r.get("parent", ""),
             "name": r["name"],
             "present": bool(secfiles),
             "n_files": len(secfiles),
             "files": [f["name"] for f in secfiles],
         })
     # разделы вне обязательного перечня (доп. материалы)
-    extra_codes = [c for c in by_sec if c not in {r["code"] for r in required_sections(object_type)}]
+    extra_codes = [c for c in by_sec if c not in {r["code"] for r in catalog}]
     for code in sorted(extra_codes):
         if code == "UNKNOWN":
             continue

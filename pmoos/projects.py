@@ -7,12 +7,77 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import tempfile
+import zipfile
+from pathlib import Path
 
-from .paths import projects_registry, slugify, data_root
+from .core.filelock import file_lock
+from .paths import check_directory, data_root, project_slug, projects_registry, slugify, valid_component
 
 
 class ProjectsUnreadable(RuntimeError):
     """projects.json есть, но не прочитан — записывать поверх него нельзя (пропали бы имена остальных объектов)."""
+
+
+def _projects_lock():
+    # Замена JSON атомарна, но без общего замка два параллельных чтения теряли одну из записей.
+    return file_lock(data_root() / "projects.json.lock", what="список объектов")
+
+
+def _key(slug: str) -> str:
+    return slug.rstrip(". ").casefold()
+
+
+def _owners(data: dict[str, str]) -> dict[str, str]:
+    result = {}
+    for slug, owner in data.items():
+        if not isinstance(owner, str) or not owner.strip():
+            raise ProjectsUnreadable("в списке объектов есть неверная запись — проверьте projects.json")
+        for key in (_key(slug), _key(slugify(owner))):
+            if key in result and result[key] != owner:
+                raise ProjectsUnreadable(
+                    f"объекты «{result[key]}» и «{owner}» используют одну папку — нужна сверка projects.json")
+            result[key] = owner
+    return result
+
+
+# Последний проверенный реестр ускоряет частые project_paths и доступен при временной
+# блокировке чтения без изменения файла. Регистрация всегда перечитывает реестр под замком.
+_OWNER_SNAPSHOT: tuple[tuple, dict[str, str]] = ((), {})
+
+
+def _signature(path: Path, info: os.stat_result) -> tuple:
+    return path, info.st_ino, info.st_mtime_ns, info.st_size
+
+
+def _conflict(name: str, owner: str):
+    raise ValueError(f"объект «{name}» использует ту же папку, что и «{owner}». "
+                     "Выберите другое название. Для длинного имени измените первые 120 символов.")
+
+
+def check_project_owner(name: str, slug: str) -> None:
+    """Запрос по иному имени не должен открыть файлы владельца, даже в обход создания объекта."""
+    global _OWNER_SNAPSHOT
+    path = projects_registry()
+    try:
+        signature = _signature(path, path.stat())
+    except FileNotFoundError:
+        owner = None
+    else:
+        cached, owners = _OWNER_SNAPSHOT
+        if cached != signature:
+            owners = _owners(_read(strict=True))
+            _OWNER_SNAPSHOT = signature, owners
+        owner = owners.get(_key(slug))
+    if owner is None:
+        # Реестр мог пропасть при переносе. Оригинальное название обычно сохранилось в описи.
+        folder = path.parent / "projects" / slug
+        if (folder / "inventory.json").is_file():
+            owner = _folder_owner(folder)
+    if owner is not None and owner != name.strip():
+        _conflict(name, owner)
 
 
 def _read(strict: bool = False) -> dict[str, str]:
@@ -23,8 +88,6 @@ def _read(strict: bool = False) -> dict[str, str]:
     наполненный объект исчезал из списка."""
     import time
     p = projects_registry()
-    if not p.exists():
-        return {}
     last: Exception | None = None
     for _ in range(5):
         try:
@@ -32,6 +95,8 @@ def _read(strict: bool = False) -> dict[str, str]:
             if not isinstance(d, dict):
                 raise ValueError("в файле не словарь")
             return d
+        except FileNotFoundError:
+            return {}
         except Exception as e:  # noqa: BLE001 — занят, обрезан или испорчен
             last = e
             time.sleep(0.1)
@@ -45,7 +110,7 @@ def _read(strict: bool = False) -> dict[str, str]:
 
 def _write(data: dict[str, str]) -> None:
     """Запись через временный файл с повторами замены (круг 3, R2-03): обрыв записи не оставит список обрезанным."""
-    import os
+    global _OWNER_SNAPSHOT
     import threading
     import time
     p = projects_registry()
@@ -53,9 +118,12 @@ def _write(data: dict[str, str]) -> None:
     tmp = p.with_name(f"{p.name}.{os.getpid()}-{threading.get_ident()}.tmp")
     try:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        # У служебного файла после os.replace останется тот же идентификатор.
+        snapshot = _signature(p, tmp.stat()), _owners(data)
         for i in range(10):
             try:
                 os.replace(tmp, p)
+                _OWNER_SNAPSHOT = snapshot
                 break
             except PermissionError as e:
                 if i == 9:
@@ -70,14 +138,91 @@ def _write(data: dict[str, str]) -> None:
                 pass
 
 
+def _folders() -> dict[str, Path]:
+    root = data_root() / "projects"
+    check_directory(root)
+    if not root.exists():
+        return {}
+    result = {}
+    for entry in root.iterdir():
+        key = _key(entry.name)
+        if key in result:
+            _conflict(entry.name, result[key].name)
+        result[key] = entry
+    return result
+
+
+def _folder_owner(folder: Path) -> str | None:
+    """Если реестр утрачен, прежнее имя объекта может сохраниться в описи."""
+    check_directory(folder)
+    try:
+        inv = json.loads((folder / "inventory.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise ProjectsUnreadable(f"не удалось проверить владельца папки «{folder.name}» по inventory.json") from e
+    if not isinstance(inv, dict):
+        raise ProjectsUnreadable(f"ошибка в описи объекта «{folder.name}»")
+    return str(inv["project"]).strip() if inv.get("project") else None
+
+
+def _check_owner(name: str, data: dict[str, str]) -> bool:
+    """Проверка под замком реестра. True, если объект уже известен по списку или каталогу."""
+    slug = project_slug(name)
+    owner = _owners(data).get(_key(slug))
+    if owner is not None and owner != name:
+        _conflict(name, owner)
+    folder = _folders().get(_key(slug))
+    if folder is not None:
+        check_directory(folder)
+        if owner is None:
+            # Опрос вкладки после удаления заново создаёт пустую папку. Это
+            # ещё не объект и не доказательство принадлежности старой базы.
+            if folder.name == slug and _is_ghost_dir(folder):
+                return False
+            actual = _folder_owner(folder) or folder.name
+            if actual != name or folder.name != slug:
+                _conflict(name, actual)
+    elif _dir_nocreate(name).exists():  # короткое имя Windows (8.3)
+        _conflict(name, str(_dir_nocreate(name).resolve().name))
+    return owner is not None or folder is not None
+
+
+def _register(name: str, *, protect_leftovers: bool = False) -> bool:
+    data = _read(strict=True)
+    known = _check_owner(name, data)
+    slug = project_slug(name)
+    if data.get(slug) == name:
+        return False
+    if not known:
+        for existing in _collection_slugs():
+            if _key(existing) == _key(slug) and existing != slug:
+                _conflict(name, existing)
+        if protect_leftovers and collection_listed(name):
+            # Даже при обрыве сразу после записи реестра поиск не должен
+            # получить доступ к документам прежнего объекта.
+            _set_leftover_flag(name, True)
+            if leftover_state(name) != "active":
+                raise RuntimeError("не удалось закрыть доступ к прежней базе поиска — выберите другое имя объекта")
+    data[slug] = name
+    _write(data)
+    return not known
+
+
 def register_project(name: str) -> str:
     name = (name or "").strip()
     if not name:
         return ""
-    data = _read(strict=True)
-    data[slugify(name)] = name
-    _write(data)
+    with _projects_lock():
+        _register(name)
     return name
+
+
+def create_project(name: str) -> str:
+    """Регистрация и проверка остатков выполняются вместе, чтобы не удалить базу соседнего запроса."""
+    name = name.strip()
+    with _projects_lock():
+        return drop_leftover_collection(name) if _register(name, protect_leftovers=True) else ""
 
 
 _GHOST_FILES = {"versions.json", "leftover_collection.flag"}
@@ -99,37 +244,39 @@ def list_projects() -> list[str]:
     """Имена проектов: из реестра + досканируем каталог projects/ (на всякий случай).
     Незарегистрированные папки-призраки (см. _is_ghost_dir) не показываются и
     подчищаются."""
-    import shutil
+    with _projects_lock():
+        return _list_projects()
+
+
+def _list_projects() -> list[str]:
     try:
         data, readable = _read(strict=True), True
     except ProjectsUnreadable:
         # круг 3 (R2-03): список не прочитан — папки «призраков» не чистим: среди них пустые, ещё не наполненные объекты
         data, readable = {}, False
+    known_slugs = _owners(data)
     names = set(data.values())
-    proj_root = data_root() / "projects"
-    if proj_root.exists():
-        known_slugs = set(data.keys())
-        for d in proj_root.iterdir():
-            if readable and d.is_dir() and d.name not in known_slugs and _is_ghost_dir(d):
-                shutil.rmtree(d, ignore_errors=True)
-                continue
-            if d.is_dir() and d.name not in known_slugs:
-                # пробуем восстановить настоящее имя из inventory.json
-                inv = d / "inventory.json"
-                real = None
-                if inv.exists():
-                    try:
-                        real = json.loads(inv.read_text(encoding="utf-8")).get("project")
-                    except Exception:  # noqa: BLE001
-                        real = None
-                names.add(real or d.name)
+    for key, d in _folders().items():
+        if key in known_slugs or not d.is_dir():
+            continue
+        check_directory(d)
+        if readable and _is_ghost_dir(d):
+            shutil.rmtree(d, ignore_errors=True)
+            continue
+        try:
+            real = _folder_owner(d) or d.name
+        except ProjectsUnreadable:
+            real = d.name
+        names.add(real if slugify(real) == d.name else d.name)
     return sorted(names)
 
 
 def forget_project(name: str) -> None:
-    data = _read(strict=True)
-    data.pop(slugify(name), None)
-    _write(data)
+    with _projects_lock():
+        data = _read(strict=True)
+        _check_owner(name, data)
+        data.pop(project_slug(name), None)
+        _write(data)
 
 
 # ─────────── удалить / экспорт / импорт объекта (v0.48, ТЗ) ───────────
@@ -139,21 +286,34 @@ _SKIP_DIRS = {"tmp_uploads", "__pycache__"}
 def _dir_nocreate(name: str):
     """Путь каталога проекта БЕЗ создания (paths.project_dir создаёт папку —
     из-за этого проверка «существует ли» всегда была истинной)."""
-    return data_root() / "projects" / slugify(name)
+    return data_root() / "projects" / project_slug(name)
 
 
 def delete_project(name: str) -> dict:
     """«Удалить объект»: папка проекта переносится в _trash (не стирается —
     можно вернуть вручную), коллекция Qdrant удаляется, из реестра — вон."""
+    with _projects_lock():
+        _check_owner(name, _read(strict=True))
+        return _delete_project(name)
+
+
+def _delete_project(name: str) -> dict:
     from datetime import datetime
     d = _dir_nocreate(name)
     trashed = ""
     if d.exists():
         trash = data_root() / "_trash"
         trash.mkdir(parents=True, exist_ok=True)
-        dst = trash / f"{d.name}_{datetime.now():%Y%m%d_%H%M%S}"
+        dst = trash / f"{d.name}_{datetime.now():%Y%m%d_%H%M%S_%f}"
         d.rename(dst)
         trashed = str(dst)
+    try:
+        forget_project(name)
+    except Exception:
+        # Ошибка реестра не должна оставлять объект без его папки и поисковой базы.
+        if trashed:
+            dst.rename(d)
+        raise
     db_warn = ""
     try:
         from .index.vectorstore import VectorStore
@@ -171,11 +331,9 @@ def delete_project(name: str) -> dict:
     if not db_warn and collection_listed(name):
         db_warn = (f"данные поиска объекта не удалены — повторите после окончания индексации, поиска ответов или "
                    f"генерации: при создании объекта «{name}» старые данные поиска удалятся сами")
-    forget_project(name)
     # пока шло удаление, опрос интерфейса мог пересоздать пустую папку —
     # подчищаем призрак сразу (и list_projects его тоже не покажет)
     if d.exists() and _is_ghost_dir(d):
-        import shutil
         shutil.rmtree(d, ignore_errors=True)
     return {"ok": True, "trashed": trashed} | ({"warning": db_warn} if db_warn else {})
 
@@ -183,15 +341,13 @@ def delete_project(name: str) -> dict:
 def export_project(name: str, out_dir=None):
     """«Экспорт объекта» → zip с данными проекта (без временных исходников
     tmp_uploads; RAG-база переносится отдельно кнопками «база в/из облака»)."""
-    import zipfile
     from datetime import datetime
-    from pathlib import Path
     from .paths import project_dir
     d = project_dir(name)
     out_dir = Path(out_dir) if out_dir else (data_root() / "exports")
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"ОБЪЕКТ_{slugify(name)}_{datetime.now():%Y%m%d_%H%M}.zip"
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+    out = out_dir / f"ОБЪЕКТ_{slugify(name)}_{datetime.now():%Y%m%d_%H%M%S_%f}.zip"
+    with zipfile.ZipFile(out, "x", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("_project.json", json.dumps({"project": name}, ensure_ascii=False))
         for p in sorted(d.rglob("*")):
             if p.is_dir() or any(part in _SKIP_DIRS for part in p.relative_to(d).parts):
@@ -200,48 +356,93 @@ def export_project(name: str, out_dir=None):
     return out
 
 
-def import_project(zip_path, *, name: str | None = None) -> str:
-    """«Загрузить объект» из zip экспорта. Если объект с таким именем уже есть —
-    импортируется под именем «… (импорт)», ничего не затирается."""
-    import zipfile
-    from pathlib import Path
-    with zipfile.ZipFile(str(zip_path)) as zf:
-        names = zf.namelist()
-        if not name:
-            if "_project.json" in names:
-                name = json.loads(zf.read("_project.json").decode("utf-8")).get("project")
-            elif "inventory.json" in names:
-                name = json.loads(zf.read("inventory.json").decode("utf-8")).get("project")
-        name = (name or Path(str(zip_path)).stem).strip()
-        base = name
-        if _dir_nocreate(name).exists():
-            name = f"{base} (импорт)"
-            k = 2
-            while _dir_nocreate(name).exists() and k < 1000:
-                name = f"{base} (импорт {k})"
-                k += 1
-        d = _dir_nocreate(name)
-        d.mkdir(parents=True, exist_ok=True)
-        for m in names:
-            if m == "_project.json" or m.endswith("/"):
+def _unpack_project(zip_path, stage: Path, name: str | None) -> tuple[str, dict | None]:
+    """Распаковка в отдельную пустую папку. Ни один файл существующего объекта не открывается для записи."""
+    seen = set()
+    with zipfile.ZipFile(zip_path) as zf:
+        for member in zf.infolist():
+            path = member.filename.replace("\\", "/")
+            parts = path.removesuffix("/").split("/")
+            if not all(valid_component(part) for part in parts) or path.casefold() in seen:
+                raise ValueError(f"недопустимое или повторяющееся имя в архиве объекта «{path}»")
+            seen.add(path.casefold())
+            if member.is_dir():
                 continue
-            rel = Path(m.replace("\\", "/"))
-            if ".." in rel.parts or rel.is_absolute():
-                continue
-            dest = d / rel
+            dest = stage.joinpath(*parts)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(zf.read(m))
-    # inventory хранит имя проекта — обновляем под новое имя
-    inv = d / "inventory.json"
-    if inv.exists():
+            with zf.open(member) as src, dest.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+
+    def metadata(filename: str) -> dict | None:
+        p = stage / filename
+        if not p.exists():
+            return None
         try:
-            data = json.loads(inv.read_text(encoding="utf-8"))
-            data["project"] = name
-            inv.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            pass
-    register_project(name)
-    return name
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except ValueError as e:
+            raise ValueError(f"не удалось прочитать файл {filename} в архиве объекта") from e
+        if not isinstance(data, dict):
+            raise ValueError(f"неверный формат файла {filename} в архиве объекта")
+        return data
+
+    meta = metadata("_project.json")
+    inventory = metadata("inventory.json")
+    if meta is None and inventory is None:
+        raise ValueError("в архиве нет описания объекта — выберите ZIP, сохранённый кнопкой «Экспорт»")
+    base = name or (meta or {}).get("project") or (inventory or {}).get("project")
+    project_slug(base)  # проверяем исходное название до подбора свободного имени
+    (stage / "_project.json").unlink(missing_ok=True)
+    return base.strip(), inventory
+
+
+def _collection_slugs() -> set[str]:
+    root = data_root() / "qdrant" / "collection"
+    if not root.is_dir():
+        return set()
+    return {p.name[6:] for p in root.iterdir() if p.name.startswith("pmoos_")}
+
+
+def _import_name(base: str, data: dict[str, str]) -> str:
+    """Имя должно быть свободно и в реестре (даже без папки), и на диске (даже без реестра)."""
+    used = set(_owners(data)) | set(_folders())
+    # Совпадение имени исходного объекта с ранее перенесённой базой штатно.
+    # Новому имени с суффиксом нельзя подхватывать чужую базу.
+    used.update(_key(s) for s in _collection_slugs() if s != slugify(base))
+    for i in range(len(used) + 2):
+        suffix = "" if not i else (" (импорт)" if i == 1 else f" (импорт {i})")
+        candidate = base if not suffix else base[:120 - len(suffix)].rstrip() + suffix
+        if _key(project_slug(candidate)) not in used and not _dir_nocreate(candidate).exists():
+            return candidate
+    raise ValueError("не удалось подобрать свободное название для импортируемого объекта")
+
+
+def import_project(zip_path, *, name: str | None = None) -> str:
+    """Импорт нового объекта. Долгая распаковка идёт вне замка, выбор имени и регистрация — под замком."""
+    with tempfile.TemporaryDirectory(dir=data_root(), prefix="_import-") as work:
+        stage = Path(work) / "data"
+        stage.mkdir()
+        try:
+            base, inventory = _unpack_project(zip_path, stage, name)
+        except zipfile.BadZipFile as e:
+            raise ValueError("архив объекта повреждён — проверьте ZIP и повторите импорт") from e
+        with _projects_lock():
+            data = _read(strict=True)
+            name = _import_name(base, data)
+            if inventory is not None:
+                inventory["project"] = name
+                (stage / "inventory.json").write_text(
+                    json.dumps(inventory, ensure_ascii=False, indent=2), encoding="utf-8")
+            dest = _dir_nocreate(name)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            stage.rename(dest)
+            try:
+                data[project_slug(name)] = name
+                _write(data)
+            except Exception:
+                # Нет записи в реестре — убрать только что созданную копию из списка объектов.
+                dest.rename(stage)
+                raise
+            return name
 
 
 # ─────────── v0.62, D-14: данные поиска, оставшиеся от удалённого объекта ───────────

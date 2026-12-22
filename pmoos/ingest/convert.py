@@ -177,8 +177,10 @@ def _convert_ocr_text(src: Path, dst: Path) -> int:
     индексации) → простой .docx постранично. Возвращает число символов."""
     from docx import Document
     from docx.shared import Pt
-    from .loaders import extract_file
+    from .loaders import ScannedPages, extract_file
     pages = extract_file(src, ocr=True)
+    if isinstance(pages, ScannedPages):
+        pages.require_complete()
     doc = Document()
     total = 0
     for pg in pages:
