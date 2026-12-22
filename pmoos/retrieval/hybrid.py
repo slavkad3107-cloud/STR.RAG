@@ -520,6 +520,7 @@ class HybridRetriever:
         self.store = store or VectorStore(cfg, dim=lambda: self.embedder.dim)
         self.reranker = reranker or Reranker(cfg)
         self._corpus_cache: dict[str, _Corpus] = {}
+        self._corpus_stamps: dict[str, tuple | None] = {}
 
     # ---- BM25 corpus -----------------------------------------------------
     def close(self) -> None:
@@ -535,9 +536,13 @@ class HybridRetriever:
 
     def _scroll_corpus(self, project: str) -> _Corpus:
         """Полное чтение коллекции из Qdrant (дорого — только при изменении индекса)."""
+        return self._corpus_from_store(self.store, project)
+
+    @staticmethod
+    def _corpus_from_store(store, project: str) -> _Corpus:
         corp = _Corpus()
         try:
-            client = self.store.client()
+            client = store.client()
             name = collection_name(project)
             offset = None
             while True:
@@ -708,6 +713,22 @@ class HybridRetriever:
             except Exception:  # noqa: BLE001
                 corp.bm25 = None
 
+    @staticmethod
+    def _corpus_stamp(fp):
+        try:
+            st = fp.stat()
+            return str(fp), st.st_ino, st.st_mtime_ns, st.st_size
+        except OSError:
+            return None
+
+    @staticmethod
+    def _write_corpus(fp, corp: _Corpus) -> None:
+        """Единый формат и для поиска, и для полной переиндексации."""
+        import pickle
+        with fp.open("wb") as stream:
+            pickle.dump({"count": len(corp.ids), "ids": corp.ids, "texts": corp.texts,
+                         "payloads": corp.payloads, "tokens": corp.tokens}, stream)
+
     def _load_corpus(self, project: str) -> _Corpus:
         """BM25-корпус с ПЕРСИСТЕНТНЫМ кэшем (оптимизация М4).
 
@@ -716,15 +737,21 @@ class HybridRetriever:
         кэшируются на диск (root/bm25_corpus.pkl); инвалидация — по числу точек
         в коллекции (store.count): индекс не менялся → читаем с диска без scroll.
         """
+        fp = self._corpus_file(project)
         if project in self._corpus_cache:
-            return self._corpus_cache[project]
+            # Новый индекс может иметь то же число точек. Повторное открытие поиска
+            # должно увидеть новую редакцию, даже если объект ретривера остался в памяти.
+            stamps = self._corpus_stamps
+            if project not in stamps or (stamps[project] and stamps[project] == self._corpus_stamp(fp)):
+                return self._corpus_cache[project]
+            self._corpus_cache.pop(project, None)
+            getattr(self, "_inactive_cache", {}).pop(project, None)
         try:
             count = int(self.store.count(project))
         except Exception:  # noqa: BLE001
             count = -1
 
         corp: _Corpus | None = None
-        fp = self._corpus_file(project)
         if count > 0 and fp.exists():
             try:
                 import pickle
@@ -734,7 +761,8 @@ class HybridRetriever:
                 with fp.open("rb") as f:
                     data = pickle.load(f)
                 if (data.get("count") == count and isinstance(data.get("ids"), list)
-                        and len(data["ids"]) == count):
+                        and len(data["ids"]) == len(data["texts"]) == len(data["payloads"]) == count
+                        and (not data.get("tokens") or len(data["tokens"]) == count)):
                     toks = data.get("tokens")
                     if toks:  # ре-интернируем токены из старого pkl (см. _tok)
                         toks = [[_sys.intern(t) for t in row] for row in toks]
@@ -745,17 +773,11 @@ class HybridRetriever:
 
         if corp is None:  # промах кэша / индекс изменился → читаем Qdrant и сохраняем
             corp = self._scroll_corpus(project)
-            if corp.ids:
+            if corp.ids and len(corp.ids) == count:
                 try:
-                    import pickle
                     fp.parent.mkdir(parents=True, exist_ok=True)
                     tmp = fp.with_suffix(".pkl.tmp")
-                    with tmp.open("wb") as f:  # потоково, без промежуточного блоба
-                        pickle.dump({
-                            "count": len(corp.ids), "ids": corp.ids,
-                            "texts": corp.texts, "payloads": corp.payloads,
-                            "tokens": corp.tokens,
-                        }, f)
+                    self._write_corpus(tmp, corp)
                     tmp.replace(fp)
                 except Exception:  # noqa: BLE001
                     pass
@@ -765,6 +787,7 @@ class HybridRetriever:
         # токены после сборки BM25 больше нигде не нужны (запрос токенизируется
         # заново) — освобождаем десятки-сотни МБ на большой базе. pkl уже записан.
         corp.tokens = None
+        self._corpus_stamps[project] = self._corpus_stamp(fp)
         self._corpus_cache[project] = corp
         return corp
 
@@ -772,21 +795,9 @@ class HybridRetriever:
     def _inactive(self, project: str) -> set[str]:
         """Файлы неактуальных версий документов (выбор пользователя во вкладке
         ЗАГРУЗКА → «Версии документов»): из поиска исключаются, чтобы ответы не
-        опирались на старую редакцию тома. Кэш на 30 с."""
-        import time as _t
-        cache = getattr(self, "_inactive_cache", None)
-        if cache is None:
-            cache = self._inactive_cache = {}
-        hit = cache.get(project)
-        if hit and _t.time() - hit[1] < 30:
-            return hit[0]
-        try:
-            from ..versioning.versions import inactive_files
-            s = inactive_files(project)
-        except Exception:  # noqa: BLE001
-            s = set()
-        cache[project] = (s, _t.time())
-        return s
+        опирались на старую редакцию тома. Выбор действует со следующего запроса."""
+        from ..versioning.versions import inactive_files
+        return inactive_files(project)
 
     def _dense(self, project: str, query: str, *, candidates: int,
                sections, exclude_sections) -> list[dict]:

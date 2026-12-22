@@ -91,6 +91,14 @@ def check_directory(path: Path) -> None:
 
 
 def project_dir(project: str) -> Path:
+    # Первый запрос после обрыва может читать BM25 напрямую, минуя векторную базу.
+    from .index.safe_reindex import recover_pending
+    recover_pending()
+    return _checked_project_dir(project)
+
+
+def _checked_project_dir(project: str) -> Path:
+    """Рабочий путь для восстановления под замком, без повторного входа в восстановление."""
     from .projects import check_project_owner
     slug = project_slug(project)
     d = data_root() / "projects" / slug

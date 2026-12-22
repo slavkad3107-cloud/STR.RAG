@@ -262,12 +262,27 @@ def set_current_version(project: str, group_key: str, filename: str) -> dict:
     paths = project_paths(project)
     data = json.loads(paths["versions"].read_text(encoding="utf-8"))
     g = data["groups"].get(group_key)
-    if g:
-        for v in g["versions"]:
-            v["is_current"] = (v["file"] == filename)
-        g["current_file"] = filename
-        paths["versions"].write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not g or not any(v["file"] == filename for v in g["versions"]):
+        raise ValueError("Такой редакции в группе документов больше нет. Обновите список версий.")
+    for v in g["versions"]:
+        v["is_current"] = (v["file"] == filename)
+    g["current_file"] = filename
+    from tempfile import NamedTemporaryFile
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=paths["versions"].parent,
+                            delete=False, prefix=".versions-") as stream:
+        temp = Path(stream.name)
+        json.dump(data, stream, ensure_ascii=False, indent=2)
+    try:
+        temp.replace(paths["versions"])
+    finally:
+        temp.unlink(missing_ok=True)
     return data
+
+
+def inactive_sources(a: dict, excluded) -> list[str]:
+    """Источники уже готового ответа, отключённые при выборе другой редакции."""
+    return sorted({s["file"] for s in a.get("sources") or [] if isinstance(s, dict)
+                   and s.get("file") in excluded})
 
 
 def inactive_files(project: str) -> set[str]:

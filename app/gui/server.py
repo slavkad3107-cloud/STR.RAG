@@ -671,24 +671,86 @@ def _location_struct_text(a: dict) -> str:
         return ""
 
 
+def _answer_context(project, answers):
+    """Единый снимок для списка и последующей записи решения под _ANSWERS_LOCK."""
+    from pmoos.output.answers_table import _delivery_statuses
+    from pmoos.paths import project_paths
+    root = project_paths(project)["root"]
+    sources = []
+    for path in [root / "index_state.json", root / "versions.json",
+                 *sorted((root / "corr_sources").glob("*.docx"))]:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        sources.append((path.name, info.st_size, info.st_mtime_ns, info.st_ino))
+    _, fresh, meta = _delivery_statuses(project, answers)
+    return project, fresh, sources, meta, root / "tmp_uploads", {}
+
+
+def _answer_card(raw, context):
+    """Редакция учитывает и текст, и источники, и решения по корректировке."""
+    import hashlib
+    from pmoos.output.answers_table import _with_corr
+    project, volumes, sources, meta, uploads, stats = context
+    number = str(raw.get("number", ""))
+    a = _with_corr(raw, volumes, meta=meta)
+    # При замене исходника с прежним именем до переиндексации нельзя
+    # согласовать старую карточку с уже другим листом. Статистика файла
+    # общая для всех ссылок на него в рамках одного запроса списка.
+    stamps = {}
+    refs = list(raw.get("sources") or (raw.get("retrieved_sources") or [])[:4])
+    for src in [*refs, raw.get("edit_was_src")]:
+        if not isinstance(src, dict) or not src.get("file"):
+            continue
+        filename = Path(str(src["file"]).replace("\\", "/")).name
+        if filename not in stats:
+            try:
+                info = (uploads / filename).stat()
+                stats[filename] = (info.st_ino, info.st_size, info.st_mtime_ns)
+            except OSError:
+                stats[filename] = None
+        stamps[filename] = stats[filename]
+    value = json.dumps([project, a, volumes.get(number), sources, stamps], ensure_ascii=False,
+                       sort_keys=True, separators=(",", ":"))
+    revision = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    if str(a.get("user_answer") or "").strip():
+        a = dict(a, answer=a["user_answer"])
+    return a, revision
+
+
+def _verify_card(body, data, number):
+    from pmoos.pipeline.block1_answers import answer_by_number
+    raw = answer_by_number(data, number)
+    # Старые клиенты не присылали редакцию. Новая форма всегда отправляет её
+    # явно, в том числе пустое значение, если открыта устаревшая страница.
+    if "revision" in body:
+        context = _answer_context(body["project"], data.get("answers", []))
+        if body["revision"] != _answer_card(raw, context)[1]:
+            raise ValueError(f"Ответ №{number}, его источники или размещение изменились. "
+                             "Скопируйте несохранённый текст и откройте вкладку ответов заново.")
+    return raw
+
+
 def api_answers(q, body):
-    from pmoos.pipeline.block1_answers import load_answers
-    from pmoos.output.answers_table import review_flags, ready_info, _corr_statuses, _with_corr
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers
+    from pmoos.output.answers_table import review_flags, ready_info, source_warning
     out = []
-    answers = (load_answers(q["project"]) or {}).get("answers", [])
+    with _ANSWERS_LOCK:
+        answers = (load_answers(q["project"]) or {}).get("answers", [])
+        context = _answer_context(q["project"], answers)
     # v0.59c (ревизия R, apply): тексты томов для заглушек карточки — один раз на запрос и только если есть ответы без
     # списка перепроверки (у перепроверенных сущности берутся из unsupported_entities_shall)
     texts = _card_texts(q["project"]) if any("unsupported_entities_shall" not in a for a in answers) else None
-    volumes = _corr_statuses(q["project"], answers=answers)
-    for a in answers:
-        a = _with_corr(a, volumes)
-        srcs = a.get("sources") or []
+    for raw in answers:
+        a, revision = _answer_card(raw, context)
+        srcs = [s for s in a.get("sources") or [] if isinstance(s, dict)]
         unverified = False
         if not srcs:
             # ИИ не атрибутировал фрагменты — показываем найденные поиском,
             # честно помечая, что они не подтверждены ответом
-            srcs = (a.get("retrieved_sources") or [])[:4]
-            unverified = bool(srcs)
+            srcs = [s for s in a.get("retrieved_sources") or [] if isinstance(s, dict)][:4]
+            unverified = source_warning(a)
         # «правка не завершена» и ПРИЧИНА — по одному правилу с сдаточными (Т9, п. 2: answers_table.ready_info →
         # block1_answers.ready_state); карточка показывает причину вместо устаревшего «ИИ написал «внесено»…»
         not_ready, why = ready_info(a)
@@ -696,9 +758,11 @@ def api_answers(q, body):
             "number", "remark", "answer", "status", "category", "oos_volume",
             "edit_location", "edit_was", "edit_shall", "missing_data",
             "correction", "error", "confidence")}
-            | {"needs_ai": bool(a.get("needs_ai")),
+            | {"revision": revision, "needs_ai": bool(a.get("needs_ai")),
+               "unsupported_refs": bool(a.get("unsupported_refs")),
                "low_support": bool(a.get("low_support")),
                "sources_unverified": unverified,
+               "source_warning": source_warning(a),
                "was_verified": bool(a.get("was_verified")),
                "edit_was_unverified": a.get("edit_was_unverified") or "",
                "target_volumes": a.get("target_volumes") or [],
@@ -740,6 +804,7 @@ def api_answers(q, body):
                # У отклонённого — тоже (any_status): бейдж их не показывает, но «✅ Принять» отклонённого ответа
                # с пометками спрашивает подтверждение (перекрёстная проверка Т8)
                "review_flags": review_flags(a, any_status=True),
+               "correction_warning": a.get("_corr_unapplied") or "",
                "not_ready": bool(not_ready),
                "not_ready_reason": why if not_ready else "",
                # тома, куда идёт правка по тому, а не верхнее «стало» (Т9, п. 1: предупреждение в карточке)
@@ -777,9 +842,11 @@ def api_answers(q, body):
                "edit_was_src": a.get("edit_was_src") or {},
                "sources": [{"file": s.get("file", ""), "loc": s.get("loc", ""),
                             "section": s.get("section", ""),
-                            "snippet": s.get("snippet", "")}
-                           for s in srcs[:6]]})
-    return {"answers": out}
+                            "snippet": s.get("snippet") or s.get("text") or ""}
+                           for s in srcs]})
+    meta = context[3]
+    return {"answers": out, "project": q["project"],
+            "correction_warning": (meta.get("note") or "Перечень корректировки не прочитан.") if meta.get("broken") else ""}
 
 
 def api_missing_docs(q, body):
@@ -899,10 +966,17 @@ def _wo_unchecked(ents) -> list:
 
 def api_corr_accept(q, body):
     """УЗЕЛ 1: «Принять место» — найденный программой абзац тома становится «было»."""
-    from pmoos.pipeline.block1_answers import accept_placement
-    a = accept_placement(body["project"], str(body.get("number", "")), str(body.get("volume", "")),
-                         str(body.get("text", "")), mode=str(body.get("mode") or "replace"),
-                         heading=str(body.get("heading") or ""))
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, accept_placement, load_answers
+    with _ANSWERS_LOCK:
+        number = str(body.get("number", ""))
+        row = _verify_card(body, load_answers(body["project"]), number)
+        if row.get("needs_ai") or not str(row.get("user_answer") or row.get("answer") or "").strip():
+            raise ValueError("Сначала напишите и сохраните ответ на замечание.")
+        if row.get("status") == "rejected":
+            raise ValueError("Ответ отклонён. Сначала согласуйте его текст.")
+        a = accept_placement(body["project"], number, str(body.get("volume", "")),
+                             str(body.get("text", "")), mode=str(body.get("mode") or "replace"),
+                             heading=str(body.get("heading") or ""))
     return {"ok": True, "status": a.get("status"), "edit_was": a.get("edit_was", "")}
 
 
@@ -931,7 +1005,7 @@ def _force_volumes(a: dict) -> list[str]:
 
 
 def set_force_apply(project: str, number: str, volume: str, on: bool, recheck: bool = True,
-                    allow_proposed: bool = False) -> dict:
+                    allow_proposed: bool = False, *, card=None) -> dict:
     """v0.59, п.1: «ПРОВЕРЕНО — ВНЕСТИ» (решение эксперта): отметка force_apply[том] ответа — правка этого тома при записи
     вносится, даже если программа увела её вручную содержательным правилом (чужой ПК, противоречие, заглушка, косметика,
     подставленные значения…); структурные защиты остаются. volume «*» — все тома. Снятие галочки — убрать отметку.
@@ -954,11 +1028,9 @@ def set_force_apply(project: str, number: str, volume: str, on: bool, recheck: b
     stale = False
     with _ANSWERS_LOCK:
         data = load_answers(project) or {}
-        a = next((x for x in data.get("answers", []) if str(x.get("number")) == str(number)), None)
-        if a is None:
-            raise KeyError(f"замечание №{number} не найдено")
+        a = _verify_card(card or {}, data, number)
         st = str(a.get("status") or "proposed")
-        if on and st in ("proposed", "rejected") and not allow_proposed:
+        if on and st not in ("accepted", "edited") and not allow_proposed:
             raise ValueError(f"ответ №{number} {'отклонён' if st == 'rejected' else 'ещё не принят'} — сначала примите "
                              f"ответ (кнопка «Принять»): отметка «Проверено — внести» действует только у принятого или "
                              f"исправленного ответа, в том идут только они")
@@ -1040,7 +1112,7 @@ def api_corr_force(q, body):
     """v0.59, п.1: галочка «Проверено — внести в том …» в карточке ответа и в предпросмотре корректировки:
     {project, number, volume, on}."""
     return set_force_apply(body["project"], str(body.get("number", "")), str(body.get("volume", "")),
-                           bool(body.get("on", True)))
+                           bool(body.get("on", True)), card=body)
 
 
 def _force_blocked(a: dict, project: str, texts: dict | None = None) -> dict:
@@ -1064,7 +1136,8 @@ def _requisite_checks(a: dict) -> list:
         return []
 
 
-def set_requisite_confirmed(project: str, number: str, entity: str, on: bool, recheck: bool = True) -> dict:
+def set_requisite_confirmed(project: str, number: str, entity: str, on: bool, recheck: bool = True,
+                            *, card=None) -> dict:
     """v0.63, круг 3 (решение по R63-05): «РЕКВИЗИТ ВЕРЕН» — эксперт сверил с документом реквизит «стало», которого
     программа не нашла в источниках (или нашла у другого органа / с другим названием акта), и подтвердил именно его.
     В answers.json — confirmed_requisites: ключи записей (docx_writer.req_keys: номер и дата / название организации; у
@@ -1082,9 +1155,7 @@ def set_requisite_confirmed(project: str, number: str, entity: str, on: bool, re
     stale = False
     with _ANSWERS_LOCK:
         data = load_answers(project) or {}
-        a = next((x for x in data.get("answers", []) if str(x.get("number")) == str(number)), None)
-        if a is None:
-            raise KeyError(f"замечание №{number} не найдено")
+        a = _verify_card(card or {}, data, number)
         texts = [str(a.get("edit_shall") or "")] + [str((ve or {}).get("edit_shall") or "")
                                                     for ve in (a.get("volume_edits") or {}).values() if isinstance(ve, dict)]
         keys: list[str] = []
@@ -1132,7 +1203,7 @@ def api_corr_requisite(q, body):
     """v0.63, круг 3: действие «реквизит верен» / «снять подтверждение» у записи в карточке ответа:
     {project, number, entity, on}."""
     return set_requisite_confirmed(body["project"], str(body.get("number", "")), str(body.get("entity", "")),
-                                   bool(body.get("on", True)))
+                                   bool(body.get("on", True)), card=body)
 
 
 _VE_FIELDS = ("edit_location", "edit_was", "edit_shall")
@@ -1159,6 +1230,16 @@ def _ws(s) -> str:
 
 
 def api_answer_edit(q, body):
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers
+    with _ANSWERS_LOCK:
+        before = _verify_card(body, load_answers(body["project"]), str(body.get("number", "")))
+        fields = body.get("fields") or {}
+        if "answer" in fields and not str(fields.get("answer") or "").strip():
+            raise ValueError("Ответ не может быть пустым. Введите текст или отклоните предложение.")
+        return _answer_edit_locked(body, before)
+
+
+def _answer_edit_locked(body, before):
     """Ручная правка ответа: ответ / где / было / стало / приложить / не хватает.
     Т9, п. 1: и правки по томам (volume_edits) — раньше в карточке только для чтения, а в том по ним шло их
     «стало», а не исправленное экспертом верхнее (Т9-А: у 15 из 75 ответов правка эксперта молча не доходила до
@@ -1174,7 +1255,6 @@ def api_answer_edit(q, body):
     # v0.59, п.1: fields.force_apply = {"6.1": true, "6.2": false} — отметки «Проверено — внести» по томам
     # (edit_answer поле не знает — ставим своей записью, после правки полей ответа)
     fa_req = fields.pop("force_apply", None)
-    before = next((a for a in (load_answers(p) or {}).get("answers", []) if str(a.get("number")) == num), {})
     top_before = str(before.get("edit_shall") or "")
     # ревью v0.59b (F14, п.5): отметки — ДО правки полей и без своей перепроверки: флаги считаются один раз — в
     # edit_answer (volumes._reflag по текстам томов, ~30 с на первой загрузке томов), а не по разу на каждую галочку и ещё
@@ -1186,7 +1266,10 @@ def api_answer_edit(q, body):
             # v0.59c, п.5б: правка полей в этом же запросе делает ответ исправленным — отметка у «предложен» допустима
             set_force_apply(p, num, str(tok), bool(on), recheck=(i == len(items) - 1) and not will,
                             allow_proposed=bool(fields))
-    res = edit_answer(p, num, fields) if (fields or fa_req is None) else (before, [])
+    if "revision" in body and fa_req is None:
+        res = edit_answer(p, num, fields, renew_approval=True)
+    else:
+        res = edit_answer(p, num, fields) if (fields or fa_req is None) else (before, [])
     if isinstance(fa_req, dict):
         if isinstance(res, tuple):
             res = (next((a for a in (load_answers(p) or {}).get("answers", []) if str(a.get("number")) == num), res[0]),) \
@@ -1218,18 +1301,48 @@ def api_answer_edit(q, body):
         if rest:
             warns.append("верхнее «стало» изменено, но в " + ("том " if len(rest) == 1 else "тома ") +
                          ", ".join(rest) + " идут правки по томам (их «стало») — поправьте и их")
-    return {"ok": True, "status": a.get("status"), "warnings": list(dict.fromkeys(warns))}
+    return {"ok": True, "status": a.get("status"), "warnings": list(dict.fromkeys(warns)),
+            "unchanged": bool(a.get("unchanged"))}
 
 
 def api_page_scan(q, body):
     """PNG страницы-источника по файлу и месту (для ИСТОЧНИКОВ ответа и «как
     было»). Исходники после индексации удаляются — тогда доступен только текст."""
     from pmoos.data import registry as R
-    png = R.render_source_page(q["project"], urllib.parse.unquote(q.get("file", "")),
-                               urllib.parse.unquote(q.get("loc", "")))
+    from pmoos.paths import project_paths
+    from pmoos.index.indexer import _file_sha256
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers
+    # parse_qs уже снял кодировку URL. Второй unquote менял имена вроде «100%25.pdf».
+    project, name = q["project"], str(q.get("file") or "").replace("\\", "/")
+    filename = Path(name).name
+    paths = project_paths(project)
+    if "revision" in q:
+        with _ANSWERS_LOCK:
+            _verify_card(q, load_answers(project), q.get("number", ""))
+    src = paths["uploads"] / filename
+    if not filename or not src.is_file() or src.resolve().parent != paths["uploads"].resolve():
+        raise FileNotFoundError("Исходный файл недоступен. Сверьте сохранённую выдержку с оригиналом.")
+    before = src.stat()
+    if paths["index_state"].is_file():
+        try:
+            index = json.loads(paths["index_state"].read_text(encoding="utf-8"))
+            files = index.get("files") or {}
+            entries = [item for rel, item in files.items()
+                       if str(rel).replace("\\", "/").casefold() == name.casefold()]
+        except (ValueError, OSError, AttributeError) as exc:
+            raise ValueError("Не удалось проверить версию файла по списку индексации.") from exc
+        if len(entries) > 1:
+            raise ValueError("В индексе несколько одноимённых файлов. Сверьте источник вручную.")
+        expected = (entries[0] or {}).get("raw_sha") if entries else None
+        if expected and _file_sha256(src) != str(expected).lower():
+            raise ValueError("Содержимое файла изменилось после индексации. Обновите базу и переспросите замечание.")
+    png = R.render_source_page(project, name, q.get("loc", ""))
+    after = src.stat()
+    if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
+        raise ValueError("Файл изменился при открытии листа. Проверьте источник заново.")
     if not png:
-        raise FileNotFoundError("лист недоступен: исходник удалён после индексации "
-                                "(доступен текст фрагмента)")
+        raise FileNotFoundError("Лист не найден. Проверьте номер страницы и формат исходника. "
+                                "Карточка показывает выдержку из базы поиска.")
     return ("image/png", png)
 
 
@@ -1242,34 +1355,62 @@ def api_decide(q, body):
     Т8, перекрёстная проверка: пакет берёт только НЕРЕШЁННЫЕ ответы («предложен») — отклонённый, принятый и
     исправленный экспертом не трогаются (было: отклонённый ответ с флагами принимался — у отклонённого
     review_flags пуст); пометки считаются без скидки на статус (any_status)."""
-    from pmoos.pipeline.block1_answers import set_decisions
-    nums = [str(n) for n in body.get("numbers") or []]
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, answer_by_number, load_answers, set_decisions
+    from pmoos.output.answers_table import review_flags
+    requested = body.get("numbers") or []
+    if not isinstance(requested, list) or any(n is None or not str(n).strip() for n in requested):
+        raise ValueError("Укажите номера замечаний.")
+    project = body["project"]
     st = str(body.get("status", "accepted"))
-    ua = body.get("user_answer") or None
+    if st not in ("accepted", "rejected", "proposed", "edited"):
+        raise ValueError("Неизвестный статус ответа.")
+    bulk = bool(body.get("bulk") or len(requested) > 1)
+    if body.get("user_answer") and bulk:
+        raise ValueError("Сохраните текст каждого ответа отдельно.")
     kept: list[str] = []
     skipped: list[str] = []
     decided: list[str] = []
-    if st == "accepted" and (body.get("bulk") or len(nums) > 1):
-        from pmoos.pipeline.block1_answers import load_answers
-        from pmoos.output.answers_table import review_flags
-        by = {str(a.get("number")): a for a in (load_answers(body["project"]) or {}).get("answers", [])}
-        ok: list[str] = []
-        for n in nums:
-            a = by.get(n)
-            if a is None:
+    missing: list[str] = []
+    nums = []
+    with _ANSWERS_LOCK:
+        data = load_answers(project) or {}
+        context = _answer_context(project, data.get("answers", []))
+        decisions = []
+        for n in dict.fromkeys(str(x).strip() for x in requested):
+            try:
+                raw = answer_by_number(data, n)
+            except KeyError:
+                missing.append(n)
                 continue
-            if str(a.get("status") or "proposed") != "proposed":
-                decided.append(n)                # уже решён экспертом — пакет решение не меняет
-            elif review_flags(a, any_status=True):
-                kept.append(n)                   # есть пометки — только поштучно, после просмотра
-            elif a.get("needs_ai") or not str(a.get("answer") or "").strip():
-                skipped.append(n)                # без ответа ИИ — принимать нечего
-            else:
-                ok.append(n)
-        nums = ok
-    if nums:
-        set_decisions(body["project"],
-                      [{"number": n, "status": st, "user_answer": ua} for n in nums])
+            a, revision = _answer_card(raw, context)
+            checked = "revision" in body or "revisions" in body
+            versions = body.get("revisions")
+            expected = versions.get(n) if isinstance(versions, dict) else body.get("revision")
+            if checked and expected != revision:
+                raise ValueError(f"Ответ №{n}, источники или размещение изменились. "
+                                 "Решения не сохранены. Обновите список и проверьте новую редакцию.")
+            if body.get("user_answer") and body["user_answer"] != a.get("answer"):
+                # Совместимость с ранней формой: новый текст проходит обычную
+                # перепроверку, его нельзя подставить в уже согласованную запись.
+                return dict(_answer_edit_locked(dict(body, number=n, fields={"answer": body["user_answer"]}), raw),
+                            count=1, message="Правка сохранена. Проверьте пометки перед согласованием.")
+            status = str(a.get("status") or "proposed")
+            if status == st or (bulk and st == "accepted" and status != "proposed"):
+                decided.append(n)
+                continue
+            if st in ("accepted", "edited"):
+                if st == "edited":
+                    raise ValueError("Для правки введите новый текст ответа.")
+                if a.get("needs_ai") or not str(a.get("answer") or "").strip():
+                    skipped.append(n)
+                    continue
+                if review_flags(a, any_status=True) and (bulk or (checked and body.get("confirm_flags") is not True)):
+                    kept.append(n)
+                    continue
+            nums.append(n)
+            decisions.append({"number": n, "status": st, "expected": raw})
+        if decisions:
+            set_decisions(project, decisions)
     msg = f"принято {len(nums)}" if st == "accepted" else f"решений: {len(nums)}"
     if kept:
         msg += f", оставлено на проверку {len(kept)} (есть пометки)"
@@ -1277,8 +1418,10 @@ def api_decide(q, body):
         msg += f", без ответа ИИ — {len(skipped)}"
     if decided:
         msg += f", уже решены экспертом (не тронуты) — {len(decided)}"
+    if missing:
+        msg += ", больше нет замечаний №" + ", ".join(missing)
     return {"ok": True, "count": len(nums), "kept": kept, "kept_count": len(kept),
-            "skipped": skipped, "decided": decided, "message": msg}
+            "skipped": skipped, "decided": decided, "missing": missing, "message": msg}
 
 
 def api_export(q, body):
@@ -1506,7 +1649,13 @@ def api_corr_preview(q, body):
         rv = reverify_answers_locked(body["project"])
     except Exception as e:  # noqa: BLE001
         rv = {"error": str(e)[:120]}
+    from pmoos.pipeline.block1_answers import load_answers, _ANSWERS_LOCK
+    with _ANSWERS_LOCK:
+        answers = load_answers(body["project"]).get("answers", [])
+        context = _answer_context(body["project"], answers)
+        revisions = {str(a.get("number")): _answer_card(a, context)[1] for a in answers}
     out = preview_corrections(body["project"], [str(s) for s in srcs])
+    out["answer_revisions"] = revisions
     out["reverify"] = rv
     return out
 

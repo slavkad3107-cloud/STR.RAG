@@ -195,7 +195,10 @@ class VectorStore:
                         # штатный режим: >20k точек в embedded работает нормально
                         # для нашего объёма; предупреждение лишь пугает в консоли
                         _w.filterwarnings("ignore", message="Local mode is not recommended")
-                        self._client = QdrantClient(path=str(qdrant_dir()))
+                        from .safe_reindex import recover_pending, switch_lock
+                        with switch_lock():
+                            recover_pending()
+                            self._client = QdrantClient(path=str(qdrant_dir()))
                     break
                 except RuntimeError as e:
                     if "already accessed" in str(e):

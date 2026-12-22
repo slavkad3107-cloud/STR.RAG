@@ -2374,7 +2374,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
     vol_token — номер тома («6.2»): по нему пусковой комплекс тома (Т13, п.1: «стало» с данными другого ПК не
     вносится); «» — без проверки ПК."""
     ix = _Index(doc)
-    from ..table_refs import unconfirmed_tables, table_labels
+    from ..table_refs import table_warnings, table_labels
     local_captions = set()
     for paragraph in ix.text:
         if re.match(r"^\s*(?:продолжение\s+)?табл(?:ица|ицы|\.)\s*", paragraph, re.I):
@@ -2465,6 +2465,12 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
                 e["hint"] = "нет текста правки («стало»)" if not shall else "«стало» совпадает с «было» — менять нечего"
             plan.append(e)
             continue
+        if a.get("inactive_sources"):
+            e["hint"] = ("Источник отключён во вкладке «Версии документов». "
+                         "Перепроверьте ответ по актуальной редакции: " + ", ".join(a["inactive_sources"]))
+            e["inactive_sources"] = a["inactive_sources"]
+            plan.append(e)
+            continue
         _cf = _answer_checks_failed(a)
         if _cf:
             # v0.63, круг 7: защитная проверка этого ответа при перепроверке не выполнена (сбой программы) — «чистым» он
@@ -2549,10 +2555,13 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
                          f"текст правки составить и внести вручную")
             plan.append(e)
             continue
-        missing_tables = [v for v in unconfirmed_tables(a, text=shall) if v not in local_captions]
+        missing_tables = [v for v in table_warnings(a, text=shall, vol_token=vol_token)
+                          if v not in local_captions and not (
+                              vol_token and v.endswith(f" (том {vol_token})")
+                              and v.removesuffix(f" (том {vol_token})") in local_captions)]
         if missing_tables:
-            e["hint"] = ("Проверьте ссылку по оригиналу и внесите вручную. В выдержках не подтверждены "
-                         + ", ".join(missing_tables))
+            e["hint"] = ("Проверьте по оригиналу и внесите вручную. Требуется сверка: "
+                         + "; ".join(missing_tables))
             plan.append(e)
             continue
         docs = _DOCS_CLAIM_RX.search(shall)
@@ -3330,6 +3339,8 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
             e.pop("candidate", None)
             e["candidate_blocked"] = e["hint"]
 
+    if e.get("inactive_sources"):
+        return fail("источник отключён", e["hint"])
     if e.get("checks_failed"):
         # v0.63, круг 7: защитная проверка ответа не выполнена из-за сбоя программы — непроверенный текст и по отметке
         # эксперта в том не идёт (как «реквизиты проверены не полностью»)

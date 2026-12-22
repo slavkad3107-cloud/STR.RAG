@@ -71,19 +71,13 @@ def _vol_status(st: dict | None) -> str:
 def changes_rows(project: str) -> list[dict]:
     """Строки таблицы изменений из ответов Блока 1 (только где есть правка)."""
     from ..pipeline.block1_answers import load_answers
-    from .answers_table import (_fresh_statuses, _mark_unconfirmed, _reason, _status_ru, _with_corr,
+    from .answers_table import (_delivery_statuses, _mark_unconfirmed, _reason, _status_ru, _with_corr,
                                 edit_incomplete, fkko_not_number, mark_text,
                                 plain_md, review_flags, ru_sections, volume_parts)
     from .docx_writer import NO_PLACE_TEXT as _NO_PLACE         # v0.62 (A-13)
     # Текст строки и её статус сверяем по одной редакции, даже если в другой вкладке сейчас правят ответ.
     answers = (load_answers(project) or {}).get("answers", [])
-    try:
-        from .docx_writer import volume_statuses, volume_statuses_meta
-        meta = volume_statuses_meta(project, answers=answers)
-        vst = volume_statuses(project, answers=answers, meta=meta)
-        fresh = _fresh_statuses(vst, meta)
-    except Exception:  # noqa: BLE001 — без перечня таблица строится по ответам, как раньше
-        vst, fresh = {}, {}
+    vst, fresh, meta = _delivery_statuses(project, answers)
     try:                                       # v0.62 (проверка R_D, R-D-03): тома, не записанные / не загруженные
         from .docx_writer import unwritten_volumes
         unwr = unwritten_volumes(project)
@@ -94,7 +88,7 @@ def changes_rows(project: str) -> list[dict]:
     for a in answers:
         if a.get("status") == "rejected":
             continue                      # отклонённое пользователем — не правка (ревью)
-        a = _with_corr(a, fresh)
+        a = _with_corr(a, fresh, meta=meta)
         was, shall = (a.get("edit_was") or "").strip(), (a.get("edit_shall") or "").strip()
         corr = (a.get("correction") or "").strip()
         num = str(a.get("number", ""))

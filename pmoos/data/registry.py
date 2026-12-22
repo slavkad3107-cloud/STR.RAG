@@ -230,6 +230,10 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
     """Пройти по чанкам проекта и собрать КАНДИДАТОВ значений с провенансом."""
     from ..config import load_config
     from ..index.vectorstore import VectorStore, collection_name
+    from ..versioning.versions import inactive_files
+    # В индексе хранятся все редакции. Для автосбора действует тот же
+    # выбор специалиста, что и при поиске источников ответа.
+    inactive = inactive_files(project)
     cfg = cfg or load_config()
     store = VectorStore(cfg, dim=1024)
     client = store.client()
@@ -252,6 +256,8 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
                                         with_vectors=False, limit=512, offset=offset)
             for p in pts:
                 pl = p.payload or {}
+                if pl.get("file") in inactive:
+                    continue
                 text = pl.get("text", "") or ""
                 if not text:
                     continue
@@ -296,6 +302,9 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
         if rec.get("source") in ("manual", "chosen"):
             rec["conflict"] = False
         else:
+            if (rec.get("provenance") or {}).get("file") in inactive:
+                # У новой редакции снимка листа может уже не быть.
+                rec.pop("scan", None)
             rec["conflict"] = len(rec["variants"]) > 1
             if rec["variants"]:
                 top = rec["variants"][0]

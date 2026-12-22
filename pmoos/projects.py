@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import shutil
@@ -21,9 +22,16 @@ class ProjectsUnreadable(RuntimeError):
     """projects.json есть, но не прочитан — записывать поверх него нельзя (пропали бы имена остальных объектов)."""
 
 
+@contextmanager
 def _projects_lock():
-    # Замена JSON атомарна, но без общего замка два параллельных чтения теряли одну из записей.
-    return file_lock(data_root() / "projects.json.lock", what="список объектов")
+    # Сначала восстанавливаем журнал, пока папка и имя прежнего владельца на месте.
+    # Порядок всегда один и тот же. Оба замка допускают повторный вход из своего потока
+    # (удаление вызывает forget_project и открывает Qdrant).
+    from .index.safe_reindex import recover_pending, switch_lock
+    with switch_lock():
+        recover_pending()
+        with file_lock(data_root() / "projects.json.lock", what="список объектов"):
+            yield
 
 
 def _key(slug: str) -> str:
@@ -341,6 +349,12 @@ def _delete_project(name: str) -> dict:
 def export_project(name: str, out_dir=None):
     """«Экспорт объекта» → zip с данными проекта (без временных исходников
     tmp_uploads; RAG-база переносится отдельно кнопками «база в/из облака»)."""
+    # Архив должен включать поиск и реестр одной и той же редакции.
+    with _projects_lock():
+        return _export_project(name, out_dir)
+
+
+def _export_project(name: str, out_dir):
     from datetime import datetime
     from .paths import project_dir
     d = project_dir(name)

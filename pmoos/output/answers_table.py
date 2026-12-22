@@ -1386,10 +1386,12 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
     if a.get("status") == "rejected" and not any_status:
         return []
     out: list[str] = []
-    from ..table_refs import unconfirmed_tables
-    unverified = unconfirmed_tables(a)
+    from ..table_refs import table_warnings
+    issues = table_warnings(a)
+    unverified = [s for s in issues if " — сверить" not in s]
     if unverified:
         out.append("нет подтверждения в выдержках: " + ", ".join(unverified))
+    out.extend(s for s in issues if " — сверить" in s)
     _cf = _checks_failed(a)
     if _cf:
         # v0.63, круг 7: защитная проверка не выполнена из-за сбоя программы — ответ не «чистый»: бейдж в списке, строка
@@ -1452,6 +1454,14 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
     # v0.62, D-02: правка эксперта без перепроверки пометок (томов не было или сбой) — пометки ниже могут быть неполными
     if a.get("flags_stale") and "пометки не перепроверены" not in out:
         out.append("пометки не перепроверены")
+    # Найденные поиском выдержки сами по себе не доказывают, что на них
+    # основан ответ. Старые ручные записи без полей поиска читаем как прежде.
+    if source_warning(a):
+        out.append("источники ответа не подтверждены")
+    if a.get("unsupported_refs"):
+        out.append("есть ссылки, не прошедшие сверку")
+    if a.get("inactive_sources"):
+        out.append("использована отключённая редакция: " + ", ".join(a["inactive_sources"]))
     if a.get("_corr_unapplied"):
         out.append("⚠ внесение правки в тома не подтверждено")
     # v0.58, Т13в, п.2: связи с другими правками тома из перечня корректировки (только в сдаточных — _with_corr)
@@ -1462,16 +1472,41 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
     return out
 
 
+def source_warning(a: dict) -> bool:
+    if a.get("low_support") or a.get("sources_unverified"):
+        return True
+    if "sources" not in a and "retrieved_sources" not in a:
+        return False
+    return not any(isinstance(s, dict) and str(s.get("file") or "").strip()
+                   and str(s.get("snippet") or s.get("text") or "").strip()
+                   for s in a.get("sources") or [])
+
+
 def _corr_statuses(project: str, *, answers: list[dict] | None = None) -> dict:
     """v0.58, Т13в, п.2: статусы перечня корректировки по томам (docx_writer.volume_statuses — если перечень есть и
     относится к текущим ответам); нет — {}."""
+    return _delivery_statuses(project, answers)[1]
+
+
+def _delivery_statuses(project: str, answers: list[dict] | None) -> tuple[dict, dict, dict]:
+    """Один снимок перечня для таблиц. Устаревший статус не подтверждает текущую редакцию."""
     try:
         from .docx_writer import volume_statuses, volume_statuses_meta
         meta = volume_statuses_meta(project, answers=answers)
         vst = volume_statuses(project, answers=answers, meta=meta)
-    except Exception:  # noqa: BLE001 — без перечня сдаточные строятся по ответам, как раньше
-        return {}
-    return _fresh_statuses(vst, meta)
+        from ..versioning.versions import inactive_files
+        meta = dict(meta, inactive_files=sorted(inactive_files(project)))
+        return vst, _fresh_statuses(vst, meta), meta
+    except Exception as exc:  # noqa: BLE001 — ответ оставляем, ошибку сверки обозначаем
+        print(f"[сдаточные] Не удалось проверить перечень корректировки: {str(exc)[:160]}", flush=True)
+        return {}, {}, {"broken": True, "note": "Не удалось сверить перечень с записанными томами."}
+
+
+def _delivery_rows(project: str) -> tuple[list[dict], str]:
+    rows = _answers(project).get("answers", [])
+    _, fresh, meta = _delivery_statuses(project, rows)
+    warning = str(meta.get("note") or "") if meta.get("broken") else ""
+    return [_with_corr(a, fresh, meta=meta) for a in rows], warning
 
 
 def _fresh_statuses(vst: dict, meta: dict) -> dict:
@@ -1491,7 +1526,7 @@ def _fresh_statuses(vst: dict, meta: dict) -> dict:
     return out
 
 
-def _with_corr(a: dict, vst: dict) -> dict:
+def _with_corr(a: dict, vst: dict, *, meta: dict | None = None) -> dict:
     """v0.58, Т13в, п.2 (№1, №7, №29: в корректировке «противоречит правке №N того же тома», в «Ответах» — «принято» без
     ⚠): ответ для сдаточных — с «_corr_notes» (связи его правок с другими правками тома из перечня): они идут в
     «Статус», пометку у номера и строку «⚠ КОРРЕКТИРОВКА ТОМОВ» колонки «Ответ». Файл ответов не меняется."""
@@ -1501,25 +1536,56 @@ def _with_corr(a: dict, vst: dict) -> dict:
     except Exception:  # noqa: BLE001
         notes = []
     result = dict(a, _corr_notes=notes) if notes else a
+    if meta is not None and "inactive_files" in meta:
+        from ..versioning.versions import inactive_sources
+        disabled = inactive_sources(a, meta["inactive_files"])
+        if disabled or a.get("inactive_sources"):
+            result = dict(result, inactive_sources=disabled)
     states = (vst or {}).get(str(a.get("number", "")))
-    if states is None or a.get("status") not in ("accepted", "edited"):
-        return result
-    if any(d.get("mode") in ("replace", "insert") and d.get("status")
-           and not d["status"].startswith("✗") and "не внесено" not in d["status"].lower()
-           for d in states.values()):
+    if a.get("status") not in ("accepted", "edited") or (states is None and meta is None):
         return result
     from ..pipeline.block1_answers import _EDIT_MADE_RX, _has_claim
     _, draft = _split_prefix(final_answer_text(a))
     if not _has_claim(draft + "\n" + str(a.get("correction") or ""), _EDIT_MADE_RX, _ACTIVE_EDIT_RX):
         return result
-    reason = ("Текст оставлен для ручного размещения." if any(
-        d.get("mode") == "manual" for d in states.values()) else "В перечне нет подтверждения внесения правки.")
-    return dict(result, _corr_unapplied=reason)
+    reason = _unapplied_reason(a, states or {}, meta)
+    return dict(result, _corr_unapplied=reason) if reason else result
+
+
+def _unapplied_reason(a: dict, states: dict, meta: dict | None) -> str:
+    """Проверяем факт внесения, не меняя решение специалиста и сам текст ответа."""
+    if not states and meta is not None:
+        if meta.get("broken"):
+            return "Перечень корректировки не удалось проверить."
+        if meta.get("stale"):
+            return "Перечень корректировки устарел для этой редакции."
+        if not meta.get("report"):
+            return "Нет перечня корректировки томов."
+    # Внесение в один том не доказывает внесение в остальные. Команда
+    # «внести по решению эксперта» учитывается только после успешной записи.
+    confirmed = {str(t) for t, d in states.items()
+                 if d.get("mode") in ("replace", "insert") and not d.get("stale")
+                 and str(d.get("status") or "").startswith(
+                     ("✓ заменено", "✓ вставлено", "⚠ заменено", "⚠ вставлено",
+                      "⚠ внесено по решению эксперта"))}
+    if confirmed:
+        required = {str(t) for t in (a.get("target_volumes") or []) if t}
+        required.update(p["volume"] for p in volume_parts(a) if p["volume"])
+        if meta is not None:
+            required.update(str(t) for t in states if t)
+        missing = sorted(required - confirmed)
+        if missing:
+            return "Нет подтверждения для следующих томов — " + ", ".join(missing) + "."
+        return ""
+    if any(d.get("mode") == "manual" for d in states.values()):
+        return "Текст оставлен для ручного размещения."
+    return "В перечне нет подтверждения внесения правки."
 
 
 _ACTIVE_EDIT_RX = re.compile(
     r"\b(?:уточнили|скорректировали|откорректировали|исправили|внесли|заменили|"
-    r"дополнили|добавили|обновили|исправления\s+выполнены|правка\s+выполнена)\b", re.I)
+    r"дополнили|добавили|обновили|(?:исправления|изменения|правки)\s+выполнены|"
+    r"правка\s+выполнена|замечани[ея]\s+устранен[оы])\b", re.I)
 
 
 def _edit_block(a: dict) -> str:
@@ -1666,7 +1732,7 @@ def _number_mark(a: dict) -> str:
         mark = " ✗ОТКЛОНЁН"
     elif review_flags(a):
         mark = " ⚠ПРОВЕРИТЬ"
-    if a.get("low_support") or a.get("unsupported_refs"):
+    if source_warning(a) or a.get("unsupported_refs"):
         mark += " ⚠БЕЗ ОПОРЫ"
     return mark
 
@@ -1728,8 +1794,7 @@ def unreviewed_stats(project: str) -> dict[str, int]:
     формально можно отправить в госорган, не прочитав ни одного ответа."""
     rows = _answers(project).get("answers", [])
     st = [str(a.get("status") or "proposed") for a in rows]
-    flags = sum(1 for a in rows if a.get("low_support") or a.get("unsupported_refs")
-                or a.get("sources_unverified"))
+    flags = sum(1 for a in rows if source_warning(a) or a.get("unsupported_refs"))
     return {"всего": len(rows),
             "не проверено (предложен)": st.count("proposed"),
             "отклонено": st.count("rejected"),
@@ -1836,9 +1901,7 @@ def _out(project: str, out_path: str | Path | None, name: str) -> Path:
 
 
 def build_answers_table_docx(project: str, *, out_path: str | Path | None = None) -> Path:
-    data = _answers(project)
-    vst = _corr_statuses(project, answers=data.get("answers", []))
-    rows = [_with_corr(a, vst) for a in data.get("answers", [])]
+    rows, _bn = _delivery_rows(project)
 
     doc = Document()
     set_default_font(doc, "Arial", 10)
@@ -1861,7 +1924,6 @@ def build_answers_table_docx(project: str, *, out_path: str | Path | None = None
     rm.font.size = Pt(9)
     leg = doc.add_paragraph().add_run(LEGEND)
     leg.font.size = Pt(8)
-    _bn = _corr_broken_note(project)            # v0.62, D-03: перечень корректировки повреждён — предупредить
     if _bn:
         doc.add_paragraph().add_run("⚠ " + _bn).bold = True
 
@@ -1900,9 +1962,7 @@ def build_answers_table_xlsx(project: str, *, out_path: str | Path | None = None
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
-    data = _answers(project)
-    vst = _corr_statuses(project, answers=data.get("answers", []))
-    rows = [_with_corr(a, vst) for a in data.get("answers", [])]
+    rows, _bn = _delivery_rows(project)
 
     wb = Workbook()
     ws = wb.active
@@ -1923,7 +1983,6 @@ def build_answers_table_xlsx(project: str, *, out_path: str | Path | None = None
 
     warn_fill = PatternFill("solid", fgColor="FDE3D6")           # не проверен / есть пометки проверки
     r = 2
-    _bn = _corr_broken_note(project)            # v0.62, D-03: перечень корректировки повреждён — строкой под шапкой
     if _bn:
         ws.cell(row=r, column=1, value="⚠")
         ws.cell(row=r, column=5, value="⚠ " + _bn).fill = warn_fill
@@ -2009,16 +2068,6 @@ def build_deliverables(project: str, out_dir: str | Path | None = None, *,
                                + (f" (обновлены: {', '.join(p.name for p in out.values())})" if out else ""))
         errors.extend(bad)
     return out
-
-
-def _corr_broken_note(project: str) -> str:
-    """v0.62, D-03: текст предупреждения, если перечень корректировки томов (КОРР_финал-проверка.json) повреждён."""
-    try:
-        from .docx_writer import volume_statuses_meta
-        meta = volume_statuses_meta(project)
-    except Exception:  # noqa: BLE001
-        return ""
-    return str(meta.get("note") or "") if meta.get("broken") else ""
 
 
 # ─────────────── v0.62 (аудит, C-07): текст ячейки xlsx ───────────────

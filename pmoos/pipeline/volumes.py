@@ -86,9 +86,13 @@ def duplicate_volumes(project: str) -> list[dict]:
 
 def oos_volumes(project: str, target: str = "OOS") -> dict[str, str]:
     """{'6.1': 'Раздел ПД №6_ООС_том 6.1.pdf', …} — тома целевого раздела в базе."""
+    from ..versioning.versions import inactive_files
+    inactive = inactive_files(project)
     out: dict[str, str] = {}
     for rel, fi in _state_files(project).items():
         name = Path(rel).name
+        if name in inactive:
+            continue
         sec = (fi or {}).get("section", "")
         if sec == target or (target == "OOS" and re.search(r"оос|пмоос|мооос", name, re.I)):
             tok = volume_token(name)
@@ -359,10 +363,15 @@ def _project_corpus(project: str) -> dict:
     открывается): ключ без пробелов, слова по границам и (лениво) числа с единицами."""
     from ..paths import project_paths
     from ..output.docx_writer import _alnum_key, decode_garbled
-    fp = project_paths(project)["root"] / "bm25_corpus.pkl"
+    from ..versioning.versions import inactive_files
+    paths = project_paths(project)
+    fp = paths["root"] / "bm25_corpus.pkl"
     try:
         st = fp.stat()
-        mt = (str(fp), st.st_mtime_ns, st.st_size, st.st_ino)
+        versions = paths["versions"]
+        vs = versions.stat() if versions.exists() else None
+        mt = (str(fp), st.st_mtime_ns, st.st_size, st.st_ino,
+              (vs.st_mtime_ns, vs.st_size, vs.st_ino) if vs else None)
     except FileNotFoundError:
         # Проекты старого формата и работа по фрагментам без индекса допустимы.
         return {"key": "", "tokens": "", "text": "", "missing": True}
@@ -383,7 +392,8 @@ def _project_corpus(project: str) -> dict:
             raise ValueError("нарушена структура корпуса поиска")
         # тома самого раздела (неисправленные ООС) — НЕ источник подтверждения: в них могут
         # быть те же ошибки, что и в «стало» (аудит Opus 25.09: «ст. 87» подтверждалась томом)
-        oos_files = set(oos_volumes(project, "OOS").values())
+        inactive = inactive_files(project)
+        oos_files = set(oos_volumes(project, "OOS").values()) | inactive
         # v0.63: таблица по линиям сетки (table_src = «grid») повторяет текст своей страницы — в текст проекта и
         # страниц не входит: после переиндексации тома он тот же, что был
         kept_ = [(t or "", (pl or {}).get("file") or "") for t, pl in zip(data.get("texts") or [], data.get("payloads") or [])
@@ -406,6 +416,8 @@ def _project_corpus(project: str) -> dict:
         grid_tables: dict[str, dict[tuple[int, str], dict[int, list[str]]]] = {}
         for t, pl in zip(data.get("texts") or [], data.get("payloads") or []):
             pl = pl or {}
+            if pl.get("file") in inactive:
+                continue
             pg = pl.get("page_number")
             if pg is None:
                 mm = re.search(r"\d+", str(pl.get("loc") or ""))
@@ -421,6 +433,7 @@ def _project_corpus(project: str) -> dict:
                 title = (head[mm.end():].lstrip(" :") if mm else head).removeprefix("Над таблицей: ")
                 key = root, " ".join(title.casefold().split())
                 grid_tables.setdefault(pl["file"], {}).setdefault(key, {}).setdefault(pg, []).append(body)
+        rec["inactive_files"] = inactive
         rec["pages"] = pages
         rec["grid_tables"] = grid_tables
     except Exception as exc:  # noqa: BLE001 — сигнал проверяющему, а не «источников нет»
@@ -2881,6 +2894,7 @@ CHECK_WAS_PAGE = "страница «было»"
 CHECK_LOCATION = "адрес правки"
 CHECK_FVOL = "ссылки на другие тома"
 CHECK_PAGE_REFS = "ссылки на страницы томов"           # v0.63, часть A (page_refs_unconfirmed) — при слиянии веток
+CHECK_TABLE_REFS = "значения в таблицах"
 CHECK_T13 = "заглушки и подмены реквизитов"
 CHECK_READY = "готовность правки"
 CHECK_PRIMARY = "реквизиты ответа при получении от ИИ"   # первичный детектор: идёт только при получении ответа
@@ -2888,7 +2902,7 @@ CHECK_WRITE = "правка перед записью в том"                
 # проверки, которые выполняет перепроверка: их названия она ставит и снимает сама; остальные (сбой при получении ответа
 # от ИИ) остаются, пока замечание не переспросят
 REVERIFY_CHECKS = (CHECK_CATEGORY, CHECK_NUMBERS, CHECK_SAME, CHECK_PK, CHECK_ENTITIES, CHECK_WAS_PAGE, CHECK_LOCATION,
-                   CHECK_FVOL, CHECK_PAGE_REFS, CHECK_T13, CHECK_READY)
+                   CHECK_FVOL, CHECK_PAGE_REFS, CHECK_TABLE_REFS, CHECK_T13, CHECK_READY)
 
 
 def check_fail_log(number, check: str, ex: BaseException, where: str = "перепроверка") -> None:
@@ -2976,7 +2990,7 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         corpus = _project_corpus(project)
     except Exception as exc:  # noqa: BLE001 — ошибка подготовки данных до отдельных проверок
         corpus = {"corpus_error": type(exc).__name__}
-    affected = [CHECK_PAGE_REFS, CHECK_NUMBERS, CHECK_ENTITIES, CHECK_PK]
+    affected = [CHECK_PAGE_REFS, CHECK_NUMBERS, CHECK_ENTITIES, CHECK_PK, CHECK_TABLE_REFS]
     if corpus.get("corpus_error") or (not corpus.get("pages") and any(
             x.get(PAGE_REF_FIELD) or set(affected).issubset(checks_failed(x)) for x in answers)):
         error = corpus.get("corpus_error") or "нет страниц для повторной проверки"
@@ -3025,6 +3039,14 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         # Т9: категория и шаблонное «Задание расчётчику» — по текущему классификатору (без ИИ), иначе исправленный
         # классификатор не доходил до готовых ответов (Т9-А: на данных 33 из 34 и 6 лишних при 34 из 34 в коде)
         failed: list[str] = list(dict.fromkeys(c for c, _e in setup_fail))   # круг 7: несделанные проверки ЭТОГО ответа
+        from ..versioning.versions import inactive_sources
+        disabled = inactive_sources(a, corpus.get("inactive_files") or set())
+        if disabled != (a.get("inactive_sources") or []):
+            if disabled:
+                a["inactive_sources"] = disabled
+            else:
+                a.pop("inactive_sources", None)
+            changed += 1
         cat_state = ""
         if recheck_category is not None:
             try:
@@ -3408,6 +3430,11 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         except Exception as e:  # noqa: BLE001 — защитная (круг 7, при слиянии): ссылки на страницы не проверены
             print(f"[перепроверка] №{a.get('number')}: ссылки на страницы не проверены: {e}", flush=True)
             _check_fail(a, failed, CHECK_PAGE_REFS, e)
+        try:
+            from ..table_refs import refresh_table_checks
+            changed += refresh_table_checks(a, corpus)
+        except Exception as e:  # noqa: BLE001 — отказ сверки блокирует автоматическую запись
+            _check_fail(a, failed, CHECK_TABLE_REFS, e)
         # v0.58b (приёмка Т13) — заново на каждой перепроверке, до «ПРАВКА НЕ ЗАВЕРШЕНА» (её причина их называет):
         # заглушка «стало» вместо значения «было» (п. 2), данные для заглушки в источниках ответа и «не хватает данных»
         # против них (п. 3), замена реквизита «было» неподтверждённым, параметр ИЗА в ответе против строки ИЗА тома,

@@ -1609,6 +1609,8 @@ def run_block1(project: str, cfg: Config | None = None, *,
                remarks_path: str | Path | None = None,
                object_type: str | None = None,
                progress=None) -> dict[str, Any]:
+    if not _ANS_BG:
+        clear_answers_stop(project)
     cfg = cfg or load_config()
     object_type = object_type or cfg.get("object_type", "площадной")
     paths = project_paths(project)
@@ -1671,15 +1673,11 @@ def run_block1(project: str, cfg: Config | None = None, *,
     # принятый/правленый ЛИБО с непустым текстом.
     # «Стоп», нажатый ПОКА ИДЁТ подготовка (разбор PDF бывает долгим), раньше
     # терялся: флаг сбрасывался уже ПОСЛЕ разбора (находка аудита). Теперь флаг
-    # снимает тот, кто ЗАПУСКАЕТ прогон: фоновый _main — до подготовки, прямой
-    # вызов — здесь; а тут мы только проверяем нажатие «во время подготовки».
-    if _ANS_BG:
-        if _ans_stop_requested(project):
-            _ans_progress(project, 0, 0,
-                          "⏹ Остановлено до начала генерации.", status="paused")
-            return load_answers(project) or {"answers": []}
-    else:
-        clear_answers_stop(project)
+    # снимает инициатор до запуска процесса или до чтения исходного файла.
+    if _ans_stop_requested(project):
+        _ans_progress(project, 0, 0,
+                      "⏹ Остановлено до начала генерации.", status="paused")
+        return load_answers(project) or {"answers": []}
 
     # ДУБЛИ НОМЕРОВ (ревью): «перезапуск нумерации с 1» из PDF/таблиц давал два
     # замечания №N — by_num схлопывал бы их в один ответ. Перенумеровываем:
@@ -3066,12 +3064,22 @@ def accept_placement(project: str, number: str, volume: str, text: str, mode: st
         return _accept_placement(project, number, volume, text, mode, heading)
 
 
+def answer_by_number(data: dict, number: str) -> dict:
+    """Номер должен однозначно задавать ответ, включая записи из старых архивов."""
+    number = str(number).strip()
+    if not number:
+        raise ValueError("не указан номер замечания")
+    matches = [a for a in data.get("answers", []) if str(a.get("number", "")).strip() == number]
+    if not matches:
+        raise KeyError(f"замечание №{number} не найдено")
+    if len(matches) != 1:
+        raise ValueError(f"номер замечания №{number} повторяется — исправьте номера перед согласованием")
+    return matches[0]
+
+
 def _accept_placement(project: str, number: str, volume: str, text: str, mode: str, heading: str) -> dict:
     data = load_answers(project)
-    by_num = {str(a.get("number")): a for a in data.get("answers", [])}
-    a = by_num.get(str(number))
-    if a is None:
-        raise KeyError(f"замечание №{number} не найдено")
+    a = answer_by_number(data, number)
     text = (text or "").strip()
     pls = a.setdefault("placements", {})
     if mode == "insert":
@@ -3113,7 +3121,7 @@ def _accept_placement(project: str, number: str, volume: str, text: str, mode: s
     return a
 
 
-def edit_answer(project: str, number: str, fields: dict) -> dict:
+def edit_answer(project: str, number: str, fields: dict, *, renew_approval: bool = False) -> dict:
     """РУЧНАЯ ПРАВКА ответа (ТЗ 08.09: таблица с возможностью редактирования):
     ответ / где / было / стало / приложить / не хватает. Статус → edited,
     user_answer = ответ; заглушка «без ИИ» снимается. След — в decisions.jsonl.
@@ -3123,16 +3131,17 @@ def edit_answer(project: str, number: str, fields: dict) -> dict:
     v0.59c, Т14в, п.3: вся правка (чтение → изменение → перепроверка → запись) под замком записи answers.json — параллельная
     отметка «Проверено — внести» (server.set_force_apply) ждёт и не затирает правку (и наоборот)."""
     with _ANSWERS_LOCK:
-        return _edit_answer(project, number, fields)
+        return _edit_answer(project, number, fields, renew_approval=renew_approval)
 
 
-def _edit_answer(project: str, number: str, fields: dict) -> dict:
+def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: bool = False) -> dict:
     import re as _re
     data = load_answers(project)
-    by_num = {str(a.get("number")): a for a in data.get("answers", [])}
-    a = by_num.get(str(number))
-    if a is None:
-        raise KeyError(f"замечание №{number} не найдено")
+    a = answer_by_number(data, number)
+    # В прежних версиях окончательный ответ эксперта мог храниться отдельно.
+    # Изменение другого поля не должно подменить его исходной версией ИИ.
+    if str(a.get("user_answer") or "").strip():
+        a["answer"] = a["user_answer"]
     # КАКИЕ ПОЛЯ ЭКСПЕРТ ДЕЙСТВИТЕЛЬНО ИЗМЕНИЛ (Т8, B1): форма присылает все поля сразу, а перепроверке
     # нужно знать, чьё «стало» и чей ответ — числа эксперта не «догадка ИИ», его ответ программа не
     # переписывает. Правленный до этой версии ответ — история неизвестна (Т8, проверка R3): экспертным
@@ -3161,6 +3170,22 @@ def _edit_answer(project: str, number: str, fields: dict) -> dict:
     # сливаются с существующими; изменённое пишется в expert_fields как «volume_edits.6.1.edit_shall»
     _ve_changed, _ve_fields = _merge_volume_edits(a, fields.get("volume_edits"), _same, warnings)
     _changed_f += _ve_fields
+    if not _changed_f:
+        return dict(a, warnings=warnings, unchanged=True)
+    if "answer" in _changed_f and not str(a.get("answer") or "").strip():
+        raise ValueError("Ответ не может быть пустым. Введите текст или отклоните предложение.")
+    if renew_approval and any(k.startswith(("edit_", "volume_edits.")) for k in _changed_f):
+        # Подпись эксперта под прежним текстом и местом не действует на новую правку.
+        cleared = []
+        for key, label in (("force_apply", "отметку «Проверено — внести»"),
+                           ("placements", "место внесения"), ("confirmed_requisites", "реквизиты")):
+            if a.pop(key, None):
+                cleared.append(label)
+        if cleared:
+            warnings.append("правка изменилась. Подтвердите заново " + ", ".join(cleared))
+        if "edit_was" in _changed_f:
+            a.pop("edit_was_src", None)
+            a["was_verified"] = False
     # верхнее «стало» — «лицо» ответа, скопированное из правки по тому (генерация: верхние поля пустые — берётся
     # первая правка по тому): эксперт поправил правку по тому, а верхнее поле он не трогал и оно совпадало со старой
     # правкой — идёт вслед, иначе в таблицах ответов печаталось бы старое «стало» ИИ с его метками
@@ -3213,14 +3238,15 @@ def _edit_answer(project: str, number: str, fields: dict) -> dict:
         if stale_top(a) and not _ef(a, "edit_shall"):
             warnings.append("верхнее «стало» осталось текстом ИИ и в тома не идёт (в тома уходят ваши правки по "
                             "томам) — сверьте его с правками по томам или очистите")
-    a["status"] = "edited"
+    pending = bool(a.get("needs_ai")) and "answer" not in _changed_f
+    a["status"] = "draft" if pending else "edited"
     a["user_answer"] = a.get("answer", "")
-    a["needs_ai"] = False
+    a["needs_ai"] = pending
     a["edited_at"] = datetime.now().isoformat(timespec="seconds")
     # ФЛАГИ ПО НОВОМУ ТЕКСТУ (ревью кода Т7: после ручной правки «стало» план брал старые
     # unsupported_entities_shall/shall_unverified — удалённая экспертом выдумка всё равно уводила
     # правку вручную, а новая не проверялась)
-    if any(k in fields for k in ("edit_shall", "edit_was", "answer", "attachments", "correction", "volume_edits")):
+    if _changed_f:
         try:
             from .volumes import _reflag, volume_texts
             _texts = volume_texts(project)
@@ -3254,7 +3280,7 @@ def _edit_answer(project: str, number: str, fields: dict) -> dict:
     _save(project, data)
     dec = project_paths(project)["decisions"]
     with dec.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(_audit_entry(data, str(number), "edited", a["user_answer"]),
+        f.write(json.dumps(_audit_entry(data, str(number), a["status"], a["user_answer"]),
                            ensure_ascii=False) + "\n")
     # предупреждения — в ответе вызова (интерфейс их показывает), в answers.json не сохраняются
     return dict(a, warnings=warnings)
@@ -3331,19 +3357,26 @@ def set_decisions(project: str, decisions: list[dict]) -> dict:
 
 def _set_decisions(project: str, decisions: list[dict]) -> dict:
     data = load_answers(project)
-    by_num = {str(a.get("number")): a for a in data.get("answers", [])}
     applied: list[tuple[str, str, str | None]] = []
+    seen = set()
     for d in decisions:
         number = str(d.get("number"))
         status = d.get("status", "proposed")
         user_answer = d.get("user_answer")
-        a = by_num.get(number)
-        if a is None:
+        if number in seen:
+            continue
+        seen.add(number)
+        a = answer_by_number(data, number)
+        if "expected" in d and d["expected"] != a:
+            raise ValueError(f"Ответ №{number} изменился. Обновите список и проверьте новую редакцию.")
+        if a.get("status") == status and (user_answer is None or a.get("user_answer") == user_answer):
             continue
         a["status"] = status
         if user_answer is not None:
             a["user_answer"] = user_answer
         applied.append((number, status, user_answer))
+    if not applied:
+        return data
     _save(project, data)
     # ИММУТАБЕЛЬНЫЙ АУДИТ (append-only): доказуемый след — что именно принято,
     # с каким текстом и источниками (снимок на момент решения).
@@ -3526,12 +3559,14 @@ def start_answers_background(project: str, *, object_type: str | None = None,
     # ЗАЩИТА ОТ ДВОЙНОГО ЗАПУСКА (ревью, high): disabled-кнопка в интерфейсе не
     # останавливает второй клик, пришедший до перерисовки — два процесса
     # отвечали бы на одни замечания (двойной расход API).
-    if answers_running(project):
-        return 0
-    st = read_answers_state(project)
-    st.update({"status": "starting", "pid": 0,
-               "message": "Запуск фонового процесса…"})
-    write_answers_state(project, st)
+    with _ANS_STATE_LOCK:
+        if answers_running(project):
+            return 0
+        clear_answers_stop(project)
+        st = read_answers_state(project)
+        st.update({"status": "starting", "pid": 0,
+                   "message": "Запуск фонового процесса…"})
+        write_answers_state(project, st)
     lp = answers_log_path(project)
     lp.parent.mkdir(parents=True, exist_ok=True)
     logf = open(lp, "ab")  # журнал ДОПИСЫВАЕТСЯ (история прогонов непрерывна)
@@ -3540,7 +3575,7 @@ def start_answers_background(project: str, *, object_type: str | None = None,
     logf.flush()
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
     args = [sys.executable, "-m", "pmoos.pipeline.block1_answers",
-            "--project", project]
+            "--project", project, "--prepared"]
     if object_type:
         args += ["--object-type", object_type]
     if remarks_path:
@@ -3602,8 +3637,8 @@ def _main() -> None:
     ap.add_argument("--project", required=True)
     ap.add_argument("--object-type", default=None)
     ap.add_argument("--remarks", default=None)
+    ap.add_argument("--prepared", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
-    _ANS_BG = True
     print(f"[block1] старт: проект «{a.project}», pid={os.getpid()}", flush=True)
     st = read_answers_state(a.project)
     # самозащита от параллельного двойника: другой ЖИВОЙ pid уже отвечает
@@ -3617,11 +3652,13 @@ def _main() -> None:
         if age < 60:
             print(f"[block1] уже работает pid={_other} — выходим без дубля", flush=True)
             return
+    if not a.prepared:
+        clear_answers_stop(a.project)
     st.update({"status": "running", "pid": os.getpid(),
                "message": "Подготовка (разбор файла замечаний)…"})
     write_answers_state(a.project, st)
-    clear_answers_stop(a.project)   # старый флаг «Стоп» не глушит новый запуск
     _start_ans_heartbeat(a.project)
+    previous_bg, _ANS_BG = _ANS_BG, True
     try:
         run_block1(a.project, object_type=a.object_type, remarks_path=a.remarks)
     except Exception as e:  # noqa: BLE001
@@ -3633,6 +3670,8 @@ def _main() -> None:
                                f"Ошибка: {e}. Готовые ответы сохранены — повторное нажатие "
                                f"«① Найти ответы» доделает остальные.")})
         write_answers_state(a.project, st)
+    finally:
+        _ANS_BG = previous_bg
 
 
 # ─────────── v0.62, D-16: сбои прицельного поиска по замечаниям (context_gaps) ───────────

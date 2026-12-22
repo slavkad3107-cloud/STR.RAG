@@ -323,6 +323,19 @@ def _iter_source_files(upload_dir: Path) -> list[Path]:
     return files
 
 
+def _changed_upload(files, upload_dir, state) -> str:
+    """Совпадение имени не подтверждает, что в базу попало именно это содержимое."""
+    from .reindex_guard import norm_rel
+    ready = {norm_rel(name): item.get("raw_sha") for name, item in state.get("files", {}).items()
+             if item.get("status") in ("done", "skipped")}
+    for path in files:
+        rel = str(path.relative_to(upload_dir))
+        key = norm_rel(rel)
+        if key in ready and (not ready[key] or _file_sha256(path) != ready[key]):
+            return rel
+    return ""
+
+
 def _cleanup_sources(files: list, state: dict, cfg) -> str:
     """Удалить исходные тома ПД после УСПЕШНОЙ индексации (просьба пользователя:
     «не надо хранить файлы проекта — лишнее место»; в базе остаются чанки, карта
@@ -353,6 +366,10 @@ def _cleanup_sources(files: list, state: dict, cfg) -> str:
         return ""
 
 
+_SERVER_REINDEX_WARNING = ("Внешний сервер Qdrant. После подготовки данных старая коллекция будет удалена. "
+                           "При сбое записи потребуется повторная переиндексация.")
+
+
 def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | None = None,
                  reindex: bool = False, confirm_lost: str = "") -> dict:
     """Синхронная индексация (вызывается в фоновом процессе или напрямую).
@@ -360,9 +377,9 @@ def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | 
     Переиндексация безопасна: уже загруженные документы (по doc_sha) пропускаются,
     ID чанков детерминированы, поэтому повторная загрузка не плодит дубли.
 
-    reindex=True — переиндексация «с нуля»: коллекция Qdrant удаляется и все файлы
-    обрабатываются заново (нужно при смене режима чанкинга — иначе дедуп по
-    doc_sha пропустил бы все файлы, и новый чанкинг не применился бы).
+    reindex=True — все файлы обрабатываются заново. Встроенная база заменяется
+    после проверки новой коллекции. В серверном режиме действует прежняя
+    переиндексация со сбросом коллекции после подготовки фрагментов.
     """
     if reindex:
         # Временный файл закрывается при любом исходе, включая отмену или сбой.
@@ -384,6 +401,10 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
 
     cfg = cfg or load_config()
     object_type = object_type or cfg.get("object_type", "площадной")
+    local_replace = reindex and cfg.get("qdrant.mode", "embedded") != "server"
+    server_note = _SERVER_REINDEX_WARNING if reindex and not local_replace else ""
+    if server_note:
+        print(f"[indexer] {server_note}", flush=True)
     print(f"[indexer] старт: проект «{project}», pid={os.getpid()}", flush=True)
     paths = project_paths(project)
     upload_dir = paths["uploads"]
@@ -459,7 +480,7 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
     state.update({
         "status": "running", "pause_requested": False, "pid": os.getpid(),
         "total_files": len(files), "done_files": 0,
-        "current_file": "", "message": "Подготовка…",
+        "current_file": "", "message": server_note or "Подготовка…",
     })
     state.pop("reindex_blocked", None)          # v0.63 (круг 2): отказ прошлой переиндексации — не про этот запуск
     state.setdefault("files", {})
@@ -542,6 +563,8 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
             if read_state(project).get("pause_requested"):
                 raise RuntimeError("проверка остановлена пользователем")
             state["message"] = f"Проверка перед переиндексацией {n}/{len(files)} — {rel}"
+            if server_note:
+                state["message"] += " " + server_note
             write_state(project, state)
             try:
                 raw = _file_sha256(path)
@@ -563,11 +586,30 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
             except Exception as exc:
                 raise RuntimeError(f"«{rel}» — {exc}") from exc
         stage.flush()
+        verify_uploads()
+
+    def verify_uploads():
         if _iter_source_files(upload_dir) != files or any(
                 _file_sha256(path) != info[0] for path, info in prepared.items()):
             raise RuntimeError("состав или содержимое загруженных файлов изменились за время проверки")
         if read_state(project).get("pause_requested"):
             raise RuntimeError("проверка остановлена пользователем")
+
+    def read_prepared(path):
+        _, offset, size = prepared[path]
+        stage.seek(offset)
+        pages, chunks = json.loads(zlib.decompress(stage.read(size)))
+        return pages, chunks, np.load(stage, allow_pickle=False)
+
+    def staged_rows():
+        for i, path in enumerate(files, 1):
+            if read_state(project).get("pause_requested"):
+                raise RuntimeError("проверка остановлена пользователем")
+            rel = str(path.relative_to(upload_dir))
+            state["message"] = f"Создание новой коллекции {i}/{len(files)} — {rel}"
+            write_state(project, state)
+            yield (rel, prepared[path][0], file_section(path, rel), detect_version_hint(path.name) or "",
+                   *read_prepared(path))
 
     # 2) Загрузка модели эмбеддингов и БД — в защите от ошибок (частая причина
     #    «зависания»: не доустановлены зависимости или первый раз качается модель).
@@ -616,46 +658,77 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
                 print(f"[indexer] {state['message']}", flush=True)
                 write_state(project, state)
                 return state
-            # повторная сверка тем же подключением: за время загрузки модели загрузки могли измениться
-            if not _reindex_allowed(project, cfg, state, confirm_lost, store=store):
-                store.close()
-                return state
-            try:
-                dropped = store.drop_collection(project)
-            except RuntimeError as e:
-                # круг 2 (R-D63-04): причина по делу (раньше — «Не удалось загрузить модель/векторную БД: … 'C:\…
-                # Проверьте, что установлены зависимости (запустите install.bat…»). Коллекцию возвращаем в список
-                # базы: её файл остался, поиск работает по прежним данным
-                print(f"[indexer] переиндексация с нуля не начата: {e}", flush=True)
+            # Не держим одновременно в памяти действующую базу и рабочую копию.
+            # Вторую сверку выполняем тем же подключением, которым затем меняем коллекцию.
+            def still_allowed():
+                return _reindex_allowed(project, cfg, state, confirm_lost, store=store)
+
+            if local_replace:
+                from .safe_reindex import replace_local, _update_counts
                 try:
-                    store.ensure_collection(project)
-                except Exception as e2:  # noqa: BLE001
-                    print(f"[indexer] коллекция не возвращена в список базы: {e2}", flush=True)
-                store.close()
-                state.update({"status": "error", "pid": 0,
-                              "message": f"✗ Переиндексация не начата, база не стёрта: {e}"})
+                    if not replace_local(project, store, state, staged_rows(), object_type, scheme,
+                                         verify_uploads, still_allowed):
+                        store.close()
+                        return state
+                except Exception as exc:
+                    store.close()
+                    reason = str(exc)[:280] or type(exc).__name__
+                    if isinstance(exc, PermissionError):
+                        reason = "файл базы занят другой программой (storage.sqlite). Закройте файл и повторите."
+                    # При неудачном откате восстановление заблокирует запись поверх журнала до сверки.
+                    from .safe_reindex import recover_pending
+                    try:
+                        recover_pending()
+                    except Exception as recovery_error:
+                        state.update(status="error", pid=0, message=f"Восстановление индекса: {recovery_error}")
+                        print(f"[indexer] {state['message']}", flush=True)
+                        return state
+                    _update_counts(state)
+                    state.update(status="error", pid=0, current_file="",
+                                 message=f"✗ Переиндексация не начата, база не стёрта: {reason}")
+                    write_state(project, state)
+                    return state
+            else:
+                if not still_allowed():
+                    store.close()
+                    return state
+                try:
+                    dropped = store.drop_collection(project)
+                except RuntimeError as e:
+                    # круг 2 (R-D63-04): причина по делу (раньше — «Не удалось загрузить модель/векторную БД: … 'C:\…
+                    # Проверьте, что установлены зависимости (запустите install.bat…»). Коллекцию возвращаем в список
+                    # базы: её файл остался, поиск работает по прежним данным
+                    print(f"[indexer] переиндексация с нуля не начата: {e}", flush=True)
+                    try:
+                        store.ensure_collection(project)
+                    except Exception as e2:  # noqa: BLE001
+                        print(f"[indexer] коллекция не возвращена в список базы: {e2}", flush=True)
+                    store.close()
+                    state.update({"status": "error", "pid": 0,
+                                  "message": f"✗ Переиндексация не начата, база не стёрта: {e}"})
+                    write_state(project, state)
+                    return state
+                try:  # BM25-кэш от старой коллекции больше не валиден
+                    (paths["root"] / "bm25_corpus.pkl").unlink(missing_ok=True)
+                except OSError:
+                    pass
+                print(f"[indexer] переиндексация с нуля: коллекция "
+                      f"{'удалена' if dropped else 'отсутствовала'}", flush=True)
+                state["files"] = {}          # снять отметки «done/skipped» — обработать всё заново
+                state["done_files"] = 0
+                state["total_chunks"] = 0
+                state["done_chunks"] = 0
+                # тип объекта фиксируется ровно в момент, когда старая разметка
+                # реально уничтожена (см. комментарий у _stored_ot выше)
+                state["object_type"] = object_type
+                state["section_scheme"] = scheme
                 write_state(project, state)
-                return state
-            try:  # BM25-кэш от старой коллекции больше не валиден
-                (paths["root"] / "bm25_corpus.pkl").unlink(missing_ok=True)
-            except OSError:
-                pass
-            print(f"[indexer] переиндексация с нуля: коллекция "
-                  f"{'удалена' if dropped else 'отсутствовала'}", flush=True)
-            state["files"] = {}          # снять отметки «done/skipped» — обработать всё заново
-            state["done_files"] = 0
-            state["total_chunks"] = 0
-            state["done_chunks"] = 0
-            # тип объекта фиксируется ровно в момент, когда старая разметка
-            # реально уничтожена (см. комментарий у _stored_ot выше)
-            state["object_type"] = object_type
-            state["section_scheme"] = scheme
-            write_state(project, state)
-        store.ensure_collection(project)
-        # круг 3 (R2-01): реестр из zip ещё не сверен с базой либо файл реестра был повреждён — привести реестр к
-        # тому, что действительно лежит в базе, прежде чем решать, какие файлы «уже проиндексированы»
-        _sync_registry_with_base(project, state, store)
-        known_shas = store.existing_doc_shas(project)
+        if not local_replace:
+            store.ensure_collection(project)
+            # круг 3 (R2-01): реестр из zip ещё не сверен с базой либо файл реестра был повреждён — привести реестр к
+            # тому, что действительно лежит в базе, прежде чем решать, какие файлы «уже проиндексированы»
+            _sync_registry_with_base(project, state, store)
+            known_shas = store.existing_doc_shas(project)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         err = str(e)
@@ -675,8 +748,9 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
         write_state(project, state)
         return state
 
-    state["message"] = "Модель загружена. Индексация…"
-    write_state(project, state)
+    if not local_replace:
+        state["message"] = "Модель загружена. Индексация…"
+        write_state(project, state)
 
     index_changed = False  # были ли записи/удаления чанков (для инвалидации BM25-кэша)
 
@@ -695,7 +769,20 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
 
     _last_skip_write = 0.0
     try:
-        for fpath in files:
+        # После отказа полной переиндексации в базе старая редакция, в загрузках
+        # новая под тем же именем. Обычный запуск не должен пропустить её и удалить.
+        conflict = _changed_upload(files, upload_dir, state) if not reindex else ""
+        if conflict:
+            store.close()
+            from .safe_reindex import _update_counts
+            _update_counts(state)
+            state.update(status="paused", pid=0, current_file="",
+                         message=f"Файл «{conflict}» изменён или его совпадение с базой не подтверждено. "
+                                 "В поиске осталась прежняя редакция. Исходники сохранены. "
+                                 "Для замены соберите полный комплект и нажмите «♻ Переиндексировать заново».")
+            write_state(project, state)
+            return state
+        for fpath in (() if local_replace else files):
             rel = str(fpath.relative_to(upload_dir))
             finfo = state["files"].get(rel, {})
             if finfo.get("status") in ("done", "skipped"):
@@ -746,10 +833,7 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
                 if stage is None:
                     pages = read_pages(fpath)
                 else:
-                    _, offset, size = prepared[fpath]
-                    stage.seek(offset)
-                    pages, chunks = json.loads(zlib.decompress(stage.read(size)))
-                    vectors = np.load(stage, allow_pickle=False)
+                    pages, chunks, vectors = read_prepared(fpath)
                 if getattr(pages, "unread_pages", None):
                     # Нельзя считать дубликатом или сохранить в поиске только доступную часть скана.
                     # «error» и «empty» сохраняют загрузку и допускают повторную индексацию.
@@ -860,9 +944,9 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
         except Exception as e:  # noqa: BLE001
             print(f"[indexer] сбор показателей: {e}", flush=True)
         # Если после проверки положили новую редакцию, не удалять её как уже обработанную.
-        if prepared and any(_file_sha256(f) != info[0] for f, info in prepared.items()):
+        if (prepared or not cfg.get("storage.keep_sources", False)) and _changed_upload(files, upload_dir, state):
             cleaned = ""
-            state["message"] += (" Исходники сохранены. Файлы изменились во время переиндексации, "
+            state["message"] += (" Исходники сохранены. Файлы изменились во время индексации или недоступны, "
                                  "в поиске использована проверенная редакция.")
         else:
             cleaned = _cleanup_sources(files, state, cfg)
@@ -925,6 +1009,8 @@ def start_background(project: str, *, object_type: str | None = None,
         # GUI-пути: файл оставался «дубликатом» по sha и не переиндексировался.
         "message": f"Запуск фонового процесса ({len(files)} файлов)…",
     })
+    if reindex and load_config().get("qdrant.mode", "embedded") == "server":
+        st["message"] += " " + _SERVER_REINDEX_WARNING
     write_state(project, st)
 
     lp = log_path(project)

@@ -41,7 +41,8 @@ PER_U = "период не указан"
 def volume_chunks(project: str, files: list[str], corpus: Any = None) -> list[dict]:
     """Фрагменты (payload: file, loc, page_number, chunk_index, is_table, text) томов files — из корпуса открытого
     поиска (corpus: texts/payloads) или из кэша поиска bm25_corpus.pkl проекта (без Qdrant). Нет ни того, ни другого — []."""
-    want = set(files or ())
+    from ..versioning.versions import inactive_files
+    want = set(files or ()) - (inactive_files(project) if project else set())
     if not want:
         return []
     texts = payloads = None

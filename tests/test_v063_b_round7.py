@@ -100,6 +100,7 @@ def _patches():
     from pmoos.output import docx_writer as DW
     from pmoos.pipeline import block1_answers as B
     from pmoos.pipeline import volumes as V
+    from pmoos import table_refs
     return [
         (V.CHECK_ENTITIES, [(DW, "_novel_entities", _boom_on_text(DW._novel_entities))]),
         (V.CHECK_NUMBERS, [(V, "unsupported_numbers", _boom_on_text(V.unsupported_numbers))]),
@@ -112,13 +113,14 @@ def _patches():
         (V.CHECK_FVOL, [(V, "foreign_volume_split", _boom_on_first(V.foreign_volume_split))]),
         # при слиянии веток (часть A): ссылки ответа на страницы томов — та же обработка сбоя
         (V.CHECK_PAGE_REFS, [(V, "page_refs_unconfirmed", lambda p, a, _o=V.page_refs_unconfirmed: _boom() if str(a.get("number")) == "1" else _o(p, a))]),
+        (V.CHECK_TABLE_REFS, [(table_refs, "refresh_table_checks", _boom_on_first(table_refs.refresh_table_checks))]),
         (V.CHECK_T13, [(V, "_reflag_t13", lambda p, a, *r, _o=V._reflag_t13: _boom() if str(a.get("number")) == "1" else _o(p, a, *r))]),
         (V.CHECK_READY, [(B, "recheck_overclaim", _boom_on_first(B.recheck_overclaim))]),
         (V.CHECK_CATEGORY, [(B, "recheck_category", _boom_on_first(B.recheck_category))]),
     ]
 
 
-N_PATCHES = 13
+N_PATCHES = 14
 
 
 @pytest.mark.parametrize("k", range(N_PATCHES))
@@ -185,7 +187,12 @@ def test_k7_bulk_accept_keeps_unchecked_answer(monkeypatch):
     from pmoos.output import docx_writer as DW
     from pmoos.pipeline import block1_answers as B
     ans = "Замечание принято. Текст пункта тома 6.1 изложить в редакции, приведённой в правке."
-    pp, _src = _project([_ans("1", S1, W, status="proposed", answer=ans), _ans("2", S2, W2, status="proposed", answer=ans)])
+    # У обеих записей есть опора, иначе пакет остановит уже проверка источников.
+    pp, _src = _project([
+        _ans(n, shall, was, status="proposed", answer=ans,
+             sources=[{"file": "Раздел ПД №6_ООС_том 6.1.docx", "loc": loc, "snippet": was}])
+        for n, shall, was, loc in [("1", S1, W, "п. 5.3"), ("2", S2, W2, "п. 5.4")]
+    ])
     with monkeypatch.context() as m:
         m.setattr(DW, "_novel_entities", _boom_on_text(DW._novel_entities))
         B.reverify_answers_locked(PRJ)
