@@ -21,9 +21,11 @@ import hashlib
 import json
 import re
 import threading
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from docx import Document
 from docx.shared import Pt, RGBColor
@@ -3119,6 +3121,11 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         e.pop("_ents", None)
         e.pop("_reqs", None)
     for e in plan:
+        # Нечёткий поиск может выбрать уже исправленный пункт, если в исходнике
+        # отличается одно число. Совпадение в другом месте здесь не учитывается.
+        if (e["mode"] == "replace" and e.get("k") == 1 and not e.get("extra")
+                and not e.get("is_table") and _docx_text(ix.text[e["idx"]]) == _docx_text(e["shall"])):
+            e.update(mode="skip", forced=False, hint="в выбранном месте уже есть требуемый текст — замены не было")
         if e["mode"] == "manual" and not e.get("candidate") and not e.get("candidate_blocked"):
             # Т9 (приёмка: у 89 строк кандидата нет, а причины нет — интерфейс не мог объяснить, почему нет кнопки
             # «Принять место»): причина есть всегда, когда кандидата нет
@@ -6382,6 +6389,11 @@ def _aux_table(aux, par, rows: list[list[str]]) -> None:
     tbl._tbl.addnext(par._p.makeelement(_qn("w:p"), {}))
 
 
+def _docx_text(text: str) -> str:
+    """Сравниваем видимый текст, сохраняя знаки, регистр и разделители чисел."""
+    return " ".join((text or "").split())
+
+
 def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
     """aux_doc — отдельный документ для служебных разделов (ручные правки, место под
     приложения): узел 2 (Opus) — в тело тома они не дописываются."""
@@ -6390,6 +6402,9 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
     aux = aux_doc if aux_doc is not None else doc
     stats = {"replace": 0, "insert": 0, "manual": 0, "skip": 0}
     manual: list[dict] = []
+    # Учёт по исходному тексту и плану, а не по тому, что фактически записал Word.
+    remaining = Counter(_docx_text(t) for t in ix.text)
+    targets = []
 
     def _yellow(run):
         run.font.highlight_color = WD_COLOR_INDEX.YELLOW
@@ -6482,6 +6497,7 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
 
     for e in plan:
         mode = e["mode"]
+        e.pop("_docx_checks", None)
         if mode == "skip":
             stats["skip"] += 1
             continue
@@ -6501,6 +6517,7 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
         for w_idx, w_k, w_head, w_keep in windows:
             par = ix.pars[w_idx]
             body = body0
+            removed = []
             if mode == "replace":
                 # ТОЧНАЯ ЗАМЕНА (тестировщик №3, 16.09: замена стирала соседний текст —
                 # заголовки, шапки таблиц, полустроки): меняем только сам фрагмент
@@ -6510,6 +6527,10 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                 if w_head:
                     body = _strip_heading(body, w_head)
                 body_new = (pre + " " if pre else "") + body + (" " + post if post else "")
+                removed = [_docx_text(ix.text[j]) for j in range(w_idx, w_idx + w_k)
+                           if j not in w_keep and ix.text[j].strip()]
+                remaining.subtract(removed)
+                body = body_new
                 # Т9: «было» для примечания — текст самого этого места тома (у второго места — его собственный)
                 was_here = re.sub(r"(\w)[-‐‑]\s*\n\s*(\w)", r"\1\2", _occ_core(ix, w_idx, w_k, e.get("was") or ""))
                 _mark(par, num, _set_par(par, body_new), re.sub(r"\s+", " ", was_here).strip())
@@ -6533,18 +6554,25 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                 _like_par_style(np, nxt_par)
                 _mark(np, num, _set_par(np, body, nxt_par), "— (новый текст вставлен, прежний текст не менялся)")
                 par = np
+            remaining[_docx_text(body)] += 1
+            rows = _md_table_rows(shall) if e["is_table"] else []
+            in_box = False
+            target = par._p
             if e["is_table"]:
                 from docx.oxml.ns import qn as _qn
                 in_box = any(anc.tag == _qn("w:txbxContent") for anc in par._p.iterancestors())
                 if in_box:
                     # внутри текстовой рамки настоящую таблицу Word может не открыть —
                     # кладём строки текстом «ячейка | ячейка»
-                    for row in _md_table_rows(shall):
+                    for row in rows:
                         np2 = _insert_paragraph_after(par, [])
                         _set_par(np2, " | ".join(row))
+                        remaining[_docx_text(" | ".join(row))] += 1
                         par = np2
                 else:
-                    _table_after(par, _md_table_rows(shall))
+                    _table_after(par, rows)
+                    remaining.update(_docx_text(v) for row in rows for v in row)
+            targets.append((e, target, _docx_text(body), rows, in_box, removed))
         stats[mode] += 1
         if e.get("forced"):
             stats["forced"] = stats.get("forced", 0) + 1      # v0.59, п.2: из них по решению эксперта
@@ -6659,6 +6687,13 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
             re_ = pe.add_run("МЕСТО ДЛЯ ВСТАВКИ: " + "_" * 60)
             _std_run(re_)
             _yellow(re_)
+    # Путь вычисляем после всех вставок и удалений. Он включает таблицу,
+    # строку, конкретную ячейку, вложенную рамку и абзац внутри неё.
+    for entry, target, body, rows, in_box, removed in targets:
+        entry.setdefault("_docx_checks", []).append({
+            "path": target.getroottree().getpath(target), "body": body, "rows": rows, "box": in_box,
+            "old_counts": {t: remaining[t] for t in removed},
+        })
     return stats
 
 
@@ -6683,7 +6718,7 @@ def _mark_positions(d, pars: list | None = None) -> dict[str, list[int]]:
     rx_vis = re.compile(r"\[" + re.escape(_MARK_TEXT) + r" №(\S+?)\]")
     for i, p in enumerate(pars):
         if cid_num:
-            for el in p._p.iter(qn("w:commentRangeStart")):
+            for el in p._p.iterchildren(qn("w:commentRangeStart")):
                 n_ = cid_num.get(str(el.get(qn("w:id"))))
                 if n_:
                     out.setdefault(n_, []).append(i)
@@ -6892,6 +6927,38 @@ def _verify_new_refs(e: dict) -> list[str]:
     return out
 
 
+def _check_docx_place(par, check, mark: str, counts: Counter) -> str:
+    """Результат сверяется с тем местом и тем текстом, которые предусматривал план."""
+    from docx.oxml.ns import qn
+    from docx.text.paragraph import Paragraph
+    el = par._p
+    actual = _docx_text(par.text.removesuffix(" " + mark))
+    if actual != check["body"]:
+        return "в отмеченном абзаце или ячейке текст отличается от согласованной правки"
+    if any(counts[t] > allowed for t, allowed in check["old_counts"].items()):
+        return "в томе остался прежний абзац заменяемого фрагмента"
+    rows = check["rows"]
+    if not rows:
+        if not actual or actual in check["old_counts"]:
+            return "не подтверждено изменение исходного текста"
+        return ""
+    if check["box"]:
+        for row in rows:
+            el = el.getnext()
+            if (el is None or el.tag != qn("w:p")
+                    or _docx_text(Paragraph(el, par._parent).text) != _docx_text(" | ".join(row))):
+                return "строка таблицы в текстовой рамке не совпала с правкой"
+        return ""
+    table = el.getnext()
+    if table is None or table.tag != qn("w:tbl"):
+        return "сразу после метки нет согласованной таблицы"
+    width = max(map(len, rows))
+    intended = [[_docx_text(t) for t in row] + [""] * (width - len(row)) for row in rows]
+    saved = [[_docx_text(" ".join(Paragraph(p, par._parent).text for p in cell.findall(qn("w:p"))))
+              for cell in row.findall(qn("w:tc"))] for row in table.findall(qn("w:tr"))]
+    return "" if saved == intended else "содержимое или расположение ячеек таблицы не совпало с правкой"
+
+
 def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
     """ФИНАЛ-ПРОВЕРКА тома после записи (ТЗ 08.09): по каждому ответу — встала
     ли правка (примечание Word «изм. по замечанию №N» — Т8, A15 — или видимая метка прежних версий; ровно
@@ -6900,6 +6967,7 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
     d = Document(str(out_path))
     vol_pars = list(_all_paragraphs(d))
     texts = [p.text for p in vol_pars]
+    counts = Counter(_docx_text(t) for t in texts)
     marks = _mark_positions(d, vol_pars)
     if aux_path and Path(str(aux_path)).exists():
         texts += [p.text for p in _all_paragraphs(Document(str(aux_path)))]
@@ -7027,7 +7095,28 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                 status, note = "⚠ внесено не во всех местах", f"метка найдена {cnt} раз из {expected} — проверить все места"
             else:
                 status, note = "⚠ дубль", f"метка правки встречается {cnt} раз"
-        rows.append({"number": num, "mode": e["mode"], "status": status, "note": note,
+        verification = {}
+        if e["mode"] in ("replace", "insert"):
+            checks = e.get("_docx_checks") or []
+            verified = False
+            if cnt == expected and not e.get("cells_glued"):
+                marked = {vol_pars[pos]._p.getroottree().getpath(vol_pars[pos]._p): vol_pars[pos]
+                          for pos in positions}
+                issue = ""
+                if (len(checks) != expected or len(marked) != expected
+                        or set(marked) != {check["path"] for check in checks}):
+                    issue = "метка не совпадает с запланированным абзацем или ячейкой"
+                else:
+                    for check in checks:
+                        issue = _check_docx_place(marked[check["path"]], check, mark, counts)
+                        if issue:
+                            break
+                if issue:
+                    status, note = "✗ ВНЕСЕНИЕ НЕ ПОДТВЕРЖДЕНО", issue
+                else:
+                    verified = True
+            verification["verified"] = verified
+        rows.append({"number": num, "mode": e["mode"], "status": status, "note": note, **verification,
                      "remark": e.get("remark") or "",
                      "where": where, "places": places_rows,
                      # v0.58, Т13в, п.1: «где» — по ЭТОМУ тому (часть «где» ответа про него или место, найденное в нём
@@ -7055,9 +7144,24 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
     return rows
 
 
-def _write_report(project: str, report: dict) -> Path:
+def _checked_rows(out: Path, plan: list[dict], aux_path: Path | None) -> list[dict]:
+    try:
+        rows = verify_corrected(out, plan, aux_path)
+    except Exception as exc:
+        raise RuntimeError(f"Не удалось проверить результат в «{out.name}». "
+                           "Новый комплект не записан.") from exc
+    expected = Counter((str(e["number"]), e["mode"]) for e in plan if e["mode"] in ("replace", "insert"))
+    confirmed = Counter((r["number"], r["mode"]) for r in rows if r.get("verified") is True)
+    if expected != confirmed:
+        missing = ", ".join(f"№{n}" for n, mode in expected - confirmed)
+        raise RuntimeError(f"В «{out.name}» не подтверждено внесение правок {missing}. "
+                           "Проверьте абзацы и ячейки. Новый комплект не записан.")
+    return rows
+
+
+def _write_report(project: str, report: dict, *, out_dir: Path | None = None) -> Path:
     """Отчёт финал-проверки: JSON (для интерфейса) + docx-таблица (для папки out)."""
-    out_dir = project_paths(project)["out"]
+    out_dir = out_dir or project_paths(project)["out"]
     out_dir.mkdir(parents=True, exist_ok=True)
     # v0.62, D-03: JSON перечня пишет _write_report_safe (после docx, через временный файл)
     doc = Document()
@@ -7225,6 +7329,10 @@ def volume_statuses(project: str, *, answers: list[dict] | None = None,
             d["filled_skip"] = bool(r.get("filled_skip"))
             if stale_all or str(r.get("number")) in changed:
                 d["stale"] = note
+            if d["mode"] in ("replace", "insert"):
+                d["verified"] = r.get("verified") is True and not d.get("stale")
+                if d.get("verified") is False and not d["status"].startswith("✗"):
+                    d["status"] = "⚠ внесение текущей редакции не подтверждено"
             out.setdefault(str(r.get("number")), {})[tok] = d
     # У принятой после записи правки ещё нет строки в перечне. Пустая
     # ячейка в таблице скрывала, что требуется новая сборка.
@@ -7270,6 +7378,22 @@ def _changed_by_keys(rep: dict, cur_answers: list[dict]) -> tuple[list[str], boo
     return changed, known
 
 
+def _outdated_meta(report: dict, note: str, changed=None, known: bool = False) -> dict:
+    """Исторический JSON не меняем. В текущем представлении не оставляем «✓» у устаревших строк."""
+    numbers = set(changed or [])
+    for vol in report["volumes"]:
+        for row in vol.get("rows") or []:
+            if row.get("mode") not in ("replace", "insert"):
+                continue
+            if numbers and str(row.get("number")) not in numbers:
+                continue
+            row["verified"] = False
+            if not str(row.get("status", "")).startswith("✗"):
+                row["status"] = "⚠ внесение текущей редакции не подтверждено"
+    return {"report": report, "at": report.get("at", ""), "stale": True,
+            "changed": changed or [], "known": known, "note": note}
+
+
 def volume_statuses_meta(project: str, *, answers: list[dict] | None = None) -> dict:
     """v0.59b, Т14а, п.6: перечень корректировки и его свежесть: {report, at, stale, changed, known, note}. stale —
     перечень старше файла ответов или отпечаток ответов (answers_key) другой; changed — номера ответов, которые менялись
@@ -7297,17 +7421,31 @@ def volume_statuses_meta(project: str, *, answers: list[dict] | None = None) -> 
         return dict(empty, broken=True, note=REPORT_BROKEN_NOTE)
     # Совпадение ответов ещё не означает, что исходники и записанные документы те же.
     # Повторный импорт тома с тем же именем не должен сохранять «✓ заменено».
+    outputs = rep.get("output_keys") or {}
+    # Старые перечни оставляем для чтения. Без отпечатка нельзя отличить
+    # выпущенный том от положенного на его место файла с тем же именем.
+    for v in rep.get("volumes") or []:
+        needs_output = any(r.get("mode") in ("replace", "insert") for r in v.get("rows") or [])
+        required = [v.get("output")] if needs_output or v.get("output") else []
+        if rep.get("release_id"):
+            pdf = v.get("pdf") or {}
+            if v.get("aux"):
+                required.append(v["aux"])
+            if pdf.get("output") and not pdf.get("error"):
+                required.append(Path(pdf["output"]).name)
+        if not isinstance(outputs, dict) or any(not name or name not in outputs for name in required):
+            return _outdated_meta(rep, "нет отпечатка итогового файла — для проверки перезапишите тома")
     try:
         managed = project_paths(project)["root"] / "corr_sources"
         mismatch = ("source_keys" in rep and _source_keys(sorted(managed.glob("*.docx"))) != rep["source_keys"])
         if not mismatch:
-            mismatch = any(Path(name).name != name or _file_key(p.parent / name) != key
-                           for name, key in (rep.get("output_keys") or {}).items())
+            mismatch = any(Path(name).name != name or (p.parent / name).is_symlink()
+                           or _file_key(p.parent / name) != key for name, key in outputs.items())
     except OSError:
         mismatch = True
     if mismatch:
-        return dict(empty, report=rep, at=rep.get("at", ""), stale=True,
-                    note="исходные или записанные тома изменены либо недоступны — проверьте и перезапишите тома")
+        return _outdated_meta(rep, "исходные или записанные тома изменены либо недоступны — "
+                                   "проверьте и перезапишите тома")
     cur_all: list[dict] | None = None
     try:
         if answers is None:
@@ -7358,7 +7496,7 @@ def volume_statuses_meta(project: str, *, answers: list[dict] | None = None) -> 
             pass
     note = (f"по записи томов от {when}; " if when else "по последней записи томов; ") + \
         ("ответ менялся позже — перезапишите тома" if changed else "ответы менялись позже — перезапишите тома")
-    return {"report": rep, "at": at, "stale": True, "changed": changed, "known": known, "note": note}
+    return _outdated_meta(rep, note, changed, known)
 
 
 def corr_notes(st: dict | None) -> list[str]:
@@ -7387,7 +7525,15 @@ def last_report(project: str) -> dict:
     if not p.exists():
         return {}
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if (not isinstance(data, dict) or not isinstance(data.get("volumes"), list)
+                or not isinstance(data.get("output_keys", {}), dict)
+                or any(not isinstance(v, dict) or not isinstance(v.get("output", ""), str)
+                       or not isinstance(v.get("rows", []), list)
+                       or not all(isinstance(r, dict) for r in v.get("rows", []))
+                       for v in data["volumes"])):
+            raise ValueError("нарушена структура перечня корректировки")
+        return data
     except Exception as e:  # noqa: BLE001
         # v0.62, D-03: битый перечень — не «перечня нет» (сдаточные молча строились без статусов «в томе»), а признак
         return {"broken": True, "error": str(e)[:200]}
@@ -7845,13 +7991,20 @@ def _a4_like_volume(aux, vol_doc) -> None:
     sec.top_margin, sec.right_margin, sec.bottom_margin, sec.left_margin = marg
 
 
-def _publish_volumes(dest: Path, publish: list[Path], report: dict, previous: dict) -> None:
+class _ReportNotSaved(Exception):
+    """Запись перечня не удалась. Вернуть прежний комплект и показать причину."""
+
+
+def _publish_volumes(dest: Path, publish: list[Path], report: dict, previous: dict,
+                     project: str, failed: list) -> bool:
     """Замена комплекта с возвратом прежних файлов при ошибке на любом томе."""
     import os
     from tempfile import mkdtemp
 
     names = {path.name for path in publish}
-    old_keys = previous.get("output_keys") or {}
+    old_keys = dict(previous.get("output_keys") or {})
+    if previous.get("report_docx_key"):
+        old_keys[f"{_REPORT_NAME}.docx"] = previous["report_docx_key"]
     # Удалять по маске опасно. По предыдущему перечню узнаём только
     # одноимённые артефакты тех томов, которые сейчас записываем успешно.
     completed = {v["volume"] for v in report["volumes"] if v.get("output")}
@@ -7875,7 +8028,7 @@ def _publish_volumes(dest: Path, publish: list[Path], report: dict, previous: di
     # Архив живёт отдельно от временной сборки. Даже если восстановление
     # заблокировано Word, прежние файлы остаются доступны специалисту.
     backup = Path(mkdtemp(prefix="Архив_корректировок_", dir=dest))
-    saved, installed = [], []
+    saved, installed, unchanged = [], [], []
     try:
         for target in targets:
             if target.exists():
@@ -7885,6 +8038,21 @@ def _publish_volumes(dest: Path, publish: list[Path], report: dict, previous: di
             target = dest / f.name
             f.replace(target)
             installed.append(target)
+            expected = (report["report_docx_key"] if f.name == f"{_REPORT_NAME}.docx"
+                        else report["output_keys"][f.name])
+            if _file_key(target) != expected:
+                raise RuntimeError(f"Файл «{target.name}» изменился после проверки. Повторите запись.")
+        for target in saved:
+            path = backup / target.name
+            if target.name not in obsolete and old_keys.get(target.name) == _file_key(path):
+                unchanged.append(path)
+        if len(unchanged) != len(saved):
+            report["archive"] = str(backup)
+            report.setdefault("warnings", []).append(f"Предыдущие файлы сохранены в папке «{backup.name}».")
+        # JSON служит подтверждением всего выпуска. До его атомарной замены
+        # можно вернуть прежние DOCX, PDF и перечень вместе.
+        if not _write_report_safe(project, report, failed):
+            raise _ReportNotSaved
     except Exception as exc:
         blocked = []
         for item in reversed(installed):
@@ -7902,24 +8070,22 @@ def _publish_volumes(dest: Path, publish: list[Path], report: dict, previous: di
             raise RuntimeError(f"Восстановлены не все файлы. Проверьте {', '.join(blocked)}. "
                                f"Прежний комплект сохранён в {backup}.") from exc
         backup.rmdir()
+        if isinstance(exc, _ReportNotSaved):
+            return False
         if isinstance(exc, PermissionError):
             raise RuntimeError(busy_text([target.name])) from exc
         raise
     # Убираем лишь заменённую копию с известным отпечатком. Документы с
     # ручными изменениями и более не нужные служебные файлы оставляем в архиве.
     try:
-        for target in saved:
-            path = backup / target.name
-            if target.name not in obsolete and old_keys.get(target.name) == _file_key(path):
-                path.unlink()
-        if any(backup.iterdir()):
-            report["archive"] = str(backup)
-            report.setdefault("warnings", []).append(f"Предыдущие файлы сохранены в папке «{backup.name}».")
-        else:
+        for path in unchanged:
+            path.unlink()
+        if not any(backup.iterdir()):
             backup.rmdir()
     except OSError:
         report["archive"] = str(backup)
         report.setdefault("warnings", []).append(f"Предыдущие файлы сохранены в папке «{backup.name}».")
+    return True
 
 
 def write_corrected_volumes(project: str, sources: list, *,
@@ -7961,14 +8127,32 @@ def write_corrected_volumes(project: str, sources: list, *,
                 pdf["output"] = str(dest / pdf_path.name)
         if local:
             report["source_keys"] = original
-        report["output_keys"] = {out.name: _file_key(out) for out in publish}
+        for out in publish:
+            if out.name not in report["output_keys"]:
+                report["output_keys"][out.name] = _file_key(out)
+        # DOCX перечня попадает в ту же операцию замены, что и сами тома.
+        # Ручные пометки в прежнем перечне сохраняются в общей архивной папке.
+        report_docx = dest / f"{_REPORT_NAME}.docx"
+        try:
+            if file_busy(report_docx):
+                raise PermissionError
+            prepared = _write_report(project, report, out_dir=stage)
+            report["report_docx_key"] = _file_key(prepared)
+            report["report_docx"] = str(report_docx)
+            publish.append(prepared)
+        except PermissionError:
+            report["report_error"] = busy_text([report_docx.name])
+        except Exception as exc:  # noqa: BLE001 — причины недоступности отчёта передадим в интерфейс
+            report["report_error"] = f"«{report_docx.name}»: {str(exc)[:160]}"
         with _ANSWERS_LOCK:
             current = sorted(managed.glob("*.docx")) if local else srcs
             if _source_keys(current) != original or _answers_key(_load_answers(project).get("answers") or []) != revision:
                 raise RuntimeError("За время формирования изменились исходные тома или решения по замечаниям. "
                                    "Новые файлы не записаны. Проверьте размещение и сформируйте раздел заново.")
-            _publish_volumes(dest, publish, report, last_report(project))
-            _write_report_safe(project, report, failed)
+            previous = last_report(project)
+            if not _publish_volumes(dest, publish, report, previous, project, failed):
+                _LAST_WRITTEN[project] = dict(previous, report_error=report["report_error"])
+                return [], failed
             _LAST_WRITTEN[project] = report
         return [dest / f.name for f in outputs], failed
 
@@ -7984,11 +8168,11 @@ def _prepare_volumes(project: str, srcs: list[Path], data: dict, out_dir: Path, 
     outs: list[Path] = []
     failed: list[str] = []
     plan_failed: list[str] = []                     # v0.62, D-04: тома, которые не открылись (не «файл занят»)
-    report: dict = {"at": datetime.now().isoformat(timespec="seconds"), "volumes": [],
+    report: dict = {"at": datetime.now().isoformat(timespec="seconds"), "release_id": uuid4().hex, "volumes": [],
                     "stats": {"replace": 0, "insert": 0, "manual": 0, "skip": 0,
                               "missing": 0, "reserved": 0},
                     # v0.58, Т13в, п.2: отпечаток ответов — сдаточные берут статусы перечня, только если ответы те же
-                    "answers_key": _answers_key(answers)[1], "accepted_keys": akeys}
+                     "answers_key": _answers_key(answers)[1], "accepted_keys": akeys, "output_keys": {}}
     for si, src in enumerate(srcs):
         mine = _volume_answers(answers, srcs, si, src)
         try:
@@ -8069,11 +8253,10 @@ def _prepare_volumes(project: str, srcs: list[Path], data: dict, out_dir: Path, 
             continue
         outs.append(out)
         # ФИНАЛ-ПРОВЕРКА записанного тома (ТЗ 08.09)
-        try:
-            rows = verify_corrected(out, plan, aux_path)
-        except Exception as e:  # noqa: BLE001
-            rows = [{"number": "—", "mode": "", "status": "⚠ проверка не выполнена",
-                     "note": str(e)[:160], "where": "", "attachments": []}]
+        report["output_keys"][out.name] = _file_key(out)
+        if aux_path:
+            report["output_keys"][aux_path.name] = _file_key(aux_path)
+        rows = _checked_rows(out, plan, aux_path)
         # ревью v0.59b (F21, п.6): отпечаток ОТВЕТА у каждой строки перечня (те же поля, что у answers_key) — чтобы
         # после любого изменения answers.json (правка, галочка, перепроверка без ИИ — она в decisions.jsonl не пишет)
         # volume_statuses_meta видел, КАКИЕ ответы менялись, а не полагался на журнал решений
@@ -8097,6 +8280,12 @@ def _prepare_volumes(project: str, srcs: list[Path], data: dict, out_dir: Path, 
                 _comments_status(out, rows)
             except Exception as ex:  # noqa: BLE001
                 print(f"[m5] {src.name}: статус в примечания Word не добавлен: {ex}", flush=True)
+            # Добавление статуса к примечанию Word пересохраняет весь том.
+            # Проверяем именно ту редакцию, которая будет опубликована.
+            updated_key = _file_key(out)
+            if updated_key != report["output_keys"][out.name]:
+                _checked_rows(out, plan, aux_path)
+                report["output_keys"][out.name] = updated_key
         if warn_after and orig_pdf.exists() and isinstance(pdf_rep, dict) and not pdf_rep.get("error"):
             try:
                 from .pdf_patch import annotate_pdf
@@ -8340,25 +8529,16 @@ def _volume_busy_files(src: Path, out_dir: Path) -> list[str]:
     return [n for n in names if file_busy(out_dir / n)]
 
 
-def _write_report_safe(project: str, report: dict, failed: list) -> None:
-    """Перечень: сначала DOCX (report_docx — в JSON только если он записан), затем JSON, оба через временный файл.
-    Сбой — в report["report_error"] и строкой в failed («⚠ перечень изменений не записан: …»)."""
-    errs: list[str] = []
-    try:
-        report["report_docx"] = str(_write_report(project, report))
-    except PermissionError:
-        report.pop("report_docx", None)
-        errs.append(busy_text([f"{_REPORT_NAME}.docx"]))
-    except Exception as e:  # noqa: BLE001
-        report.pop("report_docx", None)
-        errs.append(f"«{_REPORT_NAME}.docx»: {str(e)[:160]}")
-    if errs:
-        report["report_error"] = "; ".join(errs)
+def _write_report_safe(project: str, report: dict, failed: list) -> bool:
+    """Записать JSON после публикации комплекта. Ошибки обеих частей показать в интерфейсе."""
+    errs = [report["report_error"]] if report.get("report_error") else []
     out_dir = project_paths(project)["out"]
+    saved = False
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
         data = json.dumps(report, ensure_ascii=False, indent=2)
         _atomic_save(out_dir / f"{_REPORT_NAME}.json", lambda t: Path(t).write_text(data, encoding="utf-8"))
+        saved = True
     except Exception as e:  # noqa: BLE001
         errs.append(f"«{_REPORT_NAME}.json»: {str(e)[:160]}")
         report["report_error"] = "; ".join(errs)
@@ -8366,6 +8546,7 @@ def _write_report_safe(project: str, report: dict, failed: list) -> None:
         msg = "⚠ перечень изменений не записан: " + "; ".join(errs)
         failed.append(msg)
         print(f"[m5] {msg}", flush=True)
+    return saved
 
 
 def last_written_report(project: str) -> dict:

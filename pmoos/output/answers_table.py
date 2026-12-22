@@ -1564,7 +1564,7 @@ def _unapplied_reason(a: dict, states: dict, meta: dict | None) -> str:
     # Внесение в один том не доказывает внесение в остальные. Команда
     # «внести по решению эксперта» учитывается только после успешной записи.
     confirmed = {str(t) for t, d in states.items()
-                 if d.get("mode") in ("replace", "insert") and not d.get("stale")
+                 if d.get("mode") in ("replace", "insert") and not d.get("stale") and d.get("verified") is True
                  and str(d.get("status") or "").startswith(
                      ("✓ заменено", "✓ вставлено", "⚠ заменено", "⚠ вставлено",
                       "⚠ внесено по решению эксперта"))}

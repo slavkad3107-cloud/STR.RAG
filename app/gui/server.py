@@ -1475,35 +1475,45 @@ def _export_do(q, body):
 def _corr_dir(project: str) -> Path:
     """Исходные тома для корректировки живут ОТДЕЛЬНО от tmp_uploads: их не
     трогают ни индексация, ни «Очистить временные файлы»."""
-    from pmoos.paths import project_paths
+    from pmoos.paths import check_directory, project_paths
     d = project_paths(project)["root"] / "corr_sources"
+    for folder in (d, d / "_orig", d / "_orig" / "_заменённые"):
+        check_directory(folder)
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
-def _orig_of(cdir: Path, stem: str) -> list[Path]:
-    """Оригиналы тома в corr_sources/_orig (PDF/DOC/RTF/ODT, из которых сделан <stem>.docx)."""
-    od = cdir / "_orig"
-    return sorted(p for p in od.glob("*") if p.is_file() and p.stem == stem) if od.is_dir() else []
+def _corr_file_lock(project: str):
+    """Та же защита для второго процесса программы с общей папкой данных."""
+    import hashlib
+    from pmoos.core.filelock import file_lock
+    from pmoos.paths import check_directory, data_root, project_slug
+    # Служебный файл вне проекта. Иначе опрос старой вкладки возродит удалённый объект.
+    locks = data_root() / "locks"
+    check_directory(locks)
+    key = hashlib.sha256(project_slug(project).casefold().encode("utf-8")).hexdigest()
+    return file_lock(locks / f"corr_{key}.lock", timeout=0, what="Исходные тома этого объекта")
 
 
-def _retire_orig(cdir: Path, stem: str) -> list[str]:
-    """Оригиналы тома — в corr_sources/_orig/_заменённые (не удаляя); вернуть их имена."""
-    moved: list[str] = []
-    for p in _orig_of(cdir, stem):
-        dst_dir = p.parent / "_заменённые"
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        dst = dst_dir / p.name
-        k = 2
-        while dst.exists():
-            dst = dst_dir / f"{p.stem} ({k}){p.suffix}"
-            k += 1
-        try:
-            p.replace(dst)
-            moved.append(p.name)
-        except OSError:
-            pass
-    return moved
+def _corr_revision(cdir: Path) -> str:
+    """Редакция всего видимого комплекта, включая исходники конверсий, без архивов."""
+    import hashlib
+    from pmoos.output.docx_writer import _file_key
+    paths = [*cdir.glob("*.docx"), *(cdir / "_orig").glob("*")]
+    files = []
+    for path in sorted(paths):
+        if path.is_symlink():
+            raise ValueError(f"Вместо исходника «{path.name}» найдена ссылка. Проверьте папку томов.")
+        if path.is_file():
+            files.append((path.relative_to(cdir).as_posix(), _file_key(path)))
+    raw = json.dumps([cdir.parent.name, files], ensure_ascii=True)
+    return hashlib.sha256(raw.encode("ascii")).hexdigest()
+
+
+def _check_corr_revision(cdir: Path, request: dict) -> None:
+    # Клиенты до 0.64 не передавали редакцию. Сохранение заменённых файлов обязательно и для них.
+    if "source_revision" in request and request["source_revision"] != _corr_revision(cdir):
+        raise RuntimeError("Набор исходных томов изменился. Обновите список и повторите действие.")
 
 
 def api_corr_upload(q, body_bytes):
@@ -1511,17 +1521,18 @@ def api_corr_upload(q, body_bytes):
     .pdf/.doc/.rtf/.odt приводятся к .docx (pmoos.ingest.convert: LibreOffice /
     Word 2007+ / текст PDF / OCR скана). Оригинал хранится в corr_sources/_orig."""
     from pmoos.ingest.convert import WORD_FORMATS, to_docx
+    from pmoos.paths import valid_component
     name = Path(urllib.parse.unquote(q.get("name", "том.docx"))).name
     name = re.sub(_BAD_RX, "_", name)
-    if Path(name).suffix.lower() not in WORD_FORMATS:
+    if not valid_component(name) or Path(name).suffix.lower() not in WORD_FORMATS:
         raise ValueError("нужен docx / doc / pdf / rtf / odt")
     import tempfile
     from docx import Document
     project = q["project"]
     cdir = _corr_dir(project)
-    orig_dir = cdir / "_orig"
-    orig_dir.mkdir(parents=True, exist_ok=True)
-    with _single("corr_write", str(project), "Идёт запись тома. Дождитесь окончания и повторите загрузку."):
+    with (_single("corr_write", str(project), "Идёт обработка томов. Дождитесь окончания и повторите загрузку."),
+          _corr_file_lock(project)):
+        (cdir / "_orig").mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cdir, prefix=".incoming-") as temp:
             stage = Path(temp)
             source = stage / name
@@ -1535,7 +1546,9 @@ def api_corr_upload(q, body_bytes):
             except Exception as exc:
                 raise ValueError("Не удалось открыть том в формате Word. Прежняя версия сохранена.") from exc
             dest = cdir / prepared.name
-            moved = _commit_volume_upload(cdir, dest, prepared, source)
+            # Конвертация скана может занять минуты. Проверяем непосредственно перед заменой.
+            _check_corr_revision(cdir, q)
+            moved, revision = _commit_volume_change(cdir, dest, prepared, source)
             note = res.get("note", "") or ""
             if source.suffix.lower() == ".pdf":
                 note = ("Исходник — PDF. Правки на листах появятся в файле «_ПРАВКИ.pdf». "
@@ -1543,62 +1556,78 @@ def api_corr_upload(q, body_bytes):
                         "Для сохранения оформления Word загрузите исходный DOCX проектировщика. " + note)
             if moved:
                 note += " Предыдущие исходники в corr_sources/_orig/_заменённые — " + ", ".join(moved)
-            return {"saved": dest.name, "method": res["method"], "note": note.strip()}
+            return {"saved": dest.name, "method": res["method"], "note": note.strip(), "source_revision": revision}
 
 
-def _commit_volume_upload(cdir, dest, prepared, source):
-    """После успешной проверки сохранить предыдущие файлы до замены, при отказе вернуть всю пару."""
+def _commit_volume_change(cdir, dest, prepared=None, source=None):
+    """Сохранить прежнюю пару при замене и снятии тома. При отказе вернуть всю пару."""
+    from pmoos.ingest.convert import WORD_FORMATS
     archived, written = [], []
     backup = cdir / "_orig" / "_заменённые"
-    old = [p for p in (cdir / "_orig").iterdir()
-           if p.is_file() and p.stem.casefold() == dest.stem.casefold()]
-    if dest.exists():
-        old.append(dest)
+    old = [p for p in (cdir / "_orig").glob("*") if p.is_file() and p.suffix.lower() in WORD_FORMATS
+           and p.stem.casefold() == dest.stem.casefold()]
+    old.extend(p for p in cdir.glob("*.docx") if p.name.casefold() == dest.name.casefold())
+    if any(p.is_symlink() or not p.is_file() for p in old) or dest.is_symlink():
+        raise ValueError("Проверьте папку исходников. Вместо тома найдена ссылка или папка.")
     try:
         for path in old:
-            backup.mkdir(exist_ok=True)
+            backup.mkdir(parents=True, exist_ok=True)
             saved = backup / path.name
             n = 2
-            while saved.exists():
+            while saved.exists() or saved.is_symlink():
                 saved = backup / f"{path.stem} ({n}){path.suffix}"
                 n += 1
             path.replace(saved)
             archived.append((path, saved))
-        if source.suffix.lower() != ".docx":
+        if source is not None and source.suffix.lower() != ".docx":
             orig = cdir / "_orig" / source.name
             source.replace(orig)
             written.append((orig, source))
-        prepared.replace(dest)
-    except OSError as exc:
-        for target, temp in reversed(written):
-            target.replace(temp)
-        for previous, saved in reversed(archived):
-            saved.replace(previous)
-        raise RuntimeError("Замена тома отменена. Закройте открытые файлы и повторите загрузку.") from exc
-    return [path.name for path, _ in archived]
+        if prepared is not None:
+            prepared.replace(dest)
+            written.append((dest, prepared))
+        revision = _corr_revision(cdir)
+    except Exception as exc:
+        blocked = []
+        undo = [*reversed(written), *((saved, previous) for previous, saved in reversed(archived))]
+        for src, dst in undo:
+            try:
+                src.replace(dst)
+            except OSError:
+                blocked.append(src.name)
+        if blocked:
+            raise RuntimeError(f"Не все исходники восстановлены. Проверьте {', '.join(blocked)} и {backup}.") from exc
+        raise RuntimeError("Изменение отменено. Закройте открытые файлы и повторите действие.") from exc
+    return [path.name for path, _ in archived], revision
 
 
 def api_corr_list(q, body):
-    d = _corr_dir(q["project"])
-    vols = []
-    for f in sorted(d.glob("*.docx")):
-        note = ""
-        # тома, сконвертированные из PDF с битым шрифтом ДО v0.49 («ɋɚɧɤɬ-
-        # ɉɟɬɟɪɛɭɪɝ»), чинятся на месте один раз — иначе результат нечитаем
-        try:
-            from pmoos.ingest.convert import repair_garbled_docx
-            fixed = repair_garbled_docx(f)
-            if fixed:
-                note = f"кодировка восстановлена ({fixed:.0%} символов)"
-                _log(f"corr: {f.name} — восстановлена кодировка ({fixed:.0%})")
-        except Exception as e:  # noqa: BLE001
-            note = f"не удалось проверить кодировку: {str(e)[:80]}"
-        # v0.58: исходник тома — PDF (правки пойдут выносками поверх него, этот Word — рабочая копия) или Word
-        pdf = d / "_orig" / f"{f.stem}.pdf"
-        from_pdf = pdf.exists()
-        vols.append({"name": f.name, "kb": f.stat().st_size // 1024, "note": note,
-                     "from_pdf": from_pdf, "orig": pdf.name if from_pdf else ""})
-    return {"volumes": vols}
+    """Чтение списка никогда не переписывает пользовательский Word."""
+    project = q["project"]
+    with (_single("corr_write", str(project), "Идёт обработка томов. Обновите список после её завершения."),
+          _corr_file_lock(project)):
+        d = _corr_dir(project)
+        revision = _corr_revision(d)
+        vols = []
+        for f in sorted(d.glob("*.docx")):
+            pdf = d / "_orig" / f"{f.stem}.pdf"
+            from_pdf = pdf.is_file()
+            note = ""
+            if from_pdf:
+                # Старые конверсии до 0.49 могли содержать «ɋɚɧɤɬ-ɉɟɬɟɪɛɭɪɝ».
+                try:
+                    from docx import Document
+                    from docx.oxml.ns import qn
+                    from itertools import islice
+                    from pmoos.output.docx_writer import garble_ratio
+                    nodes = Document(f).element.body.iter(qn("w:t"))
+                    if garble_ratio("".join(t.text or "" for t in islice(nodes, 4000))) >= 0.02:
+                        note = "Проверьте кодировку рабочей копии. При искажении текста загрузите PDF заново."
+                except Exception as e:  # noqa: BLE001
+                    note = f"не удалось проверить кодировку: {str(e)[:80]}"
+            vols.append({"name": f.name, "kb": f.stat().st_size // 1024, "note": note,
+                         "from_pdf": from_pdf, "orig": pdf.name if from_pdf else ""})
+        return {"volumes": vols, "source_revision": revision}
 
 
 def api_object_type(q, body):
@@ -1637,8 +1666,17 @@ def api_object_type(q, body):
 
 def api_corr_preview(q, body):
     """DRY-RUN: что и куда встанет — замены по месту / по якорю / в конец."""
-    from pmoos.output.docx_writer import preview_corrections
-    srcs = sorted(_corr_dir(body["project"]).glob("*.docx"))
+    project = body["project"]
+    with (_single("corr_write", str(project), "Идёт обработка томов. Повторите проверку после её завершения."),
+          _corr_file_lock(project)):
+        return _corr_preview_do(project)
+
+
+def _corr_preview_do(project):
+    from pmoos.output.docx_writer import _answers_key, preview_corrections
+    cdir = _corr_dir(project)
+    revision = _corr_revision(cdir)
+    srcs = sorted(cdir.glob("*.docx"))
     if not srcs:
         raise FileNotFoundError("сначала загрузите исходные тома (.docx)")
     # v0.55: перед раскладкой — повторная проверка «было» по ПОЛНОМУ тексту томов
@@ -1646,15 +1684,23 @@ def api_corr_preview(q, body):
     # эксперта за эти 40–80 с раньше затиралась записью всего файла)
     try:
         from pmoos.pipeline.block1_answers import reverify_answers_locked
-        rv = reverify_answers_locked(body["project"])
+        rv = reverify_answers_locked(project)
     except Exception as e:  # noqa: BLE001
         rv = {"error": str(e)[:120]}
     from pmoos.pipeline.block1_answers import load_answers, _ANSWERS_LOCK
     with _ANSWERS_LOCK:
-        answers = load_answers(body["project"]).get("answers", [])
-        context = _answer_context(body["project"], answers)
+        answers = load_answers(project).get("answers", [])
+        key = _answers_key(answers)
+        if rv.get("skipped") or rv.get("verified_answers", key) != key:
+            raise RuntimeError("За время проверки изменились ответы. Повторите проверку размещения.")
+        context = _answer_context(project, answers)
         revisions = {str(a.get("number")): _answer_card(a, context)[1] for a in answers}
-    out = preview_corrections(body["project"], [str(s) for s in srcs])
+    out = preview_corrections(project, [str(s) for s in srcs])
+    with _ANSWERS_LOCK:
+        if _answers_key(load_answers(project).get("answers", [])) != key:
+            raise RuntimeError("За время проверки изменились ответы. Повторите проверку размещения.")
+    if _corr_revision(cdir) != revision:
+        raise RuntimeError("За время проверки изменились исходные тома. Повторите проверку размещения.")
     out["answer_revisions"] = revisions
     out["reverify"] = rv
     return out
@@ -1666,7 +1712,8 @@ def api_corr_write(q, body):
     with _single("corr_write", str(body.get("project") or ""),
                  "запись откорректированного раздела уже выполняется (возможно, в другой вкладке браузера) — "
                  "дождитесь её окончания"):
-        return _corr_write_do(q, body)
+        with _corr_file_lock(body["project"]):
+            return _corr_write_do(q, body)
 
 
 def _corr_write_do(q, body):
@@ -1674,6 +1721,7 @@ def _corr_write_do(q, body):
     («было»→«стало» по месту с жёлтой заливкой; остальное — по якорям)."""
     from pmoos.output.docx_writer import _source_keys, write_corrected_volumes
     p = body["project"]
+    _check_corr_revision(_corr_dir(p), body)
     srcs = sorted(_corr_dir(p).glob("*.docx"))
     if not srcs:
         raise FileNotFoundError("сначала загрузите исходные тома (.docx)")
@@ -1698,33 +1746,69 @@ def _corr_write_do(q, body):
     outs, failed = write_corrected_volumes(p, [str(s) for s in srcs],
                                           verified_sources=source_keys, verified_answers=rv["verified_answers"])
     from pmoos.output.docx_writer import last_written_report
+    written = last_written_report(p)
+    if written and written.get("volumes") and not written.get("report_error"):
+        from pmoos.output.manual_review import report_view, release_key
+        try:
+            current = report_view(p)
+            if current.get("review_release") == release_key(p, written):
+                written = current
+            else:
+                written = dict(written, review_error="Обновите вкладку и сверьте последний сохранённый перечень.")
+        except Exception as exc:  # noqa: BLE001 — файлы уже записаны, состояние журнала показываем отдельно
+            _log(f"corr_write: журнал разбора: {exc}")
+            written = dict(written, review_error="Не удалось открыть журнал разбора. Обновите вкладку.")
     return {"outputs": [str(o) for o in outs],
             "names": [o.name for o in outs], "failed": failed,
             # v0.62, D-03: перечень этой записи (и с report_error, если файл не записался), а не прежний с диска
-            "report": last_written_report(p), "reverify_error": ""}
+            "report": written, "reverify_error": ""}
 
 
 def api_corr_report(q, body):
     """Последняя финал-проверка (перечень изменений) — вкладка ВЫГРУЗКА показывает её и после
     перезагрузки страницы (интерфейс Т7: отчёт пропадал)."""
-    from pmoos.output.docx_writer import last_report, volume_statuses_meta
+    from pmoos.output.manual_review import report_view
     project = q.get("project") or (body or {}).get("project", "")
-    report = last_report(project) or {}
-    if report.get("volumes"):
-        meta = volume_statuses_meta(project)
-        report.update(stale=meta["stale"], stale_note=meta["note"], changed=meta["changed"])
-    return report
+    if not project:
+        raise ValueError("Выберите объект.")
+    with _corr_file_lock(project):
+        from pmoos.paths import data_root, project_slug
+        if not (data_root() / "projects" / project_slug(project)).is_dir():
+            return {}
+        if "source_revision" in q:
+            _check_corr_revision(_corr_dir(project), q)
+        return report_view(project)
+
+
+def api_corr_review(q, body):
+    """Запись рабочей отметки и выгрузка отдельного списка по текущему комплекту."""
+    from pmoos.output.manual_review import save_review, export_review
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK
+    project = str(body.get("project") or "").strip()
+    if not project:
+        raise ValueError("Выберите объект.")
+    with _single("corr_write", project, "Идёт запись томов. Повторите после её окончания."):
+        with _corr_file_lock(project), _ANSWERS_LOCK:
+            if body.get("action") == "export":
+                return export_review(project, body)
+            if body.get("action") != "save":
+                raise ValueError("Неизвестное действие с перечнем.")
+            return {"review": save_review(project, body)}
 
 
 def api_corr_delete(q, body):
-    d = _corr_dir(body["project"])
-    t = d / Path(str(body.get("name", ""))).name
-    if t.exists():
-        t.unlink()
-    # v0.58: и его оригинал из _orig (PDF, из которого он сконвертирован) — в _orig/_заменённые: иначе он оставался
-    # невидимым, и том с тем же именем, загруженный потом как Word, получал выноски на старом PDF
-    _retire_orig(d, t.stem)
-    return {"ok": True}
+    project = body["project"]
+    name = body.get("name")
+    with (_single("corr_write", str(project), "Идёт обработка томов. Дождитесь окончания и повторите удаление."),
+          _corr_file_lock(project)):
+        d = _corr_dir(project)
+        _check_corr_revision(d, body)
+        # Принимаем только полное имя из видимого списка. Никаких путей и служебных файлов.
+        t = next((p for p in d.glob("*.docx") if p.name == name and p.is_file()), None)
+        if t is None:
+            raise ValueError("Такого тома нет в списке. Обновите список и повторите действие.")
+        moved, revision = _commit_volume_change(d, t)
+        return {"ok": True, "archived": moved, "source_revision": revision}
 
 
 def api_uprza_import(q, body_bytes):
@@ -1782,10 +1866,10 @@ def api_project_delete(q, body):
     name = str(body.get("name", "")).strip()
     if not name or body.get("confirm") != name:
         raise ValueError("для удаления передайте confirm = точное имя объекта")
-    for k in list(_JOBS):
-        if k == name:
-            _JOBS.pop(k, None)
-    return delete_project(name)
+    with _corr_file_lock(name):
+        result = delete_project(name)
+        _JOBS.pop(name, None)
+        return result
 
 
 def api_project_export(q, body):
@@ -2143,6 +2227,7 @@ ROUTES_JSON = {
     "uprza": api_uprza, "open": api_open, "health": api_health,
     "corr_list": api_corr_list, "corr_preview": api_corr_preview,
     "corr_write": api_corr_write, "corr_delete": api_corr_delete,
+    "corr_review": api_corr_review,
     "project_delete": api_project_delete, "project_export": api_project_export,
     "versions": api_versions, "version_set": api_version_set,
     "ai_options": api_ai_options, "ai_probe": api_ai_probe, "ai_select": api_ai_select,
@@ -2159,6 +2244,10 @@ def api_correction_page(q, body):
     if not project:
         raise ValueError("Выберите объект.")
     report = last_report(project) or {}
+    if "release" in q:
+        from pmoos.output.manual_review import release_key
+        if q["release"] != release_key(project, report):
+            raise ValueError("Комплект уже изменился. Обновите вкладку выгрузки.")
     vi, ri = int(q.get("v", -1)), int(q.get("r", -1))
     volumes = report.get("volumes") or []
     if not 0 <= vi < len(volumes):
@@ -2174,6 +2263,13 @@ def api_correction_page(q, body):
     file = (root / Path(pdf.get("output") or "").name).resolve()
     if file.parent != root or file.suffix.lower() != ".pdf":
         raise ValueError("Для тома нет PDF.")
+    expected = (report.get("output_keys") or {}).get(file.name)
+    if "output_keys" in report and not expected:
+        raise ValueError("Лист не подтверждён перечнем комплекта.")
+    if expected:
+        from pmoos.output.docx_writer import _file_key
+        if _file_key(file) != expected:
+            raise ValueError("PDF изменился после выпуска. Обновите комплект.")
     import fitz
     with fitz.open(file) as doc:
         if not 1 <= page <= len(doc):

@@ -625,8 +625,11 @@ def test_r_reverify_locked_keeps_marks_and_edits(tmp_path, monkeypatch):
     rv = B.reverify_answers_locked("С")
     assert rv["merged"] == 3 and rv["skipped"] == 0 and all(x["was_verified"] for x in _saved(pp).values())
     src = (ROOT / "app" / "gui" / "server.py").read_text(encoding="utf-8")
-    assert 'reverify_answers_locked(body["project"])' in src and "reverify_answers_locked(p)" in src
-    assert not re.search(r'^\s*(?:rv = )?reverify_answers\((?:p|body\["project"\])\)', src, re.M)
+    preview = src.split("def api_corr_preview(", 1)[1].split("def api_corr_write(", 1)[0]
+    write = src.split("def _corr_write_do(", 1)[1].split("def api_corr_report(", 1)[0]
+    assert 'project = body["project"]' in preview and "reverify_answers_locked(project)" in preview
+    assert "reverify_answers_locked(p)" in write
+    assert not re.search(r'^\s*(?:rv = )?reverify_answers\((?:p|project|body\["project"\])\)', src, re.M)
     b1 = (ROOT / "pmoos" / "pipeline" / "block1_answers.py").read_text(encoding="utf-8")
     assert "rv = reverify_answers_locked(project)" in b1
 

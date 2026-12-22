@@ -51,7 +51,10 @@ def _report(paths, rows, states):
             doc.add_paragraph(a["edit_shall"])
         doc.save(file)
         files[file.name] = writer._file_key(file)
-        entries = [dict(number=n, mode=mode, status=status, answer_key=h) for n, h in keys.items()]
+        # Успешная запись в новом перечне требует отдельного результата сверки DOCX.
+        verified = mode in ("replace", "insert") and "не во всех" not in status
+        entries = [dict(number=n, mode=mode, status=status, answer_key=h, verified=verified)
+                   for n, h in keys.items()]
         volumes.append(dict(volume=f"Том {token}.docx", output=file.name, rows=entries))
     data = dict(at="2026-01-15T10:22:23", volumes=volumes, answers_key=writer._answers_key(rows)[1],
                 accepted_keys=keys, output_keys=files)
@@ -103,6 +106,23 @@ def test_unconfirmed_claim_exports_are_explicit(paths, reason):
         assert "устарел" in values[4].lower()
     if reason == "partial":
         assert "6.2" in values[4].split("Черновик ответа")[0]
+
+
+@pytest.mark.parametrize("flag", [None, False])
+def test_legacy_or_failed_verification_never_confirms_from_label_alone(paths, flag):
+    rows = [_row()]
+    _save(paths, rows)
+    path = _report(paths, rows, {"6.1": ("replace", "✓ заменено")})
+    rep = json.loads(path.read_text(encoding="utf-8"))
+    row = rep["volumes"][0]["rows"][0]
+    if flag is None:
+        row.pop("verified")
+    else:
+        row["verified"] = flag
+    path.write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
+    (_, values, change_statuses), = _exports(paths)
+    assert FLAG in values[4] and STATUS in values[6]
+    assert change_statuses and all(STATUS in text and "✓ заменено" not in text for text in change_statuses)
 
 
 def test_unaffected_confirmation_is_kept(paths):

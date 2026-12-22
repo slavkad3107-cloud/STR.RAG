@@ -199,8 +199,10 @@ def test_manual_claim_visible_in_both_answer_formats(case):
     ({"1": {"mode": "manual"}}, "Раздел будет дополнен.", False),
     ({"1": {"mode": "manual"}}, "Показатели не уточнены.", False),
     ({"1": {"mode": "manual"}}, "Показатели приведены в источнике.", False),
-    ({"1": {"mode": "insert", "status": "✓ вставлено"}}, "Сведения уточнены.", False),
-    ({"1": {"mode": "manual"}, "2": {"mode": "replace", "status": "✓ заменено"}}, "Исправлено.", False),
+    ({"1": {"mode": "insert", "status": "✓ вставлено"}}, "Сведения уточнены.", True),
+    ({"1": {"mode": "insert", "status": "✓ вставлено", "verified": True}}, "Сведения уточнены.", False),
+    ({"1": {"mode": "manual"}, "2": {"mode": "replace", "status": "✓ заменено", "verified": True}},
+     "Исправлено.", False),
 ])
 def test_unconfirmed_edit_claim_is_tied_to_actual_report(states, answer, flag):
     from pmoos.output import answers_table as table

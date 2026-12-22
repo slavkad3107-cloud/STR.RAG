@@ -69,6 +69,18 @@ def build() -> Path:
         env = os.environ.get("STRRAG_RELEASES_DIR", "").strip()
         if env:
             return Path(env).parent if Path(env).name == "releases" else Path(env)
+        # У подключённого рабочего дерева своя папка может быть вне OneDrive.
+        # Ищем витрину рядом с основным репозиторием, где уже лежат выпуски.
+        link = APP / ".git"
+        if link.is_file():
+            ref = link.read_text(encoding="utf-8").strip()
+            if ref.startswith("gitdir:"):
+                gitdir = (APP / ref.partition(":")[2].strip()).resolve()
+                if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+                    repo = gitdir.parent.parent.parent
+                    showcase = repo.parent / "STRRAG"
+                    if repo.name == "_GH_MRAG_" and (showcase / "releases").is_dir():
+                        return showcase
         cands = []
         for d in sorted(APP.parent.iterdir()):
             if not d.is_dir() or d.resolve() == APP.resolve() or d.name.startswith("_"):
@@ -158,6 +170,7 @@ def _stage(showcase: Path | None, folder: Path, zip_out: Path) -> int:
             "config.example.yaml", "pmoos/paths.py", "pmoos/projects.py",
             "pmoos/core/local_ai.py", "pmoos/organization_names.py", "pmoos/table_refs.py",
             "pmoos/index/safe_reindex.py",
+            "pmoos/output/manual_review.py",
             "pmoos/pipeline/value_units.py", "pmoos/ingest/loaders.py",
             "pmoos/output/uprza_import.py", *sorted(DATA_FILES)]
     missing = [m for m in must if not (folder / m).exists()]

@@ -141,7 +141,8 @@ def test_rd03_busy_volume_status_and_report_not_no_edits():
     txt = "\n".join(p.text for p in Document(str(pp["out"] / "КОРР_финал-проверка.docx")).paragraphs)
     assert "⚠ Том не записан: файл «Раздел ООС_том 6.2_КОРР.docx» открыт" in txt
     html = (Path(__file__).resolve().parent.parent / "app" / "gui" / "index.html").read_text(encoding="utf-8")
-    assert 'v.error && !(v.rows || []).length ? ""' in html           # панель: под незаписанным томом — без «правок нет»
+    panel = html.split("function renderCorrReport(", 1)[1].split("function inspectChange(", 1)[0]
+    assert 'esc(v.error)' in panel and "правок нет" not in panel.lower()
 
 
 # ─────────────────────────── R-D-04: правка без томов — только добавленное ───────────────────────────
@@ -192,7 +193,8 @@ def test_rd06_place_warn_reset_on_project_switch_and_volume_change():
         return js[i:js.index("\n}\n", i)]
     for fn in ("switchProject", "reloadProjects", "corrUpload"):
         assert 'window._placeWarn = ""' in body(fn), fn
-    assert 'api("corr_delete", {project: P, name: b.dataset.cdel}); window._placeWarn = ""' in js
+    after_delete = body("renderExport").split('await api("corr_delete"', 1)[1]
+    assert 'window._placeWarn = ""' in after_delete and 'window._placeMissing = {}' in after_delete
 
 
 # ─────────────────────────── повторная проверка R_D: R-D-07, R-D-08 ───────────────────────────
