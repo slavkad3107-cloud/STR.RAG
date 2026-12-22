@@ -200,17 +200,56 @@ def statuses_warning(project: str) -> str:
                                                                        "перезапишите тома")] + extra)
 
 
+def _write_issue_changes(answers: list[dict], out_path: Path, warning: str) -> Path:
+    """У каждого тома своя строка. «В файле» заполняется только по сверенным данным."""
+    from .answers_table import (_issue, _mark_unconfirmed, _reason, _sources_ru, _status_ru,
+                                edit_incomplete, fkko_not_number, mark_text, review_flags)
+
+    rows = []
+    for a in answers:
+        if a.get("status") == "rejected":
+            continue
+        issue = _issue(a)
+        assert issue is not None
+        why = _mark_unconfirmed(fkko_not_number(_reason(a)), a) if edit_incomplete(a) else ""
+        for part in issue.parts:
+            confirmed = part["confirmed"]
+            place = part["place"] if confirmed else part["plan_location"]
+            address = "\n".join(filter(None, (f"Том {part['token']}" if part["token"] else "",
+                                               place or "Место не определено",
+                                               part["filename"] if confirmed else "")))
+            reason = "\n".join(dict.fromkeys(x for x in (issue.reason, part["reason"], why) if x))
+            rows.append(dict(
+                number=str(a.get("number", "")), location=address, was=part["before"] if confirmed else "",
+                shall=part["after"] if confirmed else "", plan_before=part["plan_before"],
+                plan_after=part["plan_after"], sources=_sources_ru(a),
+                attachments="; ".join(mark_text(str(x), a) for x in a.get("attachments") or []),
+                status=a.get("status", "proposed"), flags=review_flags(a),
+                issue_status=_status_ru(a) + "\n" + part["label"],
+                calc_task=mark_text(str(a.get("calc_task") or "").strip(), a), reason=reason,
+            ))
+    rows.sort(key=lambda r: (len(r["number"]), r["number"]))
+    return _write_changes_xlsx(rows, out_path, warning, issue=True)
+
+
 def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> Path:
+    path = Path(out_path) if out_path else project_paths(project)["out"] / "ТАБЛИЦА_изменений.xlsx"
+    return _write_changes_xlsx(changes_rows(project), path, statuses_warning(project))
+
+
+def _write_changes_xlsx(rows: list[dict], out: Path, sw: str, *, issue: bool = False) -> Path:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from .answers_table import save_xlsx, xl_text
-    rows = changes_rows(project)
     wb = Workbook()
     ws = wb.active
     ws.title = "Таблица изменений"
     headers = ["№ замечания", "ГДЕ (том, пункт, таблица; стр. — страница PDF-файла, не лист в штампе)", "БЫЛО (как сейчас)",
                "СТАЛО (новая редакция)", "Приложить", "Статус", "Задание расчётчику",
                "Что сделать (правка не завершена)"]
+    if issue:
+        headers[1:4] = ["Том, место и файл", "Было в файле", "В файле после сверки"]
+        headers[7:] = ["Основания и исходные пометки", "Было по предложению", "Предложено в ответе", "Источник"]
     ws.append(headers)
     head_fill = PatternFill("solid", fgColor="1F4E79")
     for c in ws[1]:
@@ -220,7 +259,6 @@ def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> P
     st_ru = {"proposed": "не проверен", "accepted": "принят",
              "edited": "правка", "rejected": "отклонён"}
     warn_fill = PatternFill("solid", fgColor="FDE3D6")
-    sw = statuses_warning(project)
     if sw:
         # v0.59b, Т14а, п.6: перечень старше ответов, изменённые ответы не определить — предупреждение первой строкой
         ws.append(["⚠", "", "", "", "", sw, "", ""])
@@ -228,20 +266,25 @@ def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> P
     for r in rows:
         # статус и пометки проверки — те же, что в таблице ответов (Т8, C5); Т13, п.7: и статус строки перечня тома
         # («в томе: ⚠ заменено — …», «в томе: вручную — причина») — тот же, что в перечне, PDF и примечании Word
-        ws.append([xl_text(x) for x in (r["number"], r["location"], r["was"], r["shall"], r["attachments"],   # v0.62, C-07
-                   " · ".join([st_ru.get(r["status"], r["status"])] + list(r.get("flags") or [])
-                              + ([r["vol_status"]] if r.get("vol_status") else [])),
-                   r.get("calc_task") or "", r.get("reason") or "")])
-        if r.get("flags") or r["status"] == "proposed" or str(r.get("vol_status") or "").startswith("в томе: ⚠") \
-                or str(r.get("vol_status") or "").startswith("в томе: ✗"):
+        status = r["issue_status"] if issue else " · ".join(
+            [st_ru.get(r["status"], r["status"])] + list(r.get("flags") or [])
+            + ([r["vol_status"]] if r.get("vol_status") else []))
+        values = [r["number"], r["location"], r["was"], r["shall"], r["attachments"], status,
+                  r.get("calc_task") or "", r.get("reason") or ""]
+        if issue:
+            values += [r["plan_before"], r["plan_after"], r["sources"]]
+        ws.append([xl_text(x) for x in values])
+        if r.get("flags") or r["status"] == "proposed" or str(r.get("vol_status") or "").startswith(
+                ("в томе: ⚠", "в томе: ✗")):
             ws.cell(row=ws.max_row, column=6).fill = warn_fill
     for col, width in zip("ABCDEFGH", (12, 30, 52, 52, 32, 22, 40, 40)):
         ws.column_dimensions[col].width = width
+    if issue:
+        for col, width in zip("BFIJK", (42, 40, 42, 52, 36)):
+            ws.column_dimensions[col].width = width
     for row in ws.iter_rows(min_row=2):
         for c in row:
             c.alignment = Alignment(vertical="top", wrap_text=True)
     ws.freeze_panes = "A2"
-    out = Path(out_path) if out_path else (
-        project_paths(project)["out"] / "ТАБЛИЦА_изменений.xlsx")
     out.parent.mkdir(parents=True, exist_ok=True)
     return save_xlsx(wb, out)                  # строки — в sharedStrings (Excel 2003, Т9-А)

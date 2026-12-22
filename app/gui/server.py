@@ -1796,6 +1796,19 @@ def api_corr_review(q, body):
             return {"review": save_review(project, body)}
 
 
+def api_corr_issue(q, body):
+    """Проверка комплекта, согласование замечаний и отдельные редакции."""
+    from pmoos.output.issue_package import process
+    project = body.get("project")
+    if not isinstance(project, str) or not project.strip():
+        raise ValueError("Выберите объект.")
+    project = project.strip()
+    with (_single("corr_write", project, "Идёт работа с томами. Дождитесь окончания и повторите."),
+          _single("export", project, "Документы уже формируются. Дождитесь окончания и повторите."),
+          _corr_file_lock(project)):
+        return process(project, body)
+
+
 def _returned_action(body, raw=None):
     from pmoos.output.returned_docx import process
     project = body.get("project")
@@ -2248,6 +2261,7 @@ ROUTES_JSON = {
     "corr_write": api_corr_write, "corr_delete": api_corr_delete,
     "corr_review": api_corr_review,
     "corr_return": api_corr_return,
+    "corr_issue": api_corr_issue,
     "project_delete": api_project_delete, "project_export": api_project_export,
     "versions": api_versions, "version_set": api_version_set,
     "ai_options": api_ai_options, "ai_probe": api_ai_probe, "ai_select": api_ai_select,
@@ -2350,7 +2364,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "Откройте программу в её собственном окне."}, 403)
         if name == "ai_select" and method != "POST":
             return self._json({"error": "Настройки меняются только из формы."}, 405)
-        if name in ("corr_compare", "corr_return") and method != "POST":
+        if name in ("corr_compare", "corr_return", "corr_issue") and method != "POST":
             return self._json({"error": "Действие доступно через форму сверки Word."}, 405)
         body = None
         try:

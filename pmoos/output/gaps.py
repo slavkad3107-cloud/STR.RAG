@@ -69,13 +69,15 @@ def _requisite_needs(a: dict) -> list[str]:
         return []
 
 
-def collect_gaps(project: str) -> dict[str, Any]:
+def collect_gaps(project: str, *, answers: list[dict] | None = None) -> dict[str, Any]:
     """Собрать реестр пробелов из ответов Блока 1."""
     from ..pipeline.block1_answers import load_answers
     from .answers_table import mark_text, review_flags, ru_sections
     from .answers_table import oos_volume_label as _vol_label     # v0.62 (A-07)
     rows: list[dict] = []
-    for a in (load_answers(project) or {}).get("answers", []):
+    if answers is None:
+        answers = (load_answers(project) or {}).get("answers", [])
+    for a in answers:
         need: list[str] = []
         # выдуманные организации/реквизиты в названиях документов — «____ (уточнить)» (приёмка Т7, Б5);
         # Т8, C4: и в «не хватает данных» — там печатались как есть («данные из Протокола № 0456/23-01» при
@@ -117,7 +119,7 @@ def collect_gaps(project: str) -> dict[str, Any]:
     remarks_with_gaps = sorted({r["number"] for r in rows}, key=lambda s: (len(s), s))
     return {"project": project, "rows": rows, "by_kind": dict(by_kind),
             "remarks_with_gaps": remarks_with_gaps,
-            "total_remarks": len((load_answers(project) or {}).get("answers", []))}
+            "total_remarks": len(answers)}
 
 
 def summary_text(project: str, gaps: dict | None = None) -> str:
@@ -138,12 +140,13 @@ def summary_text(project: str, gaps: dict | None = None) -> str:
     return "\n".join(parts)
 
 
-def build_gaps_xlsx(project: str, *, out_path: str | Path | None = None) -> Path:
+def build_gaps_xlsx(project: str, *, out_path: str | Path | None = None,
+                    answers: list[dict] | None = None) -> Path:
     """Ведомость недостающих данных в xlsx (по одной строке на пробел)."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from .answers_table import save_xlsx, xl_text
-    g = collect_gaps(project)
+    g = collect_gaps(project) if answers is None else collect_gaps(project, answers=answers)
     wb = Workbook()
     ws = wb.active
     ws.title = "Недостающие данные"

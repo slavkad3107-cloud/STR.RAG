@@ -172,6 +172,8 @@ def _stage(showcase: Path | None, folder: Path, zip_out: Path) -> int:
             "pmoos/index/safe_reindex.py",
             "pmoos/output/manual_review.py",
             "pmoos/output/docx_compare.py", "pmoos/output/returned_docx.py",
+            "pmoos/output/issue_volumes.py", "pmoos/output/issue_package.py",
+            "pmoos/output/issue_register.py",
             "pmoos/pipeline/value_units.py", "pmoos/ingest/loaders.py",
             "pmoos/output/uprza_import.py", *sorted(DATA_FILES)]
     missing = [m for m in must if not (folder / m).exists()]

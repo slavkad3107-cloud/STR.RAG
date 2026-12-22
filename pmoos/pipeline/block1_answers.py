@@ -1664,7 +1664,14 @@ def run_block1(project: str, cfg: Config | None = None, *,
                 raise ValueError(
                     f"Файл «{rp.name}» повреждён или это не настоящий docx (нет ZIP-заголовка). "
                     f"Откройте его в Word и пересохраните, либо загрузите заново.")
+    # При выдаче комплекта сверяем именно разобранный файл, без повторного вызова ИИ.
+    from ..output.docx_writer import _file_key
+    remarks_file = None
+    if rp.parent.resolve() == paths["remarks_dir"].resolve():
+        remarks_file = {"name": rp.name, "sha256": _file_key(rp)}
     remarks: list[Remark] = load_remarks(rp, cfg)
+    if remarks_file and _file_key(rp) != remarks_file["sha256"]:
+        raise ValueError("Файл замечаний изменился во время чтения. Загрузите его заново.")
     if not remarks:
         raise ValueError("Из файла замечаний не удалось извлечь ни одного пункта.")
 
@@ -1692,7 +1699,7 @@ def run_block1(project: str, cfg: Config | None = None, *,
     import re as _re
 
     def _norm_txt(s: str) -> str:
-        return _re.sub(r"\s+", " ", (s or "")).strip().lower()
+        return _re.sub(r"\s+", " ", (s or "")).strip()
 
     prev_by_num = {str(a.get("number")): a
                    for a in (load_answers(project) or {}).get("answers", [])}
@@ -1703,7 +1710,7 @@ def run_block1(project: str, cfg: Config | None = None, *,
     done_prev = {}
     for n, a in prev_by_num.items():
         r = rem_by_num.get(n)
-        if r is not None and _norm_txt(a.get("remark")) not in ("", _norm_txt(r.text)):
+        if r is None or _norm_txt(a.get("remark")) != _norm_txt(r.text):
             continue  # текст замечания сменился → переспросить
         if a.get("status") in ("accepted", "edited") or (
                 a.get("status") != "rejected"           # ✗ отклонён → переспросить
@@ -1726,7 +1733,7 @@ def run_block1(project: str, cfg: Config | None = None, *,
     src_codes = source_section_codes(object_type, target)
     for p0 in range(0, len(pending), pack_size):
         if _ans_stop_requested(project):
-            _save_merged(project, remarks, by_num, cfg, object_type, partial=True)
+            _save_merged(project, remarks, by_num, cfg, object_type, partial=True, remarks_file=remarks_file)
             _ans_progress(project, total, len(by_num),
                           f"⏹ Остановлено: готово {len(by_num)}/{total}. "
                           f"«① Найти ответы» доделает остальные.", status="paused")
@@ -1741,6 +1748,8 @@ def run_block1(project: str, cfg: Config | None = None, *,
             # часто даёт пересказ там, где раньше стояла дословная цитата тома — старая
             # цитата и её место сохраняются, новое «стало» остаётся
             old = prev_by_num.get(str(a["number"])) or {}
+            if _norm_txt(old.get("remark")) != _norm_txt(a.get("remark")):
+                old = {}
             if old.get("was_verified") and not a.get("was_verified") and (old.get("edit_was") or "").strip() \
                     and not _was_fits_shall(old.get("edit_was") or "", a.get("edit_shall") or ""):
                 # цитата есть, но новое «стало» к ней не подходит (приёмка, рек. 8: таблица против
@@ -1766,7 +1775,7 @@ def run_block1(project: str, cfg: Config | None = None, *,
                             _ed["edit_was"] = _q
                             _ed["was_verified"] = True
             by_num[str(a["number"])] = a
-        _save_merged(project, remarks, by_num, cfg, object_type, partial=True)
+        _save_merged(project, remarks, by_num, cfg, object_type, partial=True, remarks_file=remarks_file)
         # ИИ МЁРТВ ЦЕЛИКОМ (все провайдеры упали на всём пакете) — дальше идти
         # бессмысленно: 06.09.2026 так «успешно» получились 39 пустых ответов
         # из 75. Останавливаемся с понятной причиной; готовое сохранено.
@@ -1782,7 +1791,7 @@ def run_block1(project: str, cfg: Config | None = None, *,
         _ans_progress(project, total, len(by_num),
                       f"Готово ответов: {len(by_num)}/{total}")
 
-    out = _save_merged(project, remarks, by_num, cfg, object_type, partial=False)
+    out = _save_merged(project, remarks, by_num, cfg, object_type, partial=False, remarks_file=remarks_file)
     # v0.55: если тома уже загружены во ВЫГРУЗКУ — проверить «было» по их полному тексту
     try:
         rv = reverify_answers_locked(project)        # v0.59c, Т14в, п.3: без потери отметок/правок эксперта за это время
@@ -2777,15 +2786,24 @@ def _stub_answer(category: str, srcs: list[dict], error: str | None) -> str:
 
 
 def _save_merged(project: str, remarks: list, by_num: dict[str, dict],
-                 cfg: Config, object_type: str, *, partial: bool) -> dict:
+                 cfg: Config, object_type: str, *, partial: bool, remarks_file=None) -> dict:
     """Собрать answers.json из готовых ответов (в порядке файла замечаний) и
     сохранить. partial=True — промежуточное сохранение между пакетами."""
     # РЕШЕНИЯ ПОЛЬЗОВАТЕЛЯ ПОБЕЖДАЮТ (ревью, high): пока фон генерирует,
     # пользователь мог принять/править/отклонить ответ в интерфейсе — версия
     # С ДИСКА главнее нашей в памяти, иначе очередное пакетное сохранение
     # молча откатывало бы его решение в «proposed».
-    for n, a in {str(x.get("number")): x
-                 for x in (load_answers(project) or {}).get("answers", [])}.items():
+    previous = load_answers(project) or {}
+    archived = list(previous.get("superseded_answers") or [])
+    wanted = {str(r.number): r.text.split() for r in remarks}
+    for a in previous.get("answers", []):
+        n = str(a.get("number"))
+        # Номер могли использовать повторно. Старое решение сохраняется отдельно,
+        # не замещает новый черновик и не попадает в новый раунд выдачи.
+        if (a.get("remark") or "").split() != wanted.get(n):
+            if a not in archived:
+                archived.append(a)
+            continue
         # ТОЛЬКО принятые/правленые: «отклонён» означает «переспроси заново», и
         # возврат старого отклонённого ответа затирал бы свежесгенерированный
         # (находка аудита, critical). Если нового ответа ещё нет — старый
@@ -2794,10 +2812,6 @@ def _save_merged(project: str, remarks: list, by_num: dict[str, dict],
                 a.get("status") == "rejected" and n not in by_num):
             by_num[n] = a
     ordered = [by_num[str(r.number)] for r in remarks if str(r.number) in by_num]
-    known = {str(r.number) for r in remarks}
-    # ответы прошлых прогонов на замечания, которых нет в текущем файле, — не
-    # теряем (файл замечаний могли заменить), складываем в конец
-    ordered += [a for n, a in by_num.items() if n not in known]
     out = {
         "project": project, "object_type": object_type,
         "block": 1, "count": len(ordered),
@@ -2805,7 +2819,12 @@ def _save_merged(project: str, remarks: list, by_num: dict[str, dict],
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "provenance": _provenance(cfg, object_type),   # снимок пайплайна (атрибуция регрессий)
         "answers": ordered,
+        "remarks_count": len(remarks),
     }
+    if archived:
+        out["superseded_answers"] = archived
+    if remarks_file:
+        out["remarks_file"] = remarks_file
     _am: dict[str, int] = {}                    # v0.62, D-16: какие модели фактически ответили (запасные — с пометкой)
     for _a in ordered:
         if _a.get("ai_model"):

@@ -139,6 +139,30 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .reviewState.reviewed,.reviewState.verified{color:#14624e;background:#def4e9}
 .reviewSheet .reviewImageBox{overflow:auto;max-height:72vh}
 .reviewImageBox.zoom img{width:auto;max-width:none}
+#corrReport:empty{display:none}
+#issuePanel{border-top:3px solid #286979;overflow-wrap:anywhere}
+#issuePanel h3{margin:0 auto 0 0}
+#issuePanel button:disabled,.issueSheet button:disabled,#issueBody[inert] button{opacity:.55;cursor:default}
+.issueStats,.issueHistoryItem{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap}
+.issueStats{border-radius:8px;padding:10px 12px;background:#eef5f7;margin:8px 0}
+.issueStats>div,.issueHistoryItem>div{flex:1 1 270px;min-width:0}
+.issueStats.ready{background:#e6f5ee}
+.issueStats.work{background:#fff5e7}
+.issueVolumes,.issueHistory{max-height:210px;overflow:auto;margin-top:8px}
+.issueVolumes>div,.issueHistoryItem{padding:7px 4px;border-top:1px solid var(--line)}
+.issueHistoryItem.current{border-left:3px solid #307685;background:#f2f8f9;padding-left:9px}
+.issueQueue{max-height:36vh}
+.issueQueue table{min-width:600px}
+.issueQueue .reason{max-width:none}
+.issueQueue td:first-child{width:95px}
+.issueQueue td:last-child{width:190px}
+.issueSheet{width:min(980px,96vw);overflow-wrap:anywhere}
+.issueSheet p{white-space:pre-wrap;margin:6px 0 10px}
+.issuePart{border:1px solid var(--line);border-radius:8px;padding:10px 14px;margin:12px 0}
+.issueDiff{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.issueSheet .reviewText{max-height:none}
+.issueSheet .reviewForm{margin-top:14px}
+@media(max-width:700px){.issueDiff{display:block}.issueSheet{padding:0 10px 10px}}
 .returnPanel{margin:12px 0;padding:12px 14px;border:1px solid #bfd4e4;border-radius:8px;background:#f6f9fc;overflow-wrap:anywhere}
 .returnPanel h3{margin:0 auto 0 0}
 .returnPanel select{font:inherit;max-width:min(100%,520px);padding:5px;border:1px solid #adc8ce;border-radius:5px}
@@ -1822,6 +1846,10 @@ function corrPending(view, pending) {
   // Не открывать карточку прошлого выпуска, пока обработка может заменить весь отчёт.
   const report = $("corrReport");
   if (report && view === corrView) report.inert = pending;
+  if (view === corrView && view.issue) {
+    $("issueInspect").disabled=pending;
+    $("issueBody").inert=pending;
+  }
 }
 async function renderExport() {
   if (corrView?.pending && corrView.project === P) {
@@ -1867,19 +1895,6 @@ async function renderExport() {
     <div id="corrBox" class="msg"></div>
     <button class="sec" onclick="showLog('server', 'corrLog')" title="журнал программы: запись томов, что не записано и почему">📄 Журнал</button>
     <div id="corrLog"></div>
-    <div id="corrReport"></div>
-  </div>
-  <div class="card"><h3>🤖 ГЕНЕРАЦИЯ РАЗДЕЛА ИИ по исходным данным других разделов ПД</h3>
-    <div class="msg">Раздел (ООС / ИЭИ / ОЦЕНКА — выбран в шапке) пишется главами по
-      структуре ПП № 87: ИИ берёт исходные данные из остальных разделов проекта в базе
-      (ПЗ, ПЗУ, АР, ИОС, ПОС, инженерные изыскания…), собранные показатели и указывает
-      источники [файл, место]. Чего не хватает — пометки «◈ ВНЕСТИ» и список пробелов
-      в конце документа. Нужна проиндексированная база (вкладка БАЗА).</div>
-    <button class="act" id="genStart" onclick="genStart()">🏗 Сформировать раздел ИИ</button>
-    <button class="sec" id="genStop" onclick="genStop()" disabled>⏹ Остановить</button>
-    <div class="msg" id="genBox"></div>
-    <button class="sec" onclick="showLog('gen', 'genLog')" title="журнал генерации: ход и причина сбоя">📄 Журнал</button>
-    <div id="genLog"></div>
   </div>
   <div class="card"><h3>Документы для экспертизы (папка out проекта)</h3>
     <button class="act" onclick="doExport('answers_docx')">📋 Таблица ответов (docx)</button>
@@ -1891,7 +1906,29 @@ async function renderExport() {
     <div class="msg" id="expMsg"></div>
     <button class="sec" onclick="showLog('server', 'expLog')" title="журнал программы: выгрузка документов и причина сбоя">📄 Журнал</button>
     <div id="expLog"></div>
+  </div>
+  <div id="issuePanel" class="card">
+    <div class="reviewBtns"><h3>Отдельный комплект</h3>
+      <button id="issueInspect" class="act">Проверить комплект</button></div>
+    <div class="msg">Здесь учитываются принятые исправления Word. Проверьте все требования по каждому замечанию и соберите отдельную папку. Ниже остаётся исходный разбор томов.</div>
+    <div id="issueMessage" role="status" aria-live="polite"></div>
+    <div id="issueBody"></div>
+  </div>
+  <div class="card" id="corrReport"></div>
+  <div class="card"><h3>🤖 ГЕНЕРАЦИЯ РАЗДЕЛА ИИ по исходным данным других разделов ПД</h3>
+    <div class="msg">Раздел (ООС / ИЭИ / ОЦЕНКА — выбран в шапке) пишется главами по
+      структуре ПП № 87: ИИ берёт исходные данные из остальных разделов проекта в базе
+      (ПЗ, ПЗУ, АР, ИОС, ПОС, инженерные изыскания…), собранные показатели и указывает
+      источники [файл, место]. Чего не хватает — пометки «◈ ВНЕСТИ» и список пробелов
+      в конце документа. Нужна проиндексированная база (вкладка БАЗА).</div>
+    <button class="act" id="genStart" onclick="genStart()">🏗 Сформировать раздел ИИ</button>
+    <button class="sec" id="genStop" onclick="genStop()" disabled>⏹ Остановить</button>
+    <div class="msg" id="genBox"></div>
+    <button class="sec" onclick="showLog('gen', 'genLog')" title="журнал генерации: ход и причина сбоя">📄 Журнал</button>
+    <div id="genLog"></div>
   </div>`;
+  view.issue={screen:view,project,epoch:0,data:null,mode:"all",query:""};
+  $("issueInspect").onclick=()=>requestIssue(view.issue,"inspect");
   if (reportError) $("corrReport").textContent = "⚠ Не удалось прочитать отчёт. " + reportError;
   else if (lastRep && ((lastRep.volumes || []).length || lastRep.broken)) renderCorrReport(lastRep);
   document.querySelectorAll("[data-cdel]").forEach(b =>
@@ -2141,7 +2178,10 @@ function bindReturnVolume(view,selected) {
           message((action==="draft"?"Проверьте подстановки в Word и загрузите исправленный файл. ":"Откройте и сохраните правки в копии. ")+data.path);
           await openPath(data.path);
         }
-      } catch(e) {message(returnError(e),true);}
+      } catch(e) {
+        if(current() && action==="compare") invalidateIssue();
+        message(returnError(e),true);
+      }
       finally {
         if(action==="compare") window.removeEventListener("beforeunload",unload);
         view.returning=false;
@@ -2238,6 +2278,7 @@ function reviewLabel(x,rep) {
 }
 function renderCorrReport(rep) {
   const box=$("corrReport"); if(!box || (rep.project && rep.project!==P)) return;
+  invalidateIssue();
   window._releaseReport=null;
   if(rep.broken) {box.innerHTML=`<div class="warn">⚠ Перечень изменений повреждён. ${esc(rep.error)} Сформируйте раздел заново.</div>`;return;}
   if(!rep.volumes) {box.innerHTML="";return;}
@@ -2262,7 +2303,7 @@ function renderCorrReport(rep) {
       ${rep.report_docx?`<button class="sec" id="reviewDoc">Перечень Word</button>`:""}</div>
     <div class="msg" id="reviewSummaryText"></div>
     <div class="warn">${esc(rep.report_warning||"")}</div>
-    <div class="msg">Рабочие отметки сохраняются для этого комплекта. Они не меняют текст тома и решение по ответу. Выноски PDF служат для сверки.</div>
+    <div class="msg">Счётчики относятся к первоначальной записи в тома. Принятые копии Word учитываются в блоке «Отдельный комплект». Выноски PDF служат для сверки.</div>
     ${(rep.missing_volumes||[]).concat(rep.unrecognized_files||[]).map(m=>`<div class="warn">${esc(m.text)}</div>`).join("")}
     ${returnPanel(rep.volumes)}
     <details><summary>Файлы комплекта и выноски PDF</summary>
@@ -2477,7 +2518,7 @@ function inspectChange(vi,ri) {
         close();
         renderCorrReport(next);
         toast(decision==="accept"?"Правка принята в исправленном Word.":"Принятие правки отозвано.");
-      } catch(e) {if(current()) feedback(returnError(e),true);}
+      } catch(e) {if(current()) {invalidateIssue();feedback(returnError(e),true);}}
       finally {saving=false;syncFields();}
     };
   }
@@ -2495,6 +2536,7 @@ function inspectChange(vi,ri) {
           volume_index:vi,row_index:ri,number:n,state,note,revision:rev.revision});
         if(!current()){close();return;}
         Object.assign(rev,data.review); r.review=rev;x.state=rev.state;
+        invalidateIssue();
         el("reviewNote").value=rev.note;
         view.draw();
         if(advance || !view.visible.includes(x)){
@@ -2553,9 +2595,317 @@ async function corrWrite(seq) {
       $("corrBox").appendChild(b);
     }
   } catch (e) {
-    if (current()) { $("corrBox").textContent = "⚠ Не выполнено: " + e.message; err(e); }
+    if (current()) { invalidateIssue(); $("corrBox").textContent = "⚠ Не выполнено: " + e.message; err(e); }
   } finally { corrPending(view, false); }
   } finally { unlock(); }
+}
+/* Отдельный выпуск. Снимок запрашиваем только по действию специалиста. */
+function issueCurrent(ui) {
+  return !!ui && ui.screen.issue===ui && corrCurrent(ui.screen,ui.project);
+}
+function issueMessage(text,error=false) {
+  const el=$("issueMessage");
+  el.className=error?"warn":"msg";el.textContent=text;
+}
+function invalidateIssue() {
+  const ui=corrView?.issue;
+  if(!issueCurrent(ui)) return;
+  ++ui.epoch;
+  if(!ui.data && !ui.running) return;
+  ui.stale=true;
+  if(ui.data) renderIssue(ui);
+  if(ui.onInvalid) ui.onInvalid();
+  issueMessage("После работы с томами и сверкой Word проверьте комплект заново.",true);
+}
+function issueVolume(v) {
+  const source={original:"Выпущенный Word",returned:"Исправленный Word",missing:"Нет документа"}[v.source];
+  return `<div><b>${esc(v.token||v.volume)}</b> · ${esc(source||"Источник не определён")}${v.from_pdf?" · исходник PDF":""}
+    ${v.filename?`<span class="msg"> · ${esc(v.filename)}</span>`:""}
+    ${v.warning?`<div class="warn">${esc(v.warning)}</div>`:""}</div>`;
+}
+function issueLabel(a,locked) {
+  if(locked) return a.complete?"Было подтверждено":"Открыто";
+  return a.complete?"Подтверждено":a.eligible?"Можно подтвердить":"Требуется проверка";
+}
+function issueRows(answers,mode,query) {
+  const n=query.trim().replace(/^[№#]\s*/,"");
+  return answers.filter(a=>(!n || n===String(a.number)) &&
+    (mode==="all" || (mode==="open" && !a.complete) || (mode==="eligible" && a.eligible && !a.complete) ||
+     (mode==="confirmed" && a.complete)));
+}
+function renderIssue(ui) {
+  if(!issueCurrent(ui)) return;
+  const data=ui.data, {volumes,answers}=data, panel=ui.panel={};
+  const history=[...data.history].sort((a,b)=>Number(b.active)-Number(a.active));
+  const active=()=>issueCurrent(ui) && ui.panel===panel && !ui.screen.pending;
+  const locked=ui.stale || data.blocked;
+  const done=answers.filter(a=>a.complete).length, available=answers.filter(a=>a.eligible&&!a.complete).length;
+  const missing=volumes.filter(v=>v.source==="missing").length, returned=volumes.filter(v=>v.source==="returned").length;
+  const original=volumes.filter(v=>v.source==="original").length;
+  const title=ui.stale?"Проверка устарела":data.blocked?"Выпуск заблокирован":
+    data.ready?"Можно собрать комплект с ZIP":"Только рабочая папка";
+  const detail=locked?"Проверьте комплект заново. История сохранённых выпусков доступна.":
+    data.ready?"В отдельной папке будет ZIP с документами.":
+    "Для внутренней проверки. Будут созданы папка и контрольный список без ZIP для передачи.";
+  $("issueBody").innerHTML=`<div class="issueStats ${locked||!data.ready?"work":"ready"}">
+      <div><b>${title}</b><div class="msg">${detail}</div></div>
+      <button id="issueBuild" class="act" ${locked?"disabled":""}>${locked?"Собрать комплект":data.ready?"Собрать комплект с ZIP":"Собрать рабочую папку"}</button>
+    </div>
+    ${(data.warnings||[]).map(s=>`<div class="warn">${esc(s)}</div>`).join("")}
+    <details ${missing?"open":""}><summary><b>Томов · ${volumes.length}</b> · Из выпуска · ${original} · Исправленный Word · ${returned} · Отсутствуют · ${missing}</summary>
+      <div class="issueVolumes">${volumes.map(issueVolume).join("")||"Тома не найдены."}</div></details>
+    <div class="reviewBar filters">
+      <label>Замечания<select id="issueFilter">
+        <option value="all">Все (${answers.length})</option>
+        <option value="open">Открытые (${answers.length-done})</option>
+        <option value="eligible">${locked?"Ранее доступны":"Можно подтвердить"} (${available})</option>
+        <option value="confirmed">Подтверждённые (${done})</option>
+      </select></label>
+      <label>Номер<input id="issueNumber" type="text" placeholder="Например, 12.1"></label>
+      <button class="sec" id="issueReset">Сбросить</button>
+      <span class="msg" id="issueCount" role="status"></span>
+    </div>
+    <div class="reviewRows issueQueue"><table><thead><tr><th>№</th><th>Требование и тома</th><th>Замечание целиком</th></tr></thead>
+      <tbody id="issueList"></tbody></table></div>
+    <h3>История комплектов</h3>
+    <div class="issueHistory" id="issueHistory">${history.map((h,i)=>`<div class="issueHistoryItem ${h.active?"current":""}">
+      <div><b>${h.active?"Текущий · ":""}${esc(h.label||h.id)}</b>
+        <div class="msg">${esc(h.at)} · ${h.ready?"Комплект с ZIP":"Рабочая папка"} · Открытых замечаний ${esc(h.open_count)}</div>
+        ${h.warning||!h.available?`<div class="warn">${esc(h.warning||"Папка недоступна.")}</div>`:""}
+      </div>
+      <button class="sec" data-issue-open="${i}" ${h.available?"":"disabled"}>Открыть папку</button>
+      ${h.active?"":`<button class="sec" data-issue-restore="${i}" ${h.available?"":"disabled"}>Сделать текущим</button>`}
+    </div>`).join("")||'<div class="msg">Сохранённых комплектов пока нет.</div>'}</div>`;
+  const filter=$("issueFilter"), search=$("issueNumber"), list=$("issueList");
+  filter.value=ui.mode;search.value=ui.query;
+  function draw() {
+    if(ui.panel!==panel || !issueCurrent(ui)) return;
+    ui.mode=filter.value;ui.query=search.value;
+    const rows=issueRows(answers,ui.mode,ui.query);
+    $("issueCount").textContent=`Подтверждено ${done} из ${answers.length} · открыто ${answers.length-done} · показано ${rows.length}`;
+    list.innerHTML=rows.map((a,i)=>`<tr>
+      <td><button class="sec" data-issue-row="${i}">№ ${esc(a.number)}</button></td>
+      <td>${reviewShort(a.remark,155)}<div class="reason">${esc((a.parts||[]).map(p=>p.token).filter(Boolean).join(" · "))}</div></td>
+      <td><span class="reviewState ${locked?"":a.complete?"reviewed":a.eligible?"working":"blocked"}">${issueLabel(a,locked)}</span>
+        <div class="reason">${reviewShort(a.complete?a.comment:a.reason,105)}</div></td></tr>`).join("")||
+      '<tr><td colspan="3">Нет замечаний для выбранных условий.</td></tr>';
+    list.querySelectorAll("[data-issue-row]").forEach(b=>b.onclick=()=>{
+      if(active()) issueCard(ui,rows[Number(b.dataset.issueRow)]);
+    });
+  }
+  filter.onchange=search.oninput=draw;
+  $("issueReset").onclick=()=>{if(active()){filter.value="all";search.value="";draw();}};
+  $("issueBuild").onclick=()=>{if(active()&&!locked)return requestIssue(ui,"build");};
+  $("issueHistory").querySelectorAll("[data-issue-open],[data-issue-restore]").forEach(b=>{
+    const open=b.dataset.issueOpen!==undefined, entry=history[Number(b.dataset.issueOpen??b.dataset.issueRestore)];
+    b.onclick=()=>{
+      if(active() && entry?.available && (open||!entry.active))
+        return requestIssue(ui,open?"open":"restore",{id:entry.id});
+    };
+  });
+  draw();
+}
+async function requestIssue(ui,action,fields={},cardMessage=null) {
+  if(!issueCurrent(ui) || ui.screen.pending || ui.running) return;
+  const history=action==="open"||action==="restore";
+  if(action!=="inspect" && (!ui.data || (!history && (ui.stale||ui.data.blocked)))) return;
+  const {project,screen,epoch}=ui, current=()=>issueCurrent(ui)&&ui.epoch===epoch;
+  const inspect=async()=>{
+    const result=await api("corr_issue",{project,action:"inspect"});
+    if(current()) update(result);
+  };
+  const update=result=>{
+    if(result?.project!==project || typeof result.revision!=="string" || !Array.isArray(result.answers) ||
+       !Array.isArray(result.volumes) || !Array.isArray(result.history))
+      throw new Error("Не получены данные выбранного объекта. Повторите проверку.");
+    ui.data=result;ui.stale=false;
+    renderIssue(ui);
+  };
+  const progress={inspect:"Проверяю комплект…",build:"Собираю документы…",approve:"Сохраняю подтверждение…",
+    revoke:"Сохраняю отзыв…",restore:"Меняю текущий комплект…",open:"Открываю папку…"}[action];
+  const report=cardMessage||issueMessage;
+  const unload=e=>{e.preventDefault();e.returnValue="";};
+  ui.running=true;
+  corrPending(screen,true);
+  $("issueInspect").textContent=progress;
+  report(progress+" Проверка больших томов может занять несколько секунд.");
+  try {
+    if(action==="inspect" || (history && ui.stale)) {
+      await inspect();
+      if(!current()) return;
+      if(action==="inspect") {report("");return ui.data;}
+    }
+    const data=ui.data;
+    if(history) {
+      const item=data.history.find(h=>h.id===fields.id);
+      if(!item?.available) throw new Error("Этот выпуск больше недоступен. Проверьте историю комплектов.");
+      if(action==="restore") {
+        if(item.active) {report("Этот комплект уже выбран.");return;}
+        if(await askEntry("Сделать комплект текущим?",null,
+          "Объект «"+project+"», выпуск «"+(item.label||item.id)+"». "+(item.warning||"")+
+          " Тексты ответов, правки и решения в проекте останутся прежними.","Сделать текущим")===null) {
+          if(current()) report("");return;
+        }
+      }
+    }
+    if(action==="build" && !data.ready &&
+        await askEntry("Собрать только рабочую папку?",null,
+          "Выпуск для внутренней проверки. Будут сохранены рабочая папка и контрольный список. ZIP для передачи не создаётся.",
+          "Собрать рабочую папку")===null) {
+      if(current()) report("");return;
+    }
+    if(!current()) return;
+    if(action!=="open") window.addEventListener("beforeunload",unload);
+    const next=await api("corr_issue",{...fields,project,action,revision:data.revision});
+    if(!current()) return;
+    if(action==="open") {
+      if(!next?.path) throw new Error("Не получен путь к папке комплекта.");
+      report("Папка комплекта · "+next.path);
+      await openPath(next.path);
+      return;
+    }
+    if(action==="approve" || action==="revoke") {
+      const saved=next?.answers?.find(a=>String(a.number)===fields.number);
+      if(saved?.complete!==(action==="approve")) throw new Error("Решение не подтверждено сервером. Проверьте комплект заново.");
+    }
+    update(next);
+    if(action==="build") {
+      if(!next.created) throw new Error("Выпуск не подтверждён. Перед повтором проверьте историю.");
+      const item=next.history.find(h=>h.id===next.created);
+      issueMessage(((item?.ready??next.ready)?"Комплект с ZIP собран.":"Создана рабочая папка без ZIP.")+
+        " Откройте папку в истории комплектов.");
+    } else if(action==="restore") issueMessage("Выбран текущий комплект. Решения по замечаниям в проекте сохранены.");
+    else issueMessage("Замечание № "+fields.number+(action==="approve"?" подтверждено целиком.":" · подтверждение отозвано."));
+    return next;
+  } catch(e) {
+    if(!current()) return;
+    ui.stale=true;
+    if(ui.data) renderIssue(ui);
+    const message=e instanceof SyntaxError||e instanceof TypeError?
+      "Программа не подтвердила результат. Проверьте комплект перед повтором.":e.message||String(e);
+    report(message,true);
+    if(cardMessage) issueMessage("Обновите проверку перед следующим действием.",true);
+  } finally {
+    if(action!=="inspect" && action!=="open") window.removeEventListener("beforeunload",unload);
+    ui.running=false;corrPending(screen,false);
+    if(issueCurrent(ui)) $("issueInspect").textContent="Проверить комплект";
+  }
+}
+function issuePart(part,volumes) {
+  const v=volumes.find(item=>item.token===part.token);
+  const label={manual:"Ручная правка",auto:"Автоматическая запись",open:"Открытая часть"}[part.kind];
+  return `<div class="issuePart">
+    <b>Том ${esc(part.token||v?.volume||"не определён")}</b>
+    <span class="reviewState ${part.kind==="open"?"blocked":"working"}">${esc(label||"Проверьте размещение")}</span>
+    <div class="msg">${esc(part.filename||v?.filename||"Файл не найден")} · ${esc(part.place||"Место не определено")}</div>
+    ${part.reason?`<p>${esc(part.reason)}</p>`:""}
+    ${v?.warning?`<p class="warn">${esc(v.warning)}</p>`:""}
+    <h3>Предложение для тома целиком</h3>
+    <p class="reviewText">${esc(part.proposed||"Текст предложения отсутствует.")}</p>
+    <div class="issueDiff">
+      <div><b>Было</b><p class="reviewText">${esc(part.before||"Фрагмент не определён")}</p></div>
+      <div><b>Фактический текст в файле</b><p class="reviewText ${part.after?"next":""}">${esc(part.after||"Внесение не подтверждено")}</p></div>
+    </div>
+  </div>`;
+}
+function issueCard(ui,a,draft="") {
+  if(!a || !issueCurrent(ui) || ui.screen.pending || ui.onInvalid) return;
+  const data=ui.data, number=String(a.number), action=a.complete?"revoke":"approve";
+  const editable=!ui.stale && !data.blocked && (a.complete || a.eligible);
+  const dlg=document.createElement("dialog");
+  dlg.className="reviewSheet issueSheet";
+  dlg.setAttribute("aria-label","Проверка замечания № "+number);
+  dlg.innerHTML=`<div class="actions"><b>Замечание № ${esc(number)} · ${esc(ui.project)}</b>
+      <button class="sec" id="issueClose">Закрыть</button></div>
+    <div class="nextAction">Сверьте все требования, полный ответ и предложение по каждому тому. Совпадение отдельного фрагмента недостаточно для подтверждения всего замечания.</div>
+    <h3>Требование экспертизы</h3><p>${esc(a.remark)}</p>
+    <h3>Итоговый ответ</h3><p>${esc(a.answer||"Текст ответа отсутствует.")}</p>
+    ${(a.sources||[]).length?`<details><summary>Источники ответа · ${a.sources.length}</summary>
+      ${a.sources.map(s=>`<p><b>${esc(s.file)} · ${esc(s.loc)}</b></p><p class="reviewText">${esc(s.text)}</p>`).join("")}
+    </details>`:""}
+    ${(a.flags||[]).map(s=>`<p class="warn">${esc(s)}</p>`).join("")}
+    ${(a.parts||[]).map(p=>issuePart(p,data.volumes)).join("")||'<p class="msg">Выпуск не содержит привязанных томов по этому замечанию.</p>'}
+    <div class="reviewForm"><b>${issueLabel(a,ui.stale||data.blocked)}</b>
+      ${a.reason?`<p>${esc(a.reason)}</p>`:""}
+      ${a.comment?`<p><b>Комментарий к решению</b><br>${esc(a.comment)}</p>`:""}
+      ${editable?`<label>${a.complete?"Причина отзыва":"Как выполнены все требования"} · обязательно
+        <textarea id="issueComment" maxlength="4000" rows="3" placeholder="${a.complete?"Что требует повторной проверки":"Что вы сверили в ответе и во всех связанных томах"}"></textarea>
+        </label>
+        <div><button id="issueDecision" class="act">${a.complete?"Отозвать подтверждение":"Подтвердить всё замечание"}</button></div>`:
+      `<div class="msg">${data.blocked || ui.stale?"Комплект требует повторной проверки. Решения заблокированы.":"Сначала проверьте открытые части замечания и устраните препятствия."}</div>`}
+      <div id="issueFeedback" role="status" class="msg"></div>
+      <div><button id="issueRefresh" class="sec" hidden>Обновить проверку, сохранив ввод</button></div>
+    </div>`;
+  document.body.appendChild(dlg);
+  const el=id=>dlg.querySelector("#"+id), note=el("issueComment"), save=el("issueDecision"), refresh=el("issueRefresh");
+  let busy=false,closed=false;
+  const current=()=>!closed && issueCurrent(ui);
+  const changed=()=>data!==ui.data || ui.stale;
+  const feedback=(text,error=false)=>{
+    if(!current()) return;
+    el("issueFeedback").textContent=text;
+    el("issueFeedback").className=error?"warn":"msg";
+  };
+  const lock=on=>{
+    busy=on;
+    refresh.disabled=el("issueClose").disabled=on;
+    if(editable) {
+      note.readOnly=on;
+      save.disabled=on||changed();
+      refresh.hidden=!changed();
+    }
+  };
+  ui.onInvalid=()=>{
+    if(!current()) return;
+    lock(busy);
+    feedback("Данные изменились. Обновите проверку, затем заново сверьте ответ и каждый том.",true);
+  };
+  const unload=e=>{if(busy || note?.value) {e.preventDefault();e.returnValue="";}};
+  const close=()=>{
+    closed=true;ui.onInvalid=null;
+    window.removeEventListener("beforeunload",unload);
+    dlg.close();dlg.remove();
+  };
+  const leave=()=>{
+    if(closed || busy || (note?.value && !confirm("Закрыть карточку без сохранения введённого комментария?"))) return;
+    close();
+  };
+  el("issueClose").onclick=leave;
+  dlg.oncancel=e=>{e.preventDefault();leave();};
+  if(editable) {
+    note.value=draft;
+    if(draft) feedback("Комментарий сохранён в поле. Перед решением сверьте обновлённые данные.",true);
+    save.onclick=async()=>{
+      if(!current() || busy || changed()) return;
+      const comment=note.value.trim();
+      if(!comment) {feedback("Введите комментарий к решению.",true);note.focus();return;}
+      if(a.complete && !confirm("Отозвать подтверждение всего замечания № "+number+"?")) return;
+      lock(true);
+      try {
+        const next=await requestIssue(ui,action,{number,comment},feedback);
+        if(current() && next) close();
+      } finally {if(!closed) lock(false);}
+    };
+    refresh.onclick=async()=>{
+      if(!current() || busy || !changed()) return;
+      lock(true);
+      try {
+        const next=await requestIssue(ui,"inspect",{},feedback);
+        if(!current() || !next) return;
+        const fresh=next.answers.find(r=>String(r.number)===number);
+        if(!fresh || fresh.remark!==a.remark || fresh.complete!==a.complete || next.blocked ||
+            !(fresh.complete||fresh.eligible)) {
+          feedback("Требование, доступность или решение изменились. Скопируйте свой комментарий и откройте актуальную карточку.",true);
+          return;
+        }
+        const text=note.value;
+        close();
+        issueCard(ui,fresh,text);
+      } finally {if(!closed) lock(false);}
+    };
+  }
+  window.addEventListener("beforeunload",unload);
+  dlg.showModal();
 }
 async function doExport(kind) {
   const unlock = busyStart("doExport", "doExport(");   // все сдаточные пишутся в одну папку out

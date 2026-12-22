@@ -1,0 +1,366 @@
+"""Отдельные неизменяемые выпуски. Все операции вызываются под замком corr_write объекта."""
+from datetime import datetime
+import json
+from pathlib import Path
+import re
+import shutil
+import stat
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+import zipfile
+
+from ..paths import check_directory, data_root, project_paths, project_slug
+from ..pipeline.block1_answers import _ANSWERS_LOCK, load_answers
+from ..versioning.versions import inactive_files
+from . import issue_register as register
+from .answers_table import build_issue_documents
+from .docx_writer import _atomic_save, _file_key, _REPORT_NAME, last_report
+from .issue_volumes import inspect_volumes
+from .manual_review import _digest, _validate_note, report_view, release_key
+from .returned_docx import _directory
+
+
+STALE = "Данные или решения изменились. Проверьте комплект заново."
+DAMAGED = "Не удалось прочитать журнал комплектов. Сохраните папку «Комплекты» и проверьте state.json."
+MISSING = "Редакция удалена, изменена или открыта для записи. Проверьте файлы в папке «Комплекты»."
+CONTROL = "КОНТРОЛЬ_КОМПЛЕКТА.xlsx"
+RECORD = "Состав.json"
+DOCS = "Документы"
+ARCHIVE = "Для_передачи.zip"
+
+
+def _now():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _hash(path):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError(f"Файл «{path.name}» заменён ссылкой или недоступен.")
+    return _file_key(path)
+
+
+def _remark_files(paths):
+    directory = paths["remarks_dir"]
+    check_directory(directory)
+    if not directory.exists():
+        return []
+    files = [f for f in directory.iterdir() if f.is_file() and not f.name.startswith("~$")]
+    return sorted(files, key=lambda f: (f.stat().st_mtime_ns, f.name), reverse=True)
+
+
+def _check_requirements(paths, data):
+    """Старые табличные задания читаем локально, без ИИ и запуска Word."""
+    from ..ingest.remarks import _remarks_from_rows, _docx_tables_rows, _xlsx_rows
+    files = _remark_files(paths)
+    expected = data.get("remarks_file")
+    if expected:
+        if not files or expected != {"name": files[0].name, "sha256": _hash(files[0])}:
+            raise ValueError("Файл замечаний изменился или недоступен. Обновите ответы и сформируйте раздел.")
+        return
+    if not files:
+        return
+    path = files[0]
+    try:
+        if path.suffix.lower() == ".docx":
+            rows = max((_remarks_from_rows(r) for r in _docx_tables_rows(path)), key=len, default=[])
+        elif path.suffix.lower() in (".xlsx", ".xlsm"):
+            rows = _remarks_from_rows(_xlsx_rows(path))
+        else:
+            rows = []
+    except Exception as exc:
+        raise ValueError("Не удалось прочитать файл замечаний. Проверьте его и обновите ответы.") from exc
+    if not rows:
+        raise ValueError("Старый список не привязан к файлу замечаний. Обновите ответы и сформируйте раздел.")
+    if [(str(r.number), r.text.split()) for r in rows] != [
+            (str(a.get("number")), (a.get("remark") or "").split()) for a in data["answers"]]:
+        raise ValueError("Номера или текст замечаний изменились. Обновите ответы и сформируйте раздел.")
+
+
+def _inputs(project, paths):
+    """Содержимое, а не только размер и дата. Учитываем и вновь добавленные тома."""
+    root, out = paths["root"], paths["out"]
+    source = root / "corr_sources"
+    for folder in (out, source, source / "_orig"):
+        check_directory(folder)
+    files = [root / name for name in (
+        "versions.json", "inventory.json", "pk_scheme.json", "registry.json", "index_state.json")]
+    context = {f.name: _hash(f) for f in files if f.exists()}
+    context["remarks"] = [(f.name, _hash(f)) for f in _remark_files(paths)]
+    files += [root / "manual_review.json", paths["answers"], out / (_REPORT_NAME + ".json"),
+              out / (_REPORT_NAME + ".docx")]
+    for f in source.glob("*.docx"):
+        files.extend([f, source / "_orig" / (f.stem + ".pdf")])
+    report = last_report(project)
+    for name in report.get("output_keys", {}):
+        if not name or Path(name).name != name or ":" in name:
+            raise ValueError("В перечне есть неверное имя файла. Сформируйте раздел заново.")
+        files.append(out / name)
+    key = release_key(project, report)
+    for i in range(len(report.get("volumes", []))):
+        folder = _directory(project, key, i)
+        files.append(folder / "review.json")
+        files.extend(folder.glob("*.docx"))
+    hashes = {f.relative_to(root).as_posix(): _hash(f) for f in files if f.exists() or f.is_symlink()}
+    return _digest([project, hashes, context]), _digest(context)
+
+
+def _read(root):
+    path = root / "state.json"
+    try:
+        if path.is_symlink():
+            raise ValueError
+        if not path.exists():
+            if root.exists() and any(root.iterdir()):
+                raise ValueError
+            return dict(revision="", active="", history=[], events=[])
+        _hash(path)
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if state.pop("checksum") != _digest(state) or not re.fullmatch("[0-9a-f]{32}", state["revision"]):
+            raise ValueError
+        ids = set()
+        for h in state["history"] + ([state["pending"]] if "pending" in state else []):
+            if (not re.fullmatch("[0-9a-f]{32}", h["id"]) or h["id"] in ids
+                    or not re.fullmatch(r"[0-9]+_(РАБОЧИЙ|СВЕРЕННЫЙ)_[0-9_]+", h["label"])
+                    or not isinstance(h["files"], dict) or type(h["ready"]) is not bool
+                    or not all(k in h for k in ("at", "source", "open_count"))):
+                raise ValueError
+            ids.add(h["id"])
+        if state["active"] not in [""] + [entry["id"] for entry in state["history"]]:
+            raise ValueError
+        for e in state["events"]:
+            if (e["decision"] not in ("approve", "revoke")
+                    or not all(isinstance(e[k], str) for k in ("number", "at", "key"))):
+                raise ValueError
+            _validate_note("reviewed", e["comment"])
+        return state
+    except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
+        raise ValueError(DAMAGED) from exc
+
+
+def _write(root, state):
+    state["revision"] = uuid4().hex
+    payload = json.dumps(dict(state, checksum=_digest(state)), ensure_ascii=False, indent=1)
+    _atomic_save(root / "state.json", lambda p: p.write_text(payload, encoding="utf-8"))
+
+
+def _contents(folder):
+    check_directory(folder)
+    docs = folder / DOCS
+    check_directory(docs)
+    return {f.relative_to(folder).as_posix(): _hash(f)
+            for d in (folder, docs) for f in d.iterdir() if f != docs}
+
+
+def _recover(root, state):
+    """Между публикацией папки и сменой указателя мог выключиться компьютер."""
+    if "pending" not in state:
+        return
+    entry = state.pop("pending")
+    target = root / entry["label"]
+    if target.exists():
+        state["history"].append(entry)
+        try:
+            if _contents(target) == entry["files"]:
+                state["active"] = entry["id"]
+        except (OSError, ValueError):
+            pass
+    _write(root, state)
+
+
+def _history(root, state, source):
+    rows = []
+    for h in reversed(state["history"]):
+        try:
+            available = _contents(root / h["label"]) == h["files"]
+        except (OSError, ValueError):
+            available = False
+        warning = "" if h["source"] == source else "Сохранённая редакция отличается от текущей проверки."
+        rows.append(dict(id=h["id"], label=h["label"], at=h["at"], ready=h["ready"],
+                         active=h["id"] == state["active"], open_count=h["open_count"],
+                         available=available, warning=warning if available else MISSING))
+    return rows
+
+
+def _verify_documents(paths):
+    from docx import Document
+    from openpyxl import load_workbook
+    for f in paths:
+        with zipfile.ZipFile(f) as book:
+            if book.testzip() is not None:
+                raise ValueError(f"Ошибка при проверке файла «{f.name}».")
+        if f.suffix == ".docx":
+            Document(f)
+        elif f.suffix == ".xlsx":
+            workbook = load_workbook(f, read_only=True)
+            try:
+                for sheet in workbook:
+                    for _ in sheet.values:
+                        pass
+            finally:
+                workbook.close()
+        else:
+            raise ValueError(f"Неизвестный тип файла «{f.name}».")
+
+
+def _prepare(folder, project, data, view, files, source, seq):
+    docs = folder / DOCS
+    docs.mkdir()
+    built = build_issue_documents(project, docs, register.decisions(view), answers=data["answers"])
+    if (set(built) != {"answers_docx", "answers_xlsx", "changes", "gaps"}
+            or len(set(built.values())) != 4 or set(docs.iterdir()) != set(built.values())):
+        raise ValueError("Не все таблицы сформированы. Проверьте документы и повторите.")
+    for item in files:
+        if not item["filename"]:
+            continue
+        dest = docs / item["filename"]
+        if dest.exists():
+            raise ValueError("Совпали имена документов. Проверьте тома.")
+        shutil.copyfile(item["path"], dest)
+        if _hash(dest) != item["sha256"]:
+            raise ValueError(STALE)
+    register.write_register(folder / CONTROL, view)
+    _verify_documents([folder / CONTROL, *docs.iterdir()])
+    ready = view["ready"]
+    if ready:
+        with zipfile.ZipFile(folder / ARCHIVE, "x", zipfile.ZIP_DEFLATED) as z:
+            for f in sorted(docs.iterdir()):
+                z.write(f, f.name)
+        with zipfile.ZipFile(folder / ARCHIVE) as z:
+            if z.testzip() or set(z.namelist()) != {f.name for f in docs.iterdir()}:
+                raise ValueError("Не удалось проверить состав ZIP.")
+    stamp = datetime.now()
+    label = "СВЕРЕННЫЙ" if ready else "РАБОЧИЙ"
+    entry = dict(id=uuid4().hex, at=stamp.isoformat(timespec="seconds"), ready=ready, source=source,
+                 open_count=sum(not a["complete"] for a in view["answers"]),
+                 label=f"{seq:03d}_{label}_{stamp:%Y%m%d_%H%M%S_%f}")
+    record = dict(entry, project=project, warnings=view["warnings"], answers=view["answers"],
+                  volumes=view["volumes"], files=_contents(folder))
+    (folder / RECORD).write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
+    entry["files"] = dict(record["files"], **{RECORD: _hash(folder / RECORD)})
+    return entry
+
+
+def _inspect(project, paths, context):
+    data = load_answers(project)
+    if not isinstance(data, dict) or not data.get("answers"):
+        raise ValueError("Сначала подготовьте ответы на замечания.")
+    if not isinstance(data["answers"], list) or not all(isinstance(a, dict) for a in data["answers"]):
+        raise ValueError("Проверьте список ответов на замечания.")
+    _check_requirements(paths, data)
+    rep = report_view(project)
+    if rep.get("broken") or rep.get("report_error") or not rep.get("volumes"):
+        raise ValueError("Сначала сформируйте откорректированный раздел и перечень томов.")
+    if rep.get("review_error"):
+        raise ValueError(rep["review_error"])
+    if rep.get("stale") or rep.get("changed"):
+        raise ValueError(rep.get("stale_note") or STALE)
+    if paths["versions"].exists():
+        versions = json.loads(paths["versions"].read_text(encoding="utf-8"))
+        if not isinstance(versions, dict) or not isinstance(versions.get("groups", {}), dict):
+            raise ValueError("Проверьте перечень редакций исходных документов.")
+    index = {}
+    if paths["index_state"].exists():
+        state = json.loads(paths["index_state"].read_text(encoding="utf-8"))
+        index = state.get("files", {})
+        if not isinstance(index, dict):
+            raise ValueError("Проверьте список файлов на вкладке «База».")
+    files = inspect_volumes(project, rep)
+    view, keys = register.evaluate(data, rep, files, inactive_files(project), context, index)
+    return data, files, view, keys
+
+
+def process(project, body):
+    action = body.get("action")
+    if action not in ("inspect", "approve", "revoke", "build", "open", "restore"):
+        raise ValueError("Неизвестное действие с комплектом.")
+    if not (data_root() / "projects" / project_slug(project)).is_dir():
+        raise ValueError("Объект не найден.")
+    paths = project_paths(project)
+    root = paths["root"] / "Комплекты"
+    check_directory(root)
+    state = _read(root)
+    _recover(root, state)
+    original_revision = state["revision"]
+    inputs = None
+
+    def verify():
+        check_directory(root)
+        if _read(root)["revision"] != original_revision:
+            raise ValueError(STALE)
+        if inputs is not None and _inputs(project, paths)[0] != inputs:
+            raise ValueError(STALE)
+
+    try:
+        inputs, context = _inputs(project, paths)
+        data, files, view, keys = _inspect(project, paths, context)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError) as exc:
+        warning = (str(exc) if isinstance(exc, ValueError) and not isinstance(exc, json.JSONDecodeError)
+                   else "Не удалось прочитать рабочие файлы. Закройте документы и повторите проверку. История сохранена.")
+        view = dict(volumes=[], answers=[], warnings=[warning], blocked=True)
+        keys = {}
+
+    def snapshot():
+        register.apply_events(view, keys, state["events"])
+        source = _digest([inputs, view["volumes"], view["answers"], view["warnings"]])
+        history = _history(root, state, source)
+        view.update(project=project, history=history, revision=_digest([source, state["revision"], history]))
+        return source
+
+    source = snapshot()
+    verify()
+    if action == "inspect":
+        return view
+    if body.get("revision") != view["revision"]:
+        raise ValueError(STALE)
+    if action in ("open", "restore"):
+        entry = next((h for h in view["history"] if h["id"] == body.get("id")), None)
+        if not entry or not entry["available"]:
+            raise ValueError(MISSING)
+        folder = root / entry["label"]
+        with _ANSWERS_LOCK:
+            verify()
+            stored = next(h for h in state["history"] if h["id"] == entry["id"])
+            if _contents(folder) != stored["files"]:
+                raise ValueError(MISSING)
+            if action == "open":
+                return {"path": str(folder)}
+            state["active"] = entry["id"]
+            _write(root, state)
+    elif view["blocked"]:
+        raise ValueError(view["warnings"][0])
+    elif action in ("approve", "revoke"):
+        n = body.get("number")
+        card = next((c for c in view["answers"] if c["number"] == n), None)
+        if not card or not card["eligible"] or card["complete"] != (action == "revoke"):
+            raise ValueError("Сначала проверьте все основания и текущее решение по замечанию.")
+        comment = body.get("comment")
+        _validate_note("reviewed", comment)
+        state["events"].append(dict(number=n, key=keys[n], at=_now(), decision=action,
+                                    comment=comment.strip()))
+        with _ANSWERS_LOCK:
+            verify()
+            root.mkdir(exist_ok=True)
+            _write(root, state)
+    else:
+        with TemporaryDirectory(dir=paths["root"], prefix=".issue-") as tmp:
+            stage = Path(tmp)
+            entry = _prepare(stage, project, data, view, files, source, len(state["history"])+1)
+            with _ANSWERS_LOCK:
+                verify()
+                root.mkdir(exist_ok=True)
+                target = root / entry["label"]
+                if target.exists() or target.is_symlink() or _contents(stage) != entry["files"]:
+                    raise ValueError(STALE)
+                _write(root, dict(state, pending=entry))
+                stage.rename(target)
+                try:
+                    state["history"].append(entry)
+                    state["active"] = view["created"] = entry["id"]
+                    _write(root, state)
+                except BaseException:
+                    target.rename(stage)
+                    raise
+    snapshot()
+    return view

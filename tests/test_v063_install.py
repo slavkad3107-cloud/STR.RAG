@@ -180,7 +180,8 @@ def test_release_integrity_includes_new_runtime_files(tmp_path, monkeypatch):
         for path in ["scripts/install_runtime.py", "scripts/check_install.py", "pmoos/core/local_ai.py",
                      "pmoos/organization_names.py", "pmoos/table_refs.py", "pmoos/pipeline/value_units.py",
                      "pmoos/output/manual_review.py", "pmoos/output/docx_compare.py",
-                     "pmoos/output/returned_docx.py", "MANIFEST.sha256"]:
+                     "pmoos/output/returned_docx.py", "pmoos/output/issue_package.py",
+                     "pmoos/output/issue_register.py", "pmoos/output/issue_volumes.py", "MANIFEST.sha256"]:
             assert data.read(f"{folder.name}/{path}") == (folder / path).read_bytes()
     saved = archive.read_bytes()
     (folder / "pmoos/core/local_ai.py").write_bytes(b"changed")

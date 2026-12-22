@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import bisect
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -122,8 +123,14 @@ _SRC_SEC_RX = re.compile(r"(раздел:?\s+)([A-Z]{2,6})(?=[;,\s)]|$)")
 
 
 def _sources_ru(a: dict) -> str:
+    lines = source_ref_lines(a)
+    if _issue(a) is not None:
+        # В обычном экспорте три ссылки, в комплекте сохраняем все источники.
+        sources = a.get("sources") or []
+        for source in sources[3:]:
+            lines.extend(source_ref_lines({"sources": [source]}))
     return "\n".join(_SRC_SEC_RX.sub(lambda m: m.group(1) + _SEC_RU_ALL.get(m.group(2), m.group(2)), x)
-                     for x in source_ref_lines(a))
+                     for x in lines)
 # узкий/неразрывный пробел и неразрывный дефис → обычные: ИИ пишет «№ 0456/23-01» то с узким пробелом, то с обычным,
 # и сущность из «стало» не находилась в «не хватает данных» (Т8, №10). Замена знак в знак — длина не меняется
 _ODD_CHARS = str.maketrans({"\u00a0": " ", "\u202f": " ", "\u2009": " ", "\u2007": " ", "\u2011": "-"})
@@ -1462,7 +1469,13 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
         out.append("есть ссылки, не прошедшие сверку")
     if a.get("inactive_sources"):
         out.append("использована отключённая редакция: " + ", ".join(a["inactive_sources"]))
-    if a.get("_corr_unapplied"):
+    issue = _issue(a)
+    if issue is not None:
+        if issue.complete:
+            out = ["исходное предложение требовало уточнения" if x == "правка не завершена" else x for x in out]
+        else:
+            out.insert(0, issue.summary)
+    elif a.get("_corr_unapplied"):
         out.append("⚠ внесение правки в тома не подтверждено")
     # v0.58, Т13в, п.2: связи с другими правками тома из перечня корректировки (только в сдаточных — _with_corr)
     for x in a.get("_corr_notes") or []:
@@ -1599,6 +1612,9 @@ def _edit_block(a: dict) -> str:
     — только если оно само идёт в тома (в тома без своей правки)."""
     parts = []
     vp = volume_parts(a)
+    issue = _issue(a)
+    proposed = "Предложено" if issue is not None else "СТАЛО"
+    where = "Место в предложении" if issue is not None else "ГДЕ ПРАВИТЬ"
     if any(p["volume"] for p in vp):
         for p in vp:
             vols = p["volumes"]
@@ -1608,19 +1624,19 @@ def _edit_block(a: dict) -> str:
                 parts.append(f"ПРАВКА В {'ТОМА' if len(vols) > 1 else 'ТОМ'} {', '.join(vols)} (общая):" if vols
                              else "ПРАВКА (общая):")
             if p["location"]:
-                parts.append(f"ГДЕ ПРАВИТЬ: {_mark_unconfirmed(ru_sections(p['location']), a)}")
+                parts.append(f"{where}: {_mark_unconfirmed(ru_sections(p['location']), a)}")
                 parts += _struct_lines(a, [p["volume"]] if p["volume"] else list(vols))
             if p["was"]:
                 parts.append(f"БЫЛО: «{p['was']}»")
-            parts.append(f"СТАЛО: «{mark_text(plain_md(p['shall']), a)}»")
+            parts.append(f"{proposed}: «{mark_text(plain_md(p['shall']), a)}»")
     else:
         if a.get("edit_location"):
-            parts.append(f"ГДЕ ПРАВИТЬ: {_mark_unconfirmed(ru_sections(a['edit_location']), a)}")
+            parts.append(f"{where}: {_mark_unconfirmed(ru_sections(a['edit_location']), a)}")
             parts += _struct_lines(a, [])
         if a.get("edit_was"):
             parts.append(f"БЫЛО: «{a['edit_was']}»")
         if a.get("edit_shall"):
-            parts.append(f"СТАЛО: «{mark_text(plain_md(str(a['edit_shall'])), a)}»")
+            parts.append(f"{proposed}: «{mark_text(plain_md(str(a['edit_shall'])), a)}»")
     if a.get("attachments"):
         parts.append("ПРИЛОЖИТЬ: " + "; ".join(mark_text(str(x), a) for x in a["attachments"]))
     if a.get("missing_data"):
@@ -1635,8 +1651,8 @@ def _edit_block(a: dict) -> str:
     cn = [str(x) for x in (a.get("_corr_notes") or [])]
     if cn and a.get("status") != "rejected":
         # v0.58, Т13в, п.2: то же, что в перечне корректировки и ТАБЛИЦЕ изменений
-        parts.append("⚠ КОРРЕКТИРОВКА ТОМОВ: " + "; ".join(cn) + " — согласуйте формулировки этих правок перед "
-                     "внесением в том")
+        hint = "" if issue and issue.complete else " — согласуйте формулировки этих правок перед внесением в том"
+        parts.append("⚠ КОРРЕКТИРОВКА ТОМОВ: " + "; ".join(cn) + hint)
     return ("\n\n" + "\n".join(parts)) if parts else ""
 
 
@@ -1718,6 +1734,9 @@ def _incomplete_note(a: dict) -> str:
 def _status_ru(a: dict) -> str:
     """Статус + пометки от флагов (Т8, C3): «принято · правка не завершена · числа без источника»."""
     st = _STATUS_RU.get(a.get("status", ""), a.get("status", ""))
+    issue = _issue(a)
+    if issue is not None:
+        return " · ".join([issue.summary, "Ответ — " + st] + [f for f in review_flags(a) if f != issue.summary])
     return " · ".join([st] + review_flags(a))
 
 
@@ -1739,6 +1758,9 @@ def _number_mark(a: dict) -> str:
 
 def _answer_body(a: dict) -> str:
     """Колонка «ОТВЕТ»: текст ответа, описание правки, ГДЕ/БЫЛО/СТАЛО/ПРИЛОЖИТЬ — с пометками (Т8)."""
+    issue = _issue(a)
+    if issue is not None:
+        return _issue_body(a, issue)
     ans = final_answer_text(a)
     corr = (a.get("correction") or "").strip()
     body = _mark_answer(ans, a) if ans else ""
@@ -1901,8 +1923,10 @@ def _out(project: str, out_path: str | Path | None, name: str) -> Path:
 
 
 def build_answers_table_docx(project: str, *, out_path: str | Path | None = None) -> Path:
-    rows, _bn = _delivery_rows(project)
+    return _write_answers_docx(project, out_path, *_delivery_rows(project))
 
+
+def _write_answers_docx(project, out_path, rows, _bn):
     doc = Document()
     set_default_font(doc, "Arial", 10)
     sec = doc.sections[0]
@@ -1959,10 +1983,12 @@ def build_answers_table_docx(project: str, *, out_path: str | Path | None = None
 
 # ─────────────────────────────── XLSX ───────────────────────────────
 def build_answers_table_xlsx(project: str, *, out_path: str | Path | None = None) -> Path:
+    return _write_answers_xlsx(project, out_path, *_delivery_rows(project))
+
+
+def _write_answers_xlsx(project, out_path, rows, _bn):
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-
-    rows, _bn = _delivery_rows(project)
 
     wb = Workbook()
     ws = wb.active
@@ -2027,6 +2053,212 @@ def build_all(project: str) -> dict[str, Path]:
         "docx": build_answers_table_docx(project),
         "xlsx": build_answers_table_xlsx(project),
     }
+
+
+@dataclass(frozen=True)
+class _Issue:
+    """Результат сверки для печати. Не сохраняется в ответах и не читается из JSON."""
+    complete: bool
+    summary: str
+    reason: str
+    parts: tuple[dict, ...]
+
+
+def _issue(a: dict) -> _Issue | None:
+    result = a.get("_issue")
+    return result if isinstance(result, _Issue) else None
+
+
+# Внесение может быть заявлено даже при пустом «стало». Только для исключения
+# «разъяснение без правки». У открытых замечаний предупреждение безусловно.
+_ISSUE_CLAIM = re.compile(
+    r"\b(?:внес(?:л[аио]?|енн(?:ая|ые|ый|ое))?|(?:отражен|включен|учтен|доработан|пересмотрен|устранен)[оаы]?|"
+    r"(?:устрани|исправи|измени|обнови|добави|дополни|доработа|пересмотре|переработа|актуализирова|"
+    r"(?:от|с)?корректирова|уточни|замени|пересчита)л[аио]?|"
+    r"(?:выполнен[аоы]?|выполнил[аи]?|произвел[аи]?)\s+(?:корректировк|правк|исправлен|изменен)\w*|"
+    r"(?:корректировк|исправлен|изменен|правк)\w*\s+(?:выполнен|произведен)[оаы]?)\b", re.I)
+
+
+# _has_claim считает «будет» перед глаголом признаком ещё не сделанной
+# правки. Здесь и обещание не должно превращаться в разъяснение без правки.
+_ISSUE_PROMISE = re.compile(
+    r"\b(?:внес(?:у|ем|ете?|ешь|ут)|(?:исправ|добав|обнов)(?:лю|им|ите?|ишь|ят)|"
+    r"(?:устран|измен|уточн|дополн|замен|отраз)(?:ю|им|ите?|ишь|ят)|"
+    r"(?:доработа|пересчита|переработа|(?:от|с)?корректиру)(?:ю|ем|ете?|ешь|ют)|"
+    r"буд(?:ет|ут)\s+(?:[а-я]+\s+){0,3}(?:исправлен|устранен|изменен|обновлен|доработан|переработан)[аоы]?|"
+    r"(?:обязу|планиру|гарантиру)(?:ю|ем|ет|ют)(?:сь|ся)?\s+(?:[а-я]+\s+){0,3}"
+    r"(?:внести|исправить|устранить|доработать|изменить|уточнить|дополнить|добавить|скорректировать))\b", re.I)
+
+
+def _explanation(a: dict) -> bool:
+    from ..pipeline.block1_answers import _EDIT_MADE_RX, _FUTURE_RX, _has_claim
+    text = final_answer_text(a)
+    return bool(text and not any(a.get(k) for k in (
+        "edit_shall", "edit_was", "edit_location", "correction", "volume_edits", "target_volumes",
+        "no_change", "answer_overclaims", "missing_data", "attachments", "requires_docs", "error",
+        "placements", "force_apply"))
+        and not calc_real(a) and not review_flags(a, any_status=True)
+        and not _ISSUE_PROMISE.search(text.casefold().replace("ё", "е"))
+        and not _has_claim(text, _EDIT_MADE_RX, _ACTIVE_EDIT_RX, _ISSUE_CLAIM, _FUTURE_RX))
+
+
+def _issue_decision(a: dict, decision, states: dict, meta: dict) -> _Issue:
+    """Подтверждённый фрагмент и решение по замечанию — независимые условия."""
+    from .changes_table import _filled_src_note, _loc_for_volume
+    from .docx_writer import _addressed_tokens
+
+    d = decision if isinstance(decision, dict) else {}
+    volumes = d.get("volumes")
+    reason = d.get("reason") if isinstance(d.get("reason"), str) else ""
+    reason = reason.strip()
+    approved = (d.get("complete") is True and a.get("status") in ("accepted", "edited")
+                and not a.get("no_change") and not meta.get("broken") and not meta.get("stale"))
+    if d.get("no_change") is True and volumes == {} and not states and _explanation(a):
+        if approved:
+            return _Issue(True, "Разъяснение проверено специалистом. Правка томов не требуется.", reason, ())
+        return _Issue(False, "⚠ Разъяснение пока не подтверждено специалистом.", reason, ())
+
+    if not isinstance(volumes, dict):
+        volumes = {}
+    specific = {}
+    common = {}
+    for part in volume_parts(a):
+        if part["volume"]:
+            specific[part["volume"]] = part
+        else:
+            common = part
+    tokens = list(dict.fromkeys(str(t) for t in (
+        *_addressed_tokens(a, set(volumes) | set(states)), *specific, *states, *volumes) if t))
+    if any(not isinstance(t, str) or not t.strip() or t != t.strip() for t in volumes):
+        approved = False
+    parts = []
+    missing = []
+    for token in tokens or [""]:
+        data = volumes.get(token)
+        data = data if isinstance(data, dict) else {}
+        state = states.get(token) or {}
+        evidence = {k: data.get(k) if isinstance(data.get(k), str) else ""
+                    for k in ("place", "filename", "before", "after", "reason")}
+        before, after = evidence["before"], evidence["after"]
+        kind = data.get("kind")
+        confirmed = bool(token and kind in ("manual", "auto") and not state.get("stale")
+                         and not meta.get("broken") and not meta.get("stale")
+                         and all(evidence[k].strip() for k in ("place", "filename", "after"))
+                         and (kind == "auto" or before.strip()) and before.strip() != after.strip())
+        if not confirmed:
+            missing.append(token)
+        part = specific.get(token, common)
+        loc = part.get("location") or a.get("edit_location") or ""
+        if token and not specific.get(token):
+            loc = state.get("location") or _loc_for_volume(str(loc), token) or loc
+        proposal = data.get("proposed") if isinstance(data.get("proposed"), str) else ""
+        planned = part.get("shall") or proposal or a.get("edit_shall") or a.get("correction") or ""
+        old = part.get("was", a.get("edit_was")) or ""
+        old_note = str(state.get("note") or "").strip()
+        if confirmed:
+            # Статус изменился, но основание прежнего решения и ссылки остаются.
+            old_note = re.sub(r"^(?:в разделе ручного размещения|текст оставлен для ручного размещения)[.;]?\s*",
+                              "", old_note, flags=re.I)
+            old_note = re.sub(r"\s*(?:[—:,]\s*|\bи\s+)?\b(?:внести|внесите) вручную(?: в нужный пункт)?\.?(?=;|$)",
+                              "", old_note, flags=re.I)
+        old_status = str(state.get("status") or "")
+        if old_status.startswith(("⚠", "✗")):
+            old_note = "Исходная проверка — " + old_status + ("\n" + old_note if old_note else "")
+        notes = [evidence["reason"].strip(), old_note, _filled_src_note(state), str(state.get("stale") or "")]
+        if confirmed:
+            status = ("Ручная правка подтверждена после сверки" if kind == "manual"
+                      else "Автоматическая запись подтверждена")
+        else:
+            status = "⚠ Внесение правки не подтверждено"
+        parts.append(dict(evidence, token=token, confirmed=confirmed, label=status,
+                          plan_location=_mark_unconfirmed(ru_sections(loc), a), plan_before=old,
+                          plan_after=mark_text(plain_md(planned), a),
+                          reason="\n".join(dict.fromkeys(n for n in notes if n))))
+    complete = bool(approved and not missing and not d.get("no_change"))
+    if complete:
+        summary = "Специалист подтвердил исполнение замечания по всем томам."
+    else:
+        summary = "⚠ Внесение правки не подтверждено по замечанию в целом."
+        if missing and missing != [""]:
+            summary += " Требуют сверки тома " + ", ".join(t for t in missing if t) + "."
+        elif not missing:
+            summary += " Подтверждение отдельных фрагментов не закрывает замечание."
+    return _Issue(complete, summary, reason, tuple(parts))
+
+
+def _issue_body(a: dict, issue: _Issue) -> str:
+    lines = [issue.summary]
+    if issue.reason and not issue.complete:
+        lines.append(issue.reason)
+    for p in issue.parts:
+        heading = f"Том {p['token']}. " if p["token"] else ""
+        lines.append(heading + p["label"] + ".")
+        if p["confirmed"]:
+            lines.append(f"Файл «{p['filename']}». {p['place']}")
+            if p["before"]:
+                lines.append(f"Было «{p['before']}»")
+            lines.append(f"В файле «{p['after']}»")
+        if p["reason"]:
+            lines.append("Основания и исходные пометки\n" + p["reason"])
+    text = _mark_answer(final_answer_text(a), a)
+    if text:
+        lines.append(text if issue.complete else "Черновик ответа для проверки\n«" + text + "»")
+    corr = str(a.get("correction") or "").strip()
+    if corr and corr not in final_answer_text(a):
+        lines.append("Описание предлагаемой правки\n«" + mark_text(corr, a) + "»")
+    if edit_incomplete(a) and _reason(a):
+        lines.append("Причина проверки исходного предложения\n" + _mark_unconfirmed(fkko_not_number(_reason(a)), a))
+    details = _edit_block(a)
+    if details:
+        lines.append("Исходное предложение и материалы проверки" + details)
+    return "\n\n".join(lines)
+
+
+def build_issue_documents(project: str, out_dir: Path, decisions: dict, *,
+                          answers: list[dict] | None = None) -> dict[str, Path]:
+    """Четыре документа из одного снимка, без перепроверки и перезаписи ответов."""
+    from .changes_table import _write_issue_changes
+    from .gaps import build_gaps_xlsx
+
+    data = _answers(project).get("answers", []) if answers is None else answers
+    states, fresh, meta = _delivery_statuses(project, data)
+    warning = str(meta.get("note") or "") if meta.get("broken") or meta.get("stale") else ""
+    rows = []
+    seen = set()
+    for original in data:
+        a = dict(_with_corr(original, fresh, meta=meta))
+        a.pop("_corr_unapplied", None)
+        number = str(a.get("number", ""))
+        if not number.strip() or number != number.strip() or number == "None" or number in seen:
+            raise ValueError(f"Пустой или повторяющийся номер замечания №{number}. Уточните нумерацию ответов.")
+        seen.add(number)
+        d = decisions.get(number) if isinstance(decisions, dict) else None
+        issue = _issue_decision(a, d, states.get(number) or {}, meta)
+        if isinstance(d, dict) and d.get("complete") is True and not issue.complete:
+            raise ValueError(f"Замечание №{number}. Решение расходится с данными проверки. {issue.summary}")
+        a["_issue"] = issue
+        rows.append(a)
+    dest = Path(out_dir)
+    name = re.sub(r'[\\/:*?"<>|]+', "_", project)
+    name = f"Ответы_на_замечания_{name}"
+    paths = {
+        "answers_docx": dest / (name + ".docx"),
+        "answers_xlsx": dest / (name + ".xlsx"),
+        "changes": dest / "ТАБЛИЦА_изменений.xlsx",
+        "gaps": dest / "ВЕДОМОСТЬ_недостающих_данных.xlsx",
+    }
+    # Даже если передали папку обычного экспорта, текущий комплект не затираем.
+    project_dirs = project_paths(project)
+    if dest.resolve() in (project_dirs["root"].resolve(), project_dirs["out"].resolve()):
+        raise ValueError("Для комплекта нужна отдельная папка. Рабочие документы не изменены.")
+    for path in paths.values():
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"Файл «{path.name}» уже существует. Выберите новую папку.")
+    _write_answers_docx(project, paths["answers_docx"], rows, warning)
+    _write_answers_xlsx(project, paths["answers_xlsx"], rows, warning)
+    _write_issue_changes(rows, paths["changes"], warning)
+    build_gaps_xlsx(project, out_path=paths["gaps"], answers=rows)
+    return paths
 
 
 def build_deliverables(project: str, out_dir: str | Path | None = None, *,
