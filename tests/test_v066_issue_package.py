@@ -1,5 +1,6 @@
 """Полный цикл отдельного комплекта без доступа к объектам пользователя."""
 from io import BytesIO
+import hashlib
 import json
 from pathlib import Path
 import zipfile
@@ -26,6 +27,7 @@ class Object:
         self.before = "Данные предварительные."
         self.after = "Данные согласованы."
         self.sources = [dict(file="Условия.docx", loc="стр. 1", snippet=self.after)]
+        self.seed_index()
         self.a = dict(number="7", remark="Уточните статус данных.", answer="Статус данных уточнён.",
                       status="accepted", sources=self.sources, edit_shall=self.after, edit_was=self.before, was_verified=True,
                       edit_location=", ".join(f"том {n}" for n in names), target_volumes=list(names))
@@ -44,6 +46,30 @@ class Object:
                        location="Том " + t, remark=self.a["remark"])
             self.rep["volumes"].append(dict(volume=f"Том {t}.docx", output=f.name, rows=[row]))
         self.save()
+
+    def seed_index(self):
+        """Для выпуска 0.67 одной ссылки недостаточно. Записываем реальный минимальный корпус."""
+        from pmoos.ingest.chunking import deterministic_id
+        from pmoos.retrieval.hybrid import HybridRetriever, _Corpus
+
+        src = self.sources[0]
+        name, loc, text = src["file"], src["loc"], src["snippet"]
+        doc = Document()
+        doc.add_paragraph(text)
+        buf = BytesIO()
+        doc.save(buf)
+        self.original = buf.getvalue()
+        sha = hashlib.sha256(text.encode()).hexdigest()
+        payload = dict(project=self.name, file=name, file_name=name, section="OOS", loc=loc, page_number=1,
+                       doc_sha=sha, chunk_index=0, text=text)
+        corpus = _Corpus(ids=[deterministic_id(name, loc, "0", text)], texts=[text],
+                         payloads=[payload], tokens=[text.lower().split()])
+        HybridRetriever._write_corpus(self.paths["root"] / "bm25_corpus.pkl", corpus)
+        self.info = dict(status="done", section="OOS", version="", chunks=1, doc_sha=sha,
+                         raw_sha=hashlib.sha256(self.original).hexdigest())
+        index = dict(status="done", files={name: self.info}, done_chunks=1)
+        self.paths["index_state"].write_text(json.dumps(index), "utf-8")
+        (self.paths["root"] / "content_sigs.json").write_text(json.dumps({name: {"doc_sha": sha}}), "utf-8")
 
     def save(self):
         self.paths["answers"].write_text(json.dumps(self.data), "utf-8")

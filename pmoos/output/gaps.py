@@ -72,7 +72,7 @@ def _requisite_needs(a: dict) -> list[str]:
 def collect_gaps(project: str, *, answers: list[dict] | None = None) -> dict[str, Any]:
     """Собрать реестр пробелов из ответов Блока 1."""
     from ..pipeline.block1_answers import load_answers
-    from .answers_table import mark_text, review_flags, ru_sections
+    from .answers_table import _issue, mark_text, review_flags, ru_sections
     from .answers_table import oos_volume_label as _vol_label     # v0.62 (A-07)
     rows: list[dict] = []
     if answers is None:
@@ -85,10 +85,14 @@ def collect_gaps(project: str, *, answers: list[dict] | None = None) -> dict[str
         md = (a.get("missing_data") or "").strip()
         if md:
             need.append(mark_text(md, a))
-        for x in (a.get("attachments") or []):
-            x = mark_text(str(x).strip(), a)
-            if x:
-                need.append(x)
+        issue = _issue(a)
+        if issue and (issue.attachments or issue.sources):
+            need.extend(item.line for item in (*issue.attachments, *issue.sources) if not item.verified)
+        else:
+            for x in (a.get("attachments") or []):
+                x = mark_text(str(x).strip(), a)
+                if x:
+                    need.append(x)
         # v0.63, круг 3 (решение по R63-05): реквизит «стало», которого нет в загруженных документах, но который эксперт
         # вписал сам или подтвердил («реквизит верен»), — тоже пробел: документ с ним надо приложить. Предупреждение о
         # таком реквизите есть во всех сдаточных — и здесь отдельной строкой
@@ -145,7 +149,7 @@ def build_gaps_xlsx(project: str, *, out_path: str | Path | None = None,
     """Ведомость недостающих данных в xlsx (по одной строке на пробел)."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
-    from .answers_table import save_xlsx, xl_text
+    from .answers_table import _issue, save_xlsx, xl_text
     g = collect_gaps(project) if answers is None else collect_gaps(project, answers=answers)
     wb = Workbook()
     ws = wb.active
@@ -182,6 +186,33 @@ def build_gaps_xlsx(project: str, *, out_path: str | Path | None = None,
     ws2.column_dimensions["A"].width = 42
     ws2.column_dimensions["B"].width = 12
     ws2.column_dimensions["C"].width = 12
+
+    # Подтверждённые файлы в число недостающих не входят. Здесь видна
+    # связь с требованием даже у разъяснений без отдельной правки тома.
+    details = []
+    for a in answers or []:
+        issue = _issue(a)
+        if issue is None:
+            continue
+        for kind, items in (("Приложение", issue.attachments),
+                            ("Первоисточник (в комплект не входит)", issue.sources)):
+            for item in items:
+                details.append((str(a["number"]), kind, item.title, item.status))
+    if details:
+        refs = wb.create_sheet("Приложения и источники")
+        refs.append(["№ замечания", "Вид документа", "Требование или ссылка", "Результат проверки и файл в комплекте"])
+        for c in refs[1]:
+            c.font = Font(bold=True, color="FFFFFF", size=10)
+            c.fill = head_fill
+        for record in details:
+            refs.append([xl_text(value) for value in record])
+        for col, width in zip("ABCD", (14, 30, 65, 60)):
+            refs.column_dimensions[col].width = width
+        for row in refs.iter_rows():
+            for c in row:
+                c.alignment = Alignment(vertical="top", wrap_text=True)
+        refs.freeze_panes = "A2"
+        refs.auto_filter.ref = refs.dimensions
 
     out = Path(out_path) if out_path else (
         project_paths(project)["out"] / "ВЕДОМОСТЬ_недостающих_данных.xlsx")

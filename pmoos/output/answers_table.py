@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import bisect
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -123,8 +124,11 @@ _SRC_SEC_RX = re.compile(r"(раздел:?\s+)([A-Z]{2,6})(?=[;,\s)]|$)")
 
 
 def _sources_ru(a: dict) -> str:
+    issue = _issue(a)
+    if issue and issue.sources:
+        return "\n".join(s.line for s in issue.sources) + "\nПервоисточники в комплект не входят."
     lines = source_ref_lines(a)
-    if _issue(a) is not None:
+    if issue is not None:
         # В обычном экспорте три ссылки, в комплекте сохраняем все источники.
         sources = a.get("sources") or []
         for source in sources[3:]:
@@ -1637,7 +1641,7 @@ def _edit_block(a: dict) -> str:
             parts.append(f"БЫЛО: «{a['edit_was']}»")
         if a.get("edit_shall"):
             parts.append(f"{proposed}: «{mark_text(plain_md(str(a['edit_shall'])), a)}»")
-    if a.get("attachments"):
+    if a.get("attachments") and not (issue and issue.attachments):
         parts.append("ПРИЛОЖИТЬ: " + "; ".join(mark_text(str(x), a) for x in a["attachments"]))
     if a.get("missing_data"):
         # v0.58b (Т13, п. 3): «данных нет», а в источниках ответа они есть (№12, 44) — пометка прямо здесь
@@ -2056,12 +2060,25 @@ def build_all(project: str) -> dict[str, Path]:
 
 
 @dataclass(frozen=True)
+class _Material:
+    title: str
+    verified: bool
+    status: str
+
+    @property
+    def line(self) -> str:
+        return f"{self.title} — {self.status}"
+
+
+@dataclass(frozen=True)
 class _Issue:
     """Результат сверки для печати. Не сохраняется в ответах и не читается из JSON."""
     complete: bool
     summary: str
     reason: str
     parts: tuple[dict, ...]
+    attachments: tuple[_Material, ...] = ()
+    sources: tuple[_Material, ...] = ()
 
 
 def _issue(a: dict) -> _Issue | None:
@@ -2090,19 +2107,145 @@ _ISSUE_PROMISE = re.compile(
     r"(?:внести|исправить|устранить|доработать|изменить|уточнить|дополнить|добавить|скорректировать))\b", re.I)
 
 
-def _explanation(a: dict) -> bool:
+def _title_key(title: str) -> str:
+    return " ".join(title.split())
+
+
+def issue_attachment_titles(a: dict, rows: list[dict]) -> list[str]:
+    """Требования одного замечания из ответа и всех его томов, в исходном порядке.
+
+    В перечне неподтверждённый реквизит уже заменён заглушкой. Воспроизводим
+    эту замену только для сравнения. Разные реквизиты под одной заглушкой
+    не дают права отождествить два документа.
+    """
+    from .common import clean_ctrl
+    from .docx_writer import _defuse_requisites
+
+    titles = {}
+    aliases = {}
+    entities = [str(x) for x in a.get("unsupported_entities_att") or [] if str(x).strip()]
+    for raw in a.get("attachments") or []:
+        title = str(raw).strip()
+        key = _title_key(title)
+        if not key or key in titles:
+            continue
+        titles[key] = title
+        rendered = clean_ctrl(title)
+        if entities:
+            rendered = _defuse_requisites(rendered, entities)[0]
+        alias = _title_key(mark_text(rendered, a, numbers=False))
+        aliases.setdefault(alias, set()).add(key)
+    for row in rows:
+        for raw in row.get("attachments") or []:
+            title = str(raw).strip()
+            key = _title_key(title)
+            if key and key not in titles and len(aliases.get(key, ())) != 1:
+                titles[key] = title
+    return list(titles.values())
+
+
+def _included(item: dict) -> bool:
+    """Разрешён только проверенный файл текущего комплекта с относительным путём."""
+    if not isinstance(item, dict) or item.get("verified") is not True or item.get("available") is not True:
+        return False
+    if type(item.get("size")) is not int or item["size"] <= 0:
+        return False
+    if not all(isinstance(item.get(k), str) and item[k].strip()
+               for k in ("slot", "title", "name", "filename", "sha256", "comment")):
+        return False
+    return bool(re.fullmatch(r'Приложения/[^\\/:*?"<>|\x00-\x1f]+(?<![ .])', item["filename"])
+                and re.fullmatch(r"[a-fA-F0-9]{64}", item["sha256"]))
+
+
+def _all_included(a: dict, attachments: list[dict]) -> bool:
+    if not attachments or not all(_included(item) for item in attachments):
+        return False
+    titles = {_title_key(item["title"]) for item in attachments}
+    slots = {item["slot"] for item in attachments}
+    return (len(titles) == len(slots) == len(attachments)
+            and all(_title_key(str(x)) in titles for x in a.get("attachments") or [] if str(x).strip()))
+
+
+def issue_needs_data(a: dict, attachments: list[dict]) -> bool:
+    """Выпуск не снимает независимый запрос исходных данных после добавления файла."""
+    text = final_answer_text(a)
+    if (str(a.get("missing_data") or "").strip() or needs_data(a)
+            or text.lstrip().casefold().startswith("требуется") or _NO_DATA_RX.search(text)):
+        return True
+    if a.get("attachments") or attachments:
+        return not _all_included(a, attachments)
+    return bool(a.get("requires_docs"))
+
+
+def _explanation(a: dict, *, attachments: list[dict] | None = None) -> bool:
     from ..pipeline.block1_answers import _EDIT_MADE_RX, _FUTURE_RX, _has_claim
     text = final_answer_text(a)
-    return bool(text and not any(a.get(k) for k in (
+    return bool(text and not issue_needs_data(a, attachments or []) and not any(a.get(k) for k in (
         "edit_shall", "edit_was", "edit_location", "correction", "volume_edits", "target_volumes",
-        "no_change", "answer_overclaims", "missing_data", "attachments", "requires_docs", "error",
+        "no_change", "answer_overclaims", "missing_data", "error",
         "placements", "force_apply"))
         and not calc_real(a) and not review_flags(a, any_status=True)
         and not _ISSUE_PROMISE.search(text.casefold().replace("ё", "е"))
         and not _has_claim(text, _EDIT_MADE_RX, _ACTIVE_EDIT_RX, _ISSUE_CLAIM, _FUTURE_RX))
 
 
-def _issue_decision(a: dict, decision, states: dict, meta: dict) -> _Issue:
+def _attachment_statuses(a: dict, rows: list[dict], attachments: list[dict]) -> tuple[_Material, ...]:
+    """Даже при неполном решении печатаем каждое требование из сырого перечня."""
+    titles = {_title_key(t): t for t in issue_attachment_titles(a, rows)}
+    by_title = {}
+    counts = Counter()
+    for item in attachments:
+        title = item.get("title") if isinstance(item, dict) else None
+        if not isinstance(title, str) or not title.strip():
+            continue
+        key = _title_key(title)
+        titles.setdefault(key, title)
+        by_title.setdefault(key, []).append(item)
+        counts[str(item.get("slot"))] += 1
+    result = []
+    for key, title in titles.items():
+        matches = by_title.get(key, [])
+        item = matches[0] if len(matches) == 1 else {}
+        ok = _included(item) and counts[item["slot"]] == 1
+        if ok:
+            status = "Включено в комплект — " + item["filename"]
+        else:
+            why = str(item.get("reason") or "").strip() if item.get("verified") is not True else ""
+            status = "⚠ Приложение не включено. " + (why or "Нет подтверждённого файла этого выпуска.")
+        result.append(_Material(mark_text(title, a), ok, status))
+    return tuple(result)
+
+
+def _source_statuses(a: dict, sources: list[dict]) -> tuple[_Material, ...]:
+    """Статус привязан ко всей ссылке, включая выдержку, а не только к имени."""
+    original = a.get("sources") or []
+    if not original:
+        return (_Material("Первоисточник", False, "⚠ Не указан. Нужны файл, место и выдержка."),)
+    result = []
+    for idx, raw in enumerate(original):
+        src = raw if isinstance(raw, dict) else {}
+        key = (src.get("file"), src.get("loc"), src.get("snippet") or src.get("text"))
+        ref = source_ref_lines({"sources": [src]})[0]
+        ref = _SRC_SEC_RX.sub(lambda m: m.group(1) + _SEC_RU_ALL.get(m.group(2), m.group(2)), ref)
+        item = sources[idx] if idx < len(sources) and isinstance(sources[idx], dict) else {}
+        same = (all(isinstance(v, str) and v.strip() for v in key)
+                and key == tuple(item.get(k) for k in ("file", "loc", "text")))
+        ok = (same and item.get("verified") is True
+              and all(isinstance(item.get(k), str) for k in ("proof", "reason", "sha256"))
+              and (not item["sha256"] or bool(re.fullmatch(r"[a-fA-F0-9]{64}", item["sha256"]))))
+        if ok:
+            status = "Первоисточник проверен"
+        else:
+            reason = str(item.get("reason") or "").strip() if same and item.get("verified") is not True else ""
+            status = "⚠ Первоисточник не проверен. " + (reason or "Сверьте файл, место и выдержку.")
+        result.append(_Material(ref, ok, status))
+    if len(sources) > len(original):
+        result.append(_Material("Первоисточники", False, "⚠ Список сверки не совпадает с ответом."))
+    return tuple(result)
+
+
+def _issue_decision(a: dict, decision, states: dict, meta: dict, *,
+                    rows: list[dict], check_materials: bool) -> _Issue:
     """Подтверждённый фрагмент и решение по замечанию — независимые условия."""
     from .changes_table import _filled_src_note, _loc_for_volume
     from .docx_writer import _addressed_tokens
@@ -2113,10 +2256,19 @@ def _issue_decision(a: dict, decision, states: dict, meta: dict) -> _Issue:
     reason = reason.strip()
     approved = (d.get("complete") is True and a.get("status") in ("accepted", "edited")
                 and not a.get("no_change") and not meta.get("broken") and not meta.get("stale"))
-    if d.get("no_change") is True and volumes == {} and not states and _explanation(a):
-        if approved:
-            return _Issue(True, "Разъяснение проверено специалистом. Правка томов не требуется.", reason, ())
-        return _Issue(False, "⚠ Разъяснение пока не подтверждено специалистом.", reason, ())
+    attachments = d.get("attachments") if isinstance(d.get("attachments"), list) else []
+    sources = d.get("sources") if isinstance(d.get("sources"), list) else []
+    files = _attachment_statuses(a, rows, attachments)
+    refs = _source_statuses(a, sources) if check_materials or files else ()
+    if refs:
+        if (issue_needs_data(a, attachments) or not all(item.verified for item in (*files, *refs))
+                or a.get("needs_ai") or source_warning(a) or a.get("inactive_sources")):
+            approved = False
+    if (d.get("no_change") is True and volumes == {} and not states
+            and _explanation(a, attachments=attachments)):
+        summary = ("Разъяснение проверено специалистом. Правка томов не требуется." if approved
+                   else "⚠ Разъяснение пока не подтверждено специалистом.")
+        return _Issue(approved, summary, reason, (), files, refs)
 
     if not isinstance(volumes, dict):
         volumes = {}
@@ -2183,13 +2335,15 @@ def _issue_decision(a: dict, decision, states: dict, meta: dict) -> _Issue:
             summary += " Требуют сверки тома " + ", ".join(t for t in missing if t) + "."
         elif not missing:
             summary += " Подтверждение отдельных фрагментов не закрывает замечание."
-    return _Issue(complete, summary, reason, tuple(parts))
+    return _Issue(complete, summary, reason, tuple(parts), files, refs)
 
 
 def _issue_body(a: dict, issue: _Issue) -> str:
     lines = [issue.summary]
     if issue.reason and not issue.complete:
         lines.append(issue.reason)
+    if issue.attachments:
+        lines.append("Приложения\n" + "\n".join(item.line for item in issue.attachments))
     for p in issue.parts:
         heading = f"Том {p['token']}. " if p["token"] else ""
         lines.append(heading + p["label"] + ".")
@@ -2225,6 +2379,14 @@ def build_issue_documents(project: str, out_dir: Path, decisions: dict, *,
     warning = str(meta.get("note") or "") if meta.get("broken") or meta.get("stale") else ""
     rows = []
     seen = set()
+    # До версии 0.67 интерфейс передавал только решения по томам.
+    check_materials = isinstance(decisions, dict) and any(
+        isinstance(d, dict) and ("sources" in d or "attachments" in d) for d in decisions.values())
+    reports = {}
+    for volume in (meta.get("report") or {}).get("volumes") or []:
+        for report_row in volume.get("rows") or []:
+            if isinstance(report_row, dict) and report_row.get("attachments"):
+                reports.setdefault(str(report_row.get("number")), []).append(report_row)
     for original in data:
         a = dict(_with_corr(original, fresh, meta=meta))
         a.pop("_corr_unapplied", None)
@@ -2233,9 +2395,11 @@ def build_issue_documents(project: str, out_dir: Path, decisions: dict, *,
             raise ValueError(f"Пустой или повторяющийся номер замечания №{number}. Уточните нумерацию ответов.")
         seen.add(number)
         d = decisions.get(number) if isinstance(decisions, dict) else None
-        issue = _issue_decision(a, d, states.get(number) or {}, meta)
+        issue = _issue_decision(a, d, states.get(number) or {}, meta,
+                                rows=reports.get(number, []), check_materials=check_materials)
         if isinstance(d, dict) and d.get("complete") is True and not issue.complete:
-            raise ValueError(f"Замечание №{number}. Решение расходится с данными проверки. {issue.summary}")
+            failed = next((item.line for item in (*issue.attachments, *issue.sources) if not item.verified), "")
+            raise ValueError(f"Замечание №{number}. Решение расходится с данными проверки. {failed or issue.summary}")
         a["_issue"] = issue
         rows.append(a)
     dest = Path(out_dir)

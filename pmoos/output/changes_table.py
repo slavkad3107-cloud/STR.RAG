@@ -212,6 +212,13 @@ def _write_issue_changes(answers: list[dict], out_path: Path, warning: str) -> P
         issue = _issue(a)
         assert issue is not None
         why = _mark_unconfirmed(fkko_not_number(_reason(a)), a) if edit_incomplete(a) else ""
+        files = "\n".join(item.line for item in issue.attachments)
+        if files and not issue.parts:
+            # Приложения к разъяснению не означают, что в том внесена правка.
+            rows.append(dict(number=str(a.get("number", "")), location="Разъяснение без правки томов",
+                             was="", shall="", plan_before="", plan_after="", sources=_sources_ru(a),
+                             attachments=files, flags=review_flags(a), status=a.get("status", "proposed"),
+                             issue_status=_status_ru(a), reason=issue.reason))
         for part in issue.parts:
             confirmed = part["confirmed"]
             place = part["place"] if confirmed else part["plan_location"]
@@ -223,8 +230,7 @@ def _write_issue_changes(answers: list[dict], out_path: Path, warning: str) -> P
                 number=str(a.get("number", "")), location=address, was=part["before"] if confirmed else "",
                 shall=part["after"] if confirmed else "", plan_before=part["plan_before"],
                 plan_after=part["plan_after"], sources=_sources_ru(a),
-                attachments="; ".join(mark_text(str(x), a) for x in a.get("attachments") or []),
-                status=a.get("status", "proposed"), flags=review_flags(a),
+                attachments=files, status=a.get("status", "proposed"), flags=review_flags(a),
                 issue_status=_status_ru(a) + "\n" + part["label"],
                 calc_task=mark_text(str(a.get("calc_task") or "").strip(), a), reason=reason,
             ))
@@ -248,7 +254,7 @@ def _write_changes_xlsx(rows: list[dict], out: Path, sw: str, *, issue: bool = F
                "СТАЛО (новая редакция)", "Приложить", "Статус", "Задание расчётчику",
                "Что сделать (правка не завершена)"]
     if issue:
-        headers[1:4] = ["Том, место и файл", "Было в файле", "В файле после сверки"]
+        headers[1:5] = ["Том, место и файл", "Было в файле", "В файле после сверки", "Приложения к замечанию"]
         headers[7:] = ["Основания и исходные пометки", "Было по предложению", "Предложено в ответе", "Источник"]
     ws.append(headers)
     head_fill = PatternFill("solid", fgColor="1F4E79")

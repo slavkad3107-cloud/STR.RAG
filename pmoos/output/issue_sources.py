@@ -1,0 +1,419 @@
+"""Проверка использованных цитат по локальному корпусу выдачи. Без запуска поиска и записи в базу."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+from collections import defaultdict
+from functools import lru_cache
+from pathlib import Path
+from struct import unpack_from
+
+from ..ingest.chunking import deterministic_id
+from ..paths import check_directory, is_link_like, project_slug, valid_component
+from .docx_compare import _cuts_token
+
+_CACHE = "bm25_corpus.pkl"
+_SIGS = "content_sigs.json"
+_BAD_INDEX = "Индекс не готов или повреждён. Завершите индексацию и проверьте документы."
+_BAD_CACHE = "Локальный корпус поиска отсутствует или повреждён. Обновите индекс и повторите проверку."
+_BAD_EDITION = "В локальном индексе не подтверждена текущая редакция документа."
+_BAD_FILE = "Проверьте имя и путь документа в объекте."
+_BAD_UPLOAD = "Исходник в загрузках пуст, изменился или не соответствует контрольной сумме индекса."
+_SHA = re.compile(r"[0-9a-fA-F]{64}")
+
+
+class _Unconfirmed(ValueError):
+    """Только подготовленное сообщение можно показывать в комплекте."""
+
+
+def _check(ok, message=_BAD_CACHE):
+    if not ok:
+        raise _Unconfirmed(message)
+
+
+def _records(data: bytes):
+    """Только примитивы формата HybridRetriever._write_corpus, протоколы 4 и 5.
+
+    Не вызываем pickle.load, импорт классов или конструкторы из архива. Разрешены
+    лишь списки, словари со строковыми ключами, числа, строки, bool и None.
+    Новые команды не исполняются. Ссылок на контейнеры и циклов в этих данных нет.
+    """
+    _check(data[:2] in (b"\x80\x04", b"\x80\x05"))
+    values, memo, marks = [], [], []
+    i, end, size = 2, 0, len(data)
+    while i < size:
+        op = data[i:i+1]
+        i += 1
+        if op == b"j":  # LONG_BINGET
+            values.append(memo[unpack_from("<I", data, i)[0]])
+            i += 4
+            _check(not isinstance(values[-1], (list, dict)))
+        elif op == b"h":
+            values.append(memo[data[i]])
+            i += 1
+            _check(not isinstance(values[-1], (list, dict)))
+        elif op == b"\x94":  # MEMOIZE
+            memo.append(values[-1])
+        elif op in (b"\x8c", b"X", b"\x8d"):  # SHORT_BINUNICODE, BINUNICODE, BINUNICODE8
+            width = 1 if op == b"\x8c" else 4 if op == b"X" else 8
+            n = int.from_bytes(data[i:i+width], "little")
+            i += width
+            _check(i + n <= size)
+            values.append(data[i:i+n].decode("utf-8"))
+            i += n
+        elif op == b"(":
+            marks.append(len(values))
+        elif op == b"]":
+            values.append([])
+        elif op == b"}":
+            values.append({})
+        elif op in (b"e", b"a"):  # APPENDS / APPEND
+            start = marks.pop() if op == b"e" else len(values) - 1
+            _check(start > 0 and isinstance(values[start-1], list))
+            values[start-1].extend(values[start:])
+            del values[start:]
+        elif op in (b"u", b"s"):  # SETITEMS / SETITEM
+            start = marks.pop() if op == b"u" else len(values) - 2
+            _check(start > 0 and isinstance(values[start-1], dict) and (len(values)-start) % 2 == 0)
+            target = values[start-1]
+            for j in range(start, len(values), 2):
+                k = values[j]
+                _check(isinstance(k, str) and k not in target)
+                target[k] = values[j+1]
+            del values[start:]
+        elif op in (b"K", b"M", b"J", b"G"):
+            fmt = {b"K": "<B", b"M": "<H", b"J": "<i", b"G": ">d"}[op]
+            values.append(unpack_from(fmt, data, i)[0])
+            i += {b"K": 1, b"M": 2, b"J": 4, b"G": 8}[op]
+        elif op in (b"\x88", b"\x89", b"N"):
+            values.append(None if op == b"N" else op == b"\x88")
+        elif op == b"\x95":  # FRAME
+            _check(not end)
+            end = i + 8 + unpack_from("<Q", data, i)[0]
+            _check(end <= size)
+            i += 8
+        elif op == b".":
+            _check(i == size and len(values) == 1 and not marks and isinstance(values[0], dict))
+            return values[0]
+        else:
+            raise _Unconfirmed(_BAD_CACHE)
+        if end:
+            _check(i <= end)
+            if i == end:
+                end = 0
+    raise _Unconfirmed(_BAD_CACHE)
+
+
+def _root(project):
+    # project_paths может создавать папки и восстанавливать незаконченный
+    # переезд индекса. Проверка только читает и при таком переходе отказывает.
+    from ..projects import check_project_owner
+    env = os.environ.get("PMOOS_DATA_DIR", "").strip()
+    base = Path(env).expanduser() if env else Path.home() / ".pmoos-rag"
+    slug = project_slug(project)
+    folder = base / "projects" / slug
+    check_directory(folder.parent)
+    check_directory(folder)
+    _check(folder.is_dir(), _BAD_INDEX)
+    check_project_owner(project, slug)
+    check_directory(base / "qdrant")
+    _check(not _ordinary(base / "qdrant" / ".reindex-pending.json"), _BAD_INDEX)
+    return folder
+
+
+def _ordinary(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    _check(stat.S_ISREG(info.st_mode) and not is_link_like(info), _BAD_FILE)
+    return True
+
+
+def _hash(path):
+    if not _ordinary(path):
+        return ""
+    sha = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def _read_json(path):
+    if not _ordinary(path):
+        return {}
+    obj = json.loads(path.read_text(encoding="utf-8-sig"))
+    _check(isinstance(obj, dict), _BAD_INDEX)
+    return obj
+
+
+def _relative(name):
+    _check(isinstance(name, str) and name.strip(), _BAD_FILE)
+    path = name.replace("\\", "/")
+    _check(all(valid_component(part) for part in path.split("/")), _BAD_FILE)
+    return path
+
+
+def _upload(root, name):
+    path = root / "tmp_uploads"
+    for part in _relative(name).split("/"):
+        check_directory(path)
+        path /= part
+    return path
+
+
+def _sources(answer):
+    if not isinstance(answer, dict):
+        return []
+    sources = answer.get("sources") or []
+    return sources if isinstance(sources, list) else [None]
+
+
+def input_stamp(project: str, answers: list[dict]) -> str:
+    """Отпечаток корпуса, подписей содержимого и самих исходников, включая исчезновение или появление."""
+    try:
+        folder = _root(project)
+        entries = [(name, _hash(folder / name)) for name in (_CACHE, _SIGS)]
+    except Exception:
+        entries = [("индекс", "недоступен")]
+    else:
+        files = {s["file"] for a in answers for s in _sources(a)
+                 if isinstance(s, dict) and isinstance(s.get("file"), str)}
+        for name in sorted(files):
+            try:
+                digest = _hash(_upload(folder, name))
+            except Exception:
+                digest = "недоступен"
+            entries.append((name, digest))
+    return hashlib.sha256(json.dumps([project, entries], sort_keys=True).encode()).hexdigest()
+
+
+def _plain(text):
+    return " ".join(text.split()) if isinstance(text, str) else ""
+
+
+@lru_cache(maxsize=1)
+def _corpus(path: Path, sha: str):
+    """Ключ включает полное содержимое. После чтения не храним поисковые токены."""
+    _check(sha and path.stat().st_size <= 512 * 1024**2)
+    raw = path.read_bytes()
+    _check(hashlib.sha256(raw).hexdigest() == sha)
+    data = _records(raw)
+    count = data.get("count")
+    _check(type(count) is int and count > 0 and all(
+        isinstance(data.get(k), list) and len(data[k]) == count for k in ("texts", "ids", "payloads")))
+    _check(not data.get("tokens") or isinstance(data["tokens"], list) and len(data["tokens"]) == count)
+    groups = defaultdict(list)
+    for cid, text, pl in zip(data["ids"], data["texts"], data["payloads"]):
+        _check(isinstance(pl, dict))
+        groups[_relative(pl.get("file"))].append((cid, text, pl))
+    return dict(groups)
+
+
+def _editions(folder, excluded):
+    disabled = {_relative(name).casefold() for name in excluded}
+    # Не полагаемся на молчаливый возврат пустого множества, если версии повреждены.
+    version_data = _read_json(folder / "versions.json")
+    groups = version_data.get("groups", {})
+    _check(isinstance(groups, dict), _BAD_EDITION)
+    for group in groups.values():
+        versions = group.get("versions", [])
+        _check(isinstance(versions, list), _BAD_EDITION)
+        if not versions:
+            continue
+        choices = [_relative(v["file"]).casefold() for v in versions if v.get("is_current") is True]
+        current = group.get("current_file")
+        if current:
+            current = _relative(current).casefold()
+        for v in versions:
+            name = _relative(v["file"]).casefold()
+            if ((current and name != current) or v.get("is_current") is False
+                    or len(versions) > 1 and choices != [name]):
+                disabled.add(name)
+    return disabled
+
+
+def _index(project, index, excluded):
+    root = _root(project)
+    _check(isinstance(index, dict) and index.get("status") == "done" and not index.get("error")
+           and isinstance(index.get("files"), dict) and index["files"], _BAD_INDEX)
+    state = root / "index_state.json"
+    _check(_ordinary(state), _BAD_INDEX)
+    stored = _read_json(state)
+    _check(all(stored.get(k) == index.get(k) for k in ("files", "status", "index_generation"))
+           and not stored.get("error"), _BAD_INDEX)
+    disabled = _editions(root, excluded)
+    files = {}
+    seen = set()
+    for name, info in index["files"].items():
+        name = _relative(name)
+        _check(name.casefold() not in seen and isinstance(info, dict), _BAD_INDEX)
+        seen.add(name.casefold())
+        files[name] = info
+    try:
+        corpus = _corpus(root / _CACHE, _hash(root / _CACHE))
+    except Exception as exc:
+        raise _Unconfirmed(_BAD_CACHE) from exc
+    return root, files, corpus, disabled, _read_json(root / _SIGS)
+
+
+def _sha(value):
+    return value.lower() if isinstance(value, str) and _SHA.fullmatch(value) else ""
+
+
+def _document(project, name, context):
+    root, files, corpus, disabled, sigs = context
+    _check(name.casefold() not in disabled and name.split("/")[-1].casefold() not in disabled,
+           "Эта редакция документа отключена. Найдите источник в текущей редакции.")
+    info = files.get(name)
+    _check(info and info.get("status") == "done" and not info.get("error")
+           and type(info.get("chunks")) is int and info["chunks"] > 0,
+           "Документ не найден среди успешно проиндексированных файлов.")
+    expected = _sha(info.get("raw_sha"))
+    _check(not info.get("raw_sha") or expected, _BAD_EDITION)
+    try:
+        upload = _upload(root, name)
+        exists = _ordinary(upload)
+        if exists:
+            _check(expected and upload.stat().st_size and _hash(upload) == expected, _BAD_UPLOAD)
+    except Exception as exc:
+        raise _Unconfirmed(_BAD_UPLOAD) from exc
+
+    chunks = corpus.get(name, [])
+    _check(chunks, "Документ отсутствует в локальном корпусе поиска.")
+    _check(len(chunks) == info["chunks"], "Число фрагментов документа в корпусе и индексе не совпадает.")
+    basename = name.split("/")[-1]
+    sig = sigs.get(basename, {})
+    _check(isinstance(sig, dict), _BAD_EDITION)
+    # Подпись сохраняется по имени файла без папки. При двух одноимённых
+    # файлах она не даёт однозначной связи с полной редакцией.
+    if sum(f.split("/")[-1].casefold() == basename.casefold() for f in files) > 1:
+        sig = {}
+    wanted = {v for v in (sig.get("doc_sha"), info.get("doc_sha")) if v}
+    _check(len(wanted) <= 1 and all(_sha(v) for v in wanted), _BAD_EDITION)
+    fingerprint = _sha(next(iter(wanted), ""))
+    positions, locations = set(), defaultdict(list)
+    for cid, text, pl in chunks:
+        idx, loc = pl.get("chunk_index"), pl.get("loc")
+        _check(type(idx) is int and 0 <= idx < len(chunks) and idx not in positions
+               and isinstance(text, str) and text.strip() and pl.get("text", text) == text
+               and isinstance(loc, str) and loc.strip() and not pl.get("error")
+               and pl.get("project") == project and pl.get("file_name", basename) == basename
+               and cid == deterministic_id(pl["file"], loc, str(idx), text), _BAD_EDITION)
+        positions.add(idx)
+        if pl.get("raw_sha"):
+            _check(expected and _sha(pl["raw_sha"]) == expected, _BAD_EDITION)
+        # raw_sha — отпечаток исходных байтов. doc_sha — отпечаток извлечённого
+        # текста. Они не взаимозаменяемы даже при одинаковом имени файла.
+        doc_sha = _sha(pl.get("doc_sha"))
+        _check(doc_sha and (doc_sha == fingerprint if wanted else bool(pl.get("raw_sha"))), _BAD_EDITION)
+        if not fingerprint:
+            fingerprint = doc_sha
+        _check(doc_sha == fingerprint and (not info.get("section") or pl.get("section") == info["section"])
+               and (not pl.get("version") or pl["version"] == info.get("version")), _BAD_EDITION)
+        page = re.search(r"\d+", loc)
+        if page and pl.get("page_number") is not None:
+            _check(str(pl["page_number"]) == str(int(page[0])), _BAD_EDITION)
+        locations[loc.strip()].append((cid, _plain(text), pl))
+    return locations, info, fingerprint, exists
+
+
+def _contains(text, snippet):
+    # _center_snippet обрезает окно слева и справа, затем интерфейс оставляет
+    # первые 300 знаков. Многоточие внутри цитаты никогда не означает пропуск.
+    quoted = _plain(snippet.strip().removeprefix("…").removesuffix("…"))
+    if not quoted or not any(c.isalnum() for c in quoted):
+        return False
+    start = text.find(quoted)
+    while start >= 0:
+        end = start + len(quoted)
+        if not _cuts_token(text, start, end):
+            return True
+        if len(snippet) == 300:
+            # В окне выдачи последнее слово обычно обрезано до 300-го символа.
+            if snippet.startswith("…") or not _cuts_token(text[:end], start, end):
+                return True
+        start = text.find(quoted, start + 1)
+    return False
+
+
+def _verify(source, item, document):
+    places, info, fingerprint, exists = document
+    _check(not source.get("error") and source.get("verified") is not False
+           and source.get("status") not in ("error", "deleted", "skipped", "empty"),
+           "В источнике уже отмечена ошибка. Проверьте его заново.")
+    for field in ("raw_sha", "sha256"):
+        if source.get(field):
+            _check(item["sha256"] and _sha(source[field]) == item["sha256"], _BAD_EDITION)
+    if source.get("doc_sha"):
+        _check(_sha(source["doc_sha"]) == fingerprint, _BAD_EDITION)
+    if source.get("version"):
+        _check(source["version"] == info.get("version"), _BAD_EDITION)
+    loc = item["loc"].strip()
+    _check(loc and loc in places, "Указанное место не найдено в этом документе локального индекса.")
+    _check(item["text"].strip(), "Нет выдержки, которую можно сверить с документом.")
+    for cid, text, pl in places[loc]:
+        if (source.get("section") and source["section"] != pl.get("section")
+                or source.get("chunk_id") and source["chunk_id"] != cid
+                or source.get("chunk_index") is not None and source["chunk_index"] != pl["chunk_index"]
+                or source.get("page_number") is not None and str(source["page_number"]) != str(pl.get("page_number"))):
+            continue
+        if _contains(text, item["text"]):
+            item.update(verified=True, proof=(
+                "Совпали редакция, место и текст в локальном индексе. "
+                + ("Контрольная сумма исходного файла проверена." if exists else
+                   "Исходный файл в загрузках не хранится.")))
+            return
+    raise _Unconfirmed("Выдержка не подтверждена в указанном месте этой редакции документа.")
+
+
+def inspect_sources(project: str, answers: list[dict], index: dict, excluded: set[str]) -> dict[str, list[dict]]:
+    """По одному результату на использованный источник. Обычная выдача поиска сюда не входит."""
+    result = {str(a.get("number", "")): [] for a in answers}
+    if not any(_sources(a) for a in answers):
+        return result
+    unavailable = ""
+    try:
+        context = _index(project, index, excluded)
+    except _Unconfirmed as exc:
+        unavailable = str(exc)
+    except Exception:
+        unavailable = _BAD_INDEX
+    files = index.get("files") if isinstance(index, dict) else {}
+    names = {f.replace("\\", "/"): v for f, v in files.items()
+             if isinstance(f, str) and isinstance(v, dict)} if isinstance(files, dict) else {}
+    documents = {}
+    for answer in answers:
+        for value in _sources(answer):
+            source = value if isinstance(value, dict) else {}
+            snippet = source.get("snippet") or source.get("text")
+            name = source.get("file") if isinstance(source.get("file"), str) else ""
+            loc = source.get("loc") if isinstance(source.get("loc"), str) else ""
+            info = names.get(name.replace("\\", "/"), {})
+            item = dict(file=name, loc=loc, text=snippet if isinstance(snippet, str) else "",
+                        verified=False, reason=unavailable, sha256=_sha(info.get("raw_sha")), proof="")
+            result[str(answer.get("number", ""))].append(item)
+            if unavailable:
+                continue
+            try:
+                rel = _relative(name)
+                if rel not in documents:
+                    try:
+                        documents[rel] = _document(project, rel, context)
+                    except _Unconfirmed as exc:
+                        documents[rel] = str(exc)
+                    except Exception:
+                        documents[rel] = _BAD_EDITION
+                document = documents[rel]
+                if isinstance(document, str):
+                    raise _Unconfirmed(document)
+                _verify(source, item, document)
+            except _Unconfirmed as exc:
+                item["reason"] = str(exc)
+            except Exception:
+                item["reason"] = "Не удалось сверить источник. Проверьте его данные."
+    return result

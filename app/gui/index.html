@@ -162,6 +162,15 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .issueDiff{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .issueSheet .reviewText{max-height:none}
 .issueSheet .reviewForm{margin-top:14px}
+.issueSheet .reviewForm,.issueSheet .reviewForm label{grid-template-columns:minmax(0,1fr)}
+.issueSheet summary{cursor:pointer;color:var(--b)}
+.issueSource{padding:7px 0;border-bottom:1px solid var(--line)}
+.issueSource summary{margin-top:3px}
+.issueSheet .attachment{border-left:4px solid #d69a55;scroll-margin-top:125px}
+.issueSheet .attachment.checked{border-left-color:#3b9176}
+.issueSheet .attachment textarea{min-height:56px}
+.issueSheet #issueFeedback:empty{display:none}
+.issueSheet #issueFeedback{flex-basis:100%;margin:0;max-height:14vh;overflow:auto}
 @media(max-width:700px){.issueDiff{display:block}.issueSheet{padding:0 10px 10px}}
 .returnPanel{margin:12px 0;padding:12px 14px;border:1px solid #bfd4e4;border-radius:8px;background:#f6f9fc;overflow-wrap:anywhere}
 .returnPanel h3{margin:0 auto 0 0}
@@ -1910,7 +1919,7 @@ async function renderExport() {
   <div id="issuePanel" class="card">
     <div class="reviewBtns"><h3>Отдельный комплект</h3>
       <button id="issueInspect" class="act">Проверить комплект</button></div>
-    <div class="msg">Здесь учитываются принятые исправления Word. Проверьте все требования по каждому замечанию и соберите отдельную папку. Ниже остаётся исходный разбор томов.</div>
+    <div class="msg">Откройте замечание по номеру, сверьте ответ, первоисточники и исправления Word. Добавьте требуемые приложения и подтвердите каждое замечание целиком. Затем соберите отдельную папку.</div>
     <div id="issueMessage" role="status" aria-live="polite"></div>
     <div id="issueBody"></div>
   </div>
@@ -2627,11 +2636,19 @@ function issueLabel(a,locked) {
   if(locked) return a.complete?"Было подтверждено":"Открыто";
   return a.complete?"Подтверждено":a.eligible?"Можно подтвердить":"Требуется проверка";
 }
+function issueChecks(a) {
+  const checks=[];
+  if(a.sources) checks.push(a.sources.length?"Источники "+a.sources.filter(s=>s.verified).length+"/"+a.sources.length:"Нет источников");
+  if(a.attachments?.length) checks.push("Приложения "+a.attachments.filter(f=>f.available&&f.verified).length+"/"+a.attachments.length);
+  return checks.length?`<div class="reason">${checks.join(" · ")}</div>`:"";
+}
 function issueRows(answers,mode,query) {
   const n=query.trim().replace(/^[№#]\s*/,"");
   return answers.filter(a=>(!n || n===String(a.number)) &&
     (mode==="all" || (mode==="open" && !a.complete) || (mode==="eligible" && a.eligible && !a.complete) ||
-     (mode==="confirmed" && a.complete)));
+     (mode==="confirmed" && a.complete) ||
+     (mode==="attachments" && a.attachments?.some(f=>!f.available || !f.verified)) ||
+     (mode==="sources" && a.sources && (!a.sources.length || a.sources.some(s=>!s.verified)))));
 }
 function renderIssue(ui) {
   if(!issueCurrent(ui)) return;
@@ -2660,6 +2677,8 @@ function renderIssue(ui) {
         <option value="open">Открытые (${answers.length-done})</option>
         <option value="eligible">${locked?"Ранее доступны":"Можно подтвердить"} (${available})</option>
         <option value="confirmed">Подтверждённые (${done})</option>
+        <option value="attachments">Проверить приложения (${issueRows(answers,"attachments","").length})</option>
+        <option value="sources">Проверить источники (${issueRows(answers,"sources","").length})</option>
       </select></label>
       <label>Номер<input id="issueNumber" type="text" placeholder="Например, 12.1"></label>
       <button class="sec" id="issueReset">Сбросить</button>
@@ -2685,7 +2704,7 @@ function renderIssue(ui) {
     $("issueCount").textContent=`Подтверждено ${done} из ${answers.length} · открыто ${answers.length-done} · показано ${rows.length}`;
     list.innerHTML=rows.map((a,i)=>`<tr>
       <td><button class="sec" data-issue-row="${i}">№ ${esc(a.number)}</button></td>
-      <td>${reviewShort(a.remark,155)}<div class="reason">${esc((a.parts||[]).map(p=>p.token).filter(Boolean).join(" · "))}</div></td>
+      <td>${reviewShort(a.remark,155)}<div class="reason">${esc((a.parts||[]).map(p=>p.token).filter(Boolean).join(" · "))}</div>${issueChecks(a)}</td>
       <td><span class="reviewState ${locked?"":a.complete?"reviewed":a.eligible?"working":"blocked"}">${issueLabel(a,locked)}</span>
         <div class="reason">${reviewShort(a.complete?a.comment:a.reason,105)}</div></td></tr>`).join("")||
       '<tr><td colspan="3">Нет замечаний для выбранных условий.</td></tr>';
@@ -2705,9 +2724,10 @@ function renderIssue(ui) {
   });
   draw();
 }
-async function requestIssue(ui,action,fields={},cardMessage=null) {
+async function requestIssue(ui,action,fields={},cardMessage=null,file=null) {
   if(!issueCurrent(ui) || ui.screen.pending || ui.running) return;
   const history=action==="open"||action==="restore";
+  const attachment=action.startsWith("attachment_"), opening=action==="open" || action==="attachment_open";
   if(action!=="inspect" && (!ui.data || (!history && (ui.stale||ui.data.blocked)))) return;
   const {project,screen,epoch}=ui, current=()=>issueCurrent(ui)&&ui.epoch===epoch;
   const inspect=async()=>{
@@ -2715,14 +2735,17 @@ async function requestIssue(ui,action,fields={},cardMessage=null) {
     if(current()) update(result);
   };
   const update=result=>{
-    if(result?.project!==project || typeof result.revision!=="string" || !Array.isArray(result.answers) ||
+    if(result?.project!==project || typeof result.revision!=="string" || !result.revision || !Array.isArray(result.answers) ||
        !Array.isArray(result.volumes) || !Array.isArray(result.history))
       throw new Error("Не получены данные выбранного объекта. Повторите проверку.");
     ui.data=result;ui.stale=false;
     renderIssue(ui);
   };
   const progress={inspect:"Проверяю комплект…",build:"Собираю документы…",approve:"Сохраняю подтверждение…",
-    revoke:"Сохраняю отзыв…",restore:"Меняю текущий комплект…",open:"Открываю папку…"}[action];
+    revoke:"Сохраняю отзыв…",restore:"Меняю текущий комплект…",open:"Открываю папку…",
+    attachment_upload:"Загружаю приложение…",attachment_open:"Готовлю копию для просмотра…",
+    attachment_accept:"Подтверждаю приложение…",attachment_revoke:"Отзываю подтверждение приложения…",
+    attachment_remove:"Снимаю привязку файла…"}[action];
   const report=cardMessage||issueMessage;
   const unload=e=>{e.preventDefault();e.returnValue="";};
   ui.running=true;
@@ -2733,7 +2756,11 @@ async function requestIssue(ui,action,fields={},cardMessage=null) {
     if(action==="inspect" || (history && ui.stale)) {
       await inspect();
       if(!current()) return;
-      if(action==="inspect") {report("");return ui.data;}
+      if(action==="inspect") {
+        report("");
+        if(cardMessage) issueMessage("");
+        return ui.data;
+      }
     }
     const data=ui.data;
     if(history) {
@@ -2755,14 +2782,27 @@ async function requestIssue(ui,action,fields={},cardMessage=null) {
       if(current()) report("");return;
     }
     if(!current()) return;
-    if(action!=="open") window.addEventListener("beforeunload",unload);
-    const next=await api("corr_issue",{...fields,project,action,revision:data.revision});
+    if(!opening) window.addEventListener("beforeunload",unload);
+    const next=action==="attachment_upload"?
+      await apiRaw("corr_attachment",{project,revision:data.revision,number:fields.number,slot:fields.slot,name:file.name},file):
+      await api("corr_issue",{...fields,project,action,revision:data.revision});
     if(!current()) return;
-    if(action==="open") {
-      if(!next?.path) throw new Error("Не получен путь к папке комплекта.");
-      report("Папка комплекта · "+next.path);
-      await openPath(next.path);
+    if(opening) {
+      if(!next?.path) throw new Error(attachment?"Не получена копия приложения.":"Не получен путь к папке комплекта.");
+      report((attachment?"Отдельная копия для просмотра · ":"Папка комплекта · ")+next.path);
+      if(attachment) await openPath(next.path,false,e=>{
+        if(current()) report("Не удалось открыть копию. "+e.message+" Файл для просмотра · "+next.path,true);
+      });
+      else await openPath(next.path);
       return;
+    }
+    if(attachment) {
+      const saved=next?.answers?.find(a=>String(a.number)===fields.number)?.attachments?.find(f=>f.slot===fields.slot);
+      if(!saved || next.revision===data.revision ||
+         (action==="attachment_upload" && (saved.name!==file.name || !saved.available || saved.verified)) ||
+         (action==="attachment_accept" && !(saved.verified && saved.available)) ||
+         (action==="attachment_revoke" && saved.verified!==false) || (action==="attachment_remove" && saved.name))
+        throw new Error("Изменение приложения не подтверждено. Проверьте комплект заново.");
     }
     if(action==="approve" || action==="revoke") {
       const saved=next?.answers?.find(a=>String(a.number)===fields.number);
@@ -2775,6 +2815,7 @@ async function requestIssue(ui,action,fields={},cardMessage=null) {
       issueMessage(((item?.ready??next.ready)?"Комплект с ZIP собран.":"Создана рабочая папка без ZIP.")+
         " Откройте папку в истории комплектов.");
     } else if(action==="restore") issueMessage("Выбран текущий комплект. Решения по замечаниям в проекте сохранены.");
+    else if(attachment) issueMessage("Приложения к замечанию № "+fields.number+" обновлены.");
     else issueMessage("Замечание № "+fields.number+(action==="approve"?" подтверждено целиком.":" · подтверждение отозвано."));
     return next;
   } catch(e) {
@@ -2786,7 +2827,7 @@ async function requestIssue(ui,action,fields={},cardMessage=null) {
     report(message,true);
     if(cardMessage) issueMessage("Обновите проверку перед следующим действием.",true);
   } finally {
-    if(action!=="inspect" && action!=="open") window.removeEventListener("beforeunload",unload);
+    if(action!=="inspect" && !opening) window.removeEventListener("beforeunload",unload);
     ui.running=false;corrPending(screen,false);
     if(issueCurrent(ui)) $("issueInspect").textContent="Проверить комплект";
   }
@@ -2808,39 +2849,90 @@ function issuePart(part,volumes) {
     </div>
   </div>`;
 }
-function issueCard(ui,a,draft="") {
+function issueSources(sources) {
+  if(!sources.length) return '<h3>Первоисточники</h3><div class="warn">Первоисточники ответа не указаны.</div>';
+  return `<h3>Первоисточники · проверено ${sources.filter(s=>s.verified).length} из ${sources.length}</h3>
+    <div class="msg">Сверьте цитаты и место в каждом документе. Сами файлы первоисточников в ZIP не входят.</div>
+    ${sources.map(s=>`<div class="issueSource">
+      <span class="reviewState ${s.verified?"verified":"blocked"}">${s.verified?"Проверено":"Не подтверждено"}</span>
+      <b>${esc(s.file||"Не указан файл")}</b> · ${esc(s.loc||"Не указано место")}
+      ${s.reason?`<div class="${s.verified?"msg":"warn"}">${esc(s.reason)}</div>`:""}
+      <details ${s.verified?"":"open"}><summary>Цитата и результат сверки</summary>
+        <p class="reviewText">${esc(s.text||"Цитата отсутствует.")}</p>
+        ${s.proof?`<p><b>Сверка</b><br>${esc(s.proof)}</p>`:""}
+        ${s.sha256?`<div class="msg">SHA-256 · <code>${esc(s.sha256)}</code></div>`:""}
+      </details></div>`).join("")}`;
+}
+function issueAttachments(files,enabled) {
+  if(!files.length) return "";
+  const count=files.filter(f=>f.available&&f.verified).length;
+  return `<h3>Приложения · подтверждено ${count} из ${files.length}</h3>
+    <div class="msg">Загрузите файл для каждого требования. Откройте копию, проверьте содержимое и подтвердите приложение с комментарием.
+      PDF, DOCX, XLSX, PNG, JPG или JPEG до 64 МиБ. Для ZIP отдельно подтвердите замечание целиком.</div>
+    ${files.map((f,i)=>{
+      const loaded=!!f.name, usable=loaded && f.available, checked=usable && f.verified;
+      const status=!loaded?"Нужен файл":!usable?"Файл недоступен":checked?"Приложение подтверждено":"Проверьте файл";
+      return `<div class="reviewForm attachment ${checked?"checked":""}" id="issueAttachment${i}">
+        <div class="reviewBtns"><b>${i+1}. ${esc(f.title||"Приложение")}</b>
+          <span class="reviewState ${checked?"verified":usable?"working":"blocked"}">${status}</span></div>
+        ${f.reason?`<div class="${checked?"msg":"warn"}">${esc(f.reason)}</div>`:""}
+        ${loaded?`<div><b>${esc(f.name)}</b> · ${esc(Number(f.size||0).toLocaleString("ru-RU"))} байт
+          ${f.filename?`<div class="msg">В комплекте · ${esc(f.filename)}</div>`:""}
+          ${f.sha256?`<details><summary>SHA-256 файла</summary><code>${esc(f.sha256)}</code></details>`:""}</div>`:""}
+        ${f.comment?`<p><b>Последний комментарий</b><br>${esc(f.comment)}</p>`:""}
+        ${enabled?`<div class="reviewBtns">
+          ${usable?`<button class="sec" id="attachmentOpen${i}">Открыть копию</button>`:""}
+          <input type="file" id="attachmentInput${i}" accept=".pdf,.docx,.xlsx,.png,.jpg,.jpeg" hidden>
+          <button class="${loaded?"sec":"act"}" id="attachmentUpload${i}">${loaded?"Заменить файл":"Загрузить файл"}</button>
+          ${loaded?`<button class="sec" id="attachmentRemove${i}">Снять привязку</button>`:""}
+        </div>
+        ${usable?`<label>${checked?"Причина отзыва подтверждения":"Что вы проверили в приложении"} · обязательно
+          <textarea id="attachmentComment${i}" maxlength="4000" rows="2"></textarea></label>
+          <div>${checked?`<button class="sec" id="attachmentRevoke${i}">Отозвать подтверждение приложения</button>`:
+                      `<button class="act" id="attachmentAccept${i}">Подтвердить приложение</button>`}</div>`:""}`:""}
+      </div>`;
+    }).join("")}`;
+}
+function issueCard(ui,a,draft={}) {
   if(!a || !issueCurrent(ui) || ui.screen.pending || ui.onInvalid) return;
   const data=ui.data, number=String(a.number), action=a.complete?"revoke":"approve";
-  const editable=!ui.stale && !data.blocked && (a.complete || a.eligible);
+  const files=a.attachments||[], enabled=!ui.stale && !data.blocked;
+  const editable=enabled && (a.complete || a.eligible);
   const dlg=document.createElement("dialog");
   dlg.className="reviewSheet issueSheet";
   dlg.setAttribute("aria-label","Проверка замечания № "+number);
   dlg.innerHTML=`<div class="actions"><b>Замечание № ${esc(number)} · ${esc(ui.project)}</b>
-      <button class="sec" id="issueClose">Закрыть</button></div>
+      <button id="issueRefresh" class="sec" hidden>Обновить проверку, сохранив ввод</button>
+      <button class="sec" id="issueClose">Закрыть</button>
+      <div id="issueFeedback" role="status" class="msg"></div></div>
     <div class="nextAction">Сверьте все требования, полный ответ и предложение по каждому тому. Совпадение отдельного фрагмента недостаточно для подтверждения всего замечания.</div>
     <h3>Требование экспертизы</h3><p>${esc(a.remark)}</p>
     <h3>Итоговый ответ</h3><p>${esc(a.answer||"Текст ответа отсутствует.")}</p>
-    ${(a.sources||[]).length?`<details><summary>Источники ответа · ${a.sources.length}</summary>
-      ${a.sources.map(s=>`<p><b>${esc(s.file)} · ${esc(s.loc)}</b></p><p class="reviewText">${esc(s.text)}</p>`).join("")}
-    </details>`:""}
     ${(a.flags||[]).map(s=>`<p class="warn">${esc(s)}</p>`).join("")}
+    ${issueSources(a.sources||[])}
+    ${issueAttachments(files,enabled)}
     ${(a.parts||[]).map(p=>issuePart(p,data.volumes)).join("")||'<p class="msg">Выпуск не содержит привязанных томов по этому замечанию.</p>'}
-    <div class="reviewForm"><b>${issueLabel(a,ui.stale||data.blocked)}</b>
-      ${a.reason?`<p>${esc(a.reason)}</p>`:""}
+    <div class="reviewForm"><b>Замечание целиком · ${issueLabel(a,!enabled)}</b>
+      ${a.reason&&a.reason!==(a.flags||[]).join(" ")?`<p>${esc(a.reason)}</p>`:""}
       ${a.comment?`<p><b>Комментарий к решению</b><br>${esc(a.comment)}</p>`:""}
       ${editable?`<label>${a.complete?"Причина отзыва":"Как выполнены все требования"} · обязательно
         <textarea id="issueComment" maxlength="4000" rows="3" placeholder="${a.complete?"Что требует повторной проверки":"Что вы сверили в ответе и во всех связанных томах"}"></textarea>
         </label>
         <div><button id="issueDecision" class="act">${a.complete?"Отозвать подтверждение":"Подтвердить всё замечание"}</button></div>`:
       `<div class="msg">${data.blocked || ui.stale?"Комплект требует повторной проверки. Решения заблокированы.":"Сначала проверьте открытые части замечания и устраните препятствия."}</div>`}
-      <div id="issueFeedback" role="status" class="msg"></div>
-      <div><button id="issueRefresh" class="sec" hidden>Обновить проверку, сохранив ввод</button></div>
+      ${!editable&&draft.answer?'<label>Черновик решения · пока недоступно<textarea id="issueComment" readonly rows="3"></textarea></label>':""}
     </div>`;
   document.body.appendChild(dlg);
   const el=id=>dlg.querySelector("#"+id), note=el("issueComment"), save=el("issueDecision"), refresh=el("issueRefresh");
+  const comments=files.map((f,i)=>el("attachmentComment"+i));
+  const controls=files.flatMap((f,i)=>["Input","Upload","Open","Accept","Revoke","Remove"]
+    .map(k=>el("attachment"+k+i)).filter(Boolean));
+  const attachmentDraft=()=>comments.some(c=>c?.value);
+  const dirty=()=>!!note?.value || attachmentDraft();
   let busy=false,closed=false;
   const current=()=>!closed && issueCurrent(ui);
   const changed=()=>data!==ui.data || ui.stale;
+  const active=()=>current() && !busy && !changed() && !ui.screen.pending && !ui.running;
   const feedback=(text,error=false)=>{
     if(!current()) return;
     el("issueFeedback").textContent=text;
@@ -2849,10 +2941,12 @@ function issueCard(ui,a,draft="") {
   const lock=on=>{
     busy=on;
     refresh.disabled=el("issueClose").disabled=on;
+    refresh.hidden=!changed()&&!data.blocked;
+    controls.forEach(button=>button.disabled=on||changed());
+    comments.forEach(c=>{if(c) c.readOnly=on;});
     if(editable) {
       note.readOnly=on;
       save.disabled=on||changed();
-      refresh.hidden=!changed();
     }
   };
   ui.onInvalid=()=>{
@@ -2860,25 +2954,103 @@ function issueCard(ui,a,draft="") {
     lock(busy);
     feedback("Данные изменились. Обновите проверку, затем заново сверьте ответ и каждый том.",true);
   };
-  const unload=e=>{if(busy || note?.value) {e.preventDefault();e.returnValue="";}};
+  const unload=e=>{if(busy || dirty()) {e.preventDefault();e.returnValue="";}};
   const close=()=>{
     closed=true;ui.onInvalid=null;
     window.removeEventListener("beforeunload",unload);
     dlg.close();dlg.remove();
   };
   const leave=()=>{
-    if(closed || busy || (note?.value && !confirm("Закрыть карточку без сохранения введённого комментария?"))) return;
+    if(closed || busy || (dirty() && !confirm("Закрыть карточку без сохранения введённых комментариев?"))) return;
     close();
   };
   el("issueClose").onclick=leave;
   dlg.oncancel=e=>{e.preventDefault();leave();};
+  if(note) note.value=draft.answer||"";
+  comments.forEach((c,i)=>{if(c) c.value=draft.notes?.get(files[i].slot)||"";});
+  if(dirty()) feedback("Черновики сохранены в полях. Перед решением сверьте обновлённые данные.",true);
+  function reopen(next,edited=null) {
+    if(!current() || !next || ui.data!==next || ui.stale) return;
+    const fresh=next.answers.find(r=>String(r.number)===number);
+    if(!fresh || fresh.remark!==a.remark) {
+      feedback("Требование изменилось. Скопируйте свои комментарии и откройте актуальную карточку.",true);
+      return;
+    }
+    // Введённый текст привязан к конкретному документу и типу решения.
+    const notes=new Map(), answer=note?.value||"";
+    let incompatible=answer && fresh.complete!==a.complete;
+    comments.forEach((c,i)=>{
+      const old=files[i];
+      if(!c?.value || old===edited) return;
+      const f=fresh.attachments?.find(f=>f.slot===old.slot);
+      if(!next.blocked && f?.available && f.title===old.title && f.verified===old.verified &&
+         f.name===old.name && f.sha256 && f.sha256===old.sha256) notes.set(f.slot,c.value);
+      else incompatible=true;
+    });
+    if(incompatible && !confirm("Файл или решение изменились. Несовместимые черновики не будут перенесены. Открыть обновлённую карточку? Отмена позволит скопировать текст.")) {
+      feedback("Скопируйте нужные комментарии, затем обновите проверку.",true);
+      return;
+    }
+    close();
+    issueCard(ui,fresh,{answer:fresh.complete===a.complete?answer:"",notes,slot:edited?.slot});
+  }
+  refresh.onclick=async()=>{
+    if(!current() || busy || (!changed()&&!data.blocked)) return;
+    lock(true);
+    try {reopen(await requestIssue(ui,"inspect",{},feedback));}
+    finally {if(!closed) lock(false);}
+  };
+  if(enabled) files.forEach((f,i)=>{
+    const button=k=>el("attachment"+k+i), input=button("Input"), comment=comments[i];
+    const name="«"+(f.name||f.title)+"»";
+    const warning=()=>(comment?.value?" Черновик к этому файлу будет очищен.":"")+
+      (a.complete?" Подтверждение замечания потребуется заново.":"");
+    const send=async(kind,file=null)=>{
+      if(!active()) return;
+      const fields={number,slot:f.slot};
+      if(kind==="accept" || kind==="revoke") {
+        fields.comment=comment.value.trim();
+        if(!fields.comment) {
+          feedback(kind==="accept"?"Укажите, что вы проверили в приложении.":"Укажите причину отзыва подтверждения приложения.",true);
+          comment.focus();return;
+        }
+        if(kind==="revoke" && !confirm("Отозвать подтверждение приложения "+name+"?"+
+            (a.complete?" Подтверждение замечания потребуется заново.":""))) return;
+      }
+      if(kind==="remove" && !confirm("Снять привязку файла "+name+" к требованию «"+f.title+"»?"+warning())) return;
+      if(kind==="upload") {
+        if(!file) return;
+        if(!/\.(pdf|docx|xlsx|png|jpe?g)$/i.test(file.name) || file.name.startsWith("~$")) {
+          feedback("Выберите файл PDF, DOCX, XLSX, PNG, JPG или JPEG. Временные файлы Office не подходят.",true);return;
+        }
+        if(!file.size || file.size>64*1024*1024) {
+          feedback("Выберите непустой файл размером до 64 МиБ.",true);return;
+        }
+        if(f.name && !confirm("Заменить файл "+name+" на «"+file.name+"»? Новое приложение нужно проверить."+warning())) return;
+      }
+      lock(true);
+      try {
+        const next=await requestIssue(ui,"attachment_"+kind,fields,feedback,file);
+        if(kind!=="open") reopen(next,f);
+      } finally {if(!closed) lock(false);}
+    };
+    button("Upload").onclick=()=>{if(active()) input.click();};
+    input.onchange=()=>{
+      const file=input.files?.[0];
+      input.value="";
+      return send("upload",file);
+    };
+    for(const kind of ["Open","Accept","Revoke","Remove"]) {
+      const b=button(kind);
+      if(b) b.onclick=()=>send(kind.toLowerCase());
+    }
+  });
   if(editable) {
-    note.value=draft;
-    if(draft) feedback("Комментарий сохранён в поле. Перед решением сверьте обновлённые данные.",true);
     save.onclick=async()=>{
-      if(!current() || busy || changed()) return;
+      if(!active()) return;
       const comment=note.value.trim();
       if(!comment) {feedback("Введите комментарий к решению.",true);note.focus();return;}
+      if(attachmentDraft() && !confirm("В полях приложений остались черновики. Продолжить без их сохранения?")) return;
       if(a.complete && !confirm("Отозвать подтверждение всего замечания № "+number+"?")) return;
       lock(true);
       try {
@@ -2886,26 +3058,11 @@ function issueCard(ui,a,draft="") {
         if(current() && next) close();
       } finally {if(!closed) lock(false);}
     };
-    refresh.onclick=async()=>{
-      if(!current() || busy || !changed()) return;
-      lock(true);
-      try {
-        const next=await requestIssue(ui,"inspect",{},feedback);
-        if(!current() || !next) return;
-        const fresh=next.answers.find(r=>String(r.number)===number);
-        if(!fresh || fresh.remark!==a.remark || fresh.complete!==a.complete || next.blocked ||
-            !(fresh.complete||fresh.eligible)) {
-          feedback("Требование, доступность или решение изменились. Скопируйте свой комментарий и откройте актуальную карточку.",true);
-          return;
-        }
-        const text=note.value;
-        close();
-        issueCard(ui,fresh,text);
-      } finally {if(!closed) lock(false);}
-    };
   }
+  lock(false);
   window.addEventListener("beforeunload",unload);
   dlg.showModal();
+  if(draft.slot!==undefined) el("issueAttachment"+files.findIndex(f=>f.slot===draft.slot))?.scrollIntoView({block:"center"});
 }
 async function doExport(kind) {
   const unlock = busyStart("doExport", "doExport(");   // все сдаточные пишутся в одну папку out
@@ -2933,8 +3090,8 @@ function placeHint(a) {
     return esc(`том ${mv.join(", ")} не загружен — правка не размещена; загрузите том во ВЫГРУЗКЕ и нажмите «🔎 Проверить размещение правок»`);
   return "нажмите «🔎 Проверить размещение правок» (нужны загруженные тома во ВЫГРУЗКЕ)";
 }
-async function openPath(p, folder=false) {
-  try { await api("open", {path: p, folder}); } catch (e) { err(e); }
+async function openPath(p, folder=false, onError=err) {
+  try { await api("open", {path: p, folder}); } catch (e) { onError(e); }
 }
 async function genStart() {
   if (!P) return toast("Объект не выбран.", true);

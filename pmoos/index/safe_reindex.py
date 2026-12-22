@@ -33,7 +33,8 @@ def _regular(path: Path) -> bool:
         info = path.lstat()
     except FileNotFoundError:
         return False
-    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+    from ..paths import is_link_like
+    if not stat.S_ISREG(info.st_mode) or is_link_like(info):
         raise RuntimeError(f"«{path.name}» не является обычным файлом")
     return True
 

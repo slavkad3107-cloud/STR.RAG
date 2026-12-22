@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 import re
 
 from . import answers_table as table
+from . import issue_attachments as attachments
 from .common import final_answer_text
 from .docx_writer import _answers_key, _addressed_tokens, _all_target_tokens, _volume_tokens
 from .manual_review import _digest
@@ -64,7 +65,7 @@ def _evidence(token, rows, proposed, keys, ambiguous, missing):
     return evidence
 
 
-def evaluate(data, rep, files, excluded, context, index):
+def evaluate(data, rep, files, excluded, context, checked_sources, current, available):
     """Пересчитать основания до применения записанных решений специалиста."""
     answers = data["answers"]
     nums = [str(a.get("number", "")) for a in answers]
@@ -75,9 +76,6 @@ def evaluate(data, rep, files, excluded, context, index):
     if rep.get("accepted_keys") != accepted or not rep.get("answers_key"):
         raise ValueError("Сформируйте раздел заново. Связь перечня с принятыми ответами не подтверждена.")
     warnings = list(rep.get("warnings") or [])
-    unavailable = {name.replace("\\", "/").casefold() for name, info in index.items()
-                   if not isinstance(info, dict) or info.get("status") in ("error", "empty", "skipped")
-                   or (info.get("status") == "done" and info.get("chunks") == 0)}
     if (data.get("partial") or data.get("count", len(answers)) != len(answers)
             or data.get("remarks_count", len(answers)) != len(answers)):
         warnings.append("Список ответов неполный. Завершите обработку всех замечаний.")
@@ -109,28 +107,22 @@ def evaluate(data, rep, files, excluded, context, index):
                 raise ValueError("Номер в перечне не совпадает с принятым ответом. Сформируйте раздел заново.")
             assigned[n][token].append((item, row, check))
 
-    cards, keys = [], {}
-    for n, a in zip(nums, answers):
+    cards, keys, bases = [], {}, {}
+    for seq, (n, a) in enumerate(zip(nums, answers), 1):
         flags = list(table.review_flags(a, any_status=True))
         if n not in accepted:
             flags.insert(0, "Ответ отклонён." if a.get("status") == "rejected" else "Сначала примите ответ.")
         answer = final_answer_text(a)
         remark = str(a.get("remark") or "").strip()
-        sources = [dict(file=str(s.get("file") or "").strip(), loc=str(s.get("loc") or "").strip(),
-                        text=str(s.get("snippet") or s.get("text") or "").strip())
-                   for s in a.get("sources") or [] if isinstance(s, dict)]
-        if not sources or not all(all(s.values()) for s in sources):
+        sources = checked_sources.get(n, [])
+        if (not sources or len(sources) != len(a.get("sources") or [])
+                or not all(s["file"] and s["text"] and s["loc"] for s in sources)):
             flags.append("Для каждого источника нужны файл, страница или место и выдержка.")
         for src in sources:
-            if src["file"].replace("\\", "/").casefold() in unavailable:
-                flags.append(f'Источник «{src["file"]}» недоступен для поиска. Проверьте его на вкладке «База».')
+            if src["verified"] is not True:
+                flags.append(f'Источник «{src["file"]}» · {src["loc"]} — {src["reason"]}')
         if not answer or not remark or a.get("error"):
             flags.append("Проверьте текст замечания и ответа.")
-        if a.get("requires_docs") or table.needs_data(a) or a.get("needs_ai"):
-            flags.append("Нужны дополнительные данные.")
-        if a.get("attachments") or any(row.get("attachments") for rows in assigned[n].values()
-                                       for _, row, _ in rows):
-            flags.append("Требуются приложения. Проверьте и приложите их отдельно. Доступна рабочая папка.")
         if a.get("answer_overclaims"):
             flags.append("Сверьте утверждения об исполнении с фактической правкой.")
         inactive = inactive_sources(a, excluded)
@@ -145,7 +137,17 @@ def evaluate(data, rep, files, excluded, context, index):
             *_addressed_tokens(a, known), *locations, *specific, *proposed, *assigned[n], *sorted(absent[n]))))
         parts = [_evidence(t, assigned[n][t], proposed.get(t, ""), accepted.get(n),
                            tokens[t] > 1, t in absent[n]) for t in required]
-        explanation = not parts and table._explanation(a)
+        proof = [(v["stamp"], r["review"]["revision"]) for entries in assigned[n].values() for v, r, _ in entries]
+        bases[n] = _digest([rep["review_release"], context, a, sources, parts, proof])
+        rows = [r for entries in assigned[n].values() for _, r, _ in entries]
+        titles = table.issue_attachment_titles(a, rows)
+        items = attachments.describe(a, seq, titles, bases[n], current, available)
+        if table.issue_needs_data(a, items) or a.get("needs_ai"):
+            flags.append("Нужны дополнительные данные.")
+        pending = sum(not it["verified"] for it in items)
+        if pending:
+            flags.append(f"Проверьте приложения. Без подтверждения {pending} из {len(items)}.")
+        explanation = not parts and table._explanation(a, attachments=items)
         if not parts and not explanation:
             flags.append("Назначьте правку тому или уточните разъяснение без правки.")
         for part in parts:
@@ -155,10 +157,10 @@ def evaluate(data, rep, files, excluded, context, index):
                 flags.append(f'Том {part["token"] or "без номера"} — {part["reason"]}')
         flags = list(dict.fromkeys(flags))
         cards.append(dict(number=n, remark=remark, answer=answer, parts=parts, flags=flags, sources=sources,
-                          eligible=not flags, no_change=explanation))
-        proof = [(v["stamp"], r["review"]["revision"]) for rows in assigned[n].values() for v, r, _ in rows]
-        keys[n] = _digest([rep["review_release"], context, a, parts, proof])
-    return dict(volumes=volumes, answers=cards, warnings=list(dict.fromkeys(warnings)), blocked=False), keys
+                          attachments=items, eligible=not flags, no_change=explanation))
+        revisions = [current.get(it["slot"], {}).get("revision") for it in items]
+        keys[n] = _digest([bases[n], items, revisions])
+    return dict(volumes=volumes, answers=cards, warnings=list(dict.fromkeys(warnings)), blocked=False), keys, bases
 
 
 def apply_events(view, keys, events):
@@ -181,13 +183,15 @@ def apply_events(view, keys, events):
             reason = "Проверьте разъяснение без правки томов."
         else:
             reason = "Сверьте весь ответ и правки во всех томах."
-        card.update(complete=complete, reason=reason, comment=last.get("comment", "") if valid else "")
+        card.update(complete=complete, reason=reason, comment=last.get("comment", "") if valid else "",
+                    decided_at=last.get("at", "") if valid else "")
     view["ready"] = bool(view["answers"] and not view["blocked"] and not view["warnings"]
                          and all(c["complete"] for c in view["answers"]))
 
 
 def decisions(view):
     return {c["number"]: dict(complete=c["complete"], reason=c["reason"], no_change=c["no_change"],
+                              attachments=c["attachments"], sources=c["sources"],
                               volumes={p["token"]: p for p in c["parts"]}) for c in view["answers"]}
 
 
@@ -201,12 +205,12 @@ def write_register(path, view):
     sheet.title = "Контроль"
     sheet.freeze_panes = "C3"
     titles = ["№", "Замечание", "Решение", "Том", "Сверка", "Файл", "Место", "Было",
-              "Предложено", "В файле", "Основание по тому", "Ответ", "По замечанию", "Комментарий"]
-    for i, width in enumerate([10, 52, 23, 12, 24, 42, 38, 48, 48, 48, 48, 65, 50, 42], 1):
+              "Предложено", "В файле", "Основание по тому", "Ответ", "По замечанию", "Комментарий", "Время решения"]
+    for i, width in enumerate([10, 52, 23, 12, 24, 42, 38, 48, 48, 48, 48, 65, 50, 42, 23], 1):
         sheet.column_dimensions[get_column_letter(i)].width = width
 
     def append(values, color):
-        sheet.append(values)
+        sheet.append([table.xl_text(v, "Состав.json") for v in values])
         row = sheet.max_row
         header = color == "154D61"
         sheet.row_dimensions[row].height = 30 if header else 104
@@ -219,7 +223,7 @@ def write_register(path, view):
     count = sum(not c["complete"] for c in view["answers"])
     status = "СВЕРЕННЫЙ" if view["ready"] else "РАБОЧИЙ · НЕ ДЛЯ ПЕРЕДАЧИ"
     append([f'{status}     {view["project"]}     Открыто {count} из {len(view["answers"])}'], "154D61")
-    sheet.merge_cells("A1:N1")
+    sheet.merge_cells("A1:O1")
     append(titles, "154D61")
     for c in view["answers"]:
         for part in c["parts"] or [{}]:
@@ -228,8 +232,9 @@ def write_register(path, view):
             append([c["number"], c["remark"], "Подтверждено" if c["complete"] else "Открыто",
                     part.get("token", ""), kind, *(part.get(k, "") for k in (
                         "filename", "place", "before", "proposed", "after", "reason")),
-                    c["answer"], c["reason"], c["comment"]], "DCF3E7" if c["complete"] else "FFF1D7")
-    sheet.auto_filter.ref = f"A2:N{sheet.max_row}"
+                    c["answer"], c["reason"], c["comment"], c["decided_at"]],
+                   "DCF3E7" if c["complete"] else "FFF1D7")
+    sheet.auto_filter.ref = f"A2:O{sheet.max_row}"
     sheet = book.create_sheet("Тома")
     sheet.freeze_panes = "B2"
     for col, width in zip("ABC", [45, 54, 95]):
@@ -239,4 +244,24 @@ def write_register(path, view):
         append([v["volume"], v["filename"], v["warning"] or "Проверено"], "E6F3F9")
     for warning in view["warnings"]:
         append(["Проверьте", "", warning], "FFF1D7")
+    for kind, title, labels, fields, widths in (
+            ("attachments", "Приложения",
+             ["Требование", "Имя при загрузке", "В комплекте", "Причина", "Комментарий", "SHA-256", "Время решения"],
+             ["title", "name", "filename", "reason", "comment", "sha256", "decided_at"], [44, 38, 48, 48, 45, 37, 23]),
+            ("sources", "Первоисточники",
+             ["Документ", "Страница или место", "Выдержка", "Результат", "Проверка", "SHA-256 оригинала"],
+             ["file", "loc", "text", "reason", "proof", "sha256"], [44, 28, 72, 46, 42, 37])):
+        sheet = book.create_sheet(title)
+        sheet.freeze_panes = "C2"
+        for i, width in enumerate([10, 22] + widths, 1):
+            sheet.column_dimensions[get_column_letter(i)].width = width
+        append(["№", "Статус"] + labels, "154D61")
+        for c in view["answers"]:
+            for entry in c[kind]:
+                ok = entry["verified"]
+                append([c["number"], "Подтверждено" if ok else "Проверить"]
+                       + [entry.get(k) or "" for k in fields], "DCF3E7" if ok else "FFF1D7")
+        if sheet.max_row > 1:
+            sheet.auto_filter.ref = sheet.dimensions
+    table.xl_strings_not_formulas(book)
     book.save(path)

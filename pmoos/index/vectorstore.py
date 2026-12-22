@@ -112,7 +112,8 @@ def _is_link(entry) -> bool:
     try:
         if entry.is_symlink():
             return True
-        return bool(getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400)   # REPARSE_POINT
+        from ..paths import is_link_like
+        return is_link_like(entry.stat(follow_symlinks=False))
     except OSError:
         return True
 

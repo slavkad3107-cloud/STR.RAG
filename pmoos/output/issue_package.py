@@ -9,10 +9,12 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 import zipfile
 
-from ..paths import check_directory, data_root, project_paths, project_slug
+from ..paths import check_directory, data_root, is_link_like, project_paths, project_slug
 from ..pipeline.block1_answers import _ANSWERS_LOCK, load_answers
 from ..versioning.versions import inactive_files
 from . import issue_register as register
+from . import issue_attachments as attachments
+from . import issue_sources
 from .answers_table import build_issue_documents
 from .docx_writer import _atomic_save, _file_key, _REPORT_NAME, last_report
 from .issue_volumes import inspect_volumes
@@ -35,8 +37,7 @@ def _now():
 
 def _hash(path):
     info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or is_link_like(info):
         raise ValueError(f"Файл «{path.name}» заменён ссылкой или недоступен.")
     return _file_key(path)
 
@@ -88,6 +89,10 @@ def _inputs(project, paths):
         "versions.json", "inventory.json", "pk_scheme.json", "registry.json", "index_state.json")]
     context = {f.name: _hash(f) for f in files if f.exists()}
     context["remarks"] = [(f.name, _hash(f)) for f in _remark_files(paths)]
+    data = load_answers(project)
+    if not isinstance(data, dict):
+        raise ValueError("Проверьте список ответов на замечания.")
+    context["source_files"] = issue_sources.input_stamp(project, data.get("answers") or [])
     files += [root / "manual_review.json", paths["answers"], out / (_REPORT_NAME + ".json"),
               out / (_REPORT_NAME + ".docx")]
     for f in source.glob("*.docx"):
@@ -112,7 +117,7 @@ def _read(root):
         if path.is_symlink():
             raise ValueError
         if not path.exists():
-            if root.exists() and any(root.iterdir()):
+            if root.exists() and any(f.name != attachments.VAULT for f in root.iterdir()):
                 raise ValueError
             return dict(revision="", active="", history=[], events=[])
         _hash(path)
@@ -134,6 +139,7 @@ def _read(root):
                     or not all(isinstance(e[k], str) for k in ("number", "at", "key"))):
                 raise ValueError
             _validate_note("reviewed", e["comment"])
+        attachments.active(state)
         return state
     except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
         raise ValueError(DAMAGED) from exc
@@ -149,8 +155,13 @@ def _contents(folder):
     check_directory(folder)
     docs = folder / DOCS
     check_directory(docs)
+    extra = docs / attachments.FOLDER
+    dirs = [folder, docs]
+    check_directory(extra)
+    if extra.exists():
+        dirs.append(extra)
     return {f.relative_to(folder).as_posix(): _hash(f)
-            for d in (folder, docs) for f in d.iterdir() if f != docs}
+            for d in dirs for f in d.iterdir() if f not in dirs}
 
 
 def _recover(root, state):
@@ -204,7 +215,7 @@ def _verify_documents(paths):
             raise ValueError(f"Неизвестный тип файла «{f.name}».")
 
 
-def _prepare(folder, project, data, view, files, source, seq):
+def _prepare(folder, project, data, view, files, source, seq, root, current):
     docs = folder / DOCS
     docs.mkdir()
     built = build_issue_documents(project, docs, register.decisions(view), answers=data["answers"])
@@ -222,14 +233,24 @@ def _prepare(folder, project, data, view, files, source, seq):
             raise ValueError(STALE)
     register.write_register(folder / CONTROL, view)
     _verify_documents([folder / CONTROL, *docs.iterdir()])
+    expected = {p.name: _hash(p) for p in docs.iterdir()}
+    expected.update(attachments.include(root, current, view, docs))
     ready = view["ready"]
     if ready:
         with zipfile.ZipFile(folder / ARCHIVE, "x", zipfile.ZIP_DEFLATED) as z:
-            for f in sorted(docs.iterdir()):
-                z.write(f, f.name)
+            for name in sorted(expected):
+                z.write(docs / name, name)
         with zipfile.ZipFile(folder / ARCHIVE) as z:
-            if z.testzip() or set(z.namelist()) != {f.name for f in docs.iterdir()}:
+            if len(z.namelist()) != len(expected) or set(z.namelist()) != set(expected):
                 raise ValueError("Не удалось проверить состав ZIP.")
+            import hashlib
+            for name, digest in expected.items():
+                with z.open(name) as part:
+                    check = hashlib.sha256()
+                    for block in iter(lambda: part.read(1024 * 1024), b""):
+                        check.update(block)
+                    if check.hexdigest() != digest:
+                        raise ValueError("Содержимое ZIP отличается от проверенных документов.")
     stamp = datetime.now()
     label = "СВЕРЕННЫЙ" if ready else "РАБОЧИЙ"
     entry = dict(id=uuid4().hex, at=stamp.isoformat(timespec="seconds"), ready=ready, source=source,
@@ -237,6 +258,9 @@ def _prepare(folder, project, data, view, files, source, seq):
                  label=f"{seq:03d}_{label}_{stamp:%Y%m%d_%H%M%S_%f}")
     record = dict(entry, project=project, warnings=view["warnings"], answers=view["answers"],
                   volumes=view["volumes"], files=_contents(folder))
+    if {k.removeprefix(DOCS + "/"): v for k, v in record["files"].items()
+            if k.startswith(DOCS + "/")} != expected:
+        raise ValueError(STALE)
     (folder / RECORD).write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
     entry["files"] = dict(record["files"], **{RECORD: _hash(folder / RECORD)})
     return entry
@@ -262,19 +286,25 @@ def _inspect(project, paths, context):
             raise ValueError("Проверьте перечень редакций исходных документов.")
     index = {}
     if paths["index_state"].exists():
-        state = json.loads(paths["index_state"].read_text(encoding="utf-8"))
-        index = state.get("files", {})
-        if not isinstance(index, dict):
+        index = json.loads(paths["index_state"].read_text(encoding="utf-8"))
+        if not isinstance(index, dict) or not isinstance(index.get("files", {}), dict):
             raise ValueError("Проверьте список файлов на вкладке «База».")
     files = inspect_volumes(project, rep)
-    view, keys = register.evaluate(data, rep, files, inactive_files(project), context, index)
-    return data, files, view, keys
+    excluded = inactive_files(project)
+    sources = issue_sources.inspect_sources(project, data["answers"], index, excluded)
+
+    def evaluate(current, available):
+        return register.evaluate(data, rep, files, excluded, context, sources, current, available)
+
+    return data, files, evaluate
 
 
-def process(project, body):
+def process(project, body, *, raw=None):
     action = body.get("action")
-    if action not in ("inspect", "approve", "revoke", "build", "open", "restore"):
+    if action not in ("inspect", "approve", "revoke", "build", "open", "restore", *attachments.ACTIONS):
         raise ValueError("Неизвестное действие с комплектом.")
+    if action == "attachment_upload" and raw is None:
+        raise ValueError("Выберите файл приложения.")
     if not (data_root() / "projects" / project_slug(project)).is_dir():
         raise ValueError("Объект не найден.")
     paths = project_paths(project)
@@ -283,18 +313,24 @@ def process(project, body):
     state = _read(root)
     _recover(root, state)
     original_revision = state["revision"]
+    current = attachments.active(state)
+    available = None
     inputs = None
 
     def verify():
         check_directory(root)
         if _read(root)["revision"] != original_revision:
             raise ValueError(STALE)
+        if available is not None and attachments.availability(root, current) != available:
+            raise ValueError(STALE)
         if inputs is not None and _inputs(project, paths)[0] != inputs:
             raise ValueError(STALE)
 
     try:
+        available = attachments.availability(root, current)
         inputs, context = _inputs(project, paths)
-        data, files, view, keys = _inspect(project, paths, context)
+        data, files, evaluate = _inspect(project, paths, context)
+        view, keys, bases = evaluate(current, available)
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError) as exc:
         warning = (str(exc) if isinstance(exc, ValueError) and not isinstance(exc, json.JSONDecodeError)
                    else "Не удалось прочитать рабочие файлы. Закройте документы и повторите проверку. История сохранена.")
@@ -330,6 +366,26 @@ def process(project, body):
             _write(root, state)
     elif view["blocked"]:
         raise ValueError(view["warnings"][0])
+    elif action in attachments.ACTIONS:
+        n = body.get("number")
+        card = next((c for c in view["answers"] if c["number"] == n), None)
+        if not card:
+            raise ValueError(attachments.CHANGED)
+
+        def commit(event):
+            with _ANSWERS_LOCK:
+                verify()
+                state.setdefault("attachment_events", []).append(event)
+                root.mkdir(exist_ok=True)
+                _write(root, state)
+
+        result = attachments.change(root, body, raw, card, bases[n], current, commit)
+        if result is not None:
+            verify()
+            return result
+        current = attachments.active(state)
+        available = attachments.availability(root, current)
+        view, keys, bases = evaluate(current, available)
     elif action in ("approve", "revoke"):
         n = body.get("number")
         card = next((c for c in view["answers"] if c["number"] == n), None)
@@ -346,7 +402,8 @@ def process(project, body):
     else:
         with TemporaryDirectory(dir=paths["root"], prefix=".issue-") as tmp:
             stage = Path(tmp)
-            entry = _prepare(stage, project, data, view, files, source, len(state["history"])+1)
+            entry = _prepare(stage, project, data, view, files, source, len(state["history"])+1,
+                             root, current)
             with _ANSWERS_LOCK:
                 verify()
                 root.mkdir(exist_ok=True)

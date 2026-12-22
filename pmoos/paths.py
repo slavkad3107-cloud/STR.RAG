@@ -79,14 +79,23 @@ def project_slug(name: str) -> str:
     return slug
 
 
+def is_link_like(info) -> bool:
+    """Запрещаем перенаправление пути, сохраняя поддержку меток Windows Cloud Files."""
+    if not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    # IO_REPARSE_TAG_CLOUD и CLOUD_1 .. CLOUD_F отличаются четырьмя битами.
+    # Неизвестный тег, junction и символическая ссылка не допускаются.
+    tag = getattr(info, "st_reparse_tag", 0)
+    return (tag & 0xFFFF0FFF) != 0x9000001A
+
+
 def check_directory(path: Path) -> None:
     """Не использовать ссылку или соединение Windows в качестве каталога объекта."""
     try:
         info = path.lstat()
     except FileNotFoundError:
         return
-    if (not stat.S_ISDIR(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+    if not stat.S_ISDIR(info.st_mode) or is_link_like(info):
         raise ValueError(f"путь «{path}» занят файлом или ссылкой — выберите другой каталог")
 
 

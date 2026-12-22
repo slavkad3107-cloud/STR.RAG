@@ -1798,6 +1798,15 @@ def api_corr_review(q, body):
 
 def api_corr_issue(q, body):
     """Проверка комплекта, согласование замечаний и отдельные редакции."""
+    return _issue_action(body)
+
+
+def api_corr_attachment(q, body_bytes):
+    """Файл выбирается специалистом для одного требования в одной редакции."""
+    return _issue_action(dict(q, action="attachment_upload"), body_bytes)
+
+
+def _issue_action(body, raw=None):
     from pmoos.output.issue_package import process
     project = body.get("project")
     if not isinstance(project, str) or not project.strip():
@@ -1806,7 +1815,7 @@ def api_corr_issue(q, body):
     with (_single("corr_write", project, "Идёт работа с томами. Дождитесь окончания и повторите."),
           _single("export", project, "Документы уже формируются. Дождитесь окончания и повторите."),
           _corr_file_lock(project)):
-        return process(project, body)
+        return process(project, body, raw=raw)
 
 
 def _returned_action(body, raw=None):
@@ -2269,6 +2278,7 @@ ROUTES_JSON = {
 }
 ROUTES_RAW = {"upload": api_upload, "remarks_upload": api_remarks_upload,
               "corr_compare": api_corr_compare,
+              "corr_attachment": api_corr_attachment,
               "uprza_import": api_uprza_import, "corr_upload": api_corr_upload,
               "project_import": api_project_import}
 def api_correction_page(q, body):
@@ -2364,7 +2374,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "Откройте программу в её собственном окне."}, 403)
         if name == "ai_select" and method != "POST":
             return self._json({"error": "Настройки меняются только из формы."}, 405)
-        if name in ("corr_compare", "corr_return", "corr_issue") and method != "POST":
+        if name in ("corr_compare", "corr_return", "corr_issue", "corr_attachment") and method != "POST":
             return self._json({"error": "Действие доступно через форму сверки Word."}, 405)
         body = None
         try:
@@ -2386,9 +2396,14 @@ class Handler(BaseHTTPRequestHandler):
                 if name == "corr_compare":
                     from pmoos.output.returned_docx import check_size
                     check_size(n)
+                if name == "corr_attachment":
+                    from pmoos.output.issue_attachments import check_size
+                    check_size(n)
                 if n > 3_000_000_000:
                     raise ValueError("файл слишком большой")
                 raw = self.rfile.read(n) if n else b""
+                if name == "corr_attachment" and len(raw) != n:
+                    raise ValueError("Загрузка приложения прервана. Выберите сохранённый файл ещё раз.")
                 if name == "corr_compare" and len(raw) != n:
                     raise ValueError("Загрузка DOCX прервана. Выберите сохранённый файл ещё раз.")
                 res = ROUTES_RAW[name](q, raw)
