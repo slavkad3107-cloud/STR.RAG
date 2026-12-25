@@ -1339,6 +1339,39 @@ def _center_snippet(text: str, max_chars: int, anchor: str = "", pos: int | None
     return ("…" if start else "") + out + ("…" if start + max_chars < len(text) else "")
 
 
+def _card_excerpt(text: str, anchor: str = "") -> str:
+    """Короткая непрерывная цитата. Включаем многоточия в лимит самой карточки."""
+    if len(text) <= 300:
+        return text
+    center = max(0, text.find(anchor))
+    # Число с разделителями разрядов, артикул и десятичную дробь не дробим.
+    # Допускаем разрыв между графами, если их разделяет вертикальная черта.
+    def boundary(i):
+        if i in (0, len(text)) or text[i] == "|":
+            return True
+        if not text[i].isspace():
+            return False
+        # У многозначных чисел пробел отделяет три цифры, у соседних
+        # десятичных значений в строке OCR пробел разделяет величины.
+        if text[i-1].isdigit() and i+1 < len(text) and text[i+1].isdigit():
+            return bool(re.search(r"\d[,.]\d+$", text[max(0, i-20):i])
+                        and re.match(r"\d+[.,]\d", text[i+1:i+21]))
+        return True
+
+    start = max(0, min(center - 100, len(text) - 298))
+    while start and not boundary(start) and center - start < 180:
+        start -= 1
+    end = min(start + 298, len(text))
+    while start < end and not boundary(start):
+        start += 1
+    while end > start and not boundary(end):
+        end -= 1
+    excerpt = text[start:end].strip()
+    if not excerpt or (anchor and anchor in text and anchor.strip() not in excerpt):
+        return ""
+    return ("…" if start else "") + excerpt + ("…" if end < len(text) else "")
+
+
 def _format_context(hits: list[dict], limit: int = 8,
                     max_chars: int = 3000, table_chars: int | None = None) -> tuple[str, list[dict]]:
     """table_chars (v0.58) — окно фрагмента-таблицы: таблица (склейка табличных чанков) показывается до конца,
@@ -1363,7 +1396,7 @@ def _format_context(hits: list[dict], limit: int = 8,
         _own = _own_part_text(h)
         srcs.append({"n": i, "file": file, "loc": loc, "section": sec, "tag": tag,
                      "score": round(float(h.get("rerank_score", h.get("rrf_score", h.get("score", 0.0)))), 4),
-                     "snippet": (_center_snippet(_own, 300, (pl.get("match") or "")) if _own else snippet)[:300]})
+                     "snippet": _card_excerpt(_own or snippet, pl.get("match") or "")})
     return "\n\n".join(lines), srcs
 
 

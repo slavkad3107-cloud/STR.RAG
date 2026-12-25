@@ -15,6 +15,7 @@ import zipfile
 from ..paths import check_directory, is_link_like
 from .docx_writer import _file_key
 from .manual_review import _digest, _validate_note
+from .returned_docx import PreviewOnly, reject_preview
 
 
 ACTIONS = ("attachment_upload", "attachment_open", "attachment_accept", "attachment_revoke",
@@ -54,6 +55,8 @@ def _office(blob, ext):
                 or any(n.endswith("vbaproject.bin") or "/macrosheets/" in n or "/activex/" in n for n in names)
                 or b"macroenabled" in archive.read("[Content_Types].xml").lower() or archive.testzip()):
             raise ValueError
+        if ext == ".docx":
+            reject_preview(archive)
     if ext == ".docx":
         from docx import Document
         if Document(BytesIO(blob)).element.body is None:
@@ -95,6 +98,8 @@ def validate(blob, name):
                 image.verify()
             with Image.open(BytesIO(blob)) as image:
                 image.load()
+    except PreviewOnly:
+        raise
     except Exception as exc:
         raise ValueError("Не удалось проверить приложение. Проверьте формат, целостность файла, "
                          "отсутствие пароля и макросов.") from exc
@@ -285,5 +290,8 @@ def include(root, current, view, docs):
                 raise ValueError(CHANGED)
             folder.mkdir(exist_ok=True)
             _copy(root, e, dest)
+            if dest.suffix.lower() == ".docx":
+                with zipfile.ZipFile(dest) as book:
+                    reject_preview(book)
             emitted[rel] = e["sha256"]
     return emitted

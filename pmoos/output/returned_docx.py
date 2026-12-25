@@ -18,6 +18,23 @@ CHANGED = "Версия сверки Word изменилась в другой �
 DAMAGED = "Не удалось проверить журнал сверки Word. Он сохранён без изменений. Проверьте копию объекта."
 UNAVAILABLE = "Возвращённый Word изменён или недоступен. Загрузите файл для повторной сверки."
 MAX_DOCX = 256 * 1024**2
+_PREVIEW = b"STR.RAG marked review copy"
+_BOOKMARK = "STRRAG_ReviewOnly_"
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+class PreviewOnly(ValueError):
+    """Версии с подсветкой не предназначены для выдачи."""
+
+
+def reject_preview(book):
+    """Метка ZIP для исходной копии и закладка Word на случай пересохранения."""
+    from .docx_compare import _xml
+    if book.comment == _PREVIEW or any(
+        mark.get(_W+"name", "").startswith(_BOOKMARK)
+        for mark in _xml(book, "word/document.xml", 256 << 20).iter(_W+"bookmarkStart")
+    ):
+        raise PreviewOnly("Это копия с подсветкой для просмотра. Выберите копию без подсветки.")
 
 
 def check_size(n):
@@ -189,7 +206,7 @@ def _plan(vol):
     return result
 
 
-def _check_archive(path):
+def _check_archive(path, *, allow_preview=False):
     try:
         with zipfile.ZipFile(path) as book:
             files = book.infolist()
@@ -204,6 +221,8 @@ def _check_archive(path):
                 raise ValueError("Сохраните копию Word без макросов в формате DOCX.")
             if book.testzip():
                 raise ValueError("Повреждён документ Word. Сохраните его ещё раз.")
+            if not allow_preview:
+                reject_preview(book)
     except (zipfile.BadZipFile, KeyError, NotImplementedError, RuntimeError) as exc:
         raise ValueError("Не удалось прочитать DOCX. Проверьте, открывается ли документ без пароля.") from exc
     try:
@@ -214,6 +233,11 @@ def _check_archive(path):
     except Exception as exc:
         raise ValueError("Word не удалось открыть как DOCX с основной частью документа. "
                          "Сохраните файл в Word заново.") from exc
+
+
+def _surroundings(blocks, i):
+    return dict(prev=" · ".join(t for _, t in blocks[max(0, i-6):i] if t.strip())[-330:],
+                next=" · ".join(t for _, t in blocks[i+1:i+7] if t.strip())[:330])
 
 
 def _search(blocks, body):
@@ -231,9 +255,7 @@ def _search(blocks, body):
             following = i
             break
         # После разбора PDF каждая графа таблицы часто попадает в свой абзац.
-        prev = " · ".join(t for _, t in blocks[max(0, i-6):i] if t.strip())[-330:]
-        following_text = " · ".join(t for _, t in blocks[i+1:i+7] if t.strip())[:330]
-        hits.append(dict(index=i, place=place, text=text, prev=prev, next=following_text))
+        hits.append(dict(index=i, place=place, text=text, **_surroundings(blocks, i)))
     return {"hits": hits, "next": following, "blocks": len(blocks)}
 
 
@@ -260,8 +282,10 @@ def _choose(project, body, vol, state, folder, src):
         if any(t["index"] == index for key, t in state["targets"].items() if key != str(ri)):
             raise ValueError("Для этого абзаца уже есть задание в другом замечании. Сверьте оба замечания.")
         target = dict(index=index, place=blocks[index][0], before=before, after=after)
-        if state["targets"].get(str(ri)) == target:
+        old = state["targets"].get(str(ri), {})
+        if all(old.get(k) == v for k, v in target.items()):
             raise ValueError("Это задание уже сохранено.")
+        target.update(_surroundings(blocks, index))
         state["targets"][str(ri)] = evt["target"] = target
     previous = state.pop("result", None)
     if previous:
@@ -269,12 +293,12 @@ def _choose(project, body, vol, state, folder, src):
     return _save(project, body, folder, state, evt)
 
 
-def _draft(src, dst, plan):
+def _draft(src, dst, plan, *, marked=False):
     """Только простой абзац. Внутренние файлы и форматирование Word не пересобираем."""
     from lxml import etree
     from .docx_compare import compare_docx
 
-    w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    w = _W
     targets = [row for row in plan if "_target_index" in row]
     if not targets:
         raise ValueError("Сначала выберите абзац и сохраните исправленный текст в карточке.")
@@ -282,6 +306,9 @@ def _draft(src, dst, plan):
         tree = etree.fromstring(book.read("word/document.xml"), parser=etree.XMLParser(
             resolve_entities=False, no_network=True, load_dtd=False))
         paragraphs = list(tree.find(w+"body").iter(w+"p"))
+        if marked:
+            ids = {x.get(w+"id") for x in tree.iter(w+"bookmarkStart")}
+            bookmark = next(str(i) for i in range(len(ids)+1) if str(i) not in ids)
         for row in targets:
             para = paragraphs[row["_target_index"]]
             parts = list(para.iter(w+"t"))
@@ -311,7 +338,31 @@ def _draft(src, dst, plan):
                 offset += len(s)
             else:
                 raise ValueError(failure)
+            if marked:
+                # Отдельная визуальная копия. Не меняем оформление чистовой версии.
+                if row is targets[0]:
+                    begin = etree.Element(w+"bookmarkStart", {w+"id": bookmark,
+                                                             w+"name": _BOOKMARK + uuid4().hex[:12]})
+                    para.find(w+"r").addprevious(begin)
+                    etree.SubElement(para, w+"bookmarkEnd", {w+"id": bookmark})
+                for run in para.findall(w+"r"):
+                    if not run.findall(w+"t"):
+                        continue
+                    props = run.find(w+"rPr")
+                    if props is None:
+                        props = etree.Element(w+"rPr")
+                        run.insert(0, props)
+                    mark = props.find(w+"highlight")
+                    if mark is None:
+                        mark = etree.Element(w+"highlight")
+                        later = {"u", "effect", "bdr", "shd", "fitText", "vertAlign", "rtl", "cs",
+                                 "em", "lang", "eastAsianLayout", "specVanish", "oMath", "rPrChange"}
+                        pos = next((i for i, x in enumerate(props) if x.tag in {w+t for t in later}), len(props))
+                        props.insert(pos, mark)
+                    mark.set(w+"val", "yellow")
         with zipfile.ZipFile(dst, "w") as archive:
+            if marked:
+                archive.comment = _PREVIEW
             for info in book.infolist():
                 payload = (etree.tostring(tree, encoding="UTF-8", xml_declaration=True, standalone=True)
                            if info.filename == "word/document.xml" else book.read(info))
@@ -389,7 +440,7 @@ def _copy(project, body, folder, state, vol, src):
     work = project_paths(project)["root"] / "Работа в Word"
     check_directory(work)
     work.mkdir(exist_ok=True)
-    label = {"copy": "Для правок", "draft": "Подстановка", "open": "После сверки",
+    label = {"copy": "Для правок", "draft": "Подстановка", "marked": "С подсветкой", "open": "После сверки",
              "history_open": "Из истории"}[action]
     name = Path(vol["volume"]).stem[:42].rstrip(". ")
     path = work / f"{label} · {name} · {datetime.now():%y%m%d_%H%M%S_%f}.docx"
@@ -397,13 +448,13 @@ def _copy(project, body, folder, state, vol, src):
         raise ValueError("Имя копии уже занято. Повторите создание.")
     with TemporaryDirectory(dir=work, prefix=".word-") as tmp:
         staged = Path(tmp) / "copy.docx"
-        if action == "draft":
-            _draft(src, staged, _plan(vol))
+        if action in ("draft", "marked"):
+            _draft(src, staged, _plan(vol), marked=action == "marked")
         else:
             shutil.copyfile(src, staged)
             if _file_key(staged) != digest:
                 raise ValueError(CHANGED)
-        _check_archive(staged)
+        _check_archive(staged, allow_preview=action == "marked")
         _context(project, body)
         if _file_key(src) != digest:
             raise ValueError(CHANGED)
@@ -447,7 +498,7 @@ def process(project, body, raw=None):
     if raw is not None:
         return _upload(project, body, raw, vol, folder, state, src)
     action = body.get("action")
-    if action in ("copy", "open", "draft", "history", "history_open"):
+    if action in ("copy", "open", "draft", "marked", "history", "history_open"):
         return _copy(project, body, folder, state, vol, src)
     if action in ("search", "target", "clear"):
         return _choose(project, body, vol, state, folder, src)

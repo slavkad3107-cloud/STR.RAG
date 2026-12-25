@@ -322,23 +322,81 @@ def _document(project, name, context):
     return locations, info, fingerprint, exists
 
 
-def _contains(text, snippet):
+def _numeric_break(text, i):
+    """Граница рядом с цифрой или внутри разделителя числа, например «42,|7»."""
+    if not 0 < i < len(text):
+        return False
+    a, b = text[i-1], text[i]
+    if a.isalnum() and b.isalnum() and (a.isdigit() or b.isdigit()):
+        return True
+    if a in "+-−" and b.isdigit():
+        return True
+    if a.isspace() or b.isspace():
+        # OCR часто оставляет соседние десятичные значения без границы ячейки.
+        j = i if b.isspace() else i-1
+        if re.search(r"\d[,.]\d+$", text[max(0, j-20):j]) and re.match(r"\d+[.,]\d", text[j+1:j+21]):
+            return False
+    separators = ".,/ \u00a0\u202f"
+    return ((a in separators and i > 1 and text[i-2].isdigit() and b.isdigit())
+            or (b in separators and i+1 < len(text) and text[i+1].isdigit() and a.isdigit()))
+
+
+def _matches(text, snippet):
     # _center_snippet обрезает окно слева и справа, затем интерфейс оставляет
     # первые 300 знаков. Многоточие внутри цитаты никогда не означает пропуск.
     quoted = _plain(snippet.strip().removeprefix("…").removesuffix("…"))
     if not quoted or not any(c.isalnum() for c in quoted):
-        return False
+        return
     start = text.find(quoted)
     while start >= 0:
         end = start + len(quoted)
-        if not _cuts_token(text, start, end):
-            return True
-        if len(snippet) == 300:
-            # В окне выдачи последнее слово обычно обрезано до 300-го символа.
-            if snippet.startswith("…") or not _cuts_token(text[:end], start, end):
-                return True
+        if _numeric_break(text, start):
+            yield text[max(0, start-28):start+28]
+        elif _numeric_break(text, end):
+            yield text[max(0, end-28):end+28]
+        elif not ((start and text[start-1].isalnum() and quoted[0].isalnum())
+                  or (end < len(text) and text[end].isalnum() and quoted[-1].isalnum())):
+            yield ""
+            return
+        elif len(snippet) == 300 and (snippet.startswith("…") or not _cuts_token(text[:end], start, end)):
+            # У старых карточек окно могло обрываться посреди слова.
+            yield ""
+            return
         start = text.find(quoted, start + 1)
-    return False
+
+
+def _contains(text, snippet):
+    return "" in _matches(text, snippet)
+
+
+def _location_hint(places, snippet, loc):
+    """Помочь найти исходную цитату. Результат поиска не участвует в подтверждении."""
+    quote = _plain(snippet.strip().removeprefix("…").removesuffix("…"))
+    if not quote or not any(c.isalnum() for c in quote):
+        return ""
+    # Полное совпадение внутри одного фрагмента, без склейки на границе страниц.
+    # Обход ограничен одним уже проверенным документом, результаты — адресами.
+    hits = []
+    if loc in places and any(_contains(text, snippet) for _, text, _ in places[loc]):
+        return ("Текст есть по этому адресу, но реквизиты фрагмента расходятся. "
+                "Сверьте страницу, раздел и номер фрагмента.")
+    for place, chunks in places.items():
+        if place == loc or not any(_contains(text, snippet) for _, text, _ in chunks):
+            continue
+        hits.append(place)
+        if len(hits) == 4:
+            break
+    if hits:
+        where = " · ".join(place[:150] for place in hits[:3])
+        if len(hits) == 4:
+            where += " · есть и другие места"
+        return ("Фрагмент текста найден в этом документе по другому адресу. "
+                f"Проверьте в оригинале — {where}. Ссылка оставлена без изменений.")
+    if "…" in quote:
+        return ("Внутри выдержки есть многоточие. Цельная цитата не найдена. "
+                "Сверьте части отдельно и укажите для каждой свой адрес.")
+    return ("Текст не найден целиком в одном фрагменте. "
+            "Проверьте редакцию и разбиение текста или таблицы в оригинале.")
 
 
 def _verify(source, item, document):
@@ -354,20 +412,29 @@ def _verify(source, item, document):
     if source.get("version"):
         _check(source["version"] == info.get("version"), _BAD_EDITION)
     loc = item["loc"].strip()
-    _check(loc and loc in places, "Указанное место не найдено в этом документе локального индекса.")
     _check(item["text"].strip(), "Нет выдержки, которую можно сверить с документом.")
-    for cid, text, pl in places[loc]:
+    _check(loc, "Не указано место в документе.")
+    clipped = ""
+    for cid, text, pl in places.get(loc, ()):
         if (source.get("section") and source["section"] != pl.get("section")
                 or source.get("chunk_id") and source["chunk_id"] != cid
                 or source.get("chunk_index") is not None and source["chunk_index"] != pl["chunk_index"]
                 or source.get("page_number") is not None and str(source["page_number"]) != str(pl.get("page_number"))):
             continue
-        if _contains(text, item["text"]):
+        for context in _matches(text, item["text"]):
+            if context:
+                clipped = context
+                continue
             item.update(verified=True, proof=(
                 "Совпали редакция, место и текст в локальном индексе. "
                 + ("Контрольная сумма исходного файла проверена." if exists else
                    "Исходный файл в загрузках не хранится.")))
             return
+    if clipped:
+        item["hint"] = f"Окружение в индексе — «{clipped}». Сверьте число или обозначение целиком по оригиналу."
+        raise _Unconfirmed("Выдержка обрывается внутри числа или обозначения.")
+    item["hint"] = _location_hint(places, item["text"], loc)
+    _check(loc in places, "Указанное место не найдено в этом документе локального индекса.")
     raise _Unconfirmed("Выдержка не подтверждена в указанном месте этой редакции документа.")
 
 

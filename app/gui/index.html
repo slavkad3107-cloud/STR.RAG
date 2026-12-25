@@ -2092,7 +2092,9 @@ function bindReturnVolume(view,selected) {
     $("returnSteps").innerHTML=`<div class="returnSteps">
       <div><b>1. Подготовьте копию</b>
         <button id="returnCopy" class="sec" ${disabled}>Создать рабочую копию</button>
-        ${targets?`<button id="returnDraft" class="sec" ${disabled}>Подставить выбранные правки в копию (${targets})</button>`:""}
+        ${targets?`<button id="returnMarked" class="sec" ${disabled}>Посмотреть правки в Word (${targets})</button>
+        <div class="msg">Изменённые абзацы выделены жёлтым. Для загрузки создайте копию без подсветки.</div>
+        <button id="returnDraft" class="sec" ${disabled}>Подставить правки в копию без подсветки (${targets})</button>`:""}
         <div class="msg">При необходимости сначала откройте номер замечания и уточните абзац и текст ручной правки.</div>
       </div>
       <div><b>2. Внесите правки в Word</b>
@@ -2148,7 +2150,7 @@ function bindReturnVolume(view,selected) {
     }
     const run=async(action,file,historyId)=>{
       if(!current() || !available || view.returning || view.screen?.pending) return;
-      if((action==="open" && !checked) || (action==="draft" && !targets)) return;
+      if((action==="open" && !checked) || (["draft","marked"].includes(action) && !targets)) return;
       if(action==="history_open" && !historyId) return;
       if(action==="compare" && (!/\.docx$/i.test(file?.name||"") || file.name.startsWith("~$"))) {
         message("Выберите исправленный документ Word в формате DOCX.",true); return;
@@ -2184,7 +2186,8 @@ function bindReturnVolume(view,selected) {
           const data=await api("corr_return",{...args,action,history_id:historyId});
           if(!current()) return;
           if(!data?.path) throw new Error("Не получен путь к рабочей копии. Проверьте папку результатов.");
-          message((action==="draft"?"Проверьте подстановки в Word и загрузите исправленный файл. ":"Откройте и сохраните правки в копии. ")+data.path);
+          message((action==="marked"?"Только для просмотра. Для сверки загрузите копию без подсветки. ":
+            action==="draft"?"Проверьте подстановки в Word и загрузите исправленный файл. ":"Откройте и сохраните правки в копии. ")+data.path);
           await openPath(data.path);
         }
       } catch(e) {
@@ -2209,7 +2212,10 @@ function bindReturnVolume(view,selected) {
     };
     historyBox.hidden=true;
     $("returnCopy").onclick=()=>run("copy");
-    if(targets) $("returnDraft").onclick=()=>run("draft");
+    if(targets) {
+      $("returnDraft").onclick=()=>run("draft");
+      $("returnMarked").onclick=()=>run("marked");
+    }
     if(checked) $("returnOpen").onclick=()=>run("open");
     const picker=$("returnInput");
     $("returnUpload").onclick=()=>{
@@ -2857,6 +2863,7 @@ function issueSources(sources) {
       <span class="reviewState ${s.verified?"verified":"blocked"}">${s.verified?"Проверено":"Не подтверждено"}</span>
       <b>${esc(s.file||"Не указан файл")}</b> · ${esc(s.loc||"Не указано место")}
       ${s.reason?`<div class="${s.verified?"msg":"warn"}">${esc(s.reason)}</div>`:""}
+      ${!s.verified && s.hint?`<p class="reviewText"><b>Что сверить вручную</b><br>${esc(s.hint)}</p>`:""}
       <details ${s.verified?"":"open"}><summary>Цитата и результат сверки</summary>
         <p class="reviewText">${esc(s.text||"Цитата отсутствует.")}</p>
         ${s.proof?`<p><b>Сверка</b><br>${esc(s.proof)}</p>`:""}
@@ -3417,10 +3424,13 @@ function chooseReturnTarget(view,x) {
       <details><summary>Предложение из ответа</summary>
       <p class="reviewText">${esc(r.shall||"Предложение отсутствует")}</p></details>
       <h3 id="targetPlace">Выберите абзац в результатах поиска</h3>
+      <div id="targetPrev" class="msg"></div>
       <p class="reviewText" id="targetBefore"></p>
+      <div id="targetNext" class="msg"></div>
       <label>Как должно быть в этом абзаце
         <textarea id="targetAfter" rows="6" style="width:100%" disabled maxlength="32000"></textarea>
       </label>
+      <div class="reviewText" id="targetPreview" hidden></div>
       <p class="msg">Задание действует только в выбранном месте. Текст ответа и выпущенный том останутся прежними. После сохранения подставьте правки в копию или внесите их в Word вручную.</p>
       ${v.returned?.name?'<p class="nextAction">Изменение задания сбросит сверку и решения для этого тома. Файл останется в истории. Загрузите исправленную копию повторно.</p>':""}
       <p class="warn" role="alert" id="targetMessage"></p>
@@ -3449,12 +3459,27 @@ function chooseReturnTarget(view,x) {
     for(const id of ["targetGo","targetMore","targetClear","targetClose","targetQuery"]) if(el(id)) el(id).disabled=value;
     text.disabled=el("targetSave").disabled=value||!selected;
   }
+  function preview() {
+    const box=el("targetPreview"), old=selected?.text||"", next=text.value;
+    box.hidden=!selected || old===next;
+    if(box.hidden) return;
+    const limit=Math.min(old.length,next.length);
+    let left=0,right=0;
+    while(left<limit && old[left]===next[left]) left++;
+    while(right<limit-left && old[old.length-right-1]===next[next.length-right-1]) right++;
+    const part=s=>esc(s.slice(0,left))+"<mark>"+esc(s.slice(left,s.length-right))+"</mark>"+esc(s.slice(s.length-right));
+    box.innerHTML="<b>Было</b><br>"+part(old)+"<br><b>Станет</b><br>"+part(next);
+  }
+  text.oninput=preview;
   function choose(hit,init) {
     if(locked||!active() || (dirty()&&!confirm("Выбрать другой абзац и отменить ввод?"))) return;
     selected=hit; showError("");
     el("targetPlace").textContent=hit.place;
+    el("targetPrev").textContent=hit.prev||"";
+    el("targetNext").textContent=hit.next||"";
     el("targetBefore").textContent=hit.text;
     initial=text.value=init??hit.text;
+    preview();
     busy(false);
     if(init===undefined) text.focus();
   }

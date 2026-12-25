@@ -1545,6 +1545,10 @@ def api_corr_upload(q, body_bytes):
                 Document(prepared)
             except Exception as exc:
                 raise ValueError("Не удалось открыть том в формате Word. Прежняя версия сохранена.") from exc
+            from zipfile import ZipFile
+            from pmoos.output.returned_docx import reject_preview
+            with ZipFile(prepared) as book:
+                reject_preview(book)
             dest = cdir / prepared.name
             # Конвертация скана может занять минуты. Проверяем непосредственно перед заменой.
             _check_corr_revision(cdir, q)
