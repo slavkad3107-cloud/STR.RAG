@@ -112,7 +112,8 @@ def volume_parts(a: dict) -> list[dict]:
                         "location": (e.get("edit_location") or a.get("edit_location") or "").strip(),
                         "was": (e.get("edit_was") or "").strip()})
         else:
-            tvs = [str(t) for t in (a.get("target_volumes") or [])]
+            from ..pipeline.legacy_destination import effective
+            tvs = effective(a)
             from ..pipeline.volumes import cleared_shall
             out.append({"volume": "", "volumes": [t for t in tvs if t not in own and not cleared_shall(a, t)], "shall": s,
                         "location": (a.get("edit_location") or "").strip(), "was": (a.get("edit_was") or "").strip()})
@@ -1389,6 +1390,9 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
     if a.get("status") == "rejected" and not any_status:
         return []
     out: list[str] = []
+    from ..pipeline.legacy_destination import conflict
+    if route := conflict(a):
+        out.append(route)
     from ..table_refs import table_warnings
     issues = table_warnings(a)
     unverified = [s for s in issues if " — сверить" not in s]
@@ -1630,7 +1634,9 @@ def _edit_block(a: dict) -> str:
             parts.append(f"{proposed}: «{mark_text(plain_md(p['shall']), a)}»")
     else:
         if a.get("edit_location"):
-            parts.append(f"{where}: {_mark_unconfirmed(ru_sections(a['edit_location']), a)}")
+            from ..pipeline.legacy_destination import display_location
+            loc = display_location(a, ru_sections(a["edit_location"]))
+            parts.append(f"{where}: {_mark_unconfirmed(loc, a)}")
             parts += _struct_lines(a, [])
         if a.get("edit_was"):
             parts.append(f"БЫЛО: «{a['edit_was']}»")
@@ -1658,10 +1664,8 @@ def _edit_block(a: dict) -> str:
 def oos_volume_label(a: dict) -> str:
     """v0.62 (A-07): столбец «Том ООС»: у замечания к нескольким томам — все тома («тома 6.1, 6.2, 6.3»); раньше — файл
     первой находки поиска (у №70 «Раздел 6, Том 6.1, Том 6.2, Том 6.3» стоял «…том 6.3.pdf»)."""
-    tv = [str(t) for t in (a.get("target_volumes") or [])]
-    if len(tv) > 1:
-        return "тома " + ", ".join(tv)
-    return str(a.get("oos_volume") or "")
+    from ..pipeline.legacy_destination import label
+    return label(a)
 
 
 def missing_volumes(a: dict) -> list[str]:

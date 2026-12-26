@@ -75,6 +75,7 @@ def changes_rows(project: str) -> list[dict]:
                                 edit_incomplete, fkko_not_number, mark_text,
                                 plain_md, review_flags, ru_sections, volume_parts)
     from .docx_writer import NO_PLACE_TEXT as _NO_PLACE         # v0.62 (A-13)
+    from ..pipeline.legacy_destination import effective, display_location, conflict
     # Текст строки и её статус сверяем по одной редакции, даже если в другой вкладке сейчас правят ответ.
     answers = (load_answers(project) or {}).get("answers", [])
     vst, fresh, meta = _delivery_statuses(project, answers)
@@ -127,7 +128,7 @@ def changes_rows(project: str) -> list[dict]:
                     loc_t = st.get("location") or (_loc_for_volume(p["location"], t) if p["location"] else "")
                     items.append((loc_t, (st.get("found") or p["was"]), p["shall"], f"Том {t}", t))
         elif was or shall or corr:
-            tv = [str(t) for t in (a.get("target_volumes") or [])]
+            tv = effective(a)
             items = [((a.get("edit_location") or "").strip(), was, shall or corr, "", tv[0] if len(tv) == 1 else "")]
         else:
             continue                      # ответ без правки текста — не в таблицу
@@ -137,13 +138,14 @@ def changes_rows(project: str) -> list[dict]:
         # неподтверждённые и расчётные числа, «[ПРАВКА НЕ ЗАВЕРШЕНА]» не только при answer_overclaims
         # Т9, п. 2: «правка не завершена» — ОДНО правило с таблицей ответов, сервером и карточкой (ready_info →
         # block1_answers.ready_state); причина — отдельной колонкой «Что сделать»
-        inc = edit_incomplete(a)
-        why = _reason(a) if inc else ""
+        conflict_reason = conflict(a)
+        inc = bool(conflict_reason) or edit_incomplete(a)
+        why = (conflict_reason or _reason(a)) if inc else ""
         for loc0, was_i, shall_i, vol_lab, vol_tok in items:
             shall_txt = mark_text(plain_md(shall_i), a) if shall_i else "—"
             if inc and shall_txt != "—":
                 shall_txt = "[ПРАВКА НЕ ЗАВЕРШЕНА] " + shall_txt
-            loc = ru_sections(loc0)                                  # «раздел OOS» → «раздел ООС» (Т8, приёмка)
+            loc = display_location(a, ru_sections(loc0))
             if loc and vol_lab and not re.search(r"(?i)том\w*\s*" + re.escape(vol_lab.split()[-1]), loc):
                 loc = f"{vol_lab}: {loc}"                            # том правки виден и при «где» без тома
             # статус строки перечня ЭТОГО тома (ответ в одном томе — статус единственной строки перечня)

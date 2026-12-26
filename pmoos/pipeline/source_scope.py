@@ -12,6 +12,9 @@ def _path(name):
 
 
 def volumes(answer):
+    from .legacy_destination import legacy
+    if destinations := legacy(answer):
+        return set(destinations)
     tokens = {str(v).strip() for v in answer.get("target_volumes") or []}
     tokens.update(volume_numbers(str(answer.get("edit_location") or "")))
     for token, edit in (answer.get("volume_edits") or {}).items():

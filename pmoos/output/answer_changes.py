@@ -116,6 +116,9 @@ def _road_claims(text, edits, remark="", *, only_volume=""):
 def unsafe_replacement(a, volume, was, shall):
     """Проверка непосредственно перед выбором места, в том числе по прежней отметке «внести»."""
     from ..pipeline.block1_answers import _draft_answer
+    from ..pipeline.legacy_destination import conflict
+    if reason := conflict(a):
+        return reason
     boundary = list_reason(was, shall)
     if boundary:
         return boundary
@@ -129,6 +132,9 @@ def issues(a, *, working=False):
     text = final_answer_text(a)
     results = []
     try:
+        from ..pipeline.legacy_destination import conflict
+        if reason := conflict(a):
+            results.append(reason)
         edits = list(_edits(a))
         for token, was, shall in edits:
             if reason := list_reason(was, shall):

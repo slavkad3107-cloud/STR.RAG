@@ -168,8 +168,13 @@ def build_section_draft(project: str, target: str = "OOS",
 
     by_chapter: dict[int, list[dict]] = {}
     unassigned: list[dict] = []
+    from ..pipeline.legacy_destination import conflict, effective
+    unresolved = []
     for a in accepted:
         if not (a.get("edit_shall") or a.get("correction")):
+            continue
+        if reason := conflict(a):
+            unresolved.append((a.get("number"), reason))
             continue
         ci = _chapter_for(a)
         (by_chapter.setdefault(ci, []) if ci else unassigned).append(a)
@@ -186,9 +191,11 @@ def build_section_draft(project: str, target: str = "OOS",
                         f"{rec.get('unit', '')} "
                         f"(источник: {(rec.get('provenance') or {}).get('file', '—')}).")
         for a in by_chapter.get(ci, []):
+            tokens = effective(a)
+            address = ("[том " + ", ".join(tokens) + "] ") if tokens else ""
             pa = doc.add_paragraph(
                 f"[по замечанию №{a.get('number')}] "
-                f"{a.get('edit_shall') or a.get('correction')}")
+                f"{address}{a.get('edit_shall') or a.get('correction')}")
             pa.runs[0].font.size = Pt(10)
         doc.add_paragraph("◈ ВНЕСТИ: текст главы (пишет инженер).")
 
@@ -199,6 +206,11 @@ def build_section_draft(project: str, target: str = "OOS",
                 f"[№{a.get('number')}] {a.get('edit_shall') or a.get('correction')}")
             pa.runs[0].font.size = Pt(10)
 
+    if unresolved:
+        add_heading(doc, "Уточнить адрес до переноса правки", level=1)
+        for number, reason in unresolved:
+            doc.add_paragraph(f"[по замечанию №{number}] Требуется {reason}. "
+                              "Текст сохранён в карточке и в раздел не перенесён.")
     out = Path(out_path) if out_path else (
         project_paths(project)["out"]
         / f"КАРКАС_{target}_{project}.docx".replace("/", "_"))

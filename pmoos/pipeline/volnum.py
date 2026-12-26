@@ -63,6 +63,46 @@ def volume_numbers(text: str) -> list[str]:
     return out
 
 
+def standalone_numbers(text: str, *, location=False) -> list[str]:
+    """Адреса отдельной строкой или фразой. Ссылки «см. том», «по данным тома» не адреса."""
+    text = "\n".join(" ".join(line.split()) for line in (text or "").splitlines())
+    refs = list(_TEXT_RX.finditer(text))
+    result = []
+    previous = None
+    for i, match in enumerate(refs):
+        lead = text[max(0, match.start()-150):match.start()].rstrip(" \t\u00a0")
+        parenthetical = lead.endswith("(")
+        if parenthetical:
+            lead = lead[:-1].rstrip()
+        chain = previous is not None and re.fullmatch(r"\s*(?:,|и|, и)\s*", text[previous:match.start()], re.I)
+        previous = None
+        if re.search(r"\b(?:см\.?(?:\s+также)?|ср\.|напр\.|согл\.|согласно|по данным|по материалам|"
+                     r"основани[ея]|источник|ссылк[аи] на|сравнить с|сверить с|кроме|а не)"
+                     r"(?:\s+в)?\s*[:—–-]?$", lead.rstrip(), re.I):
+            continue
+        if re.match(r"\s*[,—-]?\s*не\s+(?:править|исправлять|трогать|изменять|менять|корректировать)\b",
+                    text[match.end():match.end()+64], re.I):
+            continue
+        directive = re.search(r"(?:^|[.!?;:\n]\s*)(?:в|во)$|\b(?:исправить|скорректировать|"
+                              r"дополнить|уточнить|изменить|внести)"
+                              r"(?:\s+(?:сведения|данные|изменения|правки|корректировк[уи]))?"
+                              r"(?:\s+в)?\s*:?$", lead, re.I)
+        if lead and not (location or directive or chain or parenthetical or lead.endswith((".", "!", "?", ";", "\n", "|"))
+                         or re.search(r"\bраздел\s+№?\s*\d+[,:]$", lead, re.I)):
+            continue
+        end = refs[i+1].start() if i+1 < len(refs) else len(text)
+        fragment = text[match.start():end]
+        if not (location or directive or chain or re.match(r"том(?:а|ы)?\b", fragment, re.I)):
+            continue
+        # «Тома 6.1/6.2» — разделитель адресов, не дробь в расчётной части.
+        fragment = re.sub(r"(?<=\d) */ *(?=\d{1,3}\.\d)", ", ", fragment)
+        result.extend(volume_numbers(fragment))
+        previous = match.end()
+        while more := _CHAIN_RX.match(text, previous, end):
+            previous = more.end()
+    return list(dict.fromkeys(result))
+
+
 def file_volume_token(name: str) -> str:
     """Номер тома из имени файла (см. описание модуля); нет — «»."""
     stem = Path(str(name or "")).stem
@@ -72,5 +112,7 @@ def file_volume_token(name: str) -> str:
     m = _FILE_HYPH_RX.search(stem.replace("ё", "е"))     # «…_том 6-1.pdf» → «6.1» (R-A-05)
     if m:
         return f"{m.group(1)}.{m.group(2)}"
+    if re.search(r"(?i)(?<![а-яa-z])(?:ред(?:акция|акции)?|версия|изм|rev|v)\.?\s*\d+\.\d+", stem):
+        return ""
     m = _FILE_DOT_RX.search(stem)
     return m.group(1) if m else ""

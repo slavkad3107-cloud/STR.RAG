@@ -2127,6 +2127,7 @@ function showAns(i) {
       <div class="msg">Сверьте текст и страницу с оригиналом. Можно добавить несколько ссылок по одной, без запроса к ИИ. Сначала сохраните изменения ответа.</div>
       <div style="max-height:364px;overflow:auto">${a.found_sources.map((s,i)=>srcLine(s,false,i,true)).join("")}</div></details>`:""}
     ${(a.target_volumes||[]).length ? `<div class="mut">Тома-адресаты правки: <b>${esc(a.target_volumes.join(", "))}</b></div>` : ""}
+    ${a.destination_from_remark?'<div class="msg">Адресат восстановлен по тексту замечания. Сверьте поле «Где править» и пункт в подлиннике. Прежняя карточка сохранена.</div>':""}
     ${filledBox(a)}${forceBox(a)}
     ${(a.unsupported_requisites||[]).length ? `<div class="warn">⚠ Реквизиты, которых нет в источниках (проверить/заменить плейсхолдером): ${esc(a.unsupported_requisites.join("; "))}</div>` : ""}
     ${(a.unsupported_numbers||[]).length ? `<div class="warn">⚠ Числа в «стало», которых нет в источниках рядом с местом правки: ${esc(a.unsupported_numbers.join("; "))}${a.shall_unverified ? " — правка в том автоматически НЕ вносится" : ""}. В сдаточных документах такие числа помечены «[⚠ число не подтверждено]», расчётные — «[⚠ расчётное — до расчёта]».</div>` : ""}
@@ -3381,6 +3382,7 @@ function renderIssue(ui) {
       <div><b>${title}</b><div class="msg">${detail}</div></div>
       <button id="issueBuild" class="act" ${locked?"disabled":""}>${locked?"Собрать комплект":data.ready?"Собрать комплект с ZIP":"Собрать рабочую папку"}</button>
     </div>
+    ${(data.notices||[]).map(s=>`<div class="msg">${esc(s)}</div>`).join("")}
     ${(data.warnings||[]).map(s=>`<div class="warn">${esc(s)}</div>`).join("")}
     ${issueAssignments(answers,data.listed_rows)}
     <details ${missing?"open":""}><summary><b>Томов · ${volumes.length}</b> · Из выпуска · ${original} · Исправленный Word · ${returned} · Отсутствуют · ${missing}</summary>

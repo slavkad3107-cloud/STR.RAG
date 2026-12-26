@@ -1,5 +1,6 @@
 """Согласование замечания по всем томам одного выпуска."""
 from collections import Counter, defaultdict
+from pathlib import Path
 import re
 
 from . import answers_table as table
@@ -8,6 +9,19 @@ from .common import final_answer_text
 from .docx_writer import _answers_key, _addressed_tokens, _all_target_tokens, _volume_tokens
 from .manual_review import _digest
 from ..versioning.versions import inactive_sources
+
+
+def _report_messages(rep):
+    """Отделить штатное сообщение о сохранении архива. Любая иная причина блокирует выдачу."""
+    warnings = list(rep.get("warnings") or [])
+    notices = []
+    name = Path(str(rep.get("archive") or "")).name
+    if re.fullmatch(r"Архив_корректировок_[a-z0-9_]{8}", name):
+        message = f"Предыдущие файлы сохранены в папке «{name}»."
+        if message in warnings:
+            notices.append(message)
+            warnings = [item for item in warnings if item != message]
+    return warnings, notices
 
 
 _STATUS_NAMES = {
@@ -118,7 +132,7 @@ def evaluate(data, rep, files, excluded, context, checked_sources, current, avai
                 if a.get("status") in ("accepted", "edited")}
     if rep.get("accepted_keys") != accepted or not rep.get("answers_key"):
         raise ValueError("Сформируйте раздел заново. Связь перечня с принятыми ответами не подтверждена.")
-    warnings = list(rep.get("warnings") or [])
+    warnings, notices = _report_messages(rep)
     if (data.get("partial") or data.get("count", len(answers)) != len(answers)
             or data.get("remarks_count", len(answers)) != len(answers)):
         warnings.append("Список ответов неполный. Завершите обработку всех замечаний.")
@@ -184,7 +198,8 @@ def evaluate(data, rep, files, excluded, context, checked_sources, current, avai
         proposed = {t: p["shall"] for p in plans for t in p["volumes"]}
         specific = [str(t) for t, val in (a.get("volume_edits") or {}).items()
                     if isinstance(val, dict) and val.get("edit_shall")]
-        locations = sorted(_volume_tokens(a.get("edit_location") or "")) if not a.get("target_volumes") else []
+        from ..pipeline.legacy_destination import effective
+        locations = sorted(_volume_tokens(a.get("edit_location") or "")) if not effective(a) else []
         required = list(dict.fromkeys(str(t) for t in (
             *_addressed_tokens(a, known), *locations, *specific, *proposed, *assigned[n], *sorted(absent[n]))))
         parts = [_evidence(t, assigned[n][t], proposed.get(t, ""), accepted.get(n),
@@ -225,7 +240,7 @@ def evaluate(data, rep, files, excluded, context, checked_sources, current, avai
         keys[n] = _digest([bases[n], items, revisions])
     listed_rows = sum(len(v["rows"]) for v in rep["volumes"])
     return dict(volumes=volumes, answers=cards, warnings=list(dict.fromkeys(warnings)),
-                listed_rows=listed_rows, blocked=False), keys, bases
+                notices=notices, listed_rows=listed_rows, blocked=False), keys, bases
 
 
 def apply_events(view, keys, events):

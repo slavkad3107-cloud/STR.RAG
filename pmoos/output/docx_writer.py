@@ -332,7 +332,8 @@ def _match_volume(a: dict, src: Path) -> bool:
     случай (05.09): полтора десятка правок «Том 6.2/6.3» ложились в том 6.1."""
     tok = _src_volume_token(src)
     # 0) v0.55: тома-адресаты, определённые из текста замечания при ответе
-    tv = a.get("target_volumes") or []
+    from ..pipeline.legacy_destination import effective
+    tv = effective(a)
     if tv and tok:
         return tok in tv
     # Приоритет: 1) «Том X.Y» в «где править» (ИИ пишет адрес правки);
@@ -2570,6 +2571,8 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             _entity_in(str(x), shall) and not _entity_in(str(x), was) for x in (a.get("unsupported_entities_shall") or []))
         from .answer_changes import unsafe_replacement
         if shall and (mismatch := unsafe_replacement(a, vol_token, was, shall)):
+            from ..pipeline.legacy_destination import display_location
+            e["location"] = display_location(a, e["location"])
             e.update(hint="Сверьте ответ с правкой. Нужно " + mismatch, force=False,
                      force_failed=bool(e["force"]), suspect=True)
             plan.append(e)
@@ -8084,6 +8087,10 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
     # только если он есть среди номеров томов объекта (проверка R_D: «ООС (ред. 2.1)», «…_от_15.11.2026»)
     _known = _known_volume_tokens(answers)
     _ftok = [_file_volume_token(s2, _known) for s2 in srcs]
+    from ..pipeline.legacy_destination import legacy
+    # В старой карточке установлен явный адрес. Не применять к ней правило
+    # «единственный файл» или «первая неопознанная книга».
+    answers = [a for a in answers if not (vols := legacy(a)) or _ftok[si] in vols]
     _loaded = {t for t in _ftok if t}
     _unrec = [i for i, t in enumerate(_ftok) if not t]
     if _loaded and not _unrec:
@@ -8108,6 +8115,10 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
     tok = _src_volume_token(src)
     out = []
     for a in mine:
+        from ..pipeline.legacy_destination import conflict
+        if problem := conflict(a):
+            # Индивидуальная правка не должна скрывать конфликт общей карточки.
+            a = dict(a, _legacy_route_problem=problem)
         # принятое экспертом место (узел 1) действует ТОЛЬКО для того тома, где принято
         pl = (a.get("placements") or {}).get(tok) if tok else None
         if isinstance(pl, dict) and (pl.get("was") or "").strip():
@@ -8776,8 +8787,9 @@ def _known_volume_tokens(answers: list[dict]) -> set[str]:
         _all = _PLAN_PROJECT.get("all_tv")
         if isinstance(_all, tuple) and len(_all) == 2 and _all[0] == proj:
             toks |= set(_all[1])
+    from ..pipeline.legacy_destination import effective
     for a in answers or []:
-        toks |= {str(t).strip() for t in (a.get("target_volumes") or []) if str(t).strip()}
+        toks.update(effective(a))
     return toks
 
 
@@ -8804,7 +8816,8 @@ def _file_volume_token(src, known: set) -> str:
 
 def _addr_core(a: dict, known: set) -> list[str]:
     """Тома-адресаты по замечанию: target_volumes; их нет — тома из «где править», если это тома объекта."""
-    toks = [str(t).strip() for t in (a.get("target_volumes") or []) if str(t).strip()]
+    from ..pipeline.legacy_destination import effective
+    toks = effective(a)
     if not toks:
         toks = sorted(t for t in _volume_tokens(a.get("edit_location") or "") if t in known)
     return toks
@@ -8842,8 +8855,8 @@ def unrecognized_volume_files(answers: list[dict], sources: list) -> list[dict]:
         if t:
             continue
         if len(srcs) == 1:
-            text = (f"⚠ номер тома по имени файла «{s.name}» не определён — проверьте, что загружен нужный том "
-                    f"(все правки идут в этот файл)")
+            text = (f"⚠ номер тома по имени файла «{s.name}» не определён — проверьте назначение правок. "
+                    "Укажите номер тома в имени файла и загрузите его повторно.")
         else:
             text = (f"⚠ номер тома не определён по имени файла «{s.name}» — правки распределены не по томам; "
                     f"переименуйте файл, чтобы в имени был номер тома (например, «том {free[0] if free else '…'}»)")
@@ -8880,8 +8893,11 @@ def unloaded_volumes(answers: list[dict], sources: list) -> list[dict]:
     Номер тома у какого-то файла не опознан — [] (какого тома нет, сказать нельзя; см. unrecognized_volume_files)."""
     known = _known_volume_tokens(answers)
     ftok = [_file_volume_token(s, known) for s in sources if s]
-    if not ftok or not all(ftok):
+    if not ftok:
         return []
+    if not all(ftok):
+        from ..pipeline.legacy_destination import legacy
+        answers = [a for a in answers if legacy(a)]
     loaded = set(ftok)
     miss: dict[str, list[str]] = {}
     for a in answers:

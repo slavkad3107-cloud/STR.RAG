@@ -737,6 +737,7 @@ def _verify_card(body, data, number):
 
 
 def api_answers(q, body):
+    from pmoos.pipeline.legacy_destination import effective, label, inferred
     from pmoos.output.answer_pending import response_reason
     from pmoos.output.answer_changes import issues as change_issues
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers
@@ -778,7 +779,9 @@ def api_answers(q, body):
                "source_warning": source_warning(a),
                "was_verified": bool(a.get("was_verified")),
                "edit_was_unverified": a.get("edit_was_unverified") or "",
-               "target_volumes": a.get("target_volumes") or [],
+               "oos_volume": label(a),
+               "target_volumes": effective(a),
+               "destination_from_remark": bool(inferred(a)),
                "volume_edits": a.get("volume_edits") or {},
                "unsupported_requisites": a.get("unsupported_requisites") or [],
                "location_mismatch": bool(a.get("location_mismatch")),
