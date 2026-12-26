@@ -992,7 +992,7 @@ def _force_map(raw) -> dict:
 # v0.59c, Т14в, п.3: поля ответа, которые пишет ЭКСПЕРТ (edit_answer / accept_placement / set_decisions). Если за время
 # перепроверки флагов после отметки (до 30 с, вне замка) хоть одно из них изменилось — флаги, посчитанные по старому
 # «стало», в файл не сливаются (их уже пересчитала сама правка эксперта)
-_EXPERT_KEYS = ("answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
+_EXPERT_KEYS = ("sources", "source_history", "answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
                 "volume_edits", "status", "user_answer", "expert_fields", "placements",
                 "confirmed_requisites")       # v0.63, круг 3: подтверждения реквизитов — тоже решение эксперта
 
@@ -1227,6 +1227,71 @@ def _clean_volume_edits(raw) -> dict:
 
 def _ws(s) -> str:
     return re.sub(r"\s+", " ", str(s or "")).strip()
+
+
+def _citation_card(body):
+    from pmoos.pipeline.block1_answers import load_answers
+    from pmoos.output.source_review import STALE
+    project = body.get("project")
+    if not isinstance(project, str) or not project.strip() or not body.get("revision"):
+        raise ValueError(STALE)
+    data = load_answers(project)
+    return data, _verify_card(body, data, str(body.get("number", "")))
+
+
+def api_source_review(q, body):
+    from pmoos.output import source_review
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, _save, answers_running
+    from pmoos.index.indexer import is_running
+    action = body.get("action")
+    if action not in ("inspect", "apply"):
+        raise ValueError("Неизвестное действие с источником.")
+    with _ANSWERS_LOCK:
+        _, answer = _citation_card(body)
+    project = body["project"]
+    ordinal = body.get("ordinal")
+    if action == "inspect":
+        view, _ = source_review.inspect(project, answer, ordinal)
+        with _ANSWERS_LOCK:
+            _citation_card(body)
+        return view
+    with (_single("corr_write", project, "Идёт запись томов. Дождитесь окончания."),
+          _corr_file_lock(project), _ANSWERS_LOCK):
+        if answers_running(project) or is_running(project):
+            raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
+        data, answer = _citation_card(body)
+        view, choices = source_review.inspect(project, answer, ordinal)
+        _citation_card(body)
+        source_review.apply(answer, body, view, choices)
+        _save(project, data)
+        return dict(number=answer["number"], status=answer["status"])
+
+
+def api_source_page(q, raw):
+    from pmoos.output import source_page, source_review, issue_sources
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK
+    with _ANSWERS_LOCK:
+        _, answer = _citation_card(q)
+        source, _, _ = source_review.reference(answer, int(q.get("ordinal", "-1")))
+    name = issue_sources._relative(source.get("file"))
+    root = issue_sources._root(q["project"])
+    index = issue_sources._read_json(root / "index_state.json")
+    info = next((v for k, v in index.get("files", {}).items() if k.replace("\\", "/") == name), {})
+    sha = issue_sources._sha(info.get("raw_sha"))
+    if (not sha or any(source.get(k) and issue_sources._sha(source[k]) != sha
+                       for k in ("raw_sha", "sha256"))
+            or source.get("version") and source["version"] != info.get("version")):
+        raise ValueError("Редакция PDF не подтверждена. Сверьте исходный файл и обновите индекс.")
+    if source.get("doc_sha"):
+        from pmoos.versioning.versions import inactive_files
+        context = issue_sources._index(q["project"], index, inactive_files(q["project"]))
+        expected = issue_sources._document(q["project"], name, context)[2]
+        if expected != issue_sources._sha(source["doc_sha"]):
+            raise ValueError("Редакция извлечённого текста не совпадает. Сверьте источник заново.")
+    result = source_page.read_page(q["project"], name, sha, int(q.get("page", "0")), raw=raw or None)
+    with _ANSWERS_LOCK:
+        _citation_card(q)
+    return result
 
 
 def api_answer_edit(q, body):
@@ -2331,6 +2396,8 @@ def api_correction_page(q, body):
 
 ROUTES_BIN = {"scan": api_scan, "page_scan": api_page_scan, "correction_page": api_correction_page}
 ROUTES_JSON["answer_edit"] = api_answer_edit
+ROUTES_JSON["source_review"] = api_source_review
+ROUTES_RAW["source_page"] = api_source_page
 ROUTES_JSON["corr_report"] = api_corr_report
 ROUTES_JSON["corr_accept"] = api_corr_accept
 ROUTES_JSON["corr_force"] = api_corr_force           # v0.59, п.1: «Проверено — внести»
@@ -2378,6 +2445,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "Откройте программу в её собственном окне."}, 403)
         if name == "ai_select" and method != "POST":
             return self._json({"error": "Настройки меняются только из формы."}, 405)
+        if name in ("source_page", "source_review") and method != "POST":
+            return self._json({"error": "Откройте источник из карточки ответа."}, 405)
         if name in ("corr_compare", "corr_return", "corr_issue", "corr_attachment") and method != "POST":
             return self._json({"error": "Действие доступно через форму сверки Word."}, 405)
         body = None
@@ -2400,12 +2469,17 @@ class Handler(BaseHTTPRequestHandler):
                 if name == "corr_compare":
                     from pmoos.output.returned_docx import check_size
                     check_size(n)
+                if name == "source_page":
+                    from pmoos.output.source_page import check_size
+                    check_size(n)
                 if name == "corr_attachment":
                     from pmoos.output.issue_attachments import check_size
                     check_size(n)
                 if n > 3_000_000_000:
                     raise ValueError("файл слишком большой")
                 raw = self.rfile.read(n) if n else b""
+                if name == "source_page" and len(raw) != n:
+                    raise ValueError("Чтение PDF прервано. Выберите сохранённый файл ещё раз.")
                 if name == "corr_attachment" and len(raw) != n:
                     raise ValueError("Загрузка приложения прервана. Выберите сохранённый файл ещё раз.")
                 if name == "corr_compare" and len(raw) != n:

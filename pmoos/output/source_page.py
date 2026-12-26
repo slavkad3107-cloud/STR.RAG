@@ -1,0 +1,177 @@
+"""Просмотр конкретной страницы PDF из той же редакции, что и в индексе."""
+from __future__ import annotations
+
+import base64
+from contextlib import closing
+import hashlib
+from io import BytesIO
+import json
+import math
+import os
+from pathlib import Path
+import stat
+import threading
+
+from ..paths import check_directory, is_link_like, project_slug
+from .issue_sources import _editions, _relative, _root, _sha
+
+MAX_PDF_BYTES = 256 * 1024**2
+_MAX_INDEX_BYTES = 32 * 1024**2
+_MAX_EDGE = 3072
+# PDFium не допускает параллельных обращений даже к разным документам.
+# Берём замок до чтения больших файлов, чтобы не держать несколько копий.
+_PDF_LOCK = threading.Lock()
+_CHANGED = "Источник изменился во время проверки. Откройте страницу ещё раз."
+_BAD_INDEX = "Не удалось подтвердить документ в индексе. Проверьте объект и завершите индексацию."
+_BAD_SHA = "Контрольная сумма PDF не совпадает с индексом. Выберите ту же редакцию документа."
+
+
+def check_size(n: int) -> None:
+    """Ноль допустим в HTTP-запросе на просмотр локального файла."""
+    if type(n) is not int or not 0 <= n <= MAX_PDF_BYTES:
+        raise ValueError("Для просмотра выберите PDF размером до 256 МБ.")
+
+
+def _signature(info):
+    if not stat.S_ISREG(info.st_mode) or is_link_like(info) or info.st_nlink != 1:
+        raise ValueError("Для просмотра нужен обычный файл без ссылок.")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _inspect(root: Path, relative: str):
+    """Проверяем каждую папку, включая промежуточные каталоги внутри загрузки."""
+    parts = relative.split("/")
+    folder = root
+    for part in parts[:-1]:
+        folder /= part
+        check_directory(folder)
+    path = folder / parts[-1]
+    try:
+        return _signature(path.lstat())
+    except FileNotFoundError:
+        return None
+
+
+def _read(root: Path, relative: str, stamp) -> bytes:
+    """PDFium получит те же байты, что и SHA-256. Ограничиваем чтение и при росте файла."""
+    path = root / relative
+    size = stamp[2]
+    with path.open("rb") as stream:
+        if stamp != _signature(os.fstat(stream.fileno())):
+            raise ValueError(_CHANGED)
+        data = stream.read(size + 1)
+        if len(data) != size or stamp != _signature(os.fstat(stream.fileno())):
+            raise ValueError(_CHANGED)
+    if stamp != _inspect(root, relative):
+        raise ValueError(_CHANGED)
+    return data
+
+
+def _unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError(_BAD_INDEX)
+    return result
+
+
+def _indexed(project, name, digest):
+    try:
+        # _root проверяет владельца по реестру либо описи. До их открытия
+        # исключаем перенаправление метаданных за пределы профиля.
+        env = os.environ.get("PMOOS_DATA_DIR", "").strip()
+        base = Path(env).expanduser() if env else Path.home() / ".pmoos-rag"
+        check_directory(base)
+        _inspect(base, "projects.json")
+        _inspect(base, f"projects/{project_slug(project)}/inventory.json")
+        root = _root(project)
+        _inspect(root, "versions.json")
+        stamp = _inspect(root, "index_state.json")
+        if not stamp or stamp[2] > _MAX_INDEX_BYTES:
+            raise ValueError(_BAD_INDEX)
+        data = _read(root, "index_state.json", stamp)
+        state = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_unique)
+        if state.get("status") != "done" or state.get("error"):
+            raise ValueError(_BAD_INDEX)
+        matches = [(_relative(k), v) for k, v in state["files"].items()
+                   if k.replace("\\", "/").casefold() == name.casefold()]
+        if len(matches) != 1 or matches[0][0] != name:
+            raise ValueError(_BAD_INDEX)
+        info = matches[0][1]
+        if info.get("status") != "done" or info.get("error"):
+            raise ValueError(_BAD_INDEX)
+        disabled = _editions(root, ())
+    except Exception as exc:
+        raise ValueError(_BAD_INDEX) from exc
+    if name.casefold() in disabled or name.rsplit("/", 1)[-1].casefold() in disabled:
+        raise ValueError("Эта редакция отключена. Проверьте текущий источник.")
+    if not digest or digest != _sha(info.get("raw_sha")):
+        raise ValueError(_BAD_SHA)
+    return root, state.get("index_generation")
+
+
+def _render(data, number):
+    try:
+        import pypdfium2 as pdfium
+    except (ImportError, OSError) as exc:
+        raise ValueError("Для просмотра PDF восстановите установку программы (pypdfium2).") from exc
+    try:
+        with closing(pdfium.PdfDocument(data)) as doc:
+            pages = len(doc)
+            if number <= pages:
+                with closing(doc[number - 1]) as page:
+                    width, height = page.get_size()
+                    if not all(math.isfinite(x) and 0 < x <= 14400 for x in (width, height)):
+                        raise ValueError("Недопустимый размер листа PDF.")
+                    scale = min(3, _MAX_EDGE / max(width, height))
+                    with closing(page.render(scale=scale)) as bitmap, bitmap.to_pil() as image:
+                        buf = BytesIO()
+                        image.save(buf, format="PNG")
+                        return pages, "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception as exc:
+        raise ValueError("Не удалось показать страницу. Проверьте целостность PDF, размер листа и защиту паролем.") from exc
+    raise ValueError(f"Укажите номер страницы PDF от 1 до {pages}.")
+
+
+def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None = None) -> dict:
+    """Номер физической страницы начинается с 1. Копия из браузера остаётся в памяти."""
+    name = _relative(name)
+    if not name.lower().endswith(".pdf"):
+        raise ValueError("Просмотр страниц доступен для PDF.")
+    if type(page) is not int or page < 1:
+        raise ValueError("Укажите целый номер страницы PDF, начиная с 1.")
+    digest = _sha(sha256)
+    if raw is not None:
+        if not isinstance(raw, bytes) or not raw:
+            raise ValueError("Выберите непустой файл PDF.")
+        check_size(len(raw))
+    with _PDF_LOCK:
+        root, generation = _indexed(project, name, digest)
+        origin = "Выбранная копия без сохранения"
+        local = None
+        if raw is None:
+            try:
+                for folder, origin in (("tmp_uploads", "Загрузки проекта"),
+                                       ("corr_sources/_orig", "Оригинал для корректировки")):
+                    relative = f"{folder}/{name}"
+                    local = _inspect(root, relative)
+                    if local is not None:
+                        check_size(local[2])
+                        raw = _read(root, relative, local)
+                        break
+            except OSError as exc:
+                raise ValueError("Исходный PDF недоступен. Проверьте права доступа и состояние файла.") from exc
+            if raw is None:
+                return dict(missing=True, reason="PDF в объекте не сохранён. Выберите исходный файл для сверки.")
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError(_BAD_SHA)
+        if not raw.startswith(b"%PDF-"):
+            raise ValueError("В выбранном файле не найден заголовок PDF.")
+        pages, image = _render(raw, page)
+        if _indexed(project, name, digest) != (root, generation):
+            raise ValueError(_CHANGED)
+        try:
+            if local is not None and _inspect(root, relative) != local:
+                raise ValueError(_CHANGED)
+        except OSError as exc:
+            raise ValueError(_CHANGED) from exc
+        return dict(file=name, sha256=digest, page=page, pages=pages, origin=origin, image=image)

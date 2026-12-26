@@ -341,7 +341,7 @@ def _numeric_break(text, i):
             or (b in separators and i+1 < len(text) and text[i+1].isdigit() and a.isdigit()))
 
 
-def _matches(text, snippet):
+def _match_offsets(text, snippet):
     # _center_snippet обрезает окно слева и справа, затем интерфейс оставляет
     # первые 300 знаков. Многоточие внутри цитаты никогда не означает пропуск.
     quoted = _plain(snippet.strip().removeprefix("…").removesuffix("…"))
@@ -351,18 +351,23 @@ def _matches(text, snippet):
     while start >= 0:
         end = start + len(quoted)
         if _numeric_break(text, start):
-            yield text[max(0, start-28):start+28]
+            yield start, text[max(0, start-28):start+28]
         elif _numeric_break(text, end):
-            yield text[max(0, end-28):end+28]
+            yield start, text[max(0, end-28):end+28]
         elif not ((start and text[start-1].isalnum() and quoted[0].isalnum())
                   or (end < len(text) and text[end].isalnum() and quoted[-1].isalnum())):
-            yield ""
+            yield start, ""
             return
         elif len(snippet) == 300 and (snippet.startswith("…") or not _cuts_token(text[:end], start, end)):
             # У старых карточек окно могло обрываться посреди слова.
-            yield ""
+            yield start, ""
             return
         start = text.find(quoted, start + 1)
+
+
+def _matches(text, snippet):
+    for _, context in _match_offsets(text, snippet):
+        yield context
 
 
 def _contains(text, snippet):

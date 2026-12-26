@@ -8488,9 +8488,24 @@ def _atomic_save(path: Path, write) -> None:
     """write(tmp) пишет во временный файл рядом, затем os.replace на место: при сбое (нет места, обрыв) прежний файл
     цел; файл открыт в Word — PermissionError, прежний файл цел, временный удаляется."""
     import os
-    tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp{path.suffix}")
+    import tempfile
+    import time
+    # У параллельных операций одного процесса должны быть разные файлы.
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.stem + ".",
+                                     suffix=".tmp" + path.suffix, delete=False) as f:
+        tmp = Path(f.name)
     try:
         write(tmp)
+        # Windows иногда запрещает замену в момент чтения файла другим
+        # процессом. Повторяем только перенос уже подготовленного результата.
+        for delay in (.04, .08, .16, .32, .4):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+                time.sleep(delay)
         os.replace(tmp, path)
     finally:
         try:

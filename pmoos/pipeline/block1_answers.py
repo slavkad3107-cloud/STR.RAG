@@ -2844,6 +2844,9 @@ def _save_merged(project: str, remarks: list, by_num: dict[str, dict],
         if a.get("status") in ("accepted", "edited") or (
                 a.get("status") == "rejected" and n not in by_num):
             by_num[n] = a
+        elif a.get("source_history") and a != by_num.get(n) and a not in archived:
+            # Новая генерация не наследует выбранный адрес и его согласование.
+            archived.append(a)
     ordered = [by_num[str(r.number)] for r in remarks if str(r.number) in by_num]
     out = {
         "project": project, "object_type": object_type,
@@ -2895,7 +2898,7 @@ def _save(project: str, data: dict) -> Path:
 # v0.59c, Т14в, п.3 (ревизия R, apply: гонка_reverify): поля ответа, которые меняют эксперт и его отметки (edit_answer /
 # accept_placement / set_decisions / set_force_apply / api_reask). Если за время долгой перепроверки они изменились — её
 # результат для этого ответа не сливается (правка эксперта уже перепроверила ответ сама, отметка — тоже)
-REVERIFY_KEEP_KEYS = ("answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
+REVERIFY_KEEP_KEYS = ("sources", "source_history", "answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
                       "volume_edits", "status", "user_answer", "expert_fields", "placements", "force_apply", "needs_ai",
                       # v0.63, круг 3: подтверждения реквизитов («реквизит верен») — тоже решение эксперта: поставленное за
                       # время долгой перепроверки не затирается её итогом
@@ -3941,7 +3944,9 @@ def recheck_stale_flags(project: str) -> dict:
     with _ANSWERS_LOCK:
         data = load_answers(project) or {}
         stale = [copy.deepcopy(a) for a in data.get("answers", []) if a.get("flags_stale")]
-        base = {str(a.get("number")): {k: copy.deepcopy(a.get(k)) for k in REVERIFY_KEEP_KEYS} for a in stale}
+        base = {str(a.get("number")): copy.deepcopy(a) for a in stale}
+        if len(base) != len(stale):
+            raise ValueError("Не удалось перепроверить ответы. Номера замечаний повторяются.")
     if not stale:
         return {"stale": 0, "rechecked": 0}
     from .volumes import _reflag, volume_texts
@@ -3959,7 +3964,7 @@ def recheck_stale_flags(project: str) -> dict:
         by = {str(a.get("number")): a for a in data.get("answers", [])}
         for a in stale:
             cur = by.get(str(a.get("number")))
-            if cur is not None and all(cur.get(k) == base[str(a.get("number"))].get(k) for k in REVERIFY_KEEP_KEYS):
+            if cur is not None and cur == base.get(str(a.get("number"))):
                 cur.clear()
                 cur.update(a)
                 n += 1

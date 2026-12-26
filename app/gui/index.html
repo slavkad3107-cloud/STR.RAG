@@ -20,7 +20,7 @@ nav button{flex:1;padding:11px 4px;border:0;background:none;font:inherit;font-we
            cursor:pointer;color:#456;border-bottom:3px solid transparent}
 nav button.on{color:var(--b);border-bottom-color:var(--b);background:#eef3fa}
 main{padding:14px;max-width:1280px;margin:0 auto}
-section{display:none}section.on{display:block}
+#main>section{display:none}#main>section.on{display:block}
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;
       padding:12px 14px;margin-bottom:12px}
 h3{margin:2px 0 10px;font-size:16px;color:var(--b)}
@@ -1425,12 +1425,157 @@ function candAnswerWarn(a) {
   const u = answerUnconfirmed(a);
   return u.length ? `<div class="warn">⚠ Перед нажатием: в ответе ${esc(u.join("; "))} — кнопка внесёт их в том как есть, сверьте по источникам.</div>` : "";
 }
-function srcLine(s, unverified) {
+async function inspectSource(a,ordinal) {
+  if(!answerCurrent(a)||!answerCanLeave()) return;
+  const args={project:P,number:String(a.number),revision:a.revision,ordinal};
+  const source=a.sources[ordinal];
+  if(!source) return;
+  const dlg=document.createElement("dialog");
+  dlg.className="reviewSheet";
+  dlg.setAttribute("aria-label","Проверка источника № "+(ordinal+1));
+  dlg.innerHTML=`<div class="actions"><b>Замечание № ${esc(a.number)} · источник ${ordinal+1}</b>
+    <button class="sec" id="sourceClose">К ответу</button></div>
+    <div class="reviewContent">
+      <article><b>${esc(source.file)}</b><h3>В карточке · ${esc(source.loc||"Место не указано")}</h3>
+        <p class="reviewText">${esc(source.snippet||"Нет выдержки")}</p>
+        <div id="sourceStatus" role="status">Сверяю с индексом…</div>
+        <div id="sourceOptions"></div>
+        <div id="sourceChange" hidden>
+          <p class="nextAction">Ссылка изменится только в этом ответе. Он вернётся в черновики. Привязка места и ручные подтверждения этого ответа будут сняты. Потребуется заново проверить ответ и сформировать тома.</p>
+          <label>Основание изменения<textarea id="sourceNote" rows="2" maxlength="2000" style="width:100%" placeholder="Что вы сверили в оригинале"></textarea></label>
+          <button id="sourceApply" class="act" disabled>Обновить ссылку и вернуть в черновики</button>
+          <p id="sourceError" role="alert" class="warn"></p>
+        </div><div id="sourceHistory"></div>
+      </article>
+      <aside class="reviewAside" id="sourceAside">
+        <h3>Оригинал · страница PDF</h3>
+        <div class="reviewBtns">
+          <button class="sec" id="sourcePrev" aria-label="Предыдущая страница">←</button>
+          <input type="number" min="1" step="1" style="width:84px" id="sourceNumber" aria-label="Номер страницы PDF">
+          <span id="sourcePages"></span>
+          <button class="sec" id="sourceNext" aria-label="Следующая страница">→</button>
+          <button class="sec" id="sourceGo">Открыть</button>
+          <button class="sec" id="sourceZoom" disabled>Увеличить</button>
+        </div>
+        <p class="msg">Номер в штампе может отличаться. Сверьте таблицу, подпись, единицы и соседние строки.</p>
+        <div id="sourceMessage" role="status" class="msg"></div>
+        <label id="sourcePick" hidden>Выберите PDF той же редакции. Файл проверяется без сохранения.
+          <input id="sourceInput" type="file" accept=".pdf,application/pdf" style="max-width:100%">
+        </label>
+        <div class="reviewImageBox" id="sourceImage"></div>
+      </aside>
+    </div>`;
+  document.body.appendChild(dlg);
+  const el=id=>dlg.querySelector("#"+id),note=el("sourceNote"),button=el("sourceApply");
+  const current=()=>dlg.open && P===args.project && (window._ans||[])[window._ansSel]===a;
+  let saving=false,seq=0,file=null,selected=null,at=0,total=0;
+  const dirty=()=>!!note.value.trim();
+  const unload=e=>{if(saving||dirty()){e.preventDefault();e.returnValue="";}};
+  const close=()=>{seq++;window.removeEventListener("beforeunload",unload);dlg.close();dlg.remove();file=null;};
+  const leave=()=>{if(!saving&&(!dirty()||confirm("Закрыть без сохранения основания изменения?"))) close();};
+  dlg.oncancel=e=>{e.preventDefault();leave();};
+  el("sourceClose").onclick=leave;
+  window.addEventListener("beforeunload",unload);
+  dlg.showModal();
+  const pages=el("sourceNumber"),imageBox=el("sourceImage"),message=el("sourceMessage"),zoom=el("sourceZoom");
+  const pdf=/\.pdf$/i.test(source.file);
+  el("sourceAside").hidden=!pdf;
+  async function page(n) {
+    if(!current()||saving||!pdf) return;
+    if(!Number.isInteger(n)||n<1||(total&&n>total)) {
+      pages.value=at||"";message.textContent="Проверьте номер страницы PDF.";return;
+    }
+    const request=++seq;
+    pages.value=n;
+    imageBox.replaceChildren();
+    message.textContent="Проверяю редакцию PDF…";
+    el("sourcePrev").disabled=el("sourceNext").disabled=zoom.disabled=true;
+    try{
+      const data=await apiRaw("source_page",{...args,page:n},file||new Blob([]));
+      if(!current()||seq!==request) return;
+      if(data.missing) {message.textContent=data.reason;el("sourcePick").hidden=false;return;}
+      if(data.page!==n || !data.image?.startsWith("data:image/png;base64,")) throw new Error("Страница не получена.");
+      at=n;total=data.pages;pages.value=n;pages.max=total;
+      el("sourcePages").textContent="из "+total;
+      el("sourcePrev").disabled=n===1;el("sourceNext").disabled=n===total;
+      el("sourcePick").hidden=true;
+      const image=document.createElement("img");
+      image.alt=source.file+" · страница PDF "+n;
+      image.src=data.image;
+      message.textContent=data.origin+" · редакция PDF совпала с индексом.";
+      imageBox.replaceChildren(image);imageBox.scrollTop=imageBox.scrollLeft=0;
+      zoom.disabled=false;zoom.textContent="Увеличить";
+      zoom.onclick=()=>{const wide=image.style.width==="185%";image.style.width=wide?"100%":"185%";zoom.textContent=wide?"Увеличить":"По ширине";};
+    }catch(e){
+      if(current()&&seq===request){message.textContent=e.message;el("sourcePick").hidden=false;file=null;}
+    }
+  }
+  el("sourcePrev").onclick=()=>page(at-1);
+  el("sourceNext").onclick=()=>page(at+1);
+  el("sourceGo").onclick=()=>page(Number(pages.value));
+  pages.onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();page(Number(pages.value));}};
+  el("sourceInput").onchange=ev=>{
+    const f=ev.target.files[0];ev.target.value="";if(!f)return;
+    if(!f.size || f.size>256*1024*1024){message.textContent="Выберите PDF размером до 256 МБ.";return;}
+    file=f;page(Number(pages.value));
+  };
+  let view;
+  try {
+    view=await api("source_review",{...args,action:"inspect"});
+    if(!current())return;
+    const status=el("sourceStatus"),opts=el("sourceOptions");
+    status.innerHTML=(view.fallback?'<p class="warn">Это результат поиска. В ответе источник не использован.</p>':"")+
+      `<p class="${view.verified?"msg":"warn"}">${esc(view.reason||"Выдержка совпала по указанному адресу в индексе.")}</p>`+
+      (view.hint?`<p class="nextAction">${esc(view.hint)}</p>`:"");
+    if(view.history.length) el("sourceHistory").innerHTML="<h3>История ссылки</h3>"+view.history.map(h=>
+      `<details><summary>${esc(h.old_loc)} → ${esc(h.new_loc)} · ${esc(h.at)}</summary><p>${esc(h.old_text)}</p><p>${esc(h.note)}</p></details>`).join("");
+    if(pdf && view.page) {
+      const original=document.createElement("button");
+      original.className="sec";original.textContent="Открыть указанный адрес · "+view.page;
+      original.onclick=()=>page(view.page);status.appendChild(original);
+      page(view.page);
+    }
+    if(view.options.length) {
+      opts.innerHTML="<h3>Места в этой редакции</h3>"+view.options.map((o,i)=>
+        `<section class="issueSource"><b>${esc(o.loc)}</b> · ${esc(o.kind)}
+        <p class="reviewText">${esc(o.context)}</p>
+        <div class="reviewBtns">${pdf&&o.page?`<button class="sec" id="viewPlace${i}">Страница PDF ${esc(o.page)}</button>`:""}
+        ${o.key?`<label><input type="radio" name="sourceChoice" id="place${i}"> Выбрать этот фрагмент</label>`:""}</div>
+        ${o.key&&o.snippet!==view.text?`<p><b>Новая выдержка</b><br>${esc(o.snippet)}</p>`:""}</section>`).join("")+
+        (view.options.length===12?'<p class="msg">Показано до 12 мест.</p>':"");
+      view.options.forEach((o,i)=>{
+        if(el("viewPlace"+i))el("viewPlace"+i).onclick=()=>page(o.page);
+        if(o.key)el("place"+i).onchange=()=>{
+          selected=o;el("sourceChange").hidden=false;
+          button.disabled=!dirty();el("sourceError").textContent="";
+          if(pdf&&o.page&&at!==o.page)page(o.page);
+        };
+      });
+    }
+  }catch(e){if(current())el("sourceStatus").textContent=e.message;return;}
+  note.oninput=()=>{button.disabled=!dirty()||!selected||saving;};
+  button.onclick=async()=>{
+    if(!selected||!dirty()||saving||!current()||!answerCanLeave())return;
+    if(!confirm("Заменить источник № "+(ordinal+1)+" на «"+selected.loc+"» и вернуть ответ № "+a.number+" в черновики?"))return;
+    saving=true;button.disabled=note.readOnly=true;el("sourceOptions").inert=true;
+    try{
+      const saved=await api("source_review",{...args,action:"apply",choice:selected.key,note:note.value.trim(),stamp:view.stamp});
+      if(!current())return;
+      if(String(saved.number)!==args.number||saved.status!=="draft")throw new Error("Обновите список ответов и сверьте статус.");
+      close();invalidateIssue();clearAnswerPreview();await renderAnswers(a.number);
+      toast("Источник обновлён. Проверьте ответ, затем примите его и сформируйте тома заново.");
+    }catch(e){if(current())el("sourceError").textContent=e.message;}
+    finally{saving=false;button.disabled=note.readOnly=false;el("sourceOptions").inert=false;}
+  };
+}
+
+function srcLine(s, unverified,ordinal) {
   const img = `/api/page_scan?project=${encodeURIComponent(P)}&file=${encodeURIComponent(s.file||"")}&loc=${encodeURIComponent(s.loc||"")}`;
   return `<div style="margin:4px 0;padding:4px 6px;border-left:3px solid var(--line)">
     <b>${esc(s.file||"—")}</b> ${esc(s.loc||"")}${s.section ? ` <span class="mut">(${esc(SEC_RU[s.section] || s.section)})</span>` : ""}
     ${unverified ? ' <span class="badge w">найдено поиском, ИИ не подтвердил</span>' : ""}
-    <button class="sec" data-scan="${esc(img)}" style="padding:1px 6px">🖼 лист</button>
+    ${ordinal!==undefined?`<button class="sec" data-review-source="${ordinal}">Сверить источник ${ordinal+1}</button>`:""}
+    ${ordinal===undefined||!(/\.pdf$/i.test(s.file))?`<button class="sec" data-scan="${esc(img)}" style="padding:1px 6px">🖼 лист</button>`:""}
     ${s.snippet ? `<div class="msg" style="white-space:pre-wrap">${esc(s.snippet)}</div>` : ""}
   </div>`;
 }
@@ -1455,8 +1600,8 @@ function showAns(i) {
     ${a.low_support ? `<div class="warn">⚠ Поиск не нашёл опоры в ПД — ответ проверить особенно внимательно.</div>` : ""}
     ${a.correction_warning ? `<div class="warn">${esc(a.correction_warning)}</div>` : ""}
     <h3>ОТВЕТ</h3>${ta("edAnswer", a.answer, 6)}
-    <div class="mut">ИСТОЧНИКИ ответа (том · место · текст фрагмента; «🖼 лист» — страница, если исходник ещё в объекте):</div>
-    ${(a.sources||[]).map(s => srcLine(s, a.sources_unverified)).join("") || "<div class='msg'>источники не указаны</div>"}
+    <div class="mut">ИСТОЧНИКИ · сверьте фрагмент с индексом и страницей PDF</div>
+    ${(a.sources||[]).map((s,i) => srcLine(s, a.sources_unverified,i)).join("") || "<div class='msg'>источники не указаны</div>"}
     ${(a.target_volumes||[]).length ? `<div class="mut">Тома-адресаты правки: <b>${esc(a.target_volumes.join(", "))}</b></div>` : ""}
     ${filledBox(a)}${forceBox(a)}
     ${(a.unsupported_requisites||[]).length ? `<div class="warn">⚠ Реквизиты, которых нет в источниках (проверить/заменить плейсхолдером): ${esc(a.unsupported_requisites.join("; "))}</div>` : ""}
@@ -1593,6 +1738,7 @@ function showAns(i) {
       await renderAnswers(a.number);
     } catch (e) { err(e); if (b.isConnected) b.disabled = false; }
   });
+  $("ansDetail").querySelectorAll("[data-review-source]").forEach(b=>b.onclick=()=>inspectSource(a,Number(b.dataset.reviewSource)));
   $("ansDetail").querySelectorAll("[data-scan]").forEach(b => b.onclick = async () => {
     if (!answerCurrent(a)) return;
     const box = $("scanBox2"), id = box.dataset.request = String((+box.dataset.request || 0) + 1);
@@ -2916,6 +3062,7 @@ function issueCard(ui,a,draft={}) {
     <h3>Требование экспертизы</h3><p>${esc(a.remark)}</p>
     <h3>Итоговый ответ</h3><p>${esc(a.answer||"Текст ответа отсутствует.")}</p>
     ${(a.flags||[]).map(s=>`<p class="warn">${esc(s)}</p>`).join("")}
+    ${enabled?`<button id="reviewInAnswers" class="sec">Перейти к ответу и сверить источники</button>`:""}
     ${issueSources(a.sources||[])}
     ${issueAttachments(files,enabled)}
     ${(a.parts||[]).map(p=>issuePart(p,data.volumes)).join("")||'<p class="msg">Выпуск не содержит привязанных томов по этому замечанию.</p>'}
@@ -2972,6 +3119,11 @@ function issueCard(ui,a,draft={}) {
     close();
   };
   el("issueClose").onclick=leave;
+  if(el("reviewInAnswers"))el("reviewInAnswers").onclick=()=>{
+    if(!active()||!answerCanLeave())return;
+    leave();if(!closed)return;
+    window._requestedAnswer=number;showTab(3);
+  };
   dlg.oncancel=e=>{e.preventDefault();leave();};
   if(note) note.value=draft.answer||"";
   comments.forEach((c,i)=>{if(c) c.value=draft.notes?.get(files[i].slot)||"";});
