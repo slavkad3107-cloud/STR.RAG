@@ -277,12 +277,24 @@ _HEADING = re.compile(r"(?:(.*?)(?:,\s*|\s*\[)|\[?)(" + _UNIT + r")\]?", re.I)
 _DASH_VALUE = re.compile(r"(?<=\d)[ \t]+[–—][ \t]+(?=[+−-]?\s*\d+(?:[,.]\d+)?\s*" + _UNIT + r"(?!\w))", re.I)
 
 
+_STAFF_LINES = re.compile(
+    r"(?im)^[ \t]*((?:рабочи[ех](?: в наиболее многочисленную смену)?|ИТР|служащие|МОП)"
+    r"[ \t]+\d+(?:[.,]\d+)?[ \t]*%)[ \t]*\r?\n"
+    r"(?:[ \t]*(\([а-яё -]{1,48}\d+(?:[.,]\d+)?%\))[ \t]*\r?\n)?"
+    r"[ \t]*(\d+)[ \t]*\r?\n[ \t]*чел\.?[ \t]*\r?$")
+
+
+def _staff_line(match):
+    # Сохраняем номер строки следующей записи и границу между категориями.
+    return f"{match[1]} {match[2] or ''} {match[3]} чел." + "\n" * match[0].count("\n")
+
+
 def _quantity_rows(text):
     """Единица из соседней ячейки или из подписанного столбца той же ширины."""
     header = None
     labels = None
     pending = None
-    for line in text.split("\n"):
+    for line in _STAFF_LINES.sub(_staff_line, text).split("\n"):
         cells = [cell.strip() for cell in line.split("|")]
         for i in range(len(cells)-1):
             if cells[i] in {"−", "+", "-"} and cells[i+1][:1].isdigit() and _NUMBER.fullmatch(cells[i+1]):
@@ -350,6 +362,9 @@ def _decimal(m):
 
 def read_quantity(text):
     """Нормализация для проверки, без изменения сохранённого фрагмента."""
+    # Короткое тире вплотную к числу в начале ячейки или после пробела
+    # может быть знаком минус. Не смешиваем его с разделителем «5 – 10».
+    text = re.sub(r"(?<!\S)–(?=\d)", "−", text)
     text = re.sub(r"дбa\b", "дБА", text, flags=re.I)
     text = re.sub(r"(?<=\d),[ \u00a0\u202f]+(?=\d+[ \t]*" + _UNIT + r"(?!\w))", ",", text, flags=re.I)
     text = re.sub(r"(?<=\d),[ \u00a0\u202f]+(?=\d+[ \t]*(?:\||$))", ",", text, flags=re.M)
@@ -409,6 +424,8 @@ _STAMP = re.compile(r"(?im)^[ \t]*Дата[ \t]*\r?\n\s*\d{1,4}[ \t]*\r?$")
 def _value_text(text):
     """Маскируем шифры и номера из основной проверки и повтор номера листа в штампе."""
     from .volumes import _mask_not_values, _UNIT_AFTER_RX
+    from .source_routes import mask_ids
+    text = mask_ids(text)
     # «Высота источника 27,8 м» — величина. «Источник №27» и «Источник 6001» — номера.
     for m in reversed(list(re.finditer(r"\bисточник\w*\s+(?=[+−-]?\d)", text, re.I))):
         number = _NUMBER.match(text, m.end())
@@ -481,9 +498,13 @@ def check_values(sources, answer, correction, shall, volume_edits, target_files=
     from .source_dates import check_dates
     from .source_letters import check_pairs
     from .source_roles import diagnose
+    from .source_routes import check_routes
+    from .source_designations import check_designations
     sources = [s for s in sources if s.get("verified") is not False and not s.get("inactive")
-               and not s.get("source_conflict")]
+               and not s.get("source_conflict") and not s.get("error")
+               and s.get("status") not in ("error", "deleted", "skipped", "empty")]
     snippets = []
+    route_sources = []
     target_keys = set()
     scoped = {_TABLE: {}, _PAGE: {}}
     pairs = []
@@ -496,6 +517,7 @@ def check_values(sources, answer, correction, shall, volume_edits, target_files=
             target_keys.update(keys)
             continue
         snippets.append(snippet)
+        route_sources.append((snippet, str(s.get("loc") or "")))
         measures.update(keys)
         roles.update(observations)
         if page := _PAGE.search(str(s.get("loc") or "")):
@@ -526,8 +548,11 @@ def check_values(sources, answer, correction, shall, volume_edits, target_files=
         if any((key, not negative) in polarity for key, negative in _polarity(text)):
             issues.append(f"{label}. В одной из цитат противоположное утверждение. Проверьте отрицание.")
         issues.extend(f"{label}. {reason}" for reason in check_pairs(sources, text, target_files))
+        issues.extend(f"{label}. {reason}" for reason in check_designations(snippets, text, remark))
         issues.extend(f"{label}. {reason}" for reason in check_dates(snippets, text))
         value_text = _DASH_VALUE.sub(": ", read_quantity(text))
+        value_text, route_issues = check_routes(route_sources, value_text, remark)
+        issues.extend(f"{label}. {reason}" for reason in route_issues)
         missing = dict.fromkeys(unsupported_numbers(value_text, evidence))
         only_target = []
         masked = _value_text(value_text)
