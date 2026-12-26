@@ -108,7 +108,7 @@ def data_reason(answer: dict) -> str:
     return ""
 
 
-def pending_reason(answer: dict) -> str:
+def response_reason(answer: dict) -> str:
     """Возвращает задачу для автора ответа, без изменения текста и статуса."""
     reason = data_reason(answer)
     if reason:
@@ -129,3 +129,9 @@ def pending_reason(answer: dict) -> str:
                     or part.strip() == m[0]):
                 return f"вместо обещания «{m[0]}» указать фактический результат и его основание"
     return ""
+
+
+def pending_reason(answer: dict, *, working=False) -> str:
+    """Проверяем и окончательный текст решения, и возможность выполнить обещанное изменение."""
+    from .answer_changes import issues
+    return response_reason(answer) or next(iter(issues(answer, working=working)), "")

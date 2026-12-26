@@ -3415,8 +3415,15 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     if "answer" in _changed_f and not str(a.get("answer") or "").strip():
         raise ValueError("Ответ не может быть пустым. Введите текст или отклоните предложение.")
     from ..output.answer_pending import data_reason, pending_reason
+    if "answer" in _changed_f and (_ws(_before.get("answer")).upper().startswith("ПРАВКА НЕ ЗАВЕРШЕНА")
+                                   or a.get("answer_overclaims")):
+        a["review_removed_claim"] = True
     current = dict(a, user_answer=a.get("answer"))
-    unfinished = pending_reason(current)
+    # До перепроверки признак незавершённой правки относится к старой редакции.
+    # При замене самого ответа не переносим этот признак на новый текст.
+    if "answer" in _changed_f:
+        current.pop("answer_overclaims", None)
+    unfinished = pending_reason(current, working=True)
     if source_context.current_issues(current):
         was_draft = True
         if force_changes and any(force_changes.values()):
@@ -3548,7 +3555,9 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     source_context.refresh(a)
     if source_context.current_issues(a):
         a["status"] = "draft"
+    unfinished = pending_reason(a, working=not renew_approval)
     if unfinished:
+        a["status"] = "draft"
         warnings.append("До согласования нужно " + unfinished + ".")
     if renew_approval and (a.get("flags_stale") or a.get("checks_failed")):
         a["status"] = "draft"
@@ -3638,9 +3647,9 @@ def set_decisions(project: str, decisions: list[dict]) -> dict:
         return _set_decisions(project, decisions)
 
 
-def _require_final_text(a: dict) -> None:
+def _require_final_text(a: dict, *, working=False) -> None:
     from ..output.answer_pending import pending_reason
-    reason = pending_reason(a)
+    reason = pending_reason(a, working=working)
     if reason:
         raise ValueError(f"№{a.get('number')}. До согласования нужно {reason}.")
 
@@ -3671,10 +3680,14 @@ def _set_decisions(project: str, decisions: list[dict]) -> dict:
         a = answer_by_number(data, number)
         if "expected" in d and d["expected"] != a:
             raise ValueError(f"Ответ №{number} изменился. Обновите список и проверьте новую редакцию.")
-        if status == "draft" and d.get("reopen_sources") is True:
+        if status == "draft" and (d.get("reopen_sources") is True or d.get("reopen_changes") is True):
             from .source_context import current_issues
+            from ..output.answer_changes import issues as change_issues
             from ..output.source_review import clear_approvals
-            issues = current_issues(a)
+            changes = d.get("reopen_changes") is True
+            if changes and d.get("reopen_sources") is True:
+                raise ValueError("Укажите одну причину возврата ответа в черновики.")
+            issues = change_issues(a) if changes else current_issues(a)
             if (not issues or a.get("status") not in ("edited", "accepted")
                     or "expected" not in d or user_answer is not None):
                 raise ValueError(f"№{number}. Данные изменились. Обновите список перед возвратом на сверку.")
@@ -3683,7 +3696,7 @@ def _set_decisions(project: str, decisions: list[dict]) -> dict:
             previous = clear_approvals(a)
             a.setdefault("reopen_history", []).append(dict(
                 at=datetime.now().isoformat(timespec="seconds"), status=a["status"],
-                issues=issues, approvals=previous))
+                issues=issues, approvals=previous, review="changes" if changes else "sources"))
             a["status"] = "draft"
             applied.append((number, status, None))
             continue

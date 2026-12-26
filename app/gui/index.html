@@ -1175,6 +1175,7 @@ async function renderAnswers(number, preview) {
       <option value="all">Все замечания</option><option value="warn">Нужна проверка</option>
       <option value="pending">Нужен результат или данные (${d.answers.filter(a=>a.pending_reason&&a.status!=="rejected").length})</option>
       <option value="sources">Сверить источники (${d.answers.filter(a=>a.source_issues?.length&&a.status!=="rejected").length})</option>
+      <option value="changes">Сверить ответ с правкой (${d.answers.filter(a=>a.change_issues?.length&&a.status!=="rejected").length})</option>
       <option value="held">Согласованы с пометками</option><option value="new">Ожидают решения</option>
       <option value="empty">Нет ответа ИИ</option><option value="edits">Есть правка тома</option>
     </select><span class="mut" id="ansCount">Всего ${d.answers.length} · с пометками ${d.answers.filter(flagged).length}</span>
@@ -1223,11 +1224,12 @@ function filterAnswers(){
   window._ans.forEach((a,i)=>{
     const cond={all:true,warn:flagged(a),held:flagged(a)&&["accepted","edited"].includes(a.status),new:["proposed","draft"].includes(a.status),
       pending:a.pending_reason&&a.status!=="rejected",
+      changes:a.change_issues?.length&&a.status!=="rejected",
       sources:a.source_issues?.length&&a.status!=="rejected",
       empty:a.needs_ai||!(a.answer||"").trim(),edits:a.edit_shall||Object.keys(a.volume_edits||{}).length};
     const id=q.match(/^(?:№|#)?\s*(\d{1,3})$/);
     const show=!!cond[f] && (id ? String(a.number)===id[1] :
-      [a.number,a.remark,a.answer,a.missing_data,a.pending_reason,...(a.source_issues||[])].some(x=>String(x??"").toLocaleLowerCase().includes(q)));
+      [a.number,a.remark,a.answer,a.missing_data,a.pending_reason,...(a.source_issues||[]),...(a.change_issues||[])].some(x=>String(x??"").toLocaleLowerCase().includes(q)));
     $("ansRow"+i).hidden=!show;
     if(show)count++;
   });
@@ -1241,21 +1243,24 @@ function filterAnswers(){
 }
 function flagged(a) { return (a.review_flags || []).length > 0 && a.status !== "rejected"; }
 function sourceReopenRows() {
-  if ($("ansFilter").value!=="sources") return [];
-  return window._ans.filter((a,i)=>!$("ansRow"+i).hidden&&a.source_issues?.length&&["accepted","edited"].includes(a.status));
+  const field={sources:"source_issues",changes:"change_issues"}[$("ansFilter").value];
+  if (!field) return [];
+  return window._ans.filter((a,i)=>!$("ansRow"+i).hidden&&a[field]?.length&&["accepted","edited"].includes(a.status));
 }
 async function reopenSources(){
   if(!answerCanLeave()||window._ansFor!==P) return;
   const rows=sourceReopenRows(), project=P, query=$("ansQuery").value;
+  const filter=$("ansFilter").value;
   if(!rows.length) return;
   const numbers=rows.map(a=>String(a.number)), revisions=Object.fromEntries(rows.map(a=>[String(a.number),a.revision]));
   if(!confirm(`Вернуть в черновики для сверки?\nВыбрано ответов — ${numbers.length}\n№ ${numbers.join(", ")}\n\nСохранятся тексты ответов и источники. Согласование, выбор места, подтверждение реквизитов и отметку о внесении нужно будет повторить. Черновики не попадут в новый раздел. Ранее выгруженные файлы останутся на месте.`)) return;
   try {
-    const r=await api("decide",{project,numbers,revisions,status:"proposed",reopen_sources:true});
+    const r=await api("decide",{project,numbers,revisions,status:"proposed",
+      ...(filter==="changes"?{reopen_changes:true}:{reopen_sources:true})});
     if(P!==project) return;
     toast(r.message); await renderAnswers();
     if(P!==project||!$("ansFilter")) return;
-    $("ansQuery").value=query; $("ansFilter").value="sources"; filterAnswers();
+    $("ansQuery").value=query; $("ansFilter").value=filter; filterAnswers();
   } catch(e) {err(e);}
 }
 function flagCls(a) { return flagged(a) ? "w" : a.status === "accepted" ? "g" : a.status === "proposed" ? "w" : ""; }
@@ -2010,7 +2015,12 @@ function showAns(i) {
     ${a.flags_stale ? `<div class="nextAction"><b>Нужна повторная проверка.</b> Сохраните изменения и проверьте размещение. Если том ещё не загружен, добавьте его во вкладке «Выгрузка».
       <button class="sec" onclick="checkPlacement()">Проверить размещение правок</button></div>` : ""}
     ${flagged(a) ? `<div class="warn">⚠ Пометки проверки (так же помечено в сдаточных документах; «Принять все» такой ответ не принимает): ${esc(a.review_flags.join("; "))}.</div>` : ""}
-    ${a.pending_reason&&a.status!=="rejected"?`<div class="nextAction"><b>Замечание открыто.</b> Нужно ${esc(a.pending_reason)}.
+    ${a.change_issues?.length&&a.status!=="rejected"?`<div class="nextAction"><b>Сверьте ответ с правкой</b>
+      <ul>${a.change_issues.map(x=>`<li>${esc(x)}</li>`).join("")}</ul>
+      ${a.response_reason?`<p>Также нужно ${esc(a.response_reason)}.</p>`:""}
+      <p>Проверьте границы «Было» и текст «Стало» для каждого назначенного тома. Сохраните изменения и заново проверьте размещение.</p>
+      ${["accepted","edited"].includes(a.status)?"Чтобы снять прежнее согласование, выберите фильтр «Сверить ответ с правкой», найдите номер и верните его в черновики.":""}</div>` :
+      a.pending_reason&&a.status!=="rejected"?`<div class="nextAction"><b>Замечание открыто.</b> Нужно ${esc(a.pending_reason)}.
       ${["accepted","edited"].includes(a.status)?"В истории есть прежнее решение. Текущий текст нельзя включить в сверенный комплект.":""}</div>` :
       flagged(a) ? `<div class="nextAction"><b>${a.status==="accepted" ? "Текст принят. Остались вопросы к выпуску." : "Перед согласованием"}</b> Сверьте «${esc(a.review_flags[0])}» с источником. После исправления проверьте размещение правки.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>

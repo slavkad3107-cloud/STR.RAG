@@ -362,8 +362,12 @@ def test_r1_server_bulk_skips_decided_answers_rejected_with_flags_stays(data_dir
     assert review_flags(a5) == [] and review_flags(a5, any_status=True) == ["правка не завершена"]
     rows = {a["number"]: a for a in S.api_answers({"project": "Т8R1"}, None)["answers"]}
     assert rows["5"]["review_flags"] == ["правка не завершена"] and rows["6"]["review_flags"] == []
-    # один номер (эксперт посмотрел и нажал «✅ Принять») — по-прежнему принимается
-    assert S.api_decide({}, {"project": "Т8R1", "numbers": ["5"], "status": "accepted"})["count"] == 1
+    # v0.80. Пустую служебную пометку нельзя сделать ответом даже по одному номеру.
+    with pytest.raises(ValueError, match="До согласования"):
+        S.api_decide({}, {"project": "Т8R1", "numbers": ["5"], "status": "accepted"})
+    assert next(a for a in load_answers("Т8R1")["answers"] if a["number"] == "5") == a5
+    # Индивидуальный возврат отклонённого полноценного ответа по-прежнему работает.
+    assert S.api_decide({}, {"project": "Т8R1", "numbers": ["6"], "status": "accepted"})["count"] == 1
 
 
 def test_r2_every_occurrence_marked_in_both_modes():

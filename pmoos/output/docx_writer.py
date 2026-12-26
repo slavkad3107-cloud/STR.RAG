@@ -2568,6 +2568,12 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         # «заявлению о сделанном» снимал признак, и в «_РУЧНЫЕ_ПРАВКИ» появлялись заготовки приложений №15/№37)
         e["suspect"] = bool(a.get("unsupported_requisites")) or any(
             _entity_in(str(x), shall) and not _entity_in(str(x), was) for x in (a.get("unsupported_entities_shall") or []))
+        from .answer_changes import unsafe_replacement
+        if shall and (mismatch := unsafe_replacement(a, vol_token, was, shall)):
+            e.update(hint="Сверьте ответ с правкой. Нужно " + mismatch, force=False,
+                     force_failed=bool(e["force"]), suspect=True)
+            plan.append(e)
+            continue
         if not shall or a.get("no_change") or _same_text(was, shall):
             if not shall and (a.get("_manual_clear") or "edit_shall" in manual):
                 e["hint"] = "Специалист очистил поле «Стало». Проверьте, нужна ли правка в этом томе."

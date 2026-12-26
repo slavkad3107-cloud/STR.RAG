@@ -734,7 +734,8 @@ def _verify_card(body, data, number):
 
 
 def api_answers(q, body):
-    from pmoos.output.answer_pending import pending_reason
+    from pmoos.output.answer_pending import response_reason
+    from pmoos.output.answer_changes import issues as change_issues
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers
     from pmoos.output.answers_table import review_flags, ready_info, source_warning
     from pmoos.pipeline.source_context import current_issues
@@ -759,6 +760,8 @@ def api_answers(q, body):
         # «правка не завершена» и ПРИЧИНА — по одному правилу с сдаточными (Т9, п. 2: answers_table.ready_info →
         # block1_answers.ready_state); карточка показывает причину вместо устаревшего «ИИ написал «внесено»…»
         not_ready, why = ready_info(a)
+        changes = change_issues(a)
+        task = response_reason(a)
         out.append({k: a.get(k, "") for k in (
             "number", "remark", "answer", "status", "category", "oos_volume",
             "edit_location", "edit_was", "edit_shall", "missing_data",
@@ -812,7 +815,8 @@ def api_answers(q, body):
                # с пометками спрашивает подтверждение (перекрёстная проверка Т8)
                "review_flags": review_flags(a, any_status=True),
                "correction_warning": a.get("_corr_unapplied") or "",
-               "pending_reason": pending_reason(a),
+               "pending_reason": task or next(iter(changes), ""),
+               "change_issues": changes, "response_reason": task,
                "not_ready": bool(not_ready),
                "not_ready_reason": why if not_ready else "",
                # тома, куда идёт правка по тому, а не верхнее «стало» (Т9, п. 1: предупреждение в карточке)
@@ -1022,14 +1026,14 @@ def _check_force_targets(a, changes):
                              "Проверьте назначение и выберите нужный том.")
 
 
-def _require_force(project, a):
+def _require_force(project, a, *, working=False):
     from pmoos.pipeline.block1_answers import _require_final_text
     from pmoos.output.source_review import require_current_sources
     st, number = a.get("status"), a.get("number")
     if st not in ("accepted", "edited") or a.get("needs_ai") or a.get("error"):
         raise ValueError(f"ответ №{number} {'отклонён' if st == 'rejected' else 'ещё не принят'} — сначала примите "
                          "ответ (кнопка «Принять»), затем поставьте отметку «Проверено — внести».")
-    _require_final_text(a)
+    _require_final_text(a, working=working)
     require_current_sources(project, [a])
 
 
@@ -1060,7 +1064,9 @@ def set_force_apply(project: str, number: str, volume: str, on: bool, recheck: b
         if type(on) is not bool:
             raise ValueError("Укажите, поставить или снять отметку.")
         if on:
-            _require_force(project, a)
+            # Внешний запрос из карточки требует готового ответа. Внутреннюю
+            # рабочую отметку дополнительно проверяет план записи каждого тома.
+            _require_force(project, a, working=card is None)
             _check_force_targets(a, {tok: on})
         fa = _update_force(a, {tok: on})
         a["flags_stale"] = True              # до перепроверки (ниже или вызывающим)
@@ -1531,7 +1537,10 @@ def api_decide(q, body):
         raise ValueError("Укажите номера замечаний.")
     project = body["project"]
     st = str(body.get("status", "accepted"))
-    reopen = body.get("reopen_sources") is True
+    changes = body.get("reopen_changes") is True
+    if changes and body.get("reopen_sources") is True:
+        raise ValueError("Выберите одну причину возврата в черновики.")
+    reopen = body.get("reopen_sources") is True or changes
     if reopen and (st != "proposed" or not requested or body.get("user_answer")
                    or not isinstance(body.get("revisions"), dict)):
         raise ValueError("Для возврата на сверку нужны номера и редакции выбранных ответов.")
@@ -1577,7 +1586,8 @@ def api_decide(q, body):
             status = str(a.get("status") or "proposed")
             if reopen:
                 nums.append(n)
-                decisions.append(dict(number=n, status="draft", expected=raw, reopen_sources=True))
+                decisions.append(dict(number=n, status="draft", expected=raw, reopen_sources=not changes,
+                                      reopen_changes=changes))
                 continue
             reason = pending_reason(a) if st == "accepted" and not (bulk and status != "proposed") else ""
             if reason:
@@ -1620,7 +1630,8 @@ def api_decide(q, body):
             set_decisions(project, decisions)
     msg = f"принято {len(nums)}" if st == "accepted" else f"решений: {len(nums)}"
     if reopen:
-        msg = f"Возвращено в черновики для сверки источников — {len(nums)}."
+        purpose = "ответа с правкой" if changes else "источников"
+        msg = f"Возвращено в черновики для сверки {purpose} — {len(nums)}."
     if kept:
         msg += f", оставлено на проверку {len(kept)} (есть пометки)"
     if skipped:

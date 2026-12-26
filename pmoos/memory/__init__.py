@@ -194,8 +194,24 @@ def example_ready(row: dict) -> bool:
     return not (source_warning(row) or pending_reason(row) or ready_state(row)["incomplete"])
 
 
+def _reviewed_text(row: dict) -> str:
+    """Связать сокращённый пример с проверенной редакцией без копирования томов в память."""
+    from hashlib import sha256
+    fields = [str(row.get(k, "")).strip() for k in ("number", "remark", "answer", "correction")]
+    return sha256(json.dumps(fields, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
 def _usable(row: dict) -> bool:
-    return row.get("status", "accepted") in ("accepted", "edited") and example_ready(row)
+    if row.get("status", "accepted") not in ("accepted", "edited"):
+        return False
+    stamp = row.get("checked_text")
+    if stamp and not any(k in row for k in ("edit_was", "edit_shall", "volume_edits", "user_answer", "sources")):
+        # У этого формата нет текста тома, он проверен перед сокращением пары.
+        from ..output.answer_pending import response_reason
+        return bool(stamp == _reviewed_text(row) and not response_reason(row)
+                    and not any(row.get(k) for k in ("error", "not_ready", "answer_overclaims", "needs_ai",
+                                                     "flags_stale", "checks_failed", "source_issues")))
+    return example_ready(row)
 
 
 def _active(record: dict) -> bool:
@@ -239,9 +255,12 @@ def _from_answer(a: dict) -> dict:
     from ..output.common import final_answer_text
     srcs = a.get("sources") or a.get("retrieved_sources") or []
     first = srcs[0] if isinstance(srcs, list) and srcs and isinstance(srcs[0], dict) else {}
-    return dict(number=str(a.get("number", "")), remark=a.get("remark", ""),
-                answer=final_answer_text(a), correction=a.get("correction", ""),
-                section=first.get("section", ""))
+    row = dict(number=str(a.get("number", "")), remark=a.get("remark", ""),
+               answer=final_answer_text(a), correction=a.get("correction", ""),
+               section=first.get("section", ""))
+    if _usable(a):
+        row["checked_text"] = _reviewed_text(row)
+    return row
 
 
 def _by_number(project, records):
@@ -267,7 +286,8 @@ def _update(project, items, *, decisions=None, add=True):
         answer = final_answer_text(it)
         if remark and answer:
             prepared[number] = dict(remark=remark, answer=answer,
-                                    correction=it.get("correction", ""), section=it.get("section", ""))
+                                    correction=it.get("correction", ""), section=it.get("section", ""),
+                                    checked_text=_reviewed_text(dict(it, answer=answer)))
     if not prepared and not decisions:
         return 0
     now = datetime.now().isoformat(timespec="seconds")
@@ -320,6 +340,11 @@ def record_one(*, remark: str, answer: str, correction: str = "", section: str =
     from ..output.common import final_answer_text
     if decision is not None and (not _usable(decision) or final_answer_text(decision) != answer.strip()):
         return False
+    if decision is not None:
+        item = _from_answer(decision)
+        if (str(item["number"]) == str(number) and str(item["remark"]).strip() == remark.strip()
+                and item["correction"] == correction):
+            return bool(record_many(project, [dict(item, section=section)]))
     return bool(record_many(project, [dict(number=number, remark=remark, answer=answer,
                                            correction=correction, section=section)]))
 

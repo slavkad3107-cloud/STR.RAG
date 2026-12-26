@@ -24,7 +24,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.section import WD_ORIENT
 
 from ..paths import project_paths
-from .answer_pending import data_reason, missing_text, pending_reason
+from .answer_pending import data_reason, missing_text, pending_reason, response_reason
 from .common import (
     final_answer_text, source_ref, source_ref_lines, set_default_font,
     add_title, shade_cell, set_repeat_header, cell_text,
@@ -1404,7 +1404,7 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
         out.append("правка не завершена")
         if data_reason(a):
             out.append("нужны данные")
-        elif pending_reason(a):
+        elif response_reason(a):
             out.append("нет окончательного ответа")
     if a.get("no_change"):
         out.append("«стало» совпадает с «было»")
