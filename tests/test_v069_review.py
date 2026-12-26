@@ -165,17 +165,18 @@ def test_review_controls_and_late_page(tmp_path):
     window.addEventListener=window.removeEventListener=()=>{};
     const make=document.createElement;
     document.createElement=tag=>tag==="dialog"?{showModal(){this.open=true},close(){this.open=false},remove(){},setAttribute(){},
-      querySelector:id=>_el(id.slice(1))}:make(tag);
+      querySelector:id=>_el(id.slice(1))}:tag==="div"?{style:{},appendChild(img){this.firstChild=img}}:make(tag);
     const image=_el("sourceImage");
     image.replaceChildren=target=>image.shown=target;
     _replies.source_review={page:2,history:[],verified:false,options:[{loc:"стр. 1",page:1,context:"<img>",key:"k"}]};
-    _replies.source_page=(url)=>url.includes("page=2")?new Promise(r=>release=r):{image:"data:image/png;base64,AB",page:1,pages:2};
+    const pdf={file:"Том.pdf",sha256:"a".repeat(64),pages:2};
+    _replies.source_page=(url)=>url.includes("page=2")?new Promise(r=>release=r):{...pdf,image:"data:image/png;base64,AB",page:1};
     await inspectSource(a,0);
     out.escape=dialog.innerHTML.includes("&lt;img&gt;") && _el("sourceOptions").innerHTML.includes("&lt;img&gt;");
     await _el("viewPlace0").onclick();
-    release({image:"data:image/png;base64,BAD",page:2,pages:2});
+    release({...pdf,image:"data:image/png;base64,BAD",page:2});
     await new Promise(r=>setTimeout(r,5));
-    out.page=image.shown.src;
+    out.page=image.shown.firstChild.src;
     _el("place0").onchange();out.disabled=_el("sourceApply").disabled;
     _el("sourceNote").value="Сверено";_el("sourceNote").oninput();out.enabled=!_el("sourceApply").disabled;
     _el("sourceClose").onclick();

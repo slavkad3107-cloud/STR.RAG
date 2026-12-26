@@ -132,7 +132,8 @@ def _render(data, number):
     raise ValueError(f"Укажите номер страницы PDF от 1 до {pages}.")
 
 
-def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None = None) -> dict:
+def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None = None,
+              *, noise: bool = False) -> dict:
     """Номер физической страницы начинается с 1. Копия из браузера остаётся в памяти."""
     name = _relative(name)
     if not name.lower().endswith(".pdf"):
@@ -166,7 +167,12 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
             raise ValueError(_BAD_SHA)
         if not raw.startswith(b"%PDF-"):
             raise ValueError("В выбранном файле не найден заголовок PDF.")
-        pages, image = _render(raw, page)
+        if noise:
+            from .noise_review import analyze
+            result = analyze(raw, page)
+        else:
+            pages, image = _render(raw, page)
+            result = dict(pages=pages, image=image)
         if _indexed(project, name, digest) != (root, generation):
             raise ValueError(_CHANGED)
         try:
@@ -174,4 +180,4 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
                 raise ValueError(_CHANGED)
         except OSError as exc:
             raise ValueError(_CHANGED) from exc
-        return dict(file=name, sha256=digest, page=page, pages=pages, origin=origin, image=image)
+        return dict(file=name, sha256=digest, page=page, origin=origin, **result)

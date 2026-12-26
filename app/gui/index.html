@@ -139,6 +139,28 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .reviewState.reviewed,.reviewState.verified{color:#14624e;background:#def4e9}
 .reviewSheet .reviewImageBox{overflow:auto;max-height:72vh}
 .reviewImageBox.zoom img{width:auto;max-width:none}
+.sourceCanvas{position:relative;width:100%}
+.sourceCanvas img{display:block;border:0}
+.sourceMarker{position:absolute;background:#ffd64047;outline:2px solid #aa5705;pointer-events:none}
+#noisePanel{overflow-wrap:anywhere;min-width:0}
+.noiseList{max-height:58vh;overflow:auto;padding-right:6px;margin:12px 0}
+.noiseList details{border:1px solid var(--line);border-radius:8px;margin-bottom:8px}
+.noiseList summary{position:sticky;top:0;cursor:pointer;padding:10px;background:#eff5f7;border-radius:8px;font-weight:600}
+.noiseList summary:focus-visible{outline-offset:-3px}
+.noiseList button{scroll-margin-block:65px 12px}
+.reviewSheet #sourceImage{max-height:clamp(195px,calc(92vh - 295px),72vh)}
+.reviewSheet #sourceImage .sourceCanvas{line-height:0}
+.noiseList .noiseData{padding:0 12px 8px}
+.noiseData ul{padding-left:18px;margin:7px 0}
+.noiseData td,.noiseData th{padding:5px;font-size:13px;vertical-align:top}
+.noiseData tr.marked td{background:#ffedbb}
+.noiseData th{position:static;white-space:nowrap}
+.noiseData td:last-child,.noiseData td:nth-last-child(2){white-space:nowrap;width:1%}
+.noiseData td.noiseDivider{background:#eef2f7;white-space:normal;color:#405a68}
+.noiseData td:first-child:not([colspan]){width:1%}
+.noiseData button.sec{padding:3px 8px;font-variant-numeric:tabular-nums}
+.noiseData table{margin:8px 0;width:100%}
+#noiseText{display:block;width:100%;margin-top:8px;font:inherit}
 #corrReport:empty{display:none}
 #issuePanel{border-top:3px solid #286979;overflow-wrap:anywhere}
 #issuePanel h3{margin:0 auto 0 0}
@@ -1558,6 +1580,64 @@ function candAnswerWarn(a) {
   const u = answerUnconfirmed(a);
   return u.length ? `<div class="warn">⚠ Перед нажатием: в ответе ${esc(u.join("; "))} — кнопка внесёт их в том как есть, сверьте по источникам.</div>` : "";
 }
+const noiseStates={match:"Сумма сходится",uncertain:"Пограничное округление",
+  mismatch:"Сумма расходится",unavailable:"Расчёт недоступен"};
+function noiseTableLabel(t) {
+  return "Таблица "+t.number+" · PDF "+t.start+(t.end>t.start?"–"+t.end:"");
+}
+function noiseDataValid(data){
+  const text=x=>typeof x==="string",list=a=>Array.isArray(a)&&a.every(text);
+  const number=x=>text(x)&&/^[+−-]?\d+(?:[,.]\d+)?$/.test(x);
+  return Array.isArray(data.tables)&&data.tables.every(t=>{
+    if(!t||!text(t.number)||!Object.hasOwn(noiseStates,t.status)||!Array.isArray(t.rows)||
+      !list(t.warnings)||!list(t.issues)||t.start!==data.page||!Number.isInteger(t.end)||
+      t.end<t.start||t.end>Math.min(data.pages,t.start+1)||!text(t.total))return false;
+    const here=n=>Number.isInteger(n)&&n>=t.start&&n<=t.end;
+    if(t.total&&!here(t.total_page))return false;
+    if(!Array.isArray(t.after_total??[])||!t.rows.concat(t.after_total??[]).every(
+      r=>r&&here(r.page)&&text(r.name)&&text(r.ordinal)&&text(r.value)))return false;
+    if(t.status==="unavailable")return !t.calculated&&!t.interval;
+    const named=t.rows.filter(r=>r.ordinal);
+    return !t.issues.length&&!!t.number&&number(t.total)&&number(t.calculated)&&text(t.interval)&&!!t.interval&&
+      named.length>0&&named.every((r,i)=>r.ordinal===String(i+1)&&number(r.value)&&r.name.trim());
+  });
+}
+function noiseText(file,tables) {
+  const parts=[file,"Сверка уровней звука, дБА. Прошу проверить исходные данные."];
+  for(const t of tables){
+    parts.push(noiseTableLabel(t)+". "+(noiseStates[t.status]||"Нужна сверка")+".");
+    if(t.calculated)parts.push("По пронумерованным строкам "+t.calculated+" дБА. Напечатано "+t.total+" дБА.");
+    else if(t.total)parts.push("Напечатано "+t.total+" дБА.");
+    parts.push(...new Set([...t.issues,...t.warnings]));
+  }
+  parts.push("Прошу предоставить исходный расчёт без округления, перечень одновременно работающих машин с интервалами их работы и соответствие строк исходным расчётам по каждой машине. Подтвердите расчётную точку и режим работы.");
+  return parts.join("\n");
+}
+function noiseReport(tables) {
+  if(!tables.length)return `<p class="nextAction">На открытой странице не распознано начало сводной таблицы уровней звука в дБА. Если это продолжение, откройте начало. Скан или таблицу другой формы сверьте вручную.</p>`;
+  return `<p class="msg">Расчёт только по пронумерованным строкам. Нажмите номер страницы в строке, чтобы сверить её с оригиналом.</p>
+    <div class="noiseList">`+tables.map((t,i)=>{
+      const warnings=[...new Set([...t.issues,...t.warnings])];
+      const renderRow=(r,j)=>`<tr>
+        <td>${esc(r.ordinal||"—")}</td><td>${esc(r.name||"Без подписи")}</td>
+        <td>${esc(r.value||"—")}</td><td><button class="sec" type="button" id="noiseRow${i}_${j}">${esc(r.page)}</button></td></tr>`;
+      const rows=t.rows.map(renderRow).join("");
+      const tail=t.after_total?.length?`<tr><td class="noiseDivider" colspan="4">После итога · только для сверки с PDF, в сумму не входят</td></tr>`+
+        t.after_total.map((r,j)=>renderRow(r,j+t.rows.length)).join(""):"";
+      return `<details ${i===0?"open":""}><summary>${esc(noiseTableLabel(t))} · ${esc(noiseStates[t.status]||"Нужна сверка")}${warnings.length?" · есть вопросы":""}</summary>
+        <div class="noiseData">
+          <p>Напечатано <b>${esc(t.total||"—")}</b> · По строкам <b>${esc(t.calculated||"—")}</b> дБА</p>
+          ${t.interval?`<div class="msg">С учётом округления исходных чисел · ${esc(t.interval)} дБА</div>`:""}
+          ${warnings.length?`<ul class="nextAction">${warnings.map(w=>`<li>${esc(w)}</li>`).join("")}</ul>`:""}
+          <table><thead><tr><th>№</th><th>Строка оригинала</th><th>дБА</th><th>PDF</th></tr></thead>
+            <tbody>${rows}${t.total?`<tr><td colspan="2"><b>Итог из PDF</b></td><td>${esc(t.total)}</td><td><button class="sec" type="button" id="noiseTotal${i}">${esc(t.total_page)}</button></td></tr>`:""}${tail}</tbody>
+          </table>
+        </div></details>`;
+    }).join("")+`</div>
+    <details><summary>Как проверить результат</summary><p>Для сопоставимых независимых источников в одной точке сумма равна 10 × log₁₀(Σ 10<sup>Lᵢ/10</sup>). Интервал учитывает половину единицы последнего напечатанного разряда. Сверьте строки, режим работы и расчётную точку. Вывод о соблюдении норм требует отдельной проверки.</p></details>
+    <details><summary>Запросить исходные данные</summary><label>Текст для специалиста<textarea id="noiseText" rows="6" readonly></textarea></label>
+      <button class="sec" type="button" id="noiseCopy">Скопировать запрос</button> <span id="noiseNotice" role="status"></span></details>`;
+}
 async function inspectSource(a,ordinal,found=false) {
   if(!answerCurrent(a)||!answerCanLeave()) return;
   const args={project:P,number:String(a.number),revision:a.revision,ordinal};
@@ -1570,7 +1650,7 @@ async function inspectSource(a,ordinal,found=false) {
   dlg.innerHTML=`<div class="actions"><b>Замечание № ${esc(a.number)} · ${found?"результат поиска":"источник"} ${ordinal+1}</b>
     <button class="sec" id="sourceClose">К ответу</button></div>
     <div class="reviewContent">
-      <article><b>${esc(source.file)}</b><h3>${found?"Найдено в проекте":"В карточке"} · ${esc(source.loc||"Место не указано")}</h3>
+      <article id="sourceEvidence"><b>${esc(source.file)}</b><h3>${found?"Найдено в проекте":"В карточке"} · ${esc(source.loc||"Место не указано")}</h3>
         <p class="reviewText">${esc(source.snippet||"Нет выдержки")}</p>
         <div id="sourceStatus" role="status">Сверяю с индексом…</div>
         <div id="sourceOptions"></div>
@@ -1581,6 +1661,11 @@ async function inspectSource(a,ordinal,found=false) {
           <p id="sourceError" role="alert" class="warn"></p>
         </div><div id="sourceHistory"></div>
       </article>
+      <article id="noisePanel" hidden>
+        <div class="reviewBtns"><b>Сверка уровней звука</b><button type="button" class="sec" id="noiseBack">К выдержке</button></div>
+        <h3>${esc(source.file)}</h3>
+        <div id="noiseResult" aria-live="polite"></div>
+      </article>
       <aside class="reviewAside" id="sourceAside">
         <h3>Оригинал · страница PDF</h3>
         <div class="reviewBtns">
@@ -1590,6 +1675,7 @@ async function inspectSource(a,ordinal,found=false) {
           <button class="sec" id="sourceNext" aria-label="Следующая страница">→</button>
           <button class="sec" id="sourceGo">Открыть</button>
           <button class="sec" id="sourceZoom" disabled>Увеличить</button>
+          <button type="button" class="sec" id="noiseCheck" disabled>Проверить суммы шума</button>
         </div>
         <p class="msg">Номер в штампе может отличаться. Сверьте таблицу, подпись, единицы и соседние строки.</p>
         <div id="sourceMessage" role="status" class="msg"></div>
@@ -1614,12 +1700,99 @@ async function inspectSource(a,ordinal,found=false) {
   const pages=el("sourceNumber"),imageBox=el("sourceImage"),message=el("sourceMessage"),zoom=el("sourceZoom");
   const pdf=/\.pdf$/i.test(source.file);
   el("sourceAside").hidden=!pdf;
-  async function page(n) {
+  const check=el("noiseCheck"),panel=el("noisePanel"),report=el("noiseResult");
+  let shown=null,canvas=null,marker=null,marked=null,task=0;
+  function unmark(){
+    marker?.remove();marker=null;
+    marked?.classList.remove("marked");marked=null;
+  }
+  function back(){
+    if(marker&&shown)message.textContent=shown.origin+" · редакция PDF совпала с индексом.";
+    task++;unmark();
+    panel.hidden=true;el("sourceEvidence").hidden=false;
+    report.textContent="";check.disabled=!shown;
+  }
+  el("noiseBack").onclick=()=>{back();check.focus();};
+  function centerMark(){
+    if(!marker||!canvas)return;
+    imageBox.scrollTop=marker.offsetTop+(marker.offsetHeight-imageBox.clientHeight)/2;
+    imageBox.scrollLeft=marker.offsetLeft+marker.offsetWidth-imageBox.clientWidth+12;
+  }
+  function highlight(hit){
+    unmark();
+    const {size,boxes,button}=hit;
+    if(!shown||!button.isConnected||panel.hidden||shown.page!==hit.page)return;
+    pages.value=at;
+    message.textContent="Рамка строки недоступна. Сверьте её вручную.";
+    if(!Array.isArray(boxes)||boxes.length!==3||!Array.isArray(size)||size.length!==2||
+       !size.every(v=>Number.isFinite(v)&&v>0))return;
+    const rects=boxes;
+    if(!rects.every((b,i)=>Array.isArray(b)&&b.length===4&&b.every(Number.isFinite)&&
+      b[0]<b[2]&&b[1]<b[3]&&Math.abs(b[1]-rects[0][1])<=1&&Math.abs(b[3]-rects[0][3])<=1&&
+      (!i||Math.abs(b[0]-rects[i-1][2])<=1)))return;
+    const x=Math.min(...rects.map(b=>b[0])),y=Math.min(...rects.map(b=>b[1]));
+    const w=Math.max(...rects.map(b=>b[2]))-x,h=Math.max(...rects.map(b=>b[3]))-y;
+    if(x<0||y<0||w<=0||h<=0||x+w>size[0]+1||y+h>size[1]+1)return;
+    marker=document.createElement("div");marker.className="sourceMarker";
+    Object.assign(marker.style,{left:x*100/size[0]+"%",top:y*100/size[1]+"%",
+      width:w*100/size[0]+"%",height:h*100/size[1]+"%"});
+    marked=button.closest("tr");marked.classList.add("marked");
+    canvas.appendChild(marker);centerMark();
+    message.textContent="Рамкой отмечена строка на странице PDF "+hit.page+".";
+    if(window.innerWidth<=850)imageBox.scrollIntoView({block:"center"});
+  }
+  function bindRows(data){
+    function link(button,t,n,boxes){
+      button.title=n===at?"Показать строку на странице":"Открыть страницу и показать строку";
+      button.setAttribute("aria-label","Таблица "+t.number+", "+button.closest("tr").cells[0].textContent+", страница PDF "+n);
+      button.onclick=()=>{
+        if(!current()||saving||!shown||panel.hidden)return;
+        const hit={button,page:n,size:t.page_sizes?.[n],boxes,sha:data.sha256,file:data.file,pages:data.pages};
+        if(n===at)highlight(hit);else page(n,hit);
+      };
+    }
+    data.tables.forEach((t,i)=>{
+      t.rows.concat(t.after_total??[]).forEach((r,j)=>link(el("noiseRow"+i+"_"+j),t,r.page,r.cell_boxes));
+      if(t.total)link(el("noiseTotal"+i),t,t.total_page,t.total_boxes);
+    });
+    const copy=el("noiseCopy");
+    if(!copy)return;
+    const text=el("noiseText"),notice=el("noiseNotice");
+    text.value=noiseText(data.file,data.tables);
+    copy.onclick=async()=>{
+      if(!current()||saving||!shown||panel.hidden||shown.sha256!==data.sha256)return;
+      try{await navigator.clipboard.writeText(text.value);notice.textContent="Скопировано";}
+      catch{if(current()&&text.isConnected){text.select();notice.textContent="Нажмите Ctrl+C";}}
+    };
+  }
+  check.onclick=async()=>{
+    if(!current()||!shown||saving||check.disabled)return;
+    if(Number(pages.value)!==at){message.textContent="Откройте введённую страницу перед проверкой.";return;}
+    back();
+    const id=++task,requested=seq,snapshot=shown;
+    const valid=()=>current()&&requested===seq&&task===id&&shown===snapshot;
+    check.disabled=true;el("sourceEvidence").hidden=true;panel.hidden=false;
+    report.textContent="Проверяю суммы по исходным строкам PDF…";
+    dlg.scrollTop=0;el("noiseBack").focus({preventScroll:true});
+    try{
+      const data=await apiRaw("source_page",{...args,page:at,check:"noise",shown_sha:snapshot.sha256},file||new Blob([]));
+      if(!valid())return;
+      if(data.missing||data.page!==at||data.pages!==total||data.sha256!==snapshot.sha256||data.file!==snapshot.file)
+        throw new Error("Сверка прервана. Заново откройте страницу той же редакции.");
+      if(!noiseDataValid(data))throw new Error("Неполные данные сверки. Проверьте строки по оригиналу.");
+      report.innerHTML=noiseReport(data.tables);
+      bindRows(data);
+    }catch(e){if(valid())report.textContent=e.message;}
+    finally{if(valid())check.disabled=false;}
+  };
+  async function page(n,hit=null) {
     if(!current()||saving||!pdf) return;
     if(!Number.isInteger(n)||n<1||(total&&n>total)) {
       pages.value=at||"";message.textContent="Проверьте номер страницы PDF.";return;
     }
     const request=++seq;
+    if(!hit)back();
+    unmark();shown=null;canvas=null;check.disabled=true;
     pages.value=n;
     imageBox.replaceChildren();
     message.textContent="Проверяю редакцию PDF…";
@@ -1627,21 +1800,33 @@ async function inspectSource(a,ordinal,found=false) {
     try{
       const data=await apiRaw("source_page",{...args,page:n},file||new Blob([]));
       if(!current()||seq!==request) return;
-      if(data.missing) {message.textContent=data.reason;el("sourcePick").hidden=false;return;}
+      if(data.missing) {back();message.textContent=data.reason;el("sourcePick").hidden=false;return;}
       if(data.page!==n || !data.image?.startsWith("data:image/png;base64,")) throw new Error("Страница не получена.");
+      if(!Number.isInteger(data.pages)||n>data.pages||data.file!==source.file.replaceAll("\\","/")||
+        !/^[0-9a-f]{64}$/.test(data.sha256))throw new Error("Не удалось подтвердить документ. Откройте источник заново.");
+      if(hit&&(data.sha256!==hit.sha||data.file!==hit.file||data.pages!==hit.pages))
+        throw new Error("Изменилась редакция PDF. Откройте страницу заново.");
       at=n;total=data.pages;pages.value=n;pages.max=total;
       el("sourcePages").textContent="из "+total;
       el("sourcePrev").disabled=n===1;el("sourceNext").disabled=n===total;
       el("sourcePick").hidden=true;
       const image=document.createElement("img");
+      canvas=document.createElement("div");canvas.className="sourceCanvas";
+      image.onload=()=>{if(current()&&seq===request)centerMark();};
+      image.onerror=()=>{
+        if(!current()||seq!==request)return;
+        shown=null;back();zoom.disabled=true;message.textContent="Не удалось показать PDF. Откройте страницу ещё раз.";
+      };
       image.alt=source.file+" · страница PDF "+n;
       image.src=data.image;
       message.textContent=data.origin+" · редакция PDF совпала с индексом.";
-      imageBox.replaceChildren(image);imageBox.scrollTop=imageBox.scrollLeft=0;
+      canvas.appendChild(image);imageBox.replaceChildren(canvas);imageBox.scrollTop=imageBox.scrollLeft=0;
+      shown={sha256:data.sha256,page:n,file:data.file,origin:data.origin};check.disabled=false;
+      if(hit)highlight(hit);
       zoom.disabled=false;zoom.textContent="Увеличить";
-      zoom.onclick=()=>{const wide=image.style.width==="185%";image.style.width=wide?"100%":"185%";zoom.textContent=wide?"Увеличить":"По ширине";};
+      zoom.onclick=()=>{const wide=canvas.style.width==="185%";canvas.style.width=wide?"100%":"185%";zoom.textContent=wide?"Увеличить":"По ширине";centerMark();};
     }catch(e){
-      if(current()&&seq===request){message.textContent=e.message;el("sourcePick").hidden=false;file=null;}
+      if(current()&&seq===request){shown=null;back();message.textContent=e.message;el("sourcePick").hidden=false;file=null;}
     }
   }
   el("sourcePrev").onclick=()=>page(at-1);
@@ -1651,7 +1836,9 @@ async function inspectSource(a,ordinal,found=false) {
   el("sourceInput").onchange=ev=>{
     const f=ev.target.files[0];ev.target.value="";if(!f)return;
     if(!f.size || f.size>256*1024*1024){message.textContent="Выберите PDF размером до 256 МБ.";return;}
-    file=f;page(Number(pages.value));
+    const n=Number(pages.value);
+    if(!Number.isInteger(n)||n<1||(total&&n>total)){pages.value=at||"";message.textContent="Укажите номер страницы перед выбором PDF.";return;}
+    file=f;page(n);
   };
   let view;
   try {
