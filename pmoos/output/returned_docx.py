@@ -336,6 +336,8 @@ def _choose(project, body, vol, state, folder, src):
         if after.strip() == before.strip():
             raise ValueError("Текст не изменился. Введите исправленный вариант абзаца.")
         target = dict(index=index, place=blocks[index][0], before=before, after=after)
+        from .word_numbering import check_sites
+        check_sites(src, [target])
         target.update(_surroundings(blocks, index))
     original = body.get("target_index")
     word_targets.change(state["targets"], ri, action, original, target)
@@ -375,7 +377,9 @@ def _draft(src, dst, plan, *, marked=False):
     targets = [row for row in plan if "_target_index" in row]
     if not targets:
         raise ValueError("Сначала выберите абзац и сохраните исправленный текст в карточке.")
+    from .word_numbering import Labels
     with zipfile.ZipFile(src) as book:
+        labels = Labels(book)
         tree = etree.fromstring(book.read("word/document.xml"), parser=etree.XMLParser(
             resolve_entities=False, no_network=True, load_dtd=False))
         paragraphs = list(tree.find(w+"body").iter(w+"p"))
@@ -386,6 +390,7 @@ def _draft(src, dst, plan, *, marked=False):
             para = paragraphs[row["_target_index"]]
             parts = list(para.iter(w+"t"))
             before, after = row["was"], row["shall"]
+            labels.check(para, before, after)
             failure = (f"№{row['number']}. В абзаце есть сложное оформление. "
                        "Создайте обычную рабочую копию и внесите изменения в Word вручную.")
             if (not parts or "".join(t.text or "" for t in parts) != before or "\t" in after
@@ -590,6 +595,9 @@ def process(project, body, raw=None):
         raise ValueError(CHANGED)
     comment = body.get("comment")
     _validate_note("reviewed", comment)
+    if action == "accept":
+        from .word_numbering import check_sites
+        check_sites(src, item.get("fragments") or [item])
     item.update(accepted=action == "accept", decision_revision=item["decision_revision"]+1,
                 comment=comment.strip(), decided_at=_now())
     event = dict(action=action, row=ri, number=body["number"], file=result["id"],

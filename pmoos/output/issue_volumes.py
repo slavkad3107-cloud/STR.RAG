@@ -163,7 +163,15 @@ def _check_auto(book, paragraphs, blocks, changed, rows):
                     raise ValueError(_OVERLAP.format(number))
             if "|" in (row.get("shall") or "") and any(
                     el.tag == _W + "txbxContent" for el in paragraphs[i].iterancestors()):
-                raise ValueError(_OVERLAP.format(number))
+                # В рамке строки таблицы записаны соседними абзацами.
+                body = writer._md_table_rows(row["shall"])
+                if not body:
+                    raise ValueError(_OVERLAP.format(number))
+                for j, cells in enumerate(body, i+1):
+                    if (j >= len(paragraphs) or j in changed
+                            or paragraphs[j-1].getnext() is not paragraphs[j]
+                            or writer._docx_text(blocks[j].text) != writer._docx_text(" | ".join(cells))):
+                        raise ValueError(_OVERLAP.format(number))
 
 
 def _paragraphs(root, count):
@@ -209,6 +217,10 @@ def _check_parts(src, dst, accepted, autos):
         p, q = _paragraphs(before, len(blocks)), _paragraphs(after, len(blocks))
         if autos:
             _check_auto(a, p, blocks, changed, autos)
+        from .word_numbering import Labels
+        labels = Labels(a)
+        for item in accepted:
+            labels.check(p[positions[item["place"]]], item["before"], item["after"])
         for i in changed:
             if any(child.tag not in (_R, _W + "pPr") and child.tag not in _TECH
                    for par in (p[i], q[i]) for child in returned._edit_children(par)):

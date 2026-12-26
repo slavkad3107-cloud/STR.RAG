@@ -3216,6 +3216,9 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
     _force_rows(plan, ix, own_pk, used)
     for e in plan:
         _check_manual_destination(e, ix)
+        _check_table_room(e, ix)
+        if e["mode"] == "replace":
+            _prepare_replacement(ix, e)
         lw = (e.get("loc_why") or "").split(" — в том автоматически")[0]
         h0 = e.get("hint") or ""
         if e["mode"] == "manual" and lw and lw not in h0 and "не соответствует замечанию" not in h0:
@@ -6345,7 +6348,10 @@ def _literal_span(par, was: str) -> _TextSpan | None:
 def _shape_reason(ix: "_Index", i: int, k: int, was: str) -> str:
     """Сложный абзац нельзя пересобирать целиком из плоского текста."""
     from docx.oxml.ns import qn
+    from .word_numbering import numbered
     for pos, par in enumerate(ix.pars[i:i+k]):
+        if k > 1 and numbered(par):
+            return "нельзя объединять пункты с автоматической нумерацией Word — задайте правку каждого абзаца отдельно"
         if (pos and not par._p.xpath(".//w:t") and par._p.xpath("./m:oMath|./m:oMathPara|./w:r/w:sym")):
             # Промежуточный абзац с формулой или символом Word не несёт
             # заменяемого текста и защищён от удаления в _drop_if_empty.
@@ -6600,16 +6606,61 @@ def _like_source(run, src_rpr, src_text: str, garbled_volume: bool) -> None:
             rf.set(qn(k), "Times New Roman")
 
 
-def _like_par_style(new_par, src_par) -> None:
-    """Т9: стиль абзаца вставки — как у абзаца-соседа (без нумерации списка и разрыва раздела)."""
+def _unnumbered(el) -> None:
+    """Только новый w:p. Отменить и косвенный номер стиля, даже у Normal."""
+    from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
-    try:
-        ppr = src_par._p.pPr
-        st = ppr.find(qn("w:pStyle")) if ppr is not None else None
-        if st is not None and st.get(qn("w:val")):
-            new_par._p.get_or_add_pPr().get_or_add_pStyle().set(qn("w:val"), st.get(qn("w:val")))
-    except Exception:  # noqa: BLE001 — без стиля абзац всё равно вставлен
-        pass
+    props = el.get_or_add_pPr()
+    props.get_or_add_numPr().get_or_add_numId().val = 0
+    # Уровень основного текста даже в шаблоне со специальным стилем по умолчанию.
+    level = OxmlElement("w:outlineLvl")
+    level.set(qn("w:val"), "9")
+    props.insert_element_before(level, "w:divId", "w:cnfStyle", "w:rPr", "w:sectPr", "w:pPrChange")
+
+
+def _plain_insert(el) -> bool:
+    """Не полагаться на снимок абзаца, сделанный уже после вставки."""
+    from docx.oxml.ns import qn
+    if el is None or el.tag != qn("w:p"):
+        return False
+    ids = el.findall("/".join(qn(t) for t in ("w:pPr", "w:numPr", "w:numId")))
+    levels = el.findall(qn("w:pPr") + "/" + qn("w:outlineLvl"))
+    return (len(ids) == 1 and ids[0].get(qn("w:val")) == "0"
+            and len(levels) == 1 and levels[0].get(qn("w:val")) == "9")
+
+
+def _insert_sample(ix, pos):
+    """Формат заимствуем только у соседнего абзаца того же контейнера."""
+    j = pos + 1
+    if j >= len(ix.pars) or j in ix.holders:
+        return None
+    par = ix.pars[j]
+    if ix.pars[pos]._p.getnext() is not par._p:
+        return None
+    from docx.oxml.ns import qn
+    if par._p.xpath("./w:pPr/w:framePr|./w:pPr/w:outlineLvl|./w:pPr/w:numPr"):
+        return None
+    # Встроенный или пользовательский заголовок, рамка и список не годятся как образец.
+    seen = set()
+    style = par.style
+    while style is not None:
+        if style.style_id in seen:
+            return None
+        seen.add(style.style_id)
+        props = style.element.find(qn("w:pPr"))
+        if props is not None and (props.find(qn("w:numPr")) is not None
+                                  or props.find(qn("w:framePr")) is not None
+                                  or props.find(qn("w:outlineLvl")) is not None):
+            return None
+        style = style.base_style
+    return par
+
+
+def _like_par_style(new_par, src_par) -> None:
+    """Не переносить свойства раздела и нумерацию с исходного абзаца."""
+    if src_par is not None and src_par._p.style:
+        new_par._p.style = src_par._p.style
+    _unnumbered(new_par._p)
 
 
 def _aux_table(aux, par, rows: list[list[str]]) -> None:
@@ -6646,6 +6697,68 @@ def _paragraph_signature(el) -> str:
     """В частности, видимый текст не покажет перенос w:br, потерю поля или пустую закладку."""
     from lxml import etree
     return hashlib.sha256(etree.tostring(el, method="c14n", exclusive=True)).hexdigest()
+
+
+def _replacement_text(ix, pos, count, heading, was, body):
+    """До записи всех вхождений определяем текст абзаца целиком, со старым окружением."""
+    if heading:
+        body = _strip_heading(body, heading)
+    span = _literal_span(ix.pars[pos], was) if count == 1 else None
+    if span:
+        if body[-1:] in (".", ",", ";", ":") and body[-1:] == span.after[:1]:
+            body = body[:-1]
+        result = span.before + body + span.after
+    else:
+        lines = [ix.text[j] for j in range(pos, pos + count)]
+        pre, post = _span_context(lines, was)
+        result = (pre + " " if pre else "") + body + (" " + post if post else "")
+    return span, body, result
+
+
+def _edit_body(entry):
+    text = entry["shall"]
+    if not entry["is_table"]:
+        return text
+    return " ".join(line for line in text.splitlines() if line.strip() and line.count("|") < 2)
+
+
+def _check_table_room(entry, ix):
+    if not entry.get("is_table") or entry["mode"] not in ("replace", "insert"):
+        return
+    from .word_table_width import room, MIN_COLUMN
+    count = max(map(len, _md_table_rows(entry["shall"])), default=0)
+    if not count:
+        return
+    for pos, _ in _plan_windows(entry):
+        space = room(ix.pars[pos]._p)
+        if space is not None and space < count * MIN_COLUMN:
+            hint = ("Не удалось подтвердить ширину ячейки Word" if not space
+                    else f"В ячейке недостаточно места для таблицы из {count} граф")
+            entry.update(mode="manual", forced=False, force_failed=bool(entry.get("force")),
+                         hint=hint + ". Проверьте место и расположите таблицу отдельно.",
+                         extra=[], idx=-1, k=0)
+            break
+
+
+def _prepare_replacement(ix, entry):
+    """Один и тот же контроль всех мест в предварительном плане и перед записью."""
+    from .word_numbering import MESSAGE, new_marker, numbered
+    was = entry.get("was") or ""
+    body = _edit_body(entry)
+    prepared = []
+    for window in [entry, *(entry.get("extra") or [])]:
+        idx, count = window["idx"], window["k"]
+        reason = _shape_reason(ix, idx, count, was)
+        if not reason:
+            change = _replacement_text(ix, idx, count, window.get("kept_heading") or "", was, body)
+            if new_marker(ix.pars[idx].text, change[2]) and numbered(ix.pars[idx]):
+                reason = MESSAGE
+        if reason:
+            entry.update(mode="manual", forced=False, force_failed=bool(entry.get("force")),
+                         hint=reason, extra=[], idx=-1, k=0)
+            return []
+        prepared.append((idx, count, window.get("keep_lines") or [], change))
+    return prepared
 
 
 def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
@@ -6714,6 +6827,7 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
     def _table_after(par, rows):
         if not rows:
             return
+        from .word_table_width import fit, room
         ncols = max(len(r) for r in rows)
         tbl = doc.add_table(rows=len(rows), cols=ncols)
         try:
@@ -6737,66 +6851,48 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                 cell = tbl.cell(i, j)
                 cell.text = row[j] if j < len(row) else ""
                 for p in cell.paragraphs:
+                    _unnumbered(p._p)
                     for r in p.runs:
                         _std_run(r)
                         r.font.size = Pt(9)
                         r.bold = (i == 0)
                         _yellow(r)
         par._p.addnext(tbl._tbl)
+        fit(tbl, room(par._p))
         # ОБЯЗАТЕЛЬНО абзац ПОСЛЕ таблицы: если таблица оказывается последним
         # элементом ячейки (w:tc), Word считает файл повреждённым и не
         # открывает его (реальный случай: том 6.1, «Таблица 10.2» в ячейке —
         # «откорректированный файл не открыть, пишет ошибка»); в теле документа
         # абзац ещё и не даёт двум таблицам подряд слипнуться в одну
         from docx.oxml.ns import qn as _qn2
-        tbl._tbl.addnext(par._p.makeelement(_qn2("w:p"), {}))
+        spacer = par._p.makeelement(_qn2("w:p"), {})
+        _unnumbered(spacer)
+        tbl._tbl.addnext(spacer)
 
     for e in plan:
+        _check_table_room(e, ix)
         mode = e["mode"]
         e.pop("_docx_checks", None)
-        if mode == "replace":
-            # Проверка сразу всех вхождений, до первого изменения документа.
-            for idx, count in _plan_windows(e):
-                reason = _shape_reason(ix, idx, count, e.get("was") or "")
-                if reason:
-                    mode = "manual"
-                    e.update(mode=mode, forced=False, hint=reason, extra=[], idx=-1, k=0)
-                    break
         if mode == "skip":
             stats["skip"] += 1
             continue
-        if mode == "manual":
+        if mode == "replace":
+            windows = _prepare_replacement(ix, e)
+        if e["mode"] == "manual":
             manual.append(e)
             stats["manual"] += 1
             continue
         shall, num = e["shall"], e["number"]
-        head_lines = [l for l in shall.splitlines() if l.strip() and l.count("|") < 2]
-        body0 = " ".join(head_lines) if e["is_table"] else shall
-        if mode == "replace":
-            # окно правки и (Т8, A11) остальные вхождения той же фразы «было» в томе
-            windows = [(e["idx"], e["k"], e.get("kept_heading") or "", e.get("keep_lines") or [])] + \
-                [(x["idx"], x["k"], x.get("kept_heading") or "", x.get("keep_lines") or []) for x in e.get("extra") or []]
-        else:
-            windows = [(e["idx"], 1, "", [])]
-        for w_idx, w_k, w_head, w_keep in windows:
+        if mode != "replace":
+            windows = [(e["idx"], 1, [], None)]
+        for w_idx, w_k, w_keep, change in windows:
             par = ix.pars[w_idx]
-            body = body0
             removed = []
             if mode == "replace":
                 # ТОЧНАЯ ЗАМЕНА (тестировщик №3, 16.09: замена стирала соседний текст —
                 # заголовки, шапки таблиц, полустроки): меняем только сам фрагмент
                 # «было», текст до и после него в окне сохраняется
-                lines = [ix.text[j] for j in range(w_idx, w_idx + w_k)]
-                if w_head:
-                    body = _strip_heading(body, w_head)
-                span = _literal_span(par, e.get("was") or "") if w_k == 1 else None
-                if span:
-                    if body[-1:] in (".", ",", ";", ":") and body[-1:] == span.after[:1]:
-                        body = body[:-1]
-                    body_new = span.before + body + span.after
-                else:
-                    pre, post = _span_context(lines, e.get("was") or "")
-                    body_new = (pre + " " if pre else "") + body + (" " + post if post else "")
+                span, body, body_new = change
                 removed = [_docx_text(ix.text[j]) for j in range(w_idx, w_idx + w_k)
                            if j not in w_keep and ix.text[j].strip()]
                 remaining.subtract(removed)
@@ -6819,9 +6915,9 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                     _blank_par_text(ix.pars[j])
                     _drop_if_empty(ix.pars[j])
             else:  # insert после заголовка
+                body = _edit_body(e)
+                nxt_par = _insert_sample(ix, w_idx)
                 np = _insert_paragraph_after(par, [])
-                # Т9: формат вставки — как у текста пункта под заголовком (следующий абзац), а не как у заголовка
-                nxt_par = ix.pars[w_idx + 1] if w_idx + 1 < len(ix.pars) else par
                 _like_par_style(np, nxt_par)
                 _mark(np, num, _set_par(np, body, nxt_par), "— (новый текст вставлен, прежний текст не менялся)")
                 par = np
@@ -6837,6 +6933,7 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                     # кладём строки текстом «ячейка | ячейка»
                     for row in rows:
                         np2 = _insert_paragraph_after(par, [])
+                        _unnumbered(np2._p)
                         _set_par(np2, " | ".join(row))
                         remaining[_docx_text(" | ".join(row))] += 1
                         par = np2
@@ -7199,11 +7296,13 @@ def _verify_new_refs(e: dict) -> list[str]:
     return out
 
 
-def _check_docx_place(par, check, mark: str, counts: Counter) -> str:
+def _check_docx_place(par, check, mark: str, counts: Counter, *, inserted=False) -> str:
     """Результат сверяется с тем местом и тем текстом, которые предусматривал план."""
     from docx.oxml.ns import qn
     from docx.text.paragraph import Paragraph
     el = par._p
+    if inserted and not _plain_insert(el):
+        return "в новом абзаце не подтверждено отсутствие нумерации"
     actual = _docx_text(par.text.removesuffix(" " + mark))
     if actual != check["body"]:
         return "в отмеченном абзаце или ячейке текст отличается от согласованной правки"
@@ -7219,13 +7318,23 @@ def _check_docx_place(par, check, mark: str, counts: Counter) -> str:
     if check["box"]:
         for row in rows:
             el = el.getnext()
-            if (el is None or el.tag != qn("w:p")
+            if (not _plain_insert(el)
                     or _docx_text(Paragraph(el, par._parent).text) != _docx_text(" | ".join(row))):
                 return "строка таблицы в текстовой рамке не совпала с правкой"
         return ""
     table = el.getnext()
     if table is None or table.tag != qn("w:tbl"):
         return "сразу после метки нет согласованной таблицы"
+    from .word_table_width import fits, room
+    if not fits(table, room(el), max(map(len, rows))):
+        return "ширина вложенной таблицы не соответствует свободному месту в ячейке"
+    spacer = table.getnext()
+    if not _plain_insert(spacer) or Paragraph(spacer, par._parent).text:
+        return "отсутствует пустой ненумерованный абзац после таблицы"
+    for cell in table.iter(qn("w:tc")):
+        paras = cell.findall(qn("w:p"))
+        if len(paras) != 1 or not _plain_insert(paras[0]):
+            return "не подтверждены абзацы без нумерации в новой таблице"
     width = max(map(len, rows))
     intended = [[_docx_text(t) for t in row] + [""] * (width - len(row)) for row in rows]
     saved = [[_docx_text(" ".join(Paragraph(p, par._parent).text for p in cell.findall(qn("w:p"))))
@@ -7382,7 +7491,8 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                     issue = "метка не совпадает с запланированным абзацем или ячейкой"
                 else:
                     for check in checks:
-                        issue = _check_docx_place(marked[check["path"]], check, mark, counts)
+                        issue = _check_docx_place(marked[check["path"]], check, mark, counts,
+                                                  inserted=e["mode"] == "insert")
                         if issue:
                             break
                 if issue:
