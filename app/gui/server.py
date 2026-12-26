@@ -251,10 +251,7 @@ def api_upload(q, body_bytes):
     from pmoos.ingest.uploads import save_bytes
     name = urllib.parse.unquote(q.get("name", "файл.bin"))
     remark = urllib.parse.unquote(q.get("remark", "")).strip()
-    if remark and not name.lower().endswith(".zip"):
-        # дозагрузка по замечанию: префикс «ЗАМ№N_» — видно, к чему документ
-        name = f"ЗАМ№{re.sub(_BAD_RX, '_', remark)[:12]}_{Path(name).name}"
-    saved = save_bytes(q["project"], name, body_bytes)
+    saved = save_bytes(q["project"], name, body_bytes, remark=remark)
     return _saved_out(saved)
 
 
@@ -266,16 +263,18 @@ def _saved_out(saved) -> dict:
 
 
 def api_fetch_url(q, body):
+    from tempfile import TemporaryDirectory
     from pmoos.ingest.remarks_fetch import fetch_to
+    from pmoos.ingest.uploads import adopt_file, unpack_zip_path
     from pmoos.paths import project_paths
-    p = fetch_to(str(body["url"]).strip(), project_paths(body["project"])["uploads"])
-    if p.suffix.lower() == ".zip":                 # архив по ссылке — распаковываем
-        from pmoos.ingest.uploads import unpack_zip_path
-        saved = unpack_zip_path(body["project"], p)  # с диска, без RAM×2 (ревью)
-        p.unlink(missing_ok=True)
-        return _saved_out(saved)
-    from pmoos.ingest.uploads import adopt_file     # D-06: .doc → .docx, неподдерживаемое — с причиной
-    return _saved_out(adopt_file(body["project"], p))
+    project = body["project"]
+    root = project_paths(project)["root"]
+    root.mkdir(parents=True, exist_ok=True)
+    # Имя возвращает сайт. До проверки загрузки не затрагиваем одноимённый документ в базе.
+    with TemporaryDirectory(dir=root, prefix=".download-") as stage:
+        p = fetch_to(str(body["url"]).strip(), Path(stage))
+        store = unpack_zip_path if p.suffix.lower() == ".zip" else adopt_file
+        return _saved_out(store(project, p))
 
 
 def api_copy_folder(q, body):
@@ -860,70 +859,45 @@ def api_answers(q, body):
 
 
 def api_missing_docs(q, body):
-    """ДОЗАГРУЗКА ПО ОТВЕТАМ (ТЗ 14.09): какие документы/данные не хватает по
-    каждому замечанию (attachments, missing_data, ответы «Требуется:»), что уже
-    догружено (файлы «ЗАМ№N_…» в tmp_uploads) — чтобы добавить, проиндексировать
-    и переспросить именно эти замечания."""
-    from pmoos.pipeline.block1_answers import load_answers
-    from pmoos.paths import project_paths
+    """Дозагрузка по ответам, включая текущие предложения и прерванные запросы."""
+    from pmoos.pipeline import block1_answers as B, reask
+    from pmoos.pipeline.supplement_index import inventory
     p = q["project"]
-    up = project_paths(p)["uploads"]
-    loaded: dict[str, list[str]] = {}
-    if up.exists():
-        for f in up.iterdir():
-            m = re.match(r"ЗАМ№([\w.]+)_", f.name)
-            if m and f.is_file():
-                loaded.setdefault(m.group(1), []).append(f.name)
+    with B._ANSWERS_LOCK:
+        data = B.load_answers(p) or {}
+        jobs, warnings = reask.latest(p, data)
+        loaded = inventory(p)
     items = []
-    for a in (load_answers(p) or {}).get("answers", []):
+    for a in data.get("answers", []):
+        n = str(a.get("number"))
         att = [str(x) for x in (a.get("attachments") or []) if str(x).strip()]
         miss = str(a.get("missing_data") or "").strip()
-        ans = str(a.get("answer") or "")
+        ans = str(a.get("user_answer") or a.get("answer") or "")
         need = ans.lstrip().lower().startswith("требуется")
-        if not (att or miss or need):
+        if not (att or miss or need or n in loaded or n in jobs):
             continue
-        n = str(a.get("number"))
+        files = sorted(loaded.get(n, []))
         items.append({"number": n, "remark": (a.get("remark") or "")[:160], "status": a.get("status"),
                       "attachments": att, "missing_data": miss, "requires": need,
-                      "loaded": sorted(loaded.get(n, []))})
-    return {"items": items, "total": len(items),
-            "loaded_total": sum(len(v) for v in loaded.values())}
+                      "loaded": files, "revision": reask.revision(a, files), "proposal": jobs.get(n),
+                      "previous_job": a.get("reask_from") if a.get("status") == "draft" else None})
+    return {"items": items, "total": len(items), "warnings": warnings, "running": B.answers_running(p),
+            "loaded_total": sum(len(it["loaded"]) for it in items)}
 
 
 def api_reask(q, body):
-    """Переспросить замечания после дозагрузки: ответы помечаются needs_ai —
-    «① Найти ответы» переспросит ТОЛЬКО их (готовые не трогаются)."""
-    from pmoos.pipeline.block1_answers import load_answers, _save
-    p = body["project"]
-    try:
-        from pmoos.index.indexer import is_running as _idx_running
-        if _idx_running(p):
-            # догруженные файлы ещё индексируются — переспрос без них бессмыслен (аудит Opus)
-            raise RuntimeError("идёт индексация догруженных документов — переспросите после её окончания")
-        from pmoos.index.indexer import read_state as _rs
-        from pmoos.paths import project_paths as _pp
-        _known = {Path(k).name for k in (_rs(p).get("files") or {})}
-        _wait = [f.name for f in _pp(p)["root"].joinpath("tmp_uploads").glob("ЗАМ№*") if f.name not in _known]
-        if _wait:
-            raise RuntimeError("догруженные документы ещё не проиндексированы: " + "; ".join(_wait[:3])
-                               + " — нажмите «▶ Индексировать» во вкладке БАЗА, затем переспросите")
-    except ImportError:
-        pass
-    nums = {str(n) for n in (body.get("numbers") or [])}
-    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK
-    with _ANSWERS_LOCK:                          # v0.59c, Т14в, п.3: запись answers.json — под общим замком
-        data = load_answers(p) or {}
-        n = 0
-        for a in data.get("answers", []):
-            if str(a.get("number")) in nums:
-                a["needs_ai"] = True
-                if a.get("status") in ("accepted", "edited"):
-                    a["status"] = "proposed"
-                n += 1
-        if n:
-            _save(p, data)
-    return {"ok": True, "marked": n}
-
+    from pmoos.pipeline import block1_answers as B, reask
+    project, action = body["project"], body.get("action")
+    if action == "inspect":
+        with B._ANSWERS_LOCK:
+            return reask.review(project, body)
+    with (_single("corr_write", project, "Идёт запись томов. Дождитесь окончания."),
+          _corr_file_lock(project), B._ANSWERS_LOCK):
+        if action == "start":
+            return reask.start(project, body, _ot(project))
+        if action in ("choose", "restore"):
+            return reask.review(project, body)
+        raise ValueError("Обновите страницу для безопасного повторного поиска.")
 
 
 def _stale_notes(a: dict) -> list[str]:

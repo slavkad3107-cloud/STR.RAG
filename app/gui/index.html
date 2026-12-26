@@ -524,7 +524,8 @@ function renderUpload() {
   <div class="card"><h3>📎 Дозагрузка документов по результатам ответов</h3>
     <div class="msg">Замечания, по которым ответам не хватило документов или данных (ИИ написал «Требуется:»,
       указал «приложить» или «не хватает данных»). Загрузите недостающие документы к нужному замечанию —
-      файл получит префикс «ЗАМ№N_», затем «Индексировать добавленное» и «Переспросить эти замечания».</div>
+      затем нажмите «Индексировать добавленное». Отметьте номера и нажмите «Найти варианты по выбранным».
+      Новый ответ можно сравнить с текущим. Замена возможна только по вашему решению.</div>
     <div id="missBox" class="msg">…</div>
   </div>
   <div class="card"><h3>🗂 Версии документов (какую редакцию использовать)</h3>
@@ -540,28 +541,72 @@ function renderUpload() {
   loadVersions();
   loadMissingDocs();
 }
+let missingSeq=0;
 async function loadMissingDocs() {
-  const box = $("missBox");
+  const box=$("missBox"), project=P, seq=++missingSeq;
+  window._missView=null;
   if (!box) return;
-  if (!P) { box.textContent = "объект не выбран"; return; }
+  if (!project) { box.textContent="Объект не выбран"; return; }
+  const current=()=>project===P && seq===missingSeq && $("missBox")===box;
   let d;
-  try { d = await api("missing_docs"); } catch (e) { box.textContent = "не удалось: " + e.message; return; }
-  if (!d.items.length) { box.textContent = "По текущим ответам недостающих документов не отмечено (или ответы ещё не сформированы)."; return; }
-  window._miss = d.items;
-  box.innerHTML = `<div class="mut">Замечаний с недостающими документами: ${d.total}; догружено файлов: ${d.loaded_total}</div>
-    <table><thead><tr><th>№</th><th>Замечание</th><th>Что нужно</th><th>Догружено</th><th style="width:150px"></th></tr></thead>
-    <tbody>${d.items.map((it, i) => `<tr>
-      <td class="nowrap">${esc(it.number)}${it.requires ? ' <span class="badge w">Требуется</span>' : ""}</td>
+  try { d=await api("missing_docs"); }
+  catch(e) { if(current()) box.textContent="Не удалось обновить список. "+e.message; return; }
+  if(!current()) return;
+  if(!d.items.length) {
+    box.textContent=[...(d.warnings||[]),"По текущим ответам недостающих документов не отмечено."].join(" ");
+    return;
+  }
+  window._missView={project,seq,items:d.items,current};
+  const states={pending:"Идёт поиск",ready:"Новый вариант",failed:"Не получен ответ",stale:"Карточка изменилась",
+                stopped:"Запрос прерван",chosen:"Выбран черновик",restored:"Прежний текст возвращён"};
+  const result=(it,i)=>{
+    const p=it.proposal;
+    if(!p) return "";
+    const compare=["ready","chosen","stale"].includes(p.state);
+    return `<div class="${["failed","stopped","stale"].includes(p.state)?"warn":"msg"}">${esc(states[p.state]||"Проверьте запрос")}
+      ${p.message?" · "+esc(p.message):""}</div>`+
+      (compare?`<button class="sec" type="button" data-compare="${i}">${p.state==="chosen"?"Прежний ответ":"Сравнить ответы"}</button>`:"")+
+      (it.previous_job && it.previous_job!==p.job?`<button class="sec" type="button" data-previous="${i}">Прежний ответ</button>`:"");
+  };
+  box.innerHTML=`<div class="issueStats"><b>Замечаний · ${d.total}</b><span>Добавлено файлов · ${d.loaded_total}</span>
+      <button class="sec" type="button" id="missReload">Обновить список</button></div>
+    ${(d.warnings||[]).map(t=>`<div class="warn">${esc(t)}</div>`).join("")}
+    <table><thead><tr><th>Для поиска</th><th>Замечание</th><th>Что нужно</th><th>Документы</th><th>Повторный поиск</th></tr></thead>
+    <tbody>${d.items.map((it,i)=>`<tr>
+      <td class="nowrap"><label><input type="checkbox" data-repeat="${i}" ${!it.loaded.length||d.running?"disabled":""}> №${esc(it.number)}</label>${it.requires?' <span class="badge w">Требуется</span>':""}</td>
       <td class="msg">${esc(it.remark)}</td>
-      <td class="msg">${esc([...it.attachments, it.missing_data].filter(Boolean).join("; "))}</td>
-      <td class="msg">${esc(it.loaded.join(", ")) || "—"}</td>
-      <td><input type="file" data-missn="${esc(it.number)}" multiple hidden onchange="upMissing(this)">
-          <button class="sec" onclick="this.previousElementSibling.click()">📎 Загрузить…</button></td></tr>`).join("")}</tbody></table>
-    <div style="margin-top:6px">
-      <button class="act" onclick="idx('start')">▶ Индексировать добавленное</button>
-      <button class="act" onclick="reaskLoaded()">🔁 Переспросить замечания с догруженными документами</button>
+      <td class="msg">${esc([...it.attachments,it.missing_data].filter(Boolean).join("; ") || (it.requires?"См. текст ответа":"—"))}</td>
+      <td class="msg" style="overflow-wrap:anywhere">${it.loaded.map(esc).join("<br>")}
+        <input type="file" data-missn="${esc(it.number)}" multiple hidden>
+        <button class="sec" type="button" data-pick="${i}" ${d.running?"disabled":""}>Загрузить…</button></td>
+      <td>${result(it,i)}</td></tr>`).join("")}</tbody></table>
+    <div class="issueStats" style="margin-top:10px">
+      <button class="sec" type="button" id="missIndex" ${d.running?"disabled":""}>Индексировать добавленное</button>
+      <button class="act" type="button" id="missRepeat" disabled>Найти варианты по выбранным</button>
+      <span class="msg" id="missCount">${d.running?"Идёт поиск. Готовые варианты появятся здесь.":"Отметьте замечания для повторного поиска."}</span>
     </div>`;
+  box.querySelector("#missReload").onclick=()=>{if(current())loadMissingDocs();};
+  box.querySelector("#missIndex").onclick=()=>{if(current())idx("start");};
+  box.querySelector("#missRepeat").onclick=()=>reaskLoaded(seq);
+  box.querySelectorAll("[data-compare]").forEach(b=>b.onclick=()=>{if(current())showReask(d.items[+b.dataset.compare],project);});
+  box.querySelectorAll("[data-previous]").forEach(b=>b.onclick=()=>{
+    const it=d.items[+b.dataset.previous];
+    if(current()) showReask({...it,proposal:{job:it.previous_job}},project);
+  });
+  box.querySelectorAll("[data-pick]").forEach(b=>{
+    const f=b.previousElementSibling;
+    b.onclick=()=>{if(current())f.click();};
+    f.onchange=()=>{if(current())upMissing(f,seq);};
+  });
+  box.querySelectorAll("[data-repeat]").forEach(el=>el.onchange=()=>{
+    const count=box.querySelectorAll("[data-repeat]:checked").length;
+    box.querySelector("#missRepeat").disabled=!count;
+    box.querySelector("#missCount").textContent=count?"Выбрано замечаний · "+count:"Отметьте замечания для повторного поиска.";
+  });
+  if(d.running) setTimeout(()=>{if(current() && $("tab0").classList.contains("on") && !document.querySelector("dialog[open]")) loadMissingDocs();},4000);
 }
+
+
 /* D-06: загрузка копит итоги и показывает сводку В КОНЦЕ — сообщение об успехе не затирает ошибку,
    пропущенные файлы (формат, размер) перечислены с причиной; сводка держится до следующей загрузки */
 function upBusy(f) {   // доработка: перевод .doc идёт до 2 минут на файл — страница не выглядит зависшей
@@ -584,33 +629,112 @@ function upSummary(acc, okText) {
   if ($("upReport")) $("upReport").outerHTML = window._upReport;
   toast(`Добавлено: ${acc.n}; НЕ добавлено: ${acc.bad.length} — список на вкладке ЗАГРУЗКА.`, true);
 }
-async function upMissing(inp) {
-  const n = inp.dataset.missn; const acc = {n: 0, bad: [], conv: 0};
-  for (const f of inp.files) {
+async function upMissing(inp,seq) {
+  const view=window._missView, n=inp.dataset.missn, acc={n:0,bad:[],conv:0};
+  if(!view || view.seq!==seq || !view.current()) return;
+  const project=view.project;
+  for(const f of Array.from(inp.files)) {
+    if(!view.current()) return;
     upBusy(f);
-    try { upCollect(acc, await apiRaw("upload", {name: encodeURIComponent(f.name), remark: encodeURIComponent(n)}, f)); }
-    catch (e) { acc.bad.push(`${f.name} — ${e.message}`); }
+    try { upCollect(acc,await apiRaw("upload",{project,name:encodeURIComponent(f.name),remark:encodeURIComponent(n)},f)); }
+    catch(e){ acc.bad.push(`${f.name} — ${e.message}`); }
   }
+  if(!view.current()) return;
   upBusy(null);
-  upSummary(acc, `К замечанию №${n} добавлено файлов: ${acc.n}. Далее — «Индексировать добавленное».`);
-  await refreshHeader(); loadMissingDocs();
+  upSummary(acc,`К замечанию №${n} добавлено файлов · ${acc.n}. Далее нажмите «Индексировать добавленное».`);
+  await refreshHeader();
+  if(view.current()) loadMissingDocs();
 }
-async function reaskLoaded() {
-  const nums = (window._miss || []).filter(it => it.loaded.length).map(it => it.number);
-  if (!nums.length) return toast("Сначала догрузите документы хотя бы к одному замечанию.", true);
-  if (!confirm(`Переспросить замечания ${nums.join(", ")} (после индексации добавленных файлов)?`)) return;
+async function reaskLoaded(seq) {
+  const view=window._missView;
+  if(!view || view.seq!==seq || !view.current()) return;
+  const box=$("missBox");
+  const items=Array.from(box.querySelectorAll("[data-repeat]:checked")).map(el=>view.items[+el.dataset.repeat]);
+  const numbers=items.map(it=>String(it.number));
+  if(!numbers.length) return toast("Выберите замечания с добавленными документами.",true);
+  const revisions=Object.fromEntries(items.map(it=>[it.number,it.revision]));
+  if(!confirm(`Найти новые варианты для № ${numbers.join(", ")}? В запрос войдут проиндексированные материалы. Текущие ответы и решения сохранятся.`)) return;
+  if(!view.current()) return;
+  const button=box.querySelector("#missRepeat");
+  button.disabled=true;
   try {
-    const r = await api("reask", {project: P, numbers: nums});
-    await api("answers_ctl", {project: P, action: "start", remarks_path: remarksPath});
-    toast(`Помечено к переспросу: ${r.marked}. Поиск ответов запущен (вкладка ОТВЕТЫ).`);
-  } catch (e) { err(e); }
+    const r=await api("reask",{project:view.project,action:"start",numbers,revisions});
+    if(!view.current()) return;
+    if(!r.pid || r.marked!==numbers.length) throw new Error("Запуск не подтверждён. Обновите список.");
+    toast("Повторный поиск запущен. Варианты появятся здесь.");
+    await loadMissingDocs();
+  } catch(e){if(view.current()){button.disabled=false;err(e);}}
 }
+function reaskText(a) {
+  const field=(title,text)=>text?`<b>${esc(title)}</b><p>${esc(String(text))}</p>`:"";
+  const places=Object.entries(a.volume_edits||{}).map(([v,e])=>
+    `<div class="issuePart"><b>Том ${esc(v)}</b><p>${esc(e.edit_location||"")}</p>${field("Было",e.edit_was)}${field("Стало",e.edit_shall)}</div>`).join("");
+  const sources=(a.sources||[]).map(s=>`<li>${esc([s.file,s.loc].filter(Boolean).join(" · "))}<p>${esc(s.snippet||s.text||"")}</p></li>`);
+  return `${field("Ответ",a.answer||"Нет текста")}${field("Место правки",a.edit_location)}${field("Было",a.edit_was)}${field("Стало",a.edit_shall||a.correction)}
+    ${places}${field("Недостающие данные",a.missing_data)}${field("Приложения",(a.attachments||[]).join("\n"))}
+    ${[...(a.context_gaps||[]),...(a.source_issues||[])].map(t=>`<p class="warn">${esc(t)}</p>`).join("")}
+    <details><summary>Источники · ${sources.length}</summary><ol>${sources.join("")}</ol></details>`;
+}
+async function showReask(it,project) {
+  const number=String(it.number), job=it.proposal.job;
+  const epoch=window._ansEpoch;
+  let saving=false;
+  const dlg=document.createElement("dialog");
+  dlg.className="reviewSheet issueSheet";
+  dlg.setAttribute("aria-label","Сравнение ответов на замечание №"+number);
+  dlg.innerHTML='<button class="sec" type="button" data-close>Закрыть</button><div data-body>Проверяю редакции документов…</div>';
+  const close=dlg.querySelector("[data-close]");
+  close.onclick=()=>{if(!saving)dlg.close();};
+  dlg.oncancel=e=>{if(saving)e.preventDefault();};
+  dlg.onclose=()=>dlg.remove();
+  document.body.appendChild(dlg);
+  dlg.showModal();
+  const current=()=>dlg.open && P===project && epoch===window._ansEpoch;
+  const area=dlg.querySelector("[data-body]");
+  try {
+    const d=await api("reask",{project,job,number,action:"inspect"});
+    if(!current()) return;
+    area.innerHTML=`<h2>Замечание №${esc(number)}</h2><p>${esc(d.remark)}</p>
+      <b>Документы в запросе</b><p>${esc(d.files.join("\n"))}</p>
+      <div class="issueDiff"><section class="issuePart"><h3>Текущий ответ</h3>${reaskText(d.current)}</section>
+      <section class="issuePart"><h3>${d.restore?"Прежняя редакция":"Предложение ИИ"}</h3>${reaskText(d.option)}</section></div>
+      <p class="warn">${esc(d.problem||"Выбор сохранит текущую редакцию в истории и заменит ответ черновиком. Прежние подтверждения и размещение будут сняты. Заново проверьте источники, числа и адреса правок.")}</p>
+      <button class="sec" data-keep>Оставить текущий ответ</button>
+      ${d.problem?"":`<button class="act" data-choose>${d.restore?"Вернуть прежний текст в черновик":"Взять предложение в черновик"}</button>`}
+      <p role="alert" class="warn" data-error></p>`;
+    const keep=area.querySelector("[data-keep]");
+    keep.onclick=()=>{if(!saving)dlg.close();};
+    const choose=area.querySelector("[data-choose]");
+    if(!choose) return;
+    choose.onclick=async()=>{
+      if(saving || !current() || !answerCanLeave()) return;
+      saving=close.disabled=keep.disabled=choose.disabled=true;
+      area.querySelector("[data-error]").textContent="Сохраняю черновик…";
+      try{
+        await api("reask",{project,job,number,action:d.restore?"restore":"choose",revision:d.revision});
+        if(!current()) return;
+        dlg.close();
+        if(!answerCanLeave()) return;
+        resetAnswerView();
+        toast("Сохранён черновик. Проверьте ответ перед принятием.");
+        window._requestedAnswer=number;
+        showTab(3);
+      } catch(e){if(current())area.querySelector("[data-error]").textContent=e.message;}
+      finally{saving=close.disabled=keep.disabled=choose.disabled=false;}
+    };
+  } catch(e){if(current())area.textContent=e.message;}
+}
+
+
 async function loadVersions() {
   const box = $("verBox");
   if (!box) return;
+  const project=P, epoch=window._ansEpoch;
+  const current=()=>project===P && epoch===window._ansEpoch && box===$("verBox");
   if (!P) { box.textContent = "объект не выбран"; return; }
   let d;
-  try { d = await api("versions"); } catch (e) { box.textContent = "версии: " + e.message; return; }
+  try { d = await api("versions"); } catch (e) { if(current())box.textContent = "версии: " + e.message; return; }
+  if(!current())return;
   const multi = (d.groups || []).filter(g => g.multi);
   const single = (d.groups || []).length - multi.length;
   if (!multi.length) {
@@ -635,23 +759,29 @@ async function loadVersions() {
     `<div class="mut">Неактуальные версии исключены из поиска: ${(d.inactive || []).length}. ` +
     `Ответы, сформированные раньше, пересоберите (вкладка ОТВЕТЫ).</div>`;
   box.querySelectorAll("[data-vgroup]").forEach(r => r.onchange = async () => {
+    if(!current())return;
     try {
-      await api("version_set", {project: P, group: r.dataset.vgroup, file: r.dataset.vfile});
+      await api("version_set", {project, group: r.dataset.vgroup, file: r.dataset.vfile});
+      if(!current())return;
       toast("Актуальная редакция: " + r.dataset.vfile);
       loadVersions();
-    } catch (e) { err(e); }
+    } catch (e) { if(current())err(e); }
   });
 }
 async function upFiles(files) {
+  const project=P, epoch=window._ansEpoch;
+  const current=()=>project===P && epoch===window._ansEpoch;
   const acc = {n: 0, bad: [], conv: 0};
   for (const f of files) {
+    if(!current()) return;
     upBusy(f);
-    try { upCollect(acc, await apiRaw("upload", {name: encodeURIComponent(f.name)}, f)); }
+    try { upCollect(acc, await apiRaw("upload", {project,name: encodeURIComponent(f.name)}, f)); }
     catch (e) { acc.bad.push(`${f.name} — ${e.message}`); }
   }
+  if(!current()) return;
   upBusy(null);
   upSummary(acc, `Добавлено файлов: ${acc.n}. Дальше — вкладка БАЗА.`);
-  await refreshHeader(); renderUpload();
+  await refreshHeader(); if(current()) renderUpload();
 }
 async function upUrl() {
   try {
@@ -914,6 +1044,8 @@ function clearAnswerPreview() {
   window._placeMissing = {}; window._placeWarn = "";
 }
 function resetAnswerView() {
+  ++missingSeq;
+  window._missView=null;
   window._ansEpoch = (window._ansEpoch || 0) + 1;
   window._ansFor = ""; window._ans = []; window._ansSel = -1;
   window._ansBase = null; window._requestedAnswer = null; window._saveWarn = {};

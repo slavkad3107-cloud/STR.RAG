@@ -762,15 +762,23 @@ def test_missing_docs_and_reask(tmp_path, monkeypatch):
     assert d["items"][0]["loaded"] == ["ЗАМ№3_spravka.pdf"] and d["loaded_total"] == 1
     # ревью Opus 27.09: догруженный файл ещё не в индексе — переспрос отказывает с понятной причиной
     import pytest as _pt
-    with _pt.raises(RuntimeError, match="не проиндексированы"):
-        S.api_reask({}, {"project": "Доз", "numbers": ["3"]})
+    request = {"action": "start", "project": "Доз", "numbers": ["3"],
+               "revisions": {"3": d["items"][0]["revision"]}}
+    with _pt.raises(ValueError, match="[Ии]ндекс"):
+        S.api_reask({}, request)
     st = _json.loads(pp["index_state"].read_text(encoding="utf-8")) if pp["index_state"].exists() else {}
-    st.setdefault("files", {})["ЗАМ№3_spravka.pdf"] = {"section": "OTHER", "chunks": 1, "status": "done"}
+    from hashlib import sha256
+    st["status"] = "done"
+    st.setdefault("files", {})["ЗАМ№3_spravka.pdf"] = {
+        "section": "OTHER", "chunks": 1, "status": "done", "raw_sha": sha256(b"%PDF-1.4 x").hexdigest()}
     pp["index_state"].write_text(_json.dumps(st, ensure_ascii=False), encoding="utf-8")
-    r = S.api_reask({}, {"project": "Доз", "numbers": ["3"]})
+    from pmoos.pipeline import block1_answers as block
+    monkeypatch.setattr(block, "start_answers_background", lambda *args, **kw: 100 if kw.get("reask") else 0)
+    original = pp["answers"].read_bytes()
+    r = S.api_reask({}, request)
     assert r["marked"] == 1
-    a = {x["number"]: x for x in _json.loads(pp["answers"].read_text(encoding="utf-8"))["answers"]}
-    assert a["3"]["needs_ai"] is True and a["3"]["status"] == "proposed" and a["4"].get("needs_ai") is None
+    assert pp["answers"].read_bytes() == original
+    assert S.api_missing_docs({"project": "Доз"}, {})["items"][0]["proposal"]["job"] == r["job"]
 
 
 def test_unsupported_numbers_location_and_normatives(tmp_path, monkeypatch, opochka_title_pks):

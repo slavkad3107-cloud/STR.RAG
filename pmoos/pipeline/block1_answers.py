@@ -2004,39 +2004,13 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
         finally:
             retr3.close()
 
-    # ДОГРУЖЕННЫЕ ПО ЗАМЕЧАНИЮ ДОКУМЕНТЫ (аудит Opus, 25.09: приставка «ЗАМ№N_» была только в
-    # имени файла и на поиск не влияла) — файл, догруженный для замечания N, обязательно
-    # попадает в его подборку первым, с меткой {ДОЗАГРУЖЕНО}
-    try:
-        _uploaded: dict[str, list[str]] = {}
-        for _rel in _state_files(project):
-            _m = re.match(r"ЗАМ№([\w.]+)_", Path(_rel).name)
-            if _m:
-                _uploaded.setdefault(_m.group(1), []).append(Path(_rel).name)
-        if _uploaded:
-            retr5 = HybridRetriever(cfg, embedder=getattr(retr, 'embedder', None), reranker=getattr(retr, 'reranker', None))
-            try:
-                for _k, _r in enumerate(remarks):
-                    _files = _uploaded.get(str(_r.number))
-                    if not _files:
-                        continue
-                    try:
-                        _hs = retr5.batch_search(project, [_r.text], files=_files, top=3, candidates=24,
-                                                 use_expansion=False)[0]
-                    except Exception as e:  # noqa: BLE001
-                        print(f"[block1] поиск по догруженным №{_r.number}: {e}", flush=True)
-                        _hs = []
-                        _gap(_k, f"поиск по догруженным документам не выполнен ({str(e)[:80]})")   # v0.62, D-16
-                    for h in _hs:
-                        h["payload"] = dict(h.get("payload") or {}, _tag=f"ДОЗАГРУЖЕНО для №{_r.number}")
-                    _seen = {str(h.get("id")) for h in hits_per[_k]}
-                    hits_per[_k] = [h for h in _hs if str(h.get("id")) not in _seen] + hits_per[_k]
-            finally:
-                retr5.close()
-    except Exception as e:  # noqa: BLE001
-        print(f"[block1] догруженные документы: {e}", flush=True)
-        for _k in range(len(remarks)):          # v0.62, D-16
-            _gap(_k, f"поиск по догруженным документам не выполнен ({str(e)[:80]})")
+    # ДОЗАГРУЖЕНО: проверяем точный адрес каждого документа, затем его фактическое
+    # присутствие в окне, подготовленном для модели (_answer_pack).
+    from . import supplement_search
+    supplements = supplement_search.collect(
+        project, remarks, _state_files(project), hits_per, gaps,
+        lambda: HybridRetriever(cfg, embedder=getattr(retr, "embedder", None),
+                                reranker=getattr(retr, "reranker", None)))
 
     # ОБЯЗАТЕЛЬНЫЕ ИСТОЧНИКИ ПО ТЕМЕ ЗАМЕЧАНИЯ (тестировщики №2/№4: у расчётных замечаний
     # суть ответа 0,26 из 2 — общий поиск не приносит приложения тома и листы ТКР, где лежат
@@ -2131,7 +2105,8 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
             _gap(_k, f"поиск источников по теме не выполнен ({str(e)[:80]})")
     _GAPS_CUR = None
     return {"hits_per": hits_per, "tv_by_idx": tv_by_idx, "vol_hits_by_idx": vol_hits_by_idx, "oos_map": oos_map,
-            "oos_files": oos_files, "oos_by_num": oos_by_num, "passport": passport, "gaps": gaps}
+            "oos_files": oos_files, "oos_by_num": oos_by_num, "passport": passport, "gaps": gaps,
+            "supplements": supplements}
 
 
 def _location_item_reason(project: str, a: dict) -> str:
@@ -2358,11 +2333,13 @@ def _sheet_hits(project: str, cfg: Config, retr, remarks: list, oos_map: dict, f
 
 
 def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
-                 src_codes: list, progress=None) -> list[dict]:
+                 src_codes: list, progress=None, *,
+                 required_supplements: set[str] | None = None) -> list[dict]:
     """Обработать ПАКЕТ замечаний: retrieval → задания ИИ → batch → сборка.
     Тело прежнего монолитного run_block1, вынесенное для пакетного режима; поиск — collect_context_hits (v0.58)."""
     if progress:
         progress(0, len(remarks), "Поиск источников по замечаниям…")
+    from . import supplement_search
     _col = collect_context_hits(project, cfg, remarks, src_codes)
     hits_per, tv_by_idx, vol_hits_by_idx = _col["hits_per"], _col["tv_by_idx"], _col["vol_hits_by_idx"]
     oos_map, oos_files, oos_by_num, passport = _col["oos_map"], _col["oos_files"], _col["oos_by_num"], _col["passport"]
@@ -2451,6 +2428,15 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             {"role": "user", "content": user_msg},
         ])
 
+    def _delivery(i, job):
+        # У повтора JSON в конце отдельная инструкция. Сверяем само сообщение с фрагментами.
+        srcs, _, windows = ctx_sources[i]
+        prompt = job[1].get("content", "") if len(job) > 1 and job[1].get("role") == "user" else ""
+        return supplement_search.delivered(
+            remarks[i].number, (_col.get("supplements") or {}).get(i, {}), srcs, windows, prompt,
+            required=required_supplements)
+
+    deliveries = [_delivery(i, job) for i, job in enumerate(jobs)]
     if progress:
         progress(0, len(remarks), "Генерация ответов ИИ (параллельно)…")
     results = batch_chat(cfg, jobs, processor=_process, module="module4",
@@ -2474,6 +2460,9 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                                 "Верни ТОЛЬКО JSON-объект по требуемой схеме — без "
                                 "markdown, без ```-ограждений и без пояснений."),
                 }])
+            if required_supplements is not None:
+                for i, job in zip(bad, retry_jobs):
+                    _delivery(i, job)
             retry_res = batch_chat(cfg, retry_jobs, processor=_process,
                                    module="module4", role="answer",
                                    json_mode=True, use_cache=False)
@@ -2492,6 +2481,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             source_issues.append("ИИ не указал проверяемых источников ответа.")
         selection_issues = list(source_issues)
         sources_unverified = not used_sources or bool(source_issues)
+        supplement_files, supplement_gaps = deliveries[idx]
 
         answer_text = data.get("answer", "").strip()
         # КОНТРАКТ «БЫЛО» (v0.55): цитата обязана встречаться в томе-адресате;
@@ -2772,6 +2762,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             "missing_data": data.get("missing_data", ""),
             "sources": used_sources,
             "retrieved_sources": srcs,          # что реально нашёл поиск (прозрачность)
+            "supplement_files": supplement_files,  # вход в запрос, независимо от выбора источников моделью
             "sources_unverified": sources_unverified,
             "source_issues": source_issues,
             "source_selection_issues": selection_issues,
@@ -2792,8 +2783,9 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             answers[-1]["ai_model"] = f"{_ai.get('provider')} · {_ai.get('model')}"
             if _ai.get("fallback"):
                 answers[-1]["ai_fallback"] = f"основной ИИ ({_ai.get('primary')}) недоступен: {_ai.get('reason') or '—'}"
-        if (_col.get("gaps") or {}).get(idx):
-            answers[-1]["context_gaps"] = list(dict.fromkeys(_col["gaps"][idx]))
+        context_gaps = list((_col.get("gaps") or {}).get(idx) or []) + supplement_gaps
+        if context_gaps:
+            answers[-1]["context_gaps"] = list(dict.fromkeys(context_gaps))
         if gen_failed:
             # v0.63, круг 7: защитная проверка этого ответа при получении упала — «чистым» он не считается (поля нет у
             # ответа, проверенного без сбоев: обычный прогон не меняется)
@@ -2892,7 +2884,8 @@ def _merge_batch(project, remarks, by_num, cfg, object_type, *, partial, remarks
         status = a.get("status")
         incoming = by_num.get(n, {})
         keep = (changed or status in ("accepted", "edited") or
-                (status == "draft" and (initial is None or a.get("expert_fields") or a.get("source_history"))) or
+                (status == "draft" and (initial is None or a.get("expert_fields") or a.get("source_history")
+                                        or a.get("reask_from") or a.get("restored_from"))) or
                 (status == "rejected" and (n not in by_num or incoming.get("status") in ("accepted", "edited"))))
         if keep:
             by_num[n] = a
@@ -3844,7 +3837,7 @@ def answers_log_path(project: str) -> Path:
 
 
 def start_answers_background(project: str, *, object_type: str | None = None,
-                             remarks_path: str | None = None) -> int:
+                             remarks_path: str | None = None, reask: str | None = None) -> int:
     """Запустить генерацию ответов ОТДЕЛЬНЫМ процессом (переживает перерисовки
     интерфейса и закрытие вкладки). Возвращает pid (0 = не удалось/уже идёт)."""
     import os
@@ -3875,6 +3868,8 @@ def start_answers_background(project: str, *, object_type: str | None = None,
         args += ["--object-type", object_type]
     if remarks_path:
         args += ["--remarks", str(remarks_path)]
+    if reask:
+        args += ["--reask", reask]
     kwargs: dict[str, Any] = {"env": env, "cwd": str(APP_ROOT),
                               "stdout": logf, "stderr": logf}
     if os.name == "nt":
@@ -3932,6 +3927,7 @@ def _main() -> None:
     ap.add_argument("--project", required=True)
     ap.add_argument("--object-type", default=None)
     ap.add_argument("--remarks", default=None)
+    ap.add_argument("--reask", help=argparse.SUPPRESS)
     ap.add_argument("--prepared", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     print(f"[block1] старт: проект «{a.project}», pid={os.getpid()}", flush=True)
@@ -3955,13 +3951,19 @@ def _main() -> None:
     _start_ans_heartbeat(a.project)
     previous_bg, _ANS_BG = _ANS_BG, True
     try:
-        run_block1(a.project, object_type=a.object_type, remarks_path=a.remarks)
+        if a.reask:
+            import sys
+            from .reask import run
+            run(a.project, a.reask, engine=sys.modules[__name__])
+        else:
+            run_block1(a.project, object_type=a.object_type, remarks_path=a.remarks)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         st = read_answers_state(a.project)
         # v0.62, D-18: файл ответов повреждён — не обещать «готовые сохранены»; кнопка — настоящая («⏯ Продолжить» нет)
         st.update({"status": "error", "pid": 0,
-                   "message": (f"Ошибка: {e}" if isinstance(e, AnswersFileBroken) else
+                   "message": (f"Повторный поиск прерван. Откройте «Загрузка». Текущие ответы не изменились. {e}"
+                               if a.reask else f"Ошибка: {e}" if isinstance(e, AnswersFileBroken) else
                                f"Ошибка: {e}. Готовые ответы сохранены — повторное нажатие "
                                f"«① Найти ответы» доделает остальные.")})
         write_answers_state(a.project, st)

@@ -343,14 +343,18 @@ def _cleanup_sources(files: list, state: dict, cfg) -> str:
 
     Исходники СОХРАНЯЮТСЯ, если: (а) storage.keep_sources: true в config.yaml,
     (б) хоть один файл завершился ошибкой (нужен для повторной попытки).
+    Адресные дополнения оставляем для сверки с индексом при повторном ответе.
     Возвращает строку-отчёт («N файлов, M МБ») или "" если ничего не удаляли."""
     try:
         if cfg.get("storage.keep_sources", False):
             return ""
         if any(i.get("status") in ("error", "empty") for i in state.get("files", {}).values()):
             return ""                           # v0.62, D-07: и при пустых (не распознанных) — нужен для повтора
+        from ..ingest.supplements import supplement_number
         n = freed = 0
         for f in files:
+            if supplement_number(f.name):
+                continue
             try:
                 freed += f.stat().st_size
                 f.unlink()
@@ -930,6 +934,13 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
             _note = after_indexing_note(_rr, state)
             if _note:
                 state["message"] += " " + _note
+        # Выбор редакций влияет уже на сбор показателей. Группы прежних томов
+        # нельзя пересоздавать по неполной временной папке.
+        try:
+            from ..versioning.versions import register_supplements
+            register_supplements(project, state, files)
+        except Exception as exc:  # noqa: BLE001
+            state["message"] += f" Не удалось обновить редакции догрузок: {exc}"
         # АВТО-СБОР ПОКАЗАТЕЛЕЙ (ТЗ: «в процессе загрузки должны появляться
         # найденные данные») — сразу по завершении индексации, пока store наш;
         # результат виден в БАЗЕ и ДАННЫХ без отдельной кнопки.

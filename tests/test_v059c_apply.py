@@ -312,7 +312,10 @@ def test_p3_lock_used_by_all_write_paths(tmp_path, monkeypatch):
     B.accept_placement("С", "1", "6.1", W)
     B.set_decisions("С", [{"number": "2", "status": "accepted"}])
     S_.set_force_apply("С", "2", "6.1", True, recheck=False)
-    S_.api_reask({}, {"project": "С", "numbers": ["2"]})
+    # Вызов старой формы без редакции не снимает решения. Даже отказ идёт под общим замком.
+    import pytest
+    with pytest.raises(ValueError, match="Обновите"):
+        S_.api_reask({}, {"project": "С", "numbers": ["2"]})
     assert len(hits) >= 5
     # tmp-файл записи — уникален и для потока: два _save подряд из разных потоков не делят имя
     names = []

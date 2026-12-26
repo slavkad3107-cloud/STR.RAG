@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import re
 import shutil
+import zipfile
+import zlib
 from pathlib import Path
 
-from ..paths import project_paths
+from ..paths import project_paths, valid_component
+from .supplements import UploadSet, supplement_prefix
 
 _BAD = re.compile(r'[<>:"|?*]')
 
@@ -20,25 +23,28 @@ def _flat(parts: list[str]) -> str:
     return _BAD.sub("_", "__".join(p for p in parts if p))
 
 
-def save_bytes(project: str, name: str, data: bytes) -> list[str]:
+def save_bytes(project: str, name: str, data: bytes, *, remark: str = "") -> list[str]:
     """Сохранить один файл (или распаковать zip). Возвращает список имён (Saved: у него
     .skipped — что НЕ добавлено и почему, .notes — что переведено в .docx; D-06)."""
     from .loaders import SUPPORTED_EXT
-    up = project_paths(project)["uploads"]
-    up.mkdir(parents=True, exist_ok=True)
+    prefix = supplement_prefix(remark)
+    batch = UploadSet(project)
     name = Path(str(name).replace("\\", "/")).name
+    out = Saved()
     if name.lower().endswith(".zip"):
         import io
-        import zipfile
-        with zipfile.ZipFile(io.BytesIO(data)) as zf:
-            return _unpack_zip(zf, up)
-    out = Saved()
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                return _unpack_zip(zf, batch, prefix)
+        except zipfile.BadZipFile:
+            out.skipped.append((name, "Не удалось открыть ZIP. Проверьте архив."))
+            return out
+    name = prefix + _BAD.sub("_", name)
     ext = Path(name).suffix.lower()
     if ext in SUPPORTED_EXT:
-        (up / _BAD.sub("_", name)).write_bytes(data)
-        out.append(name)
+        _store(batch, name, lambda dst: dst.write_bytes(data), out)
     elif ext in CONVERTIBLE:
-        _convert_in(up, _BAD.sub("_", name), lambda dst: dst.write_bytes(data), out)
+        _convert_in(batch, name, lambda dst: dst.write_bytes(data), out)
     else:
         out.skipped.append((name, _skip_reason(ext)))
     return out
@@ -47,11 +53,13 @@ def save_bytes(project: str, name: str, data: bytes) -> list[str]:
 def unpack_zip_path(project: str, zip_path: str | Path) -> list[str]:
     """Распаковать zip С ДИСКА без чтения архива в память (ревью: скачанный по
     ссылке том >1 ГБ читался целиком в RAM дважды). Возвращает Saved (D-06)."""
-    up = project_paths(project)["uploads"]
-    up.mkdir(parents=True, exist_ok=True)
-    import zipfile
-    with zipfile.ZipFile(str(zip_path)) as zf:
-        return _unpack_zip(zf, up)
+    try:
+        with zipfile.ZipFile(str(zip_path)) as zf:
+            return _unpack_zip(zf, UploadSet(project))
+    except zipfile.BadZipFile:
+        out = Saved()
+        out.skipped.append((Path(zip_path).name, "Не удалось открыть ZIP. Проверьте архив."))
+        return out
 
 
 def list_folder(folder: str | Path) -> list[dict]:
@@ -84,8 +92,7 @@ def copy_folder(project: str, folder: str | Path,
     src = Path(str(folder).strip().strip('"'))
     if not src.is_dir():
         raise FileNotFoundError(f"папка не найдена: {src}")
-    up = project_paths(project)["uploads"]
-    up.mkdir(parents=True, exist_ok=True)
+    batch = UploadSet(project)
     wanted = None
     if files is not None:
         wanted = {str(x).replace("\\", "/").strip("/") for x in files if str(x).strip()}
@@ -97,9 +104,9 @@ def copy_folder(project: str, folder: str | Path,
         if wanted is not None and "/".join(rel_parts) not in wanted:
             continue
         try:
-            shutil.copy2(f, up / _flat(rel_parts))
+            batch.store(_flat(rel_parts), lambda dst: shutil.copy2(f, dst))
             n += 1
-        except OSError:
+        except (OSError, ValueError):
             continue
     return n
 
@@ -131,6 +138,8 @@ class Saved(list):
 
 
 def _skip_reason(ext: str) -> str:
+    if ext == ".zip":
+        return "Вложенный ZIP нужно распаковать или загрузить отдельным архивом."
     if ext in _RESAVE:
         return f"формат {ext} программа не читает — сохраните файл как {_RESAVE[ext]} и загрузите снова"
     if ext in CONVERTIBLE:
@@ -138,19 +147,39 @@ def _skip_reason(ext: str) -> str:
     return f"формат «{ext or 'без расширения'}» не поддерживается (нужны pdf, docx, xlsx, txt, изображения)"
 
 
-def _convert_in(up: Path, flat: str, write_src, out: Saved) -> None:
+class _UnreadableEntry(ValueError):
+    """Файл не удалось распаковать до начала конвертации."""
+
+
+def _store(batch, name, write, out):
+    try:
+        saved = batch.store(name, write)
+    except (OSError, ValueError) as exc:
+        out.skipped.append((name, f"Не удалось сохранить документ: {str(exc)[:220]}"))
+        return ""
+    out.append(saved)
+    return saved
+
+
+def _convert_in(batch: UploadSet, flat: str, write_src, out: Saved) -> None:
     """Исходник .doc/.rtf/.odt → временная папка → .docx в папку загрузок (D-06).
     Переведённый файл называется «<имя> (из doc).docx» — присланный рядом «<имя>.docx» не перезаписывается, а
-    повторная загрузка того же .doc заменяет свой же перевод. Перевод — LibreOffice, не дольше CONVERT_TIMEOUT с
+    другая редакция получает отдельное имя. Перевод — LibreOffice, не дольше CONVERT_TIMEOUT с
     (зависший снимается вместе со своими процессами); Word — только если его версия подходит (2010+, узнаётся один
     раз). Не удалось — в out.skipped понятная причина, подробности — в журнал сервера."""
     import tempfile
     from .convert import soffice_path, to_docx
     ext = Path(flat).suffix.lower()
+    if not valid_component(flat):
+        out.skipped.append((flat, "Недопустимое имя для конвертации. Переименуйте файл."))
+        return
     tmpd = Path(tempfile.mkdtemp(prefix="strrag_up_"))   # не в папке загрузок: индексатор обходит её целиком
     try:
         src = tmpd / flat
         write_src(src)
+        if not src.stat().st_size:
+            out.skipped.append((flat, "Пустой файл. Выберите сохранённый документ."))
+            return
         res, why = None, ""
         if soffice_path():
             try:
@@ -171,10 +200,12 @@ def _convert_in(up: Path, flat: str, write_src, out: Saved) -> None:
             out.skipped.append((flat, why or (f"для перевода {ext} в .docx нужен LibreOffice (бесплатный) — "
                                               f"установите его или сохраните файл как .docx в Word и загрузите снова")))
             return
-        dst = up / f"{Path(flat).stem} (из {ext.lstrip('.')}).docx"   # без точки: «X (из doc).docx» — ссылки целы
-        shutil.copyfile(str(res["path"]), str(dst))
-        out.append(dst.name)
-        out.notes.append(f"{flat} → {dst.name} ({res.get('note') or res.get('method')})")
+        name = f"{Path(flat).stem} (из {ext.lstrip('.')}).docx"
+        saved = _store(batch, name, lambda dst: shutil.copyfile(res["path"], dst), out)
+        if saved:
+            out.notes.append(f"{flat} → {saved} ({res.get('note') or res.get('method')})")
+    except _UnreadableEntry as exc:
+        out.skipped.append((flat, str(exc)))
     except Exception as e:  # noqa: BLE001
         print(f"[upload] перевод {flat}: {e}", flush=True)
         out.skipped.append((flat, f"файл {ext} не удалось перевести в .docx — откройте его в Word, сохраните как "
@@ -199,7 +230,7 @@ def _word_ok() -> bool:
     return bool(_WORD_OK)
 
 
-def _unpack_zip(zf, up: Path) -> Saved:
+def _unpack_zip(zf, batch: UploadSet, prefix: str = "") -> Saved:
     """Общая распаковка (save_bytes / unpack_zip_path): поддерживаемое — как есть, .doc/.rtf/.odt —
     в .docx, остальное и слишком большое — в skipped с причиной (раньше выбрасывалось молча)."""
     from .loaders import SUPPORTED_EXT
@@ -208,13 +239,16 @@ def _unpack_zip(zf, up: Path) -> Saved:
         if zi.is_dir():
             continue
         try:
-            raw = zi.filename.encode("cp437").decode("cp866")
+            raw = zi.filename if zi.flag_bits & 0x800 else zi.filename.encode("cp437").decode("cp866")
         except Exception:  # noqa: BLE001 — не-русский zip
             raw = zi.filename
         parts = raw.replace("\\", "/").strip("/").split("/")
         if "__MACOSX" in parts or parts[-1].startswith("._"):
             continue                                  # служебные файлы macOS — не документы
-        flat = _flat(parts)
+        if raw.startswith(("/", "\\")) or ".." in parts or re.match("^[a-zA-Z]:", raw):
+            out.skipped.append((raw, "В архиве указан путь вне папки документов."))
+            continue
+        flat = prefix + _flat(parts)
         if not flat:
             continue
         ext = Path(zi.filename).suffix.lower()
@@ -224,32 +258,44 @@ def _unpack_zip(zf, up: Path) -> Saved:
         if zi.file_size > MAX_ZIP_ENTRY:              # защита от zip-бомбы
             out.skipped.append((flat, "файл больше 1,5 ГБ — загрузите его отдельно"))
             continue
-        if ext in CONVERTIBLE:
-            def _w(dst, _zi=zi):
-                with zf.open(_zi) as src, open(dst, "wb") as f:
-                    shutil.copyfileobj(src, f, 1 << 20)
-            _convert_in(up, flat, _w, out)
+        if zi.flag_bits & 1:
+            out.skipped.append((flat, "Файл защищён паролем. Распакуйте ZIP и загрузите документ отдельно."))
             continue
-        with zf.open(zi) as src, open(up / flat, "wb") as dst:
-            shutil.copyfileobj(src, dst, 1 << 20)
-        out.append(flat)
+
+        def _write(dst, item=zi):
+            try:
+                with zf.open(item) as src, open(dst, "wb") as f:
+                    shutil.copyfileobj(src, f, 1 << 20)
+            except (zipfile.BadZipFile, RuntimeError, zlib.error, EOFError) as exc:
+                raise _UnreadableEntry("Не удалось извлечь документ из ZIP. "
+                                       "Проверьте архив или загрузите файл отдельно.") from exc
+
+        if ext in CONVERTIBLE:
+            _convert_in(batch, flat, _write, out)
+        else:
+            _store(batch, flat, _write, out)
+    if not out and not out.skipped:
+        out.skipped.append(("ZIP", "В архиве нет документов для загрузки."))
     return out
 
 
 def adopt_file(project: str, path: str | Path) -> Saved:
-    """Файл, уже лежащий в папке загрузок (скачан по ссылке): поддерживаемый — оставить,
-    .doc/.rtf/.odt — перевести в .docx (исходник убрать), прочее — убрать и вернуть причину (D-06)."""
+    """Файл из временной папки загрузки по ссылке либо прежней папки tmp_uploads."""
     from .loaders import SUPPORTED_EXT
     up = project_paths(project)["uploads"]
     p = Path(path)
     out = Saved()
     ext = p.suffix.lower()
     if ext in SUPPORTED_EXT:
-        out.append(p.name)
+        if p.parent == up:
+            out.append(p.name)
+        else:
+            _store(UploadSet(project), p.name, lambda dst: shutil.copyfile(p, dst), out)
         return out
     if ext in CONVERTIBLE:
-        _convert_in(up, p.name, lambda dst: shutil.copyfile(str(p), str(dst)), out)
+        _convert_in(UploadSet(project), p.name, lambda dst: shutil.copyfile(str(p), str(dst)), out)
     else:
         out.skipped.append((p.name, _skip_reason(ext)))
-    p.unlink(missing_ok=True)       # в папке загрузок не остаётся файла, который не попадёт в базу
+    if p.parent == up:
+        p.unlink(missing_ok=True)       # в папке загрузок не остаётся файла, который не попадёт в базу
     return out

@@ -282,7 +282,82 @@ def analyze_versions(project: str, *, object_type: str = "площадной", p
         return data
 
 
-def _analyze_uploads(project: str, *, object_type: str) -> dict[str, Any]:
+def register_supplements(project: str, state: dict, files: list[Path]) -> None:
+    """Дополнить только полные группы адресных догрузок после индексации.
+
+    Обычные тома могли быть удалены ещё в прошлом сеансе. Пересоздавать
+    весь реестр по оставшимся файлам нельзя даже при успешной индексации.
+    """
+    from ..ingest.supplements import supplement_number
+
+    additions = [fp for fp in files if supplement_number(fp.name)]
+    if not additions:
+        return
+    paths = project_paths(project)
+    indexed = {}
+    expected = {}
+    for rel, info in state["files"].items():
+        number = supplement_number(rel)
+        if number:
+            path = rel.replace("\\", "/")
+            indexed[path] = info
+            name = path.rsplit("/", 1)[-1]
+            expected.setdefault((number, _base_name(name)), []).append(name)
+    ready = set()
+    for fp in additions:
+        info = indexed.get(fp.relative_to(paths["uploads"]).as_posix())
+        if (isinstance(info, dict) and info.get("status") == "done"
+                and type(info.get("chunks")) is int and info["chunks"] > 0
+                and re.fullmatch(r"[a-fA-F0-9]{64}", str(info.get("raw_sha") or ""))):
+            ready.add(fp.name)
+    if not ready:
+        return
+    current = _analyze_uploads(project, object_type=state.get("object_type") or "площадной",
+                               files=additions)
+    with _versions_lock:
+        path = paths["versions"]
+        old = _read_versions(path)
+        groups = dict((old or {}).get("groups", {}))
+        owners = {v["file"]: key for key, g in groups.items() for v in g["versions"]}
+        changed = False
+        for key, group in current["groups"].items():
+            rows = group["versions"]
+            names = {v["file"] for v in rows}
+            number = supplement_number(rows[0]["file"])
+            # В индексе могла остаться прежняя редакция после очистки. Частичный
+            # список не превращаем в новую группу даже при отсутствии versions.json.
+            if (not names.issubset(ready) or len(names) != len(rows)
+                    or sorted(names) != sorted(expected.get((number, group["base"]), []))
+                    or any(name in owners and owners[name] != key for name in names)):
+                continue
+            previous = groups.get(key)
+            if previous:
+                # Ни пропажа исходника, ни повторный запуск не меняют известный выбор.
+                known = {v["file"] for v in previous["versions"]}
+                if not known < names:
+                    continue
+                if len(known) > 1:
+                    active = [v["file"] for v in previous["versions"] if v.get("is_current")]
+                    if len(active) != 1 or previous.get("current_file", active[0]) != active[0]:
+                        continue
+                    chosen = active[0]
+                    group["current_file"] = chosen
+                    for row in rows:
+                        row["is_current"] = row["file"] == chosen
+            groups[key] = group
+            changed = True
+        if not changed:
+            return
+        warnings = list((old or {}).get("content_warnings") or [])
+        warnings.extend(note for note in current["content_warnings"] if note not in warnings)
+        data = dict(old or current, groups=groups, content_warnings=warnings,
+                    generated_at=current["generated_at"])
+        if _read_versions(path) != old:
+            raise ValueError("Список редакций изменился. Повторите индексацию.")
+        _save_versions(path, data)
+
+
+def _analyze_uploads(project: str, *, object_type: str, files=None) -> dict[str, Any]:
     """Группирует файлы из tmp_uploads по разделам и версиям.
 
     Файлы не сохраняются (требование пользователя): читаем только имена и mtime.
@@ -296,7 +371,7 @@ def _analyze_uploads(project: str, *, object_type: str) -> dict[str, Any]:
     overrides = inv.get("overrides") or {}
     groups: dict[str, dict[str, Any]] = {}
     if up.exists():
-        for fp in sorted(up.rglob("*")):
+        for fp in sorted(up.rglob("*") if files is None else files):
             if not fp.is_file():
                 continue
             name = fp.name

@@ -621,4 +621,6 @@ def test_t8_answers_list_header_not_over_first_row():
     css = re.search(r"<style>(.*?)</style>", html, re.S).group(1)
     assert re.search(r"\.tscroll th\{top:0;z-index:\d\}", css)
     assert '<div class="l card tscroll" style="max-height:78vh;overflow:auto;' in html
-    assert '<td class="nowrap">${esc(it.number)}${it.requires' in html     # бейдж «Требуется» не под номером
+    # Номер теперь с галочкой выбора. Бейдж «Требуется» остаётся справа в той же неразрывной ячейке.
+    assert re.search(r'<td class="nowrap"><label><input type="checkbox" data-repeat=[^\n]*'
+                     r'№\$\{esc\(it\.number\)\}</label>\$\{it\.requires.*Требуется.*</td>', html)
