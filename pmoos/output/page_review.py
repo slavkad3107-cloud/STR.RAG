@@ -1,0 +1,55 @@
+"""Разбор страницы по запросу. Не передаём пути к файлам и не записываем PDF на диск."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+_LIMIT = 25
+_MAX_RESULT = 2 * 1024**2
+_MARKER = b"\nSTRRAG-DIAGNOSTIC/1 "
+
+
+def emit(data: dict) -> None:
+    payload = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    if len(payload) > _MAX_RESULT:
+        raise ValueError("Слишком много данных для сверки.")
+    # Библиотека PDF может вывести собственные предупреждения до результата.
+    sys.stdout.flush()
+    sys.stdout.buffer.write(_MARKER + payload)
+
+
+def run(raw: bytes, page: int, kind: str, message: str) -> dict:
+    """Работаем с теми же байтами, что в окне просмотра, после проверки индекса и SHA."""
+    if type(page) is not int or page < 1:
+        raise ValueError("Для сверки откройте нужную страницу PDF.")
+    if kind not in ("noise", "waste"):
+        raise ValueError("Неизвестный вид проверки страницы.")
+    # Отдельный процесс изолирует состояние PyMuPDF от других потоков сервера.
+    # Контролируем время даже при остановке внутри нативной функции.
+    env = {k: v for k, v in os.environ.items()
+           if not any(t in k.upper() for t in ("TOKEN", "PASSWORD", "SECRET", "API_KEY", "APIKEY"))}
+    env.update(PYTHONPATH="", STRRAG_LOCAL_ONLY="1", HF_HUB_OFFLINE="1")
+    try:
+        job = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", "-m", f"pmoos.output.{kind}_review", str(page)],
+            cwd=Path(__file__).resolve().parents[2], env=env, input=raw,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=_LIMIT, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        _, marker, payload = job.stdout.rpartition(_MARKER)
+        if not marker or len(payload) > _MAX_RESULT:
+            raise ValueError(message)
+        result = json.loads(payload.decode("utf-8"))
+        if (not isinstance(result, dict) or set(result) != {"pages", "tables"}
+                or type(result["pages"]) is not int or result["pages"] < page
+                or not isinstance(result["tables"], list)
+                or not all(isinstance(t, dict) and type(t.get("start")) is int
+                           and t["start"] == page for t in result["tables"])):
+            raise ValueError(message)
+        return result
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Превышено время разбора таблицы. Сверьте страницу вручную.") from exc
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError(message) from exc

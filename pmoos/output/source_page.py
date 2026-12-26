@@ -133,8 +133,10 @@ def _render(data, number):
 
 
 def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None = None,
-              *, noise: bool = False) -> dict:
+              *, noise: bool = False, waste: bool = False) -> dict:
     """Номер физической страницы начинается с 1. Копия из браузера остаётся в памяти."""
+    if noise and waste:
+        raise ValueError("Выберите один вид проверки страницы.")
     name = _relative(name)
     if not name.lower().endswith(".pdf"):
         raise ValueError("Просмотр страниц доступен для PDF.")
@@ -167,8 +169,11 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
             raise ValueError(_BAD_SHA)
         if not raw.startswith(b"%PDF-"):
             raise ValueError("В выбранном файле не найден заголовок PDF.")
-        if noise:
-            from .noise_review import analyze
+        if noise or waste:
+            if waste:
+                from .waste_review import analyze
+            else:
+                from .noise_review import analyze
             result = analyze(raw, page)
         else:
             pages, image = _render(raw, page)

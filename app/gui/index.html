@@ -165,6 +165,17 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .noiseData button.sec{padding:3px 8px;font-variant-numeric:tabular-nums}
 .noiseData table{margin:8px 0;width:100%}
 #noiseText{display:block;width:100%;margin-top:8px;font:inherit}
+.wasteList{max-height:clamp(225px,92vh - 292px,58vh);overflow:auto;padding-right:6px;margin:10px 0}
+@media(min-width:851px){.reviewSheet #sourceImage{max-height:clamp(255px,92vh - 298px,72vh)}}
+.wasteList .noiseData{padding:0 2px}
+.wasteList .noiseData td:first-child{width:auto}
+.wasteList summary{cursor:pointer;font-weight:600;padding:8px 0}
+.wasteList h4{margin:10px 0 4px}
+.wasteList .basis{display:block;color:#405a68;font-size:13px;font-variant-numeric:tabular-nums}
+.wasteList .figures{font-variant-numeric:tabular-nums;font-weight:600;text-align:right}
+.wasteList li{margin-bottom:6px}
+.wasteList .different{color:#8a3400;background:#fff2df}
+.wasteList .wide{overflow-x:auto}
 #corrReport:empty{display:none}
 #issuePanel{border-top:3px solid #286979;overflow-wrap:anywhere}
 #issuePanel h3{margin:0 auto 0 0}
@@ -1620,6 +1631,109 @@ function candAnswerWarn(a) {
   const u = answerUnconfirmed(a);
   return u.length ? `<div class="warn">⚠ Перед нажатием: в ответе ${esc(u.join("; "))} — кнопка внесёт их в том как есть, сверьте по источникам.</div>` : "";
 }
+// Не смешиваем исходную строку, рамку соседней строки и подстановку из прежнего расчёта.
+function wasteRowsMatch(t) {
+  let j=0,bottom=null;
+  const next=(printed,basis,unit,role="")=>{
+    const c=t.checks[j++];
+    return c?.printed===printed&&c.basis===basis&&c.unit===unit&&(!role||c.label.startsWith(role+". "));
+  };
+  const frame=(row,n)=>{
+    const boxes=row.cell_boxes;
+    if(!Array.isArray(boxes)||boxes.length!==n)return false;
+    if(!boxes.every((b,i)=>Array.isArray(b)&&b.length===4&&b.every(Number.isFinite)&&
+      b[0]>=0&&b[1]>=0&&b[0]<b[2]&&b[1]<b[3]&&b[2]<=t.page_size[0]&&b[3]<=t.page_size[1]&&
+      Math.abs(b[1]-boxes[0][1])<=1&&Math.abs(b[3]-boxes[0][3])<=1&&
+      (!i||Math.abs(b[0]-boxes[i-1][2])<=1)))return false;
+    if(bottom!==null&&Math.abs(boxes[0][1]-bottom)>1)return false;
+    bottom=boxes[0][3];
+    return true;
+  };
+  if(new Set(t.rows.map(r=>r.role.toLowerCase())).size!==t.rows.length)return false;
+  let common=true;
+  for(const r of t.rows){
+    if(!frame(r,7)||!/^(рабочие|сотрудники)$/i.test(r.role))return false;
+    const k=r.K_raw.replace(/\s/g,"").match(/^(\d+)\/(\d+)(?:=(\d+(?:[.,]\d+)?))?$/);
+    if(!k||!+k[1]||!+k[2])return false;
+    const ratio=k[1]+"/"+k[2];
+    if(+r.days!==+k[1]||+r.days!==+t.rows[0].days)common=false;
+    if(!next(r.days,"Числитель дроби "+ratio,"дн.",r.role)||
+       (k[3]&&!next(k[3],ratio,"",r.role)))return false;
+    for(const factor of ["("+ratio+")",k[3]].filter(Boolean)){
+      const v=[r.N,r.people,factor].join(" × ");
+      if(!next(r.V,v,"м³",r.role)||!next(r.M,v+" × "+r.rho,"т",r.role))return false;
+    }
+    if(!next(r.M,r.V+" × "+r.rho,"т",r.role))return false;
+  }
+  if(!frame(t.total,3))return false;
+  for(const [key,unit] of [["V","м³"],["M","т"]])
+    if(!next(t.total[key],t.rows.map(r=>r[key]).join(" + "),unit))return false;
+  if(common&&t.total.V_per_day){
+    for(const [key,unit] of [["V","м³"],["M","т"]])
+      if(!next(t.total[key+"_per_day"],t.total[key]+" / "+Number(t.rows[0].days),unit+"/день"))return false;
+  }
+  return j===t.checks.length;
+}
+function wasteDataValid(data) {
+  const text=v=>typeof v==="string"&&!!v.trim();
+  const num=v=>typeof v==="string"&&/^\d+(?:[.,]\d+)?$/.test(v);
+  const normalize=v=>v.replace(".",",").replace(/^0+(?=\d)/,"");
+  const dims=v=>Array.isArray(v)&&v.length===2&&v.every(x=>Number.isFinite(x)&&x>0);
+  const values=r=>r&&num(r.V)&&num(r.M);
+  return Array.isArray(data.tables)&&new Set(data.tables.map(t=>t?.number)).size===data.tables.length&&
+    data.tables.every(t=>t&&text(t.number)&&/^\d+(?:\.\d+)*$/.test(t.number)&&t.start===data.page&&
+    dims(t.page_size)&&Array.isArray(t.rows)&&t.rows.length>0&&t.rows.length<=2&&
+    t.rows.every(r=>values(r)&&text(r.role)&&num(r.N)&&num(r.rho)&&num(r.people)&&num(r.days)&&text(r.K_raw))&&
+    values(t.total)&&((t.total.V_per_day===""&&t.total.M_per_day==="")||
+      (num(t.total.V_per_day)&&num(t.total.M_per_day)))&&
+    Array.isArray(t.notes)&&t.notes.length>0&&t.notes.every(text)&&
+    Array.isArray(t.checks)&&t.checks.length>=t.rows.length*4+2&&t.checks.every(c=>c&&
+      text(c.label)&&text(c.basis)&&num(c.printed)&&num(c.calculated)&&typeof c.unit==="string"&&
+      c.ok===(normalize(c.printed)===normalize(c.calculated)))&&wasteRowsMatch(t));
+}
+function wasteText(file,tables) {
+  const out=[file,"Сверка бытовых отходов по печатным данным."];
+  for(const t of tables){
+    out.push(`Таблица ${t.number}, страница PDF ${t.start}.`);
+    for(const r of t.rows)out.push(`${r.role}, ${r.people} чел., ${r.days} дн., норма ${r.N} м³/год, K = ${r.K_raw}, плотность ${r.rho} т/м³.`);
+    out.push(`Итого в PDF за период ${t.total.V} м³ и ${t.total.M} т.`);
+    const diff=t.checks.filter(c=>!c.ok);
+    if(!diff.length)out.push("Выполненные сравнения совпали.");
+    for(const c of diff){
+      const u=c.unit?" "+c.unit:"";
+      out.push(`${c.label}. В PDF ${c.printed}${u}, при подстановке ${c.basis} получаем ${c.calculated}${u}.`);
+    }
+    out.push(...t.notes);
+  }
+  out.push("Прошу предоставить исходную ведомость с формулами, распределение работников по сменам за расчётный период, основания норм и плотностей, порядок округления коэффициента, строк и итогов. Уточните, какие значения следует перенести в сводную таблицу.");
+  return out.join("\n");
+}
+function wasteReport(tables) {
+  if(!tables.length)return `<p class="nextAction">На странице не удалось уверенно прочитать таблицу бытовых отходов. Нужна целая текстовая таблица с семью графами, нормой, коэффициентом, плотностью, численностью и итогом. Скан, продолжение или другую форму сверьте вручную.</p>`;
+  const checks=items=>`<div class="wide"><table><thead><tr><th>Расчёт</th><th>В PDF</th><th>Получено</th></tr></thead>
+    <tbody>${items.map(c=>`<tr><td>${esc(c.label)}<span class="basis">${esc(c.basis)}</span></td>
+       <td class="figures">${esc(c.printed)} ${esc(c.unit)}</td><td class="figures ${c.ok?"":"different"}">${esc(c.calculated)} ${esc(c.unit)}</td></tr>`).join("")}</tbody></table></div>`;
+  return `<p class="msg">Сверяем арифметику. Одно число может участвовать в нескольких сравнениях. Обоснованность норм и состав смен проверяет специалист.</p>
+    <div class="wasteList">`+tables.map((t,i)=>{
+      const diff=t.checks.filter(c=>!c.ok),same=t.checks.filter(c=>c.ok),sum=t.total;
+      return `<div class="noiseData"><h4>Таблица ${esc(t.number)} · страница PDF ${t.start}</h4>
+        <div class="wide"><table><thead><tr><th>Данные из PDF</th><th>м³</th><th>т</th><th>Стр.</th></tr></thead>
+        <tbody>${t.rows.map((r,j)=>`<tr><td>${esc(r.role)} · ${esc(r.people)} чел. · ${esc(r.days)} дн.
+          <span class="basis">${esc(r.N)} м³/год · K = ${esc(r.K_raw)} · ${esc(r.rho)} т/м³</span></td>
+          <td class="figures">${esc(r.V)}</td><td class="figures">${esc(r.M)}</td>
+          <td><button class="sec" type="button" id="noiseRow${i}_${j}">${t.start}</button></td></tr>`).join("")}
+        <tr><td><b>Всего за период</b> ${sum.V_per_day?`<span class="basis">В день ${esc(sum.V_per_day)} м³ и ${esc(sum.M_per_day)} т</span>`:""}</td>
+          <td class="figures">${esc(sum.V)}</td><td class="figures">${esc(sum.M)}</td>
+          <td><button class="sec" type="button" id="noiseTotal${i}">${t.start}</button></td></tr></tbody></table></div>
+        <div class="msg">Нажмите номер страницы, чтобы выделить строку в оригинале.</div>
+        ${diff.length?`<h4>Различаются · ${diff.length} из ${t.checks.length} сравнений</h4>${checks(diff)}`:"<h4>Все выполненные сравнения совпали</h4>"}
+        ${same.length?`<details><summary>Совпали · ${same.length}</summary>${checks(same)}</details>`:""}
+        <ul>${t.notes.map(n=>`<li>${esc(n)}</li>`).join("")}</ul></div>`;
+    }).join("")+`</div>
+    <details><summary>Запросить исходную ведомость</summary>
+    <label>Текст для расчётчика<textarea id="noiseText" rows="6" readonly></textarea></label>
+    <button class="sec" type="button" id="noiseCopy">Скопировать запрос</button> <span id="noiseNotice" role="status"></span></details>`;
+}
 const noiseStates={match:"Сумма сходится",uncertain:"Пограничное округление",
   mismatch:"Сумма расходится",unavailable:"Расчёт недоступен"};
 function noiseTableLabel(t) {
@@ -1753,7 +1867,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
         </div><div id="sourceHistory"></div>
       </article>
       <article id="noisePanel" hidden>
-        <div class="reviewBtns"><b>Сверка уровней звука</b><button type="button" class="sec" id="noiseBack">К выдержке</button></div>
+        <div class="reviewBtns"><b id="reviewTitle"></b><button type="button" class="sec" id="noiseBack">К выдержке</button></div>
         <h3>${esc(source.file)}</h3>
         <div id="noiseResult" aria-live="polite"></div>
       </article>
@@ -1767,6 +1881,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
           <button class="sec" id="sourceGo">Открыть</button>
           <button class="sec" id="sourceZoom" disabled>Увеличить</button>
           <button type="button" class="sec" id="noiseCheck" disabled>Проверить суммы шума</button>
+          <button type="button" class="sec" id="wasteCheck" disabled>Проверить расчёт отходов</button>
         </div>
         <p class="msg">Номер в штампе может отличаться. Сверьте таблицу, подпись, единицы и соседние строки.</p>
         <div id="sourceMessage" role="status" class="msg"></div>
@@ -1778,7 +1893,8 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     </div>`;
   document.body.appendChild(dlg);
   const el=id=>dlg.querySelector("#"+id),note=el("sourceNote"),button=el("sourceApply");
-  const current=()=>dlg.open && P===args.project && (window._ans||[])[window._ansSel]===a;
+  const current=()=>dlg.open && P===args.project && (window._ans||[])[window._ansSel]===a &&
+    a.revision===args.revision && String(a.number)===args.number;
   let saving=false,seq=0,file=null,selected=null,at=0,total=0;
   const dirty=()=>!!note.value.trim();
   const unload=e=>{if(saving||dirty()){e.preventDefault();e.returnValue="";}};
@@ -1792,6 +1908,8 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   const pdf=/\.pdf$/i.test(source.file);
   el("sourceAside").hidden=!pdf;
   const check=el("noiseCheck"),panel=el("noisePanel"),report=el("noiseResult");
+  const waste=el("wasteCheck");
+  let returnTo=check;
   let shown=null,canvas=null,marker=null,marked=null,task=0;
   function unmark(){
     marker?.remove();marker=null;
@@ -1801,9 +1919,9 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     if(marker&&shown)message.textContent=shown.origin+" · редакция PDF совпала с индексом.";
     task++;unmark();
     panel.hidden=true;el("sourceEvidence").hidden=false;
-    report.textContent="";check.disabled=!shown;
+    report.textContent="";check.disabled=waste.disabled=!shown;
   }
-  el("noiseBack").onclick=()=>{back();check.focus();};
+  el("noiseBack").onclick=()=>{back();returnTo.focus();};
   function centerMark(){
     if(!marker||!canvas)return;
     imageBox.scrollTop=marker.offsetTop+(marker.offsetHeight-imageBox.clientHeight)/2;
@@ -1815,7 +1933,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     if(!shown||!button.isConnected||panel.hidden||shown.page!==hit.page)return;
     pages.value=at;
     message.textContent="Рамка строки недоступна. Сверьте её вручную.";
-    if(!Array.isArray(boxes)||boxes.length!==3||!Array.isArray(size)||size.length!==2||
+    if(!Array.isArray(boxes)||boxes.length!==hit.columns||!Array.isArray(size)||size.length!==2||
        !size.every(v=>Number.isFinite(v)&&v>0))return;
     const rects=boxes;
     if(!rects.every((b,i)=>Array.isArray(b)&&b.length===4&&b.every(Number.isFinite)&&
@@ -1832,50 +1950,62 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     message.textContent="Рамкой отмечена строка на странице PDF "+hit.page+".";
     if(window.innerWidth<=850)imageBox.scrollIntoView({block:"center"});
   }
-  function bindRows(data){
-    function link(button,t,n,boxes){
+  function bindRows(data,isWaste){
+    function link(button,t,n,boxes,columns=3){
       button.title=n===at?"Показать строку на странице":"Открыть страницу и показать строку";
       button.setAttribute("aria-label","Таблица "+t.number+", "+button.closest("tr").cells[0].textContent+", страница PDF "+n);
       button.onclick=()=>{
         if(!current()||saving||!shown||panel.hidden)return;
-        const hit={button,page:n,size:t.page_sizes?.[n],boxes,sha:data.sha256,file:data.file,pages:data.pages};
+        const hit={button,page:n,size:isWaste?t.page_size:t.page_sizes?.[n],boxes,columns,sha:data.sha256,file:data.file,pages:data.pages};
         if(n===at)highlight(hit);else page(n,hit);
       };
     }
     data.tables.forEach((t,i)=>{
+      if(isWaste){
+        t.rows.forEach((r,j)=>link(el("noiseRow"+i+"_"+j),t,t.start,r.cell_boxes,7));
+        link(el("noiseTotal"+i),t,t.start,t.total.cell_boxes);
+        return;
+      }
       t.rows.concat(t.after_total??[]).forEach((r,j)=>link(el("noiseRow"+i+"_"+j),t,r.page,r.cell_boxes));
       if(t.total)link(el("noiseTotal"+i),t,t.total_page,t.total_boxes);
     });
     const copy=el("noiseCopy");
     if(!copy)return;
     const text=el("noiseText"),notice=el("noiseNotice");
-    text.value=noiseText(data.file,data.tables);
+    text.value=(isWaste?wasteText:noiseText)(data.file,data.tables);
     copy.onclick=async()=>{
       if(!current()||saving||!shown||panel.hidden||shown.sha256!==data.sha256)return;
+      if(Number(pages.value)!==at){notice.textContent="Сначала откройте введённую страницу или верните её номер.";return;}
       try{await navigator.clipboard.writeText(text.value);notice.textContent="Скопировано";}
       catch{if(current()&&text.isConnected){text.select();notice.textContent="Нажмите Ctrl+C";}}
     };
   }
-  check.onclick=async()=>{
-    if(!current()||!shown||saving||check.disabled)return;
+  check.onclick=()=>checkPage("noise");
+  waste.onclick=()=>checkPage("waste");
+  async function checkPage(kind){
+    const isWaste=kind==="waste";
+    if(!current()||!shown||saving||check.disabled||waste.disabled)return;
     if(Number(pages.value)!==at){message.textContent="Откройте введённую страницу перед проверкой.";return;}
     back();
     const id=++task,requested=seq,snapshot=shown;
     const valid=()=>current()&&requested===seq&&task===id&&shown===snapshot;
-    check.disabled=true;el("sourceEvidence").hidden=true;panel.hidden=false;
-    report.textContent="Проверяю суммы по исходным строкам PDF…";
+    returnTo=isWaste?waste:check;
+    check.disabled=waste.disabled=true;el("sourceEvidence").hidden=true;panel.hidden=false;
+    el("reviewTitle").textContent=isWaste?"Сверка бытовых отходов":"Сверка уровней звука";
+    report.textContent=isWaste?"Проверяю объём и массу по строкам PDF…":"Проверяю суммы по исходным строкам PDF…";
     dlg.scrollTop=0;el("noiseBack").focus({preventScroll:true});
     try{
-      const data=await apiRaw("source_page",{...args,page:at,check:"noise",shown_sha:snapshot.sha256},file||new Blob([]));
+      const data=await apiRaw("source_page",{...args,page:at,check:kind,shown_sha:snapshot.sha256},file||new Blob([]));
       if(!valid())return;
+      if(Number(pages.value)!==at)throw new Error("Номер страницы изменился. Откройте введённую страницу и повторите проверку.");
       if(data.missing||data.page!==at||data.pages!==total||data.sha256!==snapshot.sha256||data.file!==snapshot.file)
         throw new Error("Сверка прервана. Заново откройте страницу той же редакции.");
-      if(!noiseDataValid(data))throw new Error("Неполные данные сверки. Проверьте строки по оригиналу.");
-      report.innerHTML=noiseReport(data.tables);
-      bindRows(data);
+      if(!(isWaste?wasteDataValid:noiseDataValid)(data))throw new Error("Неполные данные сверки. Проверьте строки по оригиналу.");
+      report.innerHTML=(isWaste?wasteReport:noiseReport)(data.tables);
+      bindRows(data,isWaste);
     }catch(e){if(valid())report.textContent=e.message;}
-    finally{if(valid())check.disabled=false;}
-  };
+    finally{if(valid())check.disabled=waste.disabled=false;}
+  }
   async function page(n,hit=null) {
     if(!current()||saving||!pdf) return;
     if(!Number.isInteger(n)||n<1||(total&&n>total)) {
@@ -1883,7 +2013,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     }
     const request=++seq;
     if(!hit)back();
-    unmark();shown=null;canvas=null;check.disabled=true;
+    unmark();shown=null;canvas=null;check.disabled=waste.disabled=true;
     pages.value=n;
     imageBox.replaceChildren();
     message.textContent="Проверяю редакцию PDF…";
@@ -1912,7 +2042,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       image.src=data.image;
       message.textContent=data.origin+" · редакция PDF совпала с индексом.";
       canvas.appendChild(image);imageBox.replaceChildren(canvas);imageBox.scrollTop=imageBox.scrollLeft=0;
-      shown={sha256:data.sha256,page:n,file:data.file,origin:data.origin};check.disabled=false;
+      shown={sha256:data.sha256,page:n,file:data.file,origin:data.origin};check.disabled=waste.disabled=false;
       if(hit)highlight(hit);
       zoom.disabled=false;zoom.textContent="Увеличить";
       zoom.onclick=()=>{const wide=canvas.style.width==="185%";canvas.style.width=wide?"100%":"185%";zoom.textContent=wide?"Увеличить":"По ширине";centerMark();};
