@@ -23,7 +23,7 @@ def accepted_answers(data: dict) -> tuple[list[dict], bool]:
     return acc, bool(acc)
 
 
-def checked_answers(project: str, data: dict) -> list[dict]:
+def checked_answers(project: str, data: dict, *, examples: bool = False) -> list[dict]:
     """Только согласованные записи. Не пропускаем молча испорченное решение."""
     from ..pipeline.volumes import checks_failed
     from .source_review import require_current_sources
@@ -33,6 +33,11 @@ def checked_answers(project: str, data: dict) -> list[dict]:
                 or not final_answer_text(row)):
             raise ValueError(f"Замечание №{row.get('number', '?')} требует повторной проверки. "
                              "Откройте ответ, проверьте текст и размещение правки.")
+    if examples:
+        # Один неподтверждённый фрагмент исключаем до выбора положительных
+        # и отрицательных примеров. Не удаляем другие пригодные решения.
+        from ..pipeline.source_context import current_issues
+        answers = [a for a in answers if not current_issues(a)]
     require_current_sources(project, answers)
     return answers
 

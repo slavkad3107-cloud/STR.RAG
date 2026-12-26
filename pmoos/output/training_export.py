@@ -36,7 +36,7 @@ def build_triples(project: str, *, accepted_only: bool = True) -> list[dict]:
     answers = data.get("answers", [])
     if accepted_only:
         from .common import checked_answers
-        pool = checked_answers(project, data)
+        pool = checked_answers(project, data, examples=True)
     else:
         pool = [a for a in answers if a.get("sources")]
 
@@ -98,7 +98,7 @@ def _publish(project, triples, snapshot, accepted_only, also_global):
             raise ValueError("Ответы изменились. Сформируйте обучающие примеры заново.")
         if accepted_only:
             from .common import checked_answers
-            checked_answers(project, current)
+            checked_answers(project, current, examples=True)
     _atomic_save(path, write)
 
     result: dict[str, Path | int] = {"path": path, "count": len(triples)}

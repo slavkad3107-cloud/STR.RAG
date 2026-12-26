@@ -3280,9 +3280,10 @@ def answer_by_number(data: dict, number: str) -> dict:
 
 
 def _accept_placement(project: str, number: str, volume: str, text: str, mode: str, heading: str) -> dict:
+    from .source_context import current_issues
     data = load_answers(project)
     a = answer_by_number(data, number)
-    if ("source_history" in a or a.get("source_issues")
+    if ("source_history" in a or current_issues(a)
             or any(isinstance(s, dict) and s.get("attribution") == "specialist" for s in a.get("sources") or [])):
         if a.get("status") not in ("accepted", "edited"):
             raise ValueError(f"№{number}. Сначала проверьте ссылки и примите ответ отдельно.")
@@ -3416,6 +3417,10 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     from ..output.answer_pending import data_reason, pending_reason
     current = dict(a, user_answer=a.get("answer"))
     unfinished = pending_reason(current)
+    if source_context.current_issues(current):
+        was_draft = True
+        if force_changes and any(force_changes.values()):
+            raise ValueError(f"№{number}. Исправьте текст или источники и отдельно согласуйте ответ.")
     if unfinished and force_changes and any(force_changes.values()):
         raise ValueError(f"№{number}. Снимите отметку внесения и сохраните черновик. Нужно {unfinished}.")
     if {"answer", "missing_data", "attachments"}.intersection(_changed_f) and "requires_docs" in a:
@@ -3541,6 +3546,8 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
             warnings.append(f"пометки ответа не перепроверены после правки (сбой: {str(ex)[:120]}) — нажмите "
                             f"«🔎 Проверить размещение правок»")
     source_context.refresh(a)
+    if source_context.current_issues(a):
+        a["status"] = "draft"
     if unfinished:
         warnings.append("До согласования нужно " + unfinished + ".")
     if renew_approval and (a.get("flags_stale") or a.get("checks_failed")):
@@ -3664,6 +3671,22 @@ def _set_decisions(project: str, decisions: list[dict]) -> dict:
         a = answer_by_number(data, number)
         if "expected" in d and d["expected"] != a:
             raise ValueError(f"Ответ №{number} изменился. Обновите список и проверьте новую редакцию.")
+        if status == "draft" and d.get("reopen_sources") is True:
+            from .source_context import current_issues
+            from ..output.source_review import clear_approvals
+            issues = current_issues(a)
+            if (not issues or a.get("status") not in ("edited", "accepted")
+                    or "expected" not in d or user_answer is not None):
+                raise ValueError(f"№{number}. Данные изменились. Обновите список перед возвратом на сверку.")
+            if a["status"] == "edited" and "expert_fields" not in a:
+                a["expert_fields"] = ["answer"]
+            previous = clear_approvals(a)
+            a.setdefault("reopen_history", []).append(dict(
+                at=datetime.now().isoformat(timespec="seconds"), status=a["status"],
+                issues=issues, approvals=previous))
+            a["status"] = "draft"
+            applied.append((number, status, None))
+            continue
         if status == "edited":
             if len(decisions) != 1 or not isinstance(user_answer, str) or not user_answer.strip():
                 raise ValueError("Для правки введите новый непустой текст одного ответа.")

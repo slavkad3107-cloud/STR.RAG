@@ -25,7 +25,8 @@ def isolated(tmp_path, monkeypatch):
 
 def card(n=31, **fields):
     src = dict(file=f"Расчёт {n}.pdf", loc="стр. 1", snippet=f"Строка {n}.", section="OOS")
-    return dict(dict(number=str(n), remark=REMARK, status="accepted", answer=FINAL, sources=[src]), **fields)
+    evidence = dict(src, loc="стр. 2", snippet=FINAL)
+    return dict(dict(number=str(n), remark=REMARK, status="accepted", answer=FINAL, sources=[src, evidence]), **fields)
 
 
 def examples():

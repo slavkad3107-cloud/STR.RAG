@@ -68,12 +68,13 @@ def _specialist_positions(answer):
 
 def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]:
     """Сверить последние замены за один проход по индексу. Проблемы относятся к своим номерам."""
+    from ..pipeline.source_context import current_issues
     rows, problems = [], {}
     for answer in answers:
-        if answer.get("source_issues"):
+        if issues := current_issues(answer):
             number = str(answer.get("number", ""))
-            problems[number] = (f"№{number}. Не все ссылки подтверждают ответ. "
-                                "Сверьте замечания в карточке и сохраните исправления.")
+            problems[number] = (f"№{number}. Не все ссылки подтверждают ответ. {issues[0]} "
+                                "Откройте «Ответы» → «Сверить источники». Проверьте текст или замените выдержку.")
             continue
         if "source_history" not in answer and not _specialist_positions(answer):
             continue

@@ -1484,7 +1484,8 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
 
 
 def source_warning(a: dict) -> bool:
-    if a.get("low_support") or a.get("sources_unverified") or a.get("source_issues"):
+    from ..pipeline.source_context import current_issues
+    if a.get("low_support") or a.get("sources_unverified") or current_issues(a):
         return True
     if "sources" not in a and "retrieved_sources" not in a:
         return False

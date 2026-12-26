@@ -5774,8 +5774,15 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
         if _in_req(_tok_norm(m.group(1)).strip()) is False:
             _add(out, m.group(1))                          # договор Д‑001
     for m in _DOCDATE_RX.finditer(s):
-        if _in_req(_tok_norm(m.group(1)).strip()) is False:
-            _add(out, m.group(1))                          # справка ЦГМС от 12.03.2025
+        token = m.group(1)
+        if _in_req(_tok_norm(token).strip()) is False:
+            # В источнике дата может быть записана словами. Номер из той
+            # же записи должен совпасть вместе с датой в одном источнике.
+            from ..pipeline.volumes import _req_in_pools
+            left, right = m.span(1)
+            if budget.costly(("docdate", token, s[max(0, left-90):right+90]),
+                             lambda: _req_in_pools(token, s, left, right, pools_req), 2) is not True:
+                _add(out, token)
     for m in _METH_CODE_RX.finditer(s):
         # Т8, Б-Т8-5(а): код методики/документа «заглавные буквы + год» («МРОПР-2006», «МРР-2017»): нет ни в
         # справочнике нормативов, ни в замечании/источниках/базе проекта — выдумка (№70: «методика МРОПР-2006» во

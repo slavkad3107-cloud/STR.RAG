@@ -441,9 +441,48 @@ def _conflict(roles, role, key):
     return any(r == role or ({r, role} == {"дн", "ноч"} and k == key) for r, k in roles)
 
 
+def _equipment_claim(text, evidence):
+    """Состав и режим работы машин нельзя подтвердить посторонней выдержкой."""
+    phrases = [part for part in re.split(r"[.;!?\n]", text)
+               if re.search(r"\b(?:совместн|одновременн)\w*", part, re.I)
+               and re.search(r"\bработ", part, re.I)]
+    if not phrases:
+        return False
+    from ..entities import equipment_pattern
+    machines = equipment_pattern()
+    if not any(len({m[0] for m in machines.finditer(p.casefold())}) >= 2 for p in phrases):
+        return False
+    return not (machines.search(evidence.casefold()) or re.search(
+        r"\b(?:техник[аиуеой]|машин(?:[аыуе]|ами|ах)?|механизм\w*|оборудовани\w*|"
+        r"(?:режим|график)\w* (?:работы|эксплуатации) (?:строител\w+ |дорожн\w+ )?(?:техник|машин)\w*)\b", evidence, re.I))
+
+
+def _polarity(text):
+    """Сравним простые фразы даже при переносе сказуемого в конец предложения."""
+    for phrase in re.split(r"(?<=[.!?;])\s+|\n", text.casefold().replace("ё", "е")):
+        words = re.findall(r"\w+", phrase)
+        if not 2 <= len(words) <= 16 or words.count("не") > 1:
+            continue
+        verbs = [i for i, w in enumerate(words) if re.fullmatch(
+            r"предусмотрен[аоы]?|предусматрива(?:ется|ются)|допуска(?:ется|ются)|превыша(?:ет|ют)", w)]
+        if len(verbs) != 1:
+            continue
+        at = verbs[0]
+        negative = at > 0 and words[at-1] == "не"
+        if ("не" in words and not negative) or len(words) < 2 + int(negative):
+            continue
+        key = (words[at], tuple(words[:at-int(negative)] + words[at+1:]))
+        yield key, negative
+
+
 def check_values(sources, answer, correction, shall, volume_edits, target_files=(), remark=""):
     """Точное совпадение цитаты не гарантирует, что в ответ перенесено её число."""
     from .volumes import unsupported_numbers
+    from .source_dates import check_dates
+    from .source_letters import check_pairs
+    from .source_roles import diagnose
+    sources = [s for s in sources if s.get("verified") is not False and not s.get("inactive")
+               and not s.get("source_conflict")]
     snippets = []
     target_keys = set()
     scoped = {_TABLE: {}, _PAGE: {}}
@@ -469,6 +508,7 @@ def check_values(sources, answer, correction, shall, volume_edits, target_files=
             if {"дн", "ноч"} <= {r for r, _ in group[1]}:
                 pairs.append(group[1])
     evidence = "\n|\n".join(snippets)
+    polarity = {fact for s in snippets for fact in _polarity(s)}
     numbers = {v for v, unit in measures if not unit.startswith("дробь/")}
     tables = set(_tables(remark))
     for s in sources:
@@ -481,6 +521,12 @@ def check_values(sources, answer, correction, shall, volume_edits, target_files=
         if not text or text in seen:
             continue
         seen.add(text)
+        if _equipment_claim(text, evidence):
+            issues.append(f"{label}. Покажите выдержку с составом техники или режимом её совместной работы.")
+        if any((key, not negative) in polarity for key, negative in _polarity(text)):
+            issues.append(f"{label}. В одной из цитат противоположное утверждение. Проверьте отрицание.")
+        issues.extend(f"{label}. {reason}" for reason in check_pairs(sources, text, target_files))
+        issues.extend(f"{label}. {reason}" for reason in check_dates(snippets, text))
         value_text = _DASH_VALUE.sub(": ", read_quantity(text))
         missing = dict.fromkeys(unsupported_numbers(value_text, evidence))
         only_target = []
@@ -537,7 +583,30 @@ def check_values(sources, answer, correction, shall, volume_edits, target_files=
         if missing:
             issues.append(f"{label}. По выбранным цитатам не подтверждены значения "
                           + ", ".join(list(missing)[:6]) + ".")
-    return issues
+    issues.extend(diagnose(sources, answer, correction, shall, volume_edits, target_files, remark))
+    return list(dict.fromkeys(issues))
+
+
+def current_issues(answer: dict) -> list[str]:
+    """Повторная сверка без записи в проект. У старых карточек нет source_selection_issues."""
+    from ..output.common import final_answer_text
+    issues = []
+    for key in ("source_selection_issues", "source_issues"):
+        stored = answer.get(key) or []
+        if not isinstance(stored, list) or not all(isinstance(s, str) and s.strip() for s in stored):
+            return ["Повреждён список проверок источников. Выберите выдержки заново."]
+        issues.extend(stored)
+    sources = answer.get("sources") or []
+    if sources:
+        try:
+            issues.extend(check_values(sources, final_answer_text(answer), answer.get("correction"),
+                                       answer.get("edit_shall"), answer.get("volume_edits") or {},
+                                       answer.get("source_target_files") or (), answer.get("remark") or ""))
+        except (AttributeError, TypeError, ValueError, KeyError, ArithmeticError):
+            issues.append("Не удалось сверить поля ответа с выдержками. Проверьте текст и выберите источники заново.")
+    elif "source_selection_issues" in answer and not issues:
+        issues.append("Нет проверяемых источников ответа.")
+    return list(dict.fromkeys(issues))
 
 
 def refresh(answer):

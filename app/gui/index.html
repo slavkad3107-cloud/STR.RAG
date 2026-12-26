@@ -1174,9 +1174,11 @@ async function renderAnswers(number, preview) {
     <select id="ansFilter" aria-label="Показать ответы" onchange="filterAnswers()">
       <option value="all">Все замечания</option><option value="warn">Нужна проверка</option>
       <option value="pending">Нужен результат или данные (${d.answers.filter(a=>a.pending_reason&&a.status!=="rejected").length})</option>
+      <option value="sources">Сверить источники (${d.answers.filter(a=>a.source_issues?.length&&a.status!=="rejected").length})</option>
       <option value="held">Согласованы с пометками</option><option value="new">Ожидают решения</option>
       <option value="empty">Нет ответа ИИ</option><option value="edits">Есть правка тома</option>
     </select><span class="mut" id="ansCount">Всего ${d.answers.length} · с пометками ${d.answers.filter(flagged).length}</span>
+    <button class="sec" id="sourceReopen" hidden onclick="reopenSources()"></button>
     <div class="msg">Принятие текста и внесение правки в том проверяются отдельно. Фильтр влияет только на отображение.</div>
   </div>
   <div class="split">
@@ -1221,19 +1223,41 @@ function filterAnswers(){
   window._ans.forEach((a,i)=>{
     const cond={all:true,warn:flagged(a),held:flagged(a)&&["accepted","edited"].includes(a.status),new:["proposed","draft"].includes(a.status),
       pending:a.pending_reason&&a.status!=="rejected",
+      sources:a.source_issues?.length&&a.status!=="rejected",
       empty:a.needs_ai||!(a.answer||"").trim(),edits:a.edit_shall||Object.keys(a.volume_edits||{}).length};
     const id=q.match(/^(?:№|#)?\s*(\d{1,3})$/);
     const show=!!cond[f] && (id ? String(a.number)===id[1] :
-      [a.number,a.remark,a.answer,a.missing_data,a.pending_reason].some(x=>String(x??"").toLocaleLowerCase().includes(q)));
+      [a.number,a.remark,a.answer,a.missing_data,a.pending_reason,...(a.source_issues||[])].some(x=>String(x??"").toLocaleLowerCase().includes(q)));
     $("ansRow"+i).hidden=!show;
     if(show)count++;
   });
   $("ansCount").textContent="Показано "+count+" из "+window._ans.length;
+  const held=sourceReopenRows();
+  $("sourceReopen").hidden=!held.length;
+  $("sourceReopen").textContent=`Вернуть в черновики для сверки (${held.length})`;
   if(window._ansSel>=0 && $("ansRow"+window._ansSel).hidden) {
     window._ansSel=-1; window._ansBase=null; $("ansDetail").textContent="Выберите замечание из отфильтрованного списка.";
   }
 }
 function flagged(a) { return (a.review_flags || []).length > 0 && a.status !== "rejected"; }
+function sourceReopenRows() {
+  if ($("ansFilter").value!=="sources") return [];
+  return window._ans.filter((a,i)=>!$("ansRow"+i).hidden&&a.source_issues?.length&&["accepted","edited"].includes(a.status));
+}
+async function reopenSources(){
+  if(!answerCanLeave()||window._ansFor!==P) return;
+  const rows=sourceReopenRows(), project=P, query=$("ansQuery").value;
+  if(!rows.length) return;
+  const numbers=rows.map(a=>String(a.number)), revisions=Object.fromEntries(rows.map(a=>[String(a.number),a.revision]));
+  if(!confirm(`Вернуть в черновики для сверки?\nВыбрано ответов — ${numbers.length}\n№ ${numbers.join(", ")}\n\nСохранятся тексты ответов и источники. Согласование, выбор места, подтверждение реквизитов и отметку о внесении нужно будет повторить. Черновики не попадут в новый раздел. Ранее выгруженные файлы останутся на месте.`)) return;
+  try {
+    const r=await api("decide",{project,numbers,revisions,status:"proposed",reopen_sources:true});
+    if(P!==project) return;
+    toast(r.message); await renderAnswers();
+    if(P!==project||!$("ansFilter")) return;
+    $("ansQuery").value=query; $("ansFilter").value="sources"; filterAnswers();
+  } catch(e) {err(e);}
+}
 function flagCls(a) { return flagged(a) ? "w" : a.status === "accepted" ? "g" : a.status === "proposed" ? "w" : ""; }
 /* бейдж статуса в СПИСКЕ ответов (v0.58, Т9–Т11: «высокий бейдж в узкой колонке» — «принят · ⚠ правка не завершена
    (+3)» в колонке 86 px переносился на 4–5 строк): в цветной плашке — статус и число пометок одной строкой, под ней —
@@ -1242,6 +1266,8 @@ function listBadge(a, stRu) {
   if (a.needs_ai || !(a.answer || "").trim()) return `<span class="badge w nowrap">⚠ без ИИ</span>`;
   if(a.pending_reason&&a.status!=="rejected")
     return `<span class="badge w nowrap" title="${esc(a.pending_reason)}">Не готов</span><div class="flag2">${esc(a.pending_reason)}</div>`;
+  if(a.source_issues?.length&&a.status!=="rejected")
+    return `<span class="badge w nowrap" title="${esc(a.source_issues[0])}">Сверить</span><div class="flag2">${esc(a.source_issues[0])}</div>`;
   const fl = flagged(a) ? a.review_flags : [];
   const tip = fl.length ? ` title="${esc(fl.join("; "))}"` : "";
   return `<span class="badge ${flagCls(a)} nowrap"${tip}>${esc((stRu || {})[a.status] || "?")}${fl.length ? " · ⚠ " + fl.length : ""}</span>` +
@@ -1436,7 +1462,7 @@ function forceBox(a) {
     (a.unchecked_shall ? `<div class="warn">реквизиты «стало» проверены не полностью — по отметке правка не внесётся, только вручную</div>` : "") +
     (a.checks_failed_note ? `<div class="warn">проверка ответа не выполнена из-за сбоя программы — по отметке правка не внесётся, только вручную (запустите перепроверку ещё раз)</div>` : "") +
     (viewFail ? `<div class="warn">⚠ не удалось проверить «стало» перед записью: ${esc(viewFail)}</div>` : "") +
-    toks.map(t => `<label style="display:inline-block;margin-right:12px"><input type="checkbox" data-force="${esc(t)}" ${forceOn(a, t) ? "checked" : ""}${dis || (a.pending_reason&&!forceOn(a,t)) ? " disabled" : ""}> внести в ${t === "*" ? "все тома" : "том " + esc(t)}</label>` +
+    toks.map(t => `<label style="display:inline-block;margin-right:12px"><input type="checkbox" data-force="${esc(t)}" ${forceOn(a, t) ? "checked" : ""}${dis || ((a.pending_reason||a.source_issues?.length)&&!forceOn(a,t)) ? " disabled" : ""}> внести в ${t === "*" ? "все тома" : "том " + esc(t)}</label>` +
                   (t === "*" ? "" : placeholderWarn(forcePlaceholders(a, t), forceShall(a, t), (a.force_blocked || {})[t]))).join("") +
     (toks.length === 1 && toks[0] === "*" ? placeholderWarn(forcePlaceholders(a, "*"), String(a.edit_shall || ""), (a.force_blocked || {})["*"]) : "");
 }
@@ -1940,7 +1966,7 @@ function showAns(i) {
     ${a.needs_ai && a.error ? `<div class="warn">ПРИЧИНА ОТКАЗА ИИ: ${esc(a.error)}</div>` : ""}
     ${a.ai_fallback ? `<div class="warn">Ответ дал запасной ИИ: ${esc(a.ai_model)} — ${esc(a.ai_fallback)}</div>` : (a.ai_model ? `<div class="mut">Ответ ИИ: ${esc(a.ai_model)}</div>` : "")}
     ${(a.context_gaps || []).length ? `<div class="warn">⚠ Поиск источников выполнен не полностью: ${a.context_gaps.map(esc).join("; ")} — переспросите замечание.</div>` : ""}
-    ${(a.source_issues||[]).length ? `<div class="warn"><b>Не все ссылки удалось проверить.</b> ${a.source_issues.map(esc).join(" ")}<br>Согласование приостановлено. ${a.source_selection_failed ?
+    ${(a.source_issues||[]).length ? `<div class="warn"><b>Сверьте ответ с источниками</b><ul>${a.source_issues.map(x=>`<li>${esc(x)}</li>`).join("")}</ul>Согласование приостановлено. ${a.source_selection_failed ?
         ((a.found_sources||[]).length?"Откройте результаты поиска ниже и выберите подтверждённый фрагмент вручную.":"Проверьте документы и индекс. Сохраните копию перед повторным поиском.") :
         "Сверьте величины и единицы с цитатами, проверьте ответ и правки каждого тома. Сохраните изменения для повторной проверки."}</div>` :
         a.low_support ? `<div class="warn">⚠ Источники ответа не подтверждены. Проверьте документ и адрес вручную.</div>` : ""}
@@ -1983,7 +2009,7 @@ function showAns(i) {
     ${((window._placeCands||{})[String(a.number)]||[]).length ? `<div class="warn">Программа предлагает место для этой правки — проверьте и подтвердите кнопкой. «Принять место»: найденный абзац тома станет «было» и при записи заменится текстом правки. «Вставить после заголовка»: текст правки встанет сразу после заголовка пункта, прежний текст пункта останется — проверьте, нет ли противоречия.</div>` +
       candAnswerWarn(a) +
       (window._placeCands[String(a.number)]).map((c, j) => `<div style="margin:2px 0;padding:4px 6px;border-left:3px solid #c90">
-        ${a.pending_reason||a.status==="draft"||a.status==="rejected" ? `<div class="msg">Том ${esc(c.volume)}. Чтобы выбрать место, сначала завершите и примите ответ.</div>` :
+        ${a.pending_reason||a.source_issues?.length||a.status==="draft"||a.status==="rejected" ? `<div class="msg">Том ${esc(c.volume)}. Чтобы выбрать место, сначала завершите и примите ответ.</div>` :
         `<button class="act" data-placecand="${j}" style="padding:1px 8px">${c.mode === "insert" ? `✔ Вставить после заголовка п. ${esc(c.heading)} (том ${esc(c.volume)})` : `✔ Принять место (том ${esc(c.volume)}, сходство ${candPct(c)} %)`}</button>`}
         ${candScoreWarn(c)}${candBody(c)}</div>`).join("") : ""}
     ${(a.edit_was_candidates||[]).length ? `<div class="mut">Похожие фрагменты тома (выберите дословное «было»):</div>` +
@@ -2008,7 +2034,7 @@ function showAns(i) {
     <div style="margin-top:8px">
       <button class="act" onclick="saveAnsEdit()">💾 Сохранить правку</button>
       <button class="sec" onclick="resetAnsEdit()">Отменить ввод</button>
-      <button class="act" onclick="decideSel('accepted')" ${a.pending_reason || a.needs_ai || a.flags_stale || a.checks_failed_note || !(a.answer||"").trim() || a.status==="accepted" ? "disabled" : ""}>✅ Принять</button>
+      <button class="act" onclick="decideSel('accepted')" ${a.pending_reason || a.source_issues?.length || a.needs_ai || a.flags_stale || a.checks_failed_note || !(a.answer||"").trim() || a.status==="accepted" ? "disabled" : ""}>✅ Принять</button>
       <button class="sec" onclick="decideSel('rejected')">✖ Отклонить</button>
     </div>
     <div id="ansSaveWarn">${saveWarnHtml((window._saveWarn||{})[String(a.number)])}</div>
@@ -2315,6 +2341,8 @@ async function decideSel(status) {
     return toast("Сначала напишите и сохраните ответ.", true);
   if (status==="accepted" && a.pending_reason)
     return toast("До согласования нужно "+a.pending_reason+".",true);
+  if (status==="accepted" && a.source_issues?.length)
+    return toast(a.source_issues[0],true);
   if (status==="accepted" && (a.flags_stale || a.checks_failed_note))
     return toast(a.checks_failed_note || "Пометки устарели. Нажмите «Проверить размещение правок».", true);
   // принять ответ с пометками можно только осознанно: пометки остаются в сдаточных документах (Т8, C3);

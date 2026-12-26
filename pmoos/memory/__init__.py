@@ -379,7 +379,7 @@ def record_accepted(project: str) -> int:
         try:
             if len(numbers) != len(rows):
                 raise ValueError("Повторяющиеся номера замечаний. Проверьте ответы перед обучением.")
-            accepted = [a for a in checked_answers(project, data) if _usable(a)]
+            accepted = [a for a in checked_answers(project, data, examples=True) if _usable(a)]
         except ValueError:
             sync_decisions(project, [], rows)
             raise

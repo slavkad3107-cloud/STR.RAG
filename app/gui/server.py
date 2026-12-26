@@ -737,6 +737,7 @@ def api_answers(q, body):
     from pmoos.output.answer_pending import pending_reason
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers
     from pmoos.output.answers_table import review_flags, ready_info, source_warning
+    from pmoos.pipeline.source_context import current_issues
     out = []
     with _ANSWERS_LOCK:
         answers = (load_answers(q["project"]) or {}).get("answers", [])
@@ -765,7 +766,7 @@ def api_answers(q, body):
             | {"revision": revision, "needs_ai": bool(a.get("needs_ai")),
                "unsupported_refs": bool(a.get("unsupported_refs")),
                "low_support": bool(a.get("low_support")),
-               "source_issues": [v for v in a.get("source_issues") or [] if isinstance(v, str)],
+               "source_issues": current_issues(a),
                "source_selection_failed": bool(a.get("source_selection_issues")),
                "sources_unverified": unverified,
                "source_warning": source_warning(a),
@@ -1168,7 +1169,8 @@ def set_requisite_confirmed(project: str, number: str, entity: str, on: bool, re
     with _ANSWERS_LOCK:
         data = load_answers(project) or {}
         a = _verify_card(card or {}, data, number)
-        if on and ("source_history" in a or a.get("source_issues")):
+        from pmoos.pipeline.source_context import current_issues
+        if on and ("source_history" in a or current_issues(a)):
             from pmoos.output.source_review import require_current_sources
             require_current_sources(project, [a])
         texts = [str(a.get("edit_shall") or "")] + [str((ve or {}).get("edit_shall") or "")
@@ -1495,6 +1497,10 @@ def api_decide(q, body):
         raise ValueError("Укажите номера замечаний.")
     project = body["project"]
     st = str(body.get("status", "accepted"))
+    reopen = body.get("reopen_sources") is True
+    if reopen and (st != "proposed" or not requested or body.get("user_answer")
+                   or not isinstance(body.get("revisions"), dict)):
+        raise ValueError("Для возврата на сверку нужны номера и редакции выбранных ответов.")
     if st not in ("accepted", "rejected", "proposed", "edited"):
         raise ValueError("Неизвестный статус ответа.")
     bulk = bool(body.get("bulk") or len(requested) > 1)
@@ -1517,6 +1523,8 @@ def api_decide(q, body):
             try:
                 raw = answer_by_number(data, n)
             except KeyError:
+                if reopen:
+                    raise ValueError(f"Замечание №{n} отсутствует. Обновите список.") from None
                 missing.append(n)
                 continue
             a, revision = _answer_card(raw, context)
@@ -1533,12 +1541,23 @@ def api_decide(q, body):
                                                       fields={"answer": body["user_answer"]}), raw),
                             count=1, message="Правка сохранена. Проверьте пометки перед согласованием.")
             status = str(a.get("status") or "proposed")
+            if reopen:
+                nums.append(n)
+                decisions.append(dict(number=n, status="draft", expected=raw, reopen_sources=True))
+                continue
             reason = pending_reason(a) if st == "accepted" and not (bulk and status != "proposed") else ""
             if reason:
                 if bulk:
                     kept.append(n)
                     continue
                 raise ValueError(f"№{n}. До согласования нужно {reason}.")
+            if st == "accepted" and (not bulk or status == "proposed"):
+                from pmoos.pipeline.source_context import current_issues
+                if issues := current_issues(a):
+                    if bulk:
+                        kept.append(n)
+                        continue
+                    raise ValueError(f"№{n}. Не все ссылки подтверждают ответ. {issues[0]}")
             if bulk and st == "accepted" and (status == "draft" or
                                                (status == "proposed" and "source_history" in raw)):
                 kept.append(n)
@@ -1566,6 +1585,8 @@ def api_decide(q, body):
         if decisions:
             set_decisions(project, decisions)
     msg = f"принято {len(nums)}" if st == "accepted" else f"решений: {len(nums)}"
+    if reopen:
+        msg = f"Возвращено в черновики для сверки источников — {len(nums)}."
     if kept:
         msg += f", оставлено на проверку {len(kept)} (есть пометки)"
     if skipped:
