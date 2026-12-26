@@ -2578,7 +2578,8 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         # числа, которых нет ни во фрагментах, ни в паспорте, — это сочинённые
         # значения: правка не вносится автоматически (shall_unverified)
         from .volumes import unsupported_numbers, location_from_remark, normalize as _nz
-        requires_docs = bool((data.get("missing_data") or "").strip()) or \
+        from ..output.answer_pending import data_reason
+        requires_docs = bool(data_reason(dict(data, answer=answer_text))) or \
             answer_text.lstrip().lower().startswith("требуется") or bool(data.get("attachments"))
         unsupported_nums = unsupported_numbers(data.get("edit_shall", ""), _ctx_full + "\n" + (r.text or ""))
         foreign_pk: list[str] = []
@@ -3076,7 +3077,7 @@ def _memorize(project: str, data: dict, number: str) -> None:
                     or [{}])[0]).get("section", "")
             record_one(remark=ans_obj.get("remark", ""), answer=final,
                        correction=ans_obj.get("correction", ""), section=sec,
-                       project=project, number=number)
+                       project=project, number=number, decision=ans_obj)
     except Exception:  # noqa: BLE001
         pass
 
@@ -3412,9 +3413,19 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
         return dict(a, warnings=warnings, unchanged=True)
     if "answer" in _changed_f and not str(a.get("answer") or "").strip():
         raise ValueError("Ответ не может быть пустым. Введите текст или отклоните предложение.")
+    from ..output.answer_pending import data_reason, pending_reason
+    current = dict(a, user_answer=a.get("answer"))
+    unfinished = pending_reason(current)
+    if unfinished and force_changes and any(force_changes.values()):
+        raise ValueError(f"№{number}. Снимите отметку внесения и сохраните черновик. Нужно {unfinished}.")
+    if {"answer", "missing_data", "attachments"}.intersection(_changed_f) and "requires_docs" in a:
+        # Это производный признак ответа модели. Старый запрос не должен удерживать
+        # новую проверенную редакцию после предоставления материалов.
+        a["requires_docs"] = bool(data_reason(current) or a.get("attachments")
+                                  or str(a.get("answer") or "").lstrip().casefold().startswith("требуется"))
     # GUI и CLI передают renew_approval при наличии прежних решений. Старый
     # программный вызов сохраняет подтверждение при перепечатке реквизита.
-    if renew_approval or force_changes or was_draft or a.get("placements"):
+    if renew_approval or force_changes or was_draft or a.get("placements") or unfinished:
         from ..output.source_review import clear_approvals
         previous = clear_approvals(a)
         cleared = [label for key, label in (("force_apply", "отметку «Проверено — внести»"),
@@ -3486,7 +3497,7 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
             warnings.append("верхнее «стало» осталось текстом ИИ и в тома не идёт (в тома уходят ваши правки по "
                             "томам) — сверьте его с правками по томам или очистите")
     pending = bool(a.get("needs_ai")) and "answer" not in _changed_f
-    a["status"] = "draft" if pending or was_draft else "edited"
+    a["status"] = "draft" if pending or was_draft or unfinished else "edited"
     a["user_answer"] = a.get("answer", "")
     a["needs_ai"] = pending
     a["edited_at"] = datetime.now().isoformat(timespec="seconds")
@@ -3530,6 +3541,8 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
             warnings.append(f"пометки ответа не перепроверены после правки (сбой: {str(ex)[:120]}) — нажмите "
                             f"«🔎 Проверить размещение правок»")
     source_context.refresh(a)
+    if unfinished:
+        warnings.append("До согласования нужно " + unfinished + ".")
     if renew_approval and (a.get("flags_stale") or a.get("checks_failed")):
         a["status"] = "draft"
     if a["status"] == "draft" and not pending:
@@ -3618,10 +3631,18 @@ def set_decisions(project: str, decisions: list[dict]) -> dict:
         return _set_decisions(project, decisions)
 
 
+def _require_final_text(a: dict) -> None:
+    from ..output.answer_pending import pending_reason
+    reason = pending_reason(a)
+    if reason:
+        raise ValueError(f"№{a.get('number')}. До согласования нужно {reason}.")
+
+
 def _require_answer(a: dict) -> None:
     number = a.get("number")
     if a.get("needs_ai") or not str(a.get("user_answer") or a.get("answer") or "").strip():
         raise ValueError(f"№{number}. Сначала введите непустой ответ.")
+    _require_final_text(a)
     if a.get("flags_stale") or a.get("checks_failed") or a.get("error"):
         raise ValueError(f"№{number}. Проверка не завершена. Исправьте ошибки и нажмите "
                          "«Проверить размещение правок», затем сверьте ответ.")
@@ -3653,6 +3674,7 @@ def _set_decisions(project: str, decisions: list[dict]) -> dict:
         if user_answer is not None and user_answer != a.get("user_answer"):
             raise ValueError("Измените текст ответа отдельно и затем примите проверенную редакцию.")
         if status == "accepted":
+            _require_final_text(a)
             if a.get("status") != status:
                 _require_answer(a)
             if len(decisions) > 1 and (a.get("status") == "draft" or "source_history" in a):

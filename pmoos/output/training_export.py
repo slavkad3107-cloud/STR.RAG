@@ -31,6 +31,7 @@ def _best_snippet(ans: dict) -> str:
 
 
 def build_triples(project: str, *, accepted_only: bool = True) -> list[dict]:
+    from ..memory import example_ready
     data = _answers(project)
     answers = data.get("answers", [])
     if accepted_only:
@@ -39,6 +40,8 @@ def build_triples(project: str, *, accepted_only: bool = True) -> list[dict]:
     else:
         pool = [a for a in answers if a.get("sources")]
 
+    # Исключить до поиска отрицательного примера, в том числе в предварительной выборке.
+    pool = [a for a in pool if example_ready(a)]
     triples: list[dict] = []
     n = len(pool)
     for i, a in enumerate(pool):

@@ -130,6 +130,9 @@ def test_repeated_edits_and_reopening_do_not_promote_source_review(case):
     a = args(case)
     new = server.api_answer_edit({}, dict(a, fields={"missing_data": "Приложение 1"}))
     assert new["status"] == "draft"
+    with pytest.raises(ValueError, match="Приложение 1"):
+        accept(case)
+    server.api_answer_edit({}, dict(args(case), fields={"missing_data": ""}))
     assert accept(case)["count"] == 1
     server.api_corr_force({}, dict(args(case), volume="6.1", on=True))
     assert saved(case)["force_apply"] == {"6.1": True}
@@ -200,6 +203,9 @@ def test_real_manual_replacement_archives_generation_error_and_requires_consent(
     assert now["status"] == "draft" and not now["needs_ai"] and not now.get("error")
     assert now["generation_errors"][0]["error"] == "Ошибка ИИ"
     assert server.api_corr_preview({}, dict(project=case.project))["stats"]["replace"] == 0
+    with pytest.raises(ValueError, match="Только справка"):
+        accept(case)
+    server.api_answer_edit({}, dict(args(case), fields={"missing_data": ""}))
     assert accept(case)["count"] == 1
     assert server.api_corr_preview({}, dict(project=case.project))["stats"]["replace"] == 1
 

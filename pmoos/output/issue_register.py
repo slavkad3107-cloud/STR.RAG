@@ -152,6 +152,9 @@ def evaluate(data, rep, files, excluded, context, checked_sources, current, avai
         if a.get("error") or a.get("needs_ai"):
             pending_reason = (pending_reason + " Подготовка ответа не завершена. Проверьте ответ.").strip()
         flags = list(table.review_flags(a, any_status=True))
+        unfinished = table.pending_reason(a)
+        if unfinished:
+            flags.append("До согласования нужно " + unfinished + ".")
         if pending_reason:
             flags.insert(0, pending_reason)
         answer = final_answer_text(a)

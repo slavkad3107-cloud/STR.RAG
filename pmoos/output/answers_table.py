@@ -24,6 +24,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.section import WD_ORIENT
 
 from ..paths import project_paths
+from .answer_pending import data_reason, missing_text, pending_reason
 from .common import (
     final_answer_text, source_ref, source_ref_lines, set_default_font,
     add_title, shade_cell, set_repeat_header, cell_text,
@@ -1331,22 +1332,12 @@ def _ready_fallback(a: dict) -> tuple[bool, str]:
 # Т9-А, сдаточные (№3): «Требуется: санэпидзаключение…», «НЕ ХВАТАЕТ ДАННЫХ: …», «стало» пустое — а статус просто
 # «принято» и «Правка в ПМООС» без пометки. Нет текста правки, а данных для неё не хватает — правка не завершена
 # (только «не хватает / недостаточно данных»: «отсутствуют сведения…» — обычно пересказ самого замечания)
-_NO_DATA_RX = re.compile(r"не\s+хватает\s+(?:\w+\s+)?данн|недостаточно\s+(?:\w+\s+)?данн", re.I)
-_MD_EMPTY_RX = re.compile(r"^(?:нет|—|-|–|не\s+требуется|не\s+выявлено|отсутствуют)\.?$", re.I)
-
-
 def needs_data(a: dict) -> str:
     """Правки нет («стало» пустое — и общее, и по томам), а данных для неё не хватает: «не хватает данных» заполнено
     или ответ сам это говорит → причина «получить недостающие данные: …»; иначе «»."""
     if _all_shall(a):
         return ""
-    md = re.sub(r"\s+", " ", str(a.get("missing_data") or "")).strip()
-    if md and not _MD_EMPTY_RX.match(md):
-        return "получить недостающие данные: " + (md[:160].rsplit(" ", 1)[0] + "…" if len(md) > 160 else md)
-    from .common import final_answer_text as _fat
-    if _NO_DATA_RX.search(_fat(a)):
-        return "получить недостающие данные (ответ говорит, что их не хватает)"
-    return ""
+    return data_reason(a)
 
 
 def ready_info(a: dict) -> tuple[bool, str]:
@@ -1363,7 +1354,7 @@ def ready_info(a: dict) -> tuple[bool, str]:
         st = None
     inc, why = st if st is not None else _ready_fallback(a)
     if not inc:
-        nd = needs_data(a)
+        nd = pending_reason(a)
         if nd:
             return True, nd
     return bool(inc), why
@@ -1411,8 +1402,10 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
         out.append("проверка не выполнена (сбой программы): " + ", ".join(_cf))
     if edit_incomplete(a, any_status=True):
         out.append("правка не завершена")
-        if needs_data(a):
-            out.append("нужны данные")         # Т9-А (№3): «стало» нет, данных не хватает
+        if data_reason(a):
+            out.append("нужны данные")
+        elif pending_reason(a):
+            out.append("нет окончательного ответа")
     if a.get("no_change"):
         out.append("«стало» совпадает с «было»")
     if a.get("foreign_pk_values"):
@@ -1644,7 +1637,7 @@ def _edit_block(a: dict) -> str:
             parts.append(f"{proposed}: «{mark_text(plain_md(str(a['edit_shall'])), a)}»")
     if a.get("attachments") and not (issue and issue.attachments):
         parts.append("ПРИЛОЖИТЬ: " + "; ".join(mark_text(str(x), a) for x in a["attachments"]))
-    if a.get("missing_data"):
+    if missing_text(a):
         # v0.58b (Т13, п. 3): «данных нет», а в источниках ответа они есть (№12, 44) — пометка прямо здесь
         contra = " [⚠ противоречит источникам ответа — см. ниже]" if a.get("missing_data_contradicts") else ""
         parts.append(f"НЕ ХВАТАЕТ ДАННЫХ: {mark_text(str(a['missing_data']), a)}{contra}")
@@ -1741,6 +1734,9 @@ def _status_ru(a: dict) -> str:
     st = _STATUS_RU.get(a.get("status", ""), a.get("status", ""))
     issue = _issue(a)
     if issue is not None:
+        if pending_reason(a):
+            return " · ".join([issue.summary, "Ответ не готов к выдаче"] +
+                              [f for f in review_flags(a) if f != issue.summary])
         return " · ".join([issue.summary, "Ответ — " + st] + [f for f in review_flags(a) if f != issue.summary])
     return " · ".join([st] + review_flags(a))
 
@@ -2172,11 +2168,14 @@ def _all_included(a: dict, attachments: list[dict]) -> bool:
 def issue_needs_data(a: dict, attachments: list[dict]) -> bool:
     """Выпуск не снимает независимый запрос исходных данных после добавления файла."""
     text = final_answer_text(a)
-    if (str(a.get("missing_data") or "").strip() or needs_data(a)
-            or text.lstrip().casefold().startswith("требуется") or _NO_DATA_RX.search(text)):
+    if data_reason(a) or text.lstrip().casefold().startswith("требуется"):
         return True
     if a.get("attachments") or attachments:
         return not _all_included(a, attachments)
+    if str(a.get("missing_data") or "").strip() and not missing_text(a):
+        # Старые версии выставляли requires_docs из любой непустой строки,
+        # в том числе из «Нет.». Реальные заявки и приложения проверены выше.
+        return False
     return bool(a.get("requires_docs"))
 
 
@@ -2185,7 +2184,7 @@ def _explanation(a: dict, *, attachments: list[dict] | None = None) -> bool:
     text = final_answer_text(a)
     return bool(text and not issue_needs_data(a, attachments or []) and not any(a.get(k) for k in (
         "edit_shall", "edit_was", "edit_location", "correction", "volume_edits", "target_volumes",
-        "no_change", "answer_overclaims", "missing_data", "error",
+        "no_change", "answer_overclaims", "error",
         "placements", "force_apply"))
         and not calc_real(a) and not review_flags(a, any_status=True)
         and not _ISSUE_PROMISE.search(text.casefold().replace("ё", "е"))
@@ -2257,7 +2256,7 @@ def _issue_decision(a: dict, decision, states: dict, meta: dict, *,
     volumes = d.get("volumes")
     reason = d.get("reason") if isinstance(d.get("reason"), str) else ""
     reason = reason.strip()
-    approved = (d.get("complete") is True and a.get("status") in ("accepted", "edited")
+    approved = (d.get("complete") is True and a.get("status") in ("accepted", "edited") and not pending_reason(a)
                 and not a.get("no_change") and not meta.get("broken") and not meta.get("stale"))
     attachments = d.get("attachments") if isinstance(d.get("attachments"), list) else []
     sources = d.get("sources") if isinstance(d.get("sources"), list) else []
@@ -2319,7 +2318,10 @@ def _issue_decision(a: dict, decision, states: dict, meta: dict, *,
         old_status = str(state.get("status") or "")
         if old_status.startswith(("⚠", "✗")):
             old_note = "Исходная проверка — " + old_status + ("\n" + old_note if old_note else "")
-        notes = [evidence["reason"].strip(), old_note, _filled_src_note(state), str(state.get("stale") or "")]
+        detail = evidence["reason"].strip()
+        if confirmed and pending_reason(a) and detail == "Внесение подтверждено в проверенном томе.":
+            detail = "Совпадение текста в томе подтверждает только размещение этого фрагмента."
+        notes = [detail, old_note, _filled_src_note(state), str(state.get("stale") or "")]
         if confirmed:
             status = ("Ручная правка подтверждена после сверки" if kind == "manual"
                       else "Автоматическая запись подтверждена")
@@ -2338,6 +2340,8 @@ def _issue_decision(a: dict, decision, states: dict, meta: dict, *,
             summary += " Требуют сверки тома " + ", ".join(t for t in missing if t) + "."
         elif not missing:
             summary += " Подтверждение отдельных фрагментов не закрывает замечание."
+        if pending := pending_reason(a):
+            summary += " Замечание открыто. До выдачи нужно " + pending.rstrip(".") + "."
     return _Issue(complete, summary, reason, tuple(parts), files, refs)
 
 

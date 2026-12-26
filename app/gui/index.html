@@ -597,7 +597,7 @@ async function loadMissingDocs() {
     <tbody>${d.items.map((it,i)=>`<tr>
       <td class="nowrap"><label><input type="checkbox" data-repeat="${i}" ${!it.loaded.length||d.running?"disabled":""}> №${esc(it.number)}</label>${it.requires?' <span class="badge w">Требуется</span>':""}</td>
       <td class="msg">${esc(it.remark)}</td>
-      <td class="msg">${esc([...it.attachments,it.missing_data].filter(Boolean).join("; ") || (it.requires?"См. текст ответа":"—"))}</td>
+      <td class="msg">${esc([...it.attachments,it.missing_data||it.pending_reason].filter(Boolean).join("; ") || (it.requires?"См. текст ответа":"—"))}</td>
       <td class="msg" style="overflow-wrap:anywhere">${it.loaded.map(esc).join("<br>")}
         <input type="file" data-missn="${esc(it.number)}" multiple hidden>
         <button class="sec" type="button" data-pick="${i}" ${d.running?"disabled":""}>Загрузить…</button></td>
@@ -1173,6 +1173,7 @@ async function renderAnswers(number, preview) {
     <input type="text" id="ansQuery" aria-label="Поиск по замечаниям и ответам" placeholder="Номер, замечание или ответ" oninput="filterAnswers()">
     <select id="ansFilter" aria-label="Показать ответы" onchange="filterAnswers()">
       <option value="all">Все замечания</option><option value="warn">Нужна проверка</option>
+      <option value="pending">Нужен результат или данные (${d.answers.filter(a=>a.pending_reason&&a.status!=="rejected").length})</option>
       <option value="held">Согласованы с пометками</option><option value="new">Ожидают решения</option>
       <option value="empty">Нет ответа ИИ</option><option value="edits">Есть правка тома</option>
     </select><span class="mut" id="ansCount">Всего ${d.answers.length} · с пометками ${d.answers.filter(flagged).length}</span>
@@ -1219,10 +1220,11 @@ function filterAnswers(){
   let count=0;
   window._ans.forEach((a,i)=>{
     const cond={all:true,warn:flagged(a),held:flagged(a)&&["accepted","edited"].includes(a.status),new:["proposed","draft"].includes(a.status),
+      pending:a.pending_reason&&a.status!=="rejected",
       empty:a.needs_ai||!(a.answer||"").trim(),edits:a.edit_shall||Object.keys(a.volume_edits||{}).length};
     const id=q.match(/^(?:№|#)?\s*(\d{1,3})$/);
     const show=!!cond[f] && (id ? String(a.number)===id[1] :
-      [a.number,a.remark,a.answer].some(x=>String(x??"").toLocaleLowerCase().includes(q)));
+      [a.number,a.remark,a.answer,a.missing_data,a.pending_reason].some(x=>String(x??"").toLocaleLowerCase().includes(q)));
     $("ansRow"+i).hidden=!show;
     if(show)count++;
   });
@@ -1238,6 +1240,8 @@ function flagCls(a) { return flagged(a) ? "w" : a.status === "accepted" ? "g" : 
    первая пометка мелко, не длиннее двух строк; все пометки — во всплывающей подсказке и в карточке ответа */
 function listBadge(a, stRu) {
   if (a.needs_ai || !(a.answer || "").trim()) return `<span class="badge w nowrap">⚠ без ИИ</span>`;
+  if(a.pending_reason&&a.status!=="rejected")
+    return `<span class="badge w nowrap" title="${esc(a.pending_reason)}">Не готов</span><div class="flag2">${esc(a.pending_reason)}</div>`;
   const fl = flagged(a) ? a.review_flags : [];
   const tip = fl.length ? ` title="${esc(fl.join("; "))}"` : "";
   return `<span class="badge ${flagCls(a)} nowrap"${tip}>${esc((stRu || {})[a.status] || "?")}${fl.length ? " · ⚠ " + fl.length : ""}</span>` +
@@ -1427,11 +1431,12 @@ function forceBox(a) {
   // v0.63, круг 7: расчёт предупреждения у галочки упал (сервер кладёт причину под ключ «!») — не молчать
   const viewFail = ((a.force_placeholders || 0)["!"] || (a.force_blocked || 0)["!"] || [])[0] || "";
   return `<div class="mut" style="margin-top:4px"><b>ПРОВЕРЕНО — ВНЕСТИ</b> (ваше решение: правка вносится в том при записи, даже если программа увела её вручную — чужой ПК, противоречие с другой правкой, косметика, подставленные значения; защиты структуры тома и запрет на заглушки «<…>»/«____»/«{…}» и служебный текст в «стало» остаются; в документах — «⚠ внесено по решению эксперта»):</div>` +
-    (dis ? `<div class="warn">сначала примите ответ (кнопка «✅ Принять») — отметка «Проверено — внести» действует только у принятого или исправленного ответа</div>` : "") +
+    (a.pending_reason ? `<div class="warn">Завершите ответ перед внесением правки. Прежнюю отметку можно снять.</div>` :
+      dis ? `<div class="warn">сначала примите ответ (кнопка «✅ Принять») — отметка «Проверено — внести» действует только у принятого или исправленного ответа</div>` : "") +
     (a.unchecked_shall ? `<div class="warn">реквизиты «стало» проверены не полностью — по отметке правка не внесётся, только вручную</div>` : "") +
     (a.checks_failed_note ? `<div class="warn">проверка ответа не выполнена из-за сбоя программы — по отметке правка не внесётся, только вручную (запустите перепроверку ещё раз)</div>` : "") +
     (viewFail ? `<div class="warn">⚠ не удалось проверить «стало» перед записью: ${esc(viewFail)}</div>` : "") +
-    toks.map(t => `<label style="display:inline-block;margin-right:12px"><input type="checkbox" data-force="${esc(t)}" ${forceOn(a, t) ? "checked" : ""}${dis ? " disabled" : ""}> внести в ${t === "*" ? "все тома" : "том " + esc(t)}</label>` +
+    toks.map(t => `<label style="display:inline-block;margin-right:12px"><input type="checkbox" data-force="${esc(t)}" ${forceOn(a, t) ? "checked" : ""}${dis || (a.pending_reason&&!forceOn(a,t)) ? " disabled" : ""}> внести в ${t === "*" ? "все тома" : "том " + esc(t)}</label>` +
                   (t === "*" ? "" : placeholderWarn(forcePlaceholders(a, t), forceShall(a, t), (a.force_blocked || {})[t]))).join("") +
     (toks.length === 1 && toks[0] === "*" ? placeholderWarn(forcePlaceholders(a, "*"), String(a.edit_shall || ""), (a.force_blocked || {})["*"]) : "");
 }
@@ -1924,11 +1929,13 @@ function showAns(i) {
   const ta = (id, v, rows) => `<textarea id="${id}" rows="${rows}" style="width:100%">${esc(v||"")}</textarea>`;
   $("ansDetail").innerHTML = `
     <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${(a.target_volumes||[]).length > 1 ? ` <span class="mut">· тома: ${esc(a.target_volumes.join(", "))}</span>` : (a.oos_volume ? ` <span class="mut">· том: ${esc(a.oos_volume)}</span>` : "")}
-      <span class="badge ${flagCls(a)}">${esc(answerStatusName(a.status))}${flagged(a) ? " · ⚠ " + esc(a.review_flags.map(v=>v.replace(/^⚠\s*/,"")).join(" · ")) : ""}</span></h3>
+      <span class="badge ${flagCls(a)}">${a.pending_reason&&a.status!=="rejected"?"Ответ не готов":esc(answerStatusName(a.status))}${flagged(a) ? " · ⚠ " + esc(a.review_flags.map(v=>v.replace(/^⚠\s*/,"")).join(" · ")) : ""}</span></h3>
     ${a.flags_stale ? `<div class="nextAction"><b>Нужна повторная проверка.</b> Сохраните изменения и проверьте размещение. Если том ещё не загружен, добавьте его во вкладке «Выгрузка».
       <button class="sec" onclick="checkPlacement()">Проверить размещение правок</button></div>` : ""}
     ${flagged(a) ? `<div class="warn">⚠ Пометки проверки (так же помечено в сдаточных документах; «Принять все» такой ответ не принимает): ${esc(a.review_flags.join("; "))}.</div>` : ""}
-    ${flagged(a) ? `<div class="nextAction"><b>${a.status==="accepted" ? "Текст принят. Остались вопросы к выпуску." : "Перед согласованием"}</b> Сверьте «${esc(a.review_flags[0])}» с источником. После исправления проверьте размещение правки.</div>` : ""}
+    ${a.pending_reason&&a.status!=="rejected"?`<div class="nextAction"><b>Замечание открыто.</b> Нужно ${esc(a.pending_reason)}.
+      ${["accepted","edited"].includes(a.status)?"В истории есть прежнее решение. Текущий текст нельзя включить в сверенный комплект.":""}</div>` :
+      flagged(a) ? `<div class="nextAction"><b>${a.status==="accepted" ? "Текст принят. Остались вопросы к выпуску." : "Перед согласованием"}</b> Сверьте «${esc(a.review_flags[0])}» с источником. После исправления проверьте размещение правки.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>
     ${a.needs_ai && a.error ? `<div class="warn">ПРИЧИНА ОТКАЗА ИИ: ${esc(a.error)}</div>` : ""}
     ${a.ai_fallback ? `<div class="warn">Ответ дал запасной ИИ: ${esc(a.ai_model)} — ${esc(a.ai_fallback)}</div>` : (a.ai_model ? `<div class="mut">Ответ ИИ: ${esc(a.ai_model)}</div>` : "")}
@@ -1976,7 +1983,7 @@ function showAns(i) {
     ${((window._placeCands||{})[String(a.number)]||[]).length ? `<div class="warn">Программа предлагает место для этой правки — проверьте и подтвердите кнопкой. «Принять место»: найденный абзац тома станет «было» и при записи заменится текстом правки. «Вставить после заголовка»: текст правки встанет сразу после заголовка пункта, прежний текст пункта останется — проверьте, нет ли противоречия.</div>` +
       candAnswerWarn(a) +
       (window._placeCands[String(a.number)]).map((c, j) => `<div style="margin:2px 0;padding:4px 6px;border-left:3px solid #c90">
-        ${a.status==="draft"||a.status==="rejected" ? `<div class="msg">Том ${esc(c.volume)}. Чтобы выбрать место, сначала примите ответ.</div>` :
+        ${a.pending_reason||a.status==="draft"||a.status==="rejected" ? `<div class="msg">Том ${esc(c.volume)}. Чтобы выбрать место, сначала завершите и примите ответ.</div>` :
         `<button class="act" data-placecand="${j}" style="padding:1px 8px">${c.mode === "insert" ? `✔ Вставить после заголовка п. ${esc(c.heading)} (том ${esc(c.volume)})` : `✔ Принять место (том ${esc(c.volume)}, сходство ${candPct(c)} %)`}</button>`}
         ${candScoreWarn(c)}${candBody(c)}</div>`).join("") : ""}
     ${(a.edit_was_candidates||[]).length ? `<div class="mut">Похожие фрагменты тома (выберите дословное «было»):</div>` +
@@ -1995,10 +2002,13 @@ function showAns(i) {
     ${veEditor(a)}
     <label>ПРИЛОЖИТЬ (документы через «;»): <input type="text" id="edAtt" value="${esc((a.attachments||[]).join("; "))}" style="width:100%"></label>
     <label>НЕ ХВАТАЕТ ДАННЫХ: <input type="text" id="edMiss" value="${esc(a.missing_data)}" style="width:100%"></label>
+    ${a.pending_reason?`<div class="nextAction" role="status"><b>До согласования нужно ${esc(a.pending_reason)}.</b>
+      Сохраните изменения. Если нужны документы, добавьте их к этому номеру на вкладке «Загрузка» и повторите поиск.
+      После сверки с источником обновите ответ и перечень недостающих данных.</div>`:""}
     <div style="margin-top:8px">
       <button class="act" onclick="saveAnsEdit()">💾 Сохранить правку</button>
       <button class="sec" onclick="resetAnsEdit()">Отменить ввод</button>
-      <button class="act" onclick="decideSel('accepted')" ${a.needs_ai || a.flags_stale || a.checks_failed_note || !(a.answer||"").trim() || a.status==="accepted" ? "disabled" : ""}>✅ Принять</button>
+      <button class="act" onclick="decideSel('accepted')" ${a.pending_reason || a.needs_ai || a.flags_stale || a.checks_failed_note || !(a.answer||"").trim() || a.status==="accepted" ? "disabled" : ""}>✅ Принять</button>
       <button class="sec" onclick="decideSel('rejected')">✖ Отклонить</button>
     </div>
     <div id="ansSaveWarn">${saveWarnHtml((window._saveWarn||{})[String(a.number)])}</div>
@@ -2303,6 +2313,8 @@ async function decideSel(status) {
   if (!answerCurrent(a) || !answerCanLeave()) return;
   if (status==="accepted" && (a.needs_ai || !(a.answer||"").trim()))
     return toast("Сначала напишите и сохраните ответ.", true);
+  if (status==="accepted" && a.pending_reason)
+    return toast("До согласования нужно "+a.pending_reason+".",true);
   if (status==="accepted" && (a.flags_stale || a.checks_failed_note))
     return toast(a.checks_failed_note || "Пометки устарели. Нажмите «Проверить размещение правок».", true);
   // принять ответ с пометками можно только осознанно: пометки остаются в сдаточных документах (Т8, C3);

@@ -86,18 +86,27 @@ def _read_raw(*, strict=False) -> list[dict]:
     return out
 
 
-def _load_cached() -> tuple[list[dict], list[set]]:
-    """(records, предвычисленные токены замечаний); перечитывается лишь при
-    изменении файла (mtime/size). Возвращаемые списки — НЕ мутировать."""
+def _snapshot() -> dict:
+    """История для сверки решений и пригодные примеры для обоих видов поиска.
+
+    Фильтруем один раз при чтении очередной редакции, до расчёта эмбеддингов.
+    При этом старый файл не переписываем и не снимаем ручные отзывы.
+    """
     p = _store_path()
     with _RECORDS_LOCK:
         sig = _file_sig(p)
-        if _RECORDS_CACHE["sig"] == sig:
-            return _RECORDS_CACHE["records"], _RECORDS_CACHE["tokens"]
-        records = _read_raw()
-        tokens = [_tokens(r.get("remark", "")) for r in records]
-        _RECORDS_CACHE.update(sig=sig, records=records, tokens=tokens)
-    return records, tokens
+        if _RECORDS_CACHE["sig"] != sig:
+            history = _read_raw()
+            records = [_example(r) for r in history if _active(r)]
+            tokens = [_tokens(r.get("remark", "")) for r in records]
+            _RECORDS_CACHE.update(sig=sig, history=history, records=records, tokens=tokens)
+        return _RECORDS_CACHE.copy()
+
+
+def _load_cached() -> tuple[list[dict], list[set]]:
+    """Готовые примеры и их токены. Списки используются также кэшем векторов."""
+    snapshot = _snapshot()
+    return snapshot["records"], snapshot["tokens"]
 
 
 def _invalidate_cache() -> None:
@@ -149,14 +158,10 @@ def _semantic_similar(remark_text: str, *, k: int, exclude_project: str | None,
     from ..index.embeddings import Embedder
     vecs = _kb_vectors(records, cfg)
     qv = Embedder(cfg).embed([remark_text])[0]
-    if _load_cached()[0] is not records:
-        return None  # За время вычисления изменились решения. Повторить лексический поиск по свежим записям.
     sims = vecs @ qv  # векторы нормированы → dot = cosine
     rt_low = (remark_text or "").strip().lower()
     scored: list[tuple[float, dict]] = []
     for r, s in zip(records, sims):
-        if not _active(r):
-            continue  # отозванный ответ не подсказываем
         if exclude_project and r.get("project") == exclude_project:
             continue
         if r.get("remark", "").strip().lower() == rt_low:
@@ -169,15 +174,41 @@ def _semantic_similar(remark_text: str, *, k: int, exclude_project: str | None,
         rr = dict(r)
         rr["score"] = round(score, 3)
         out.append(rr)
-    return out
+    # Решение могло измениться во время расчёта или сортировки.
+    # В этом случае лексический поиск получит новую редакцию.
+    return out if _load_cached()[0] is records else None
+
+
+def example_ready(row: dict) -> bool:
+    """Готовность содержания для памяти и обучения, независимо от режима отбора."""
+    from ..output.answer_pending import pending_reason
+    from ..output.answers_table import has_prefix, source_warning
+    from ..output.common import final_answer_text
+    from ..pipeline.block1_answers import ready_state
+    text = final_answer_text(row)
+    if not text or has_prefix(text.upper()) or row.get("not_ready") or row.get("answer_overclaims"):
+        return False
+    if row.get("needs_ai") or row.get("flags_stale") or row.get("checks_failed") or row.get("error"):
+        return False
+    # У ранних ручных примеров нет поля sources. Проверяем явное отсутствие опоры.
+    return not (source_warning(row) or pending_reason(row) or ready_state(row)["incomplete"])
+
+
+def _usable(row: dict) -> bool:
+    return row.get("status", "accepted") in ("accepted", "edited") and example_ready(row)
 
 
 def _active(record: dict) -> bool:
-    return not record.get("retracted") and not record.get("suspended")
+    return not record.get("retracted") and not record.get("suspended") and _usable(record)
+
+
+def _example(record: dict) -> dict:
+    from ..output.common import final_answer_text
+    return dict(record, answer=final_answer_text(record))
 
 
 def kb_size() -> int:
-    return sum(_active(r) for r in _load_cached()[0])
+    return len(_load_cached()[0])
 
 
 def _iter_records() -> list[dict]:
@@ -225,11 +256,15 @@ def _update(project, items, *, decisions=None, add=True):
     """При синхронизации невошедшие в items номера из decisions остаются в истории.
     Только проверенное решение вправе снять приостановку, в том числе после перезапуска.
     """
+    from ..output.common import final_answer_text
     prepared = {}
     for it in items:
         number = str(it.get("number", ""))
+        if not _usable(it):
+            prepared.pop(number, None)
+            continue
         remark = (it.get("remark") or "").strip()
-        answer = (it.get("answer") or "").strip()
+        answer = final_answer_text(it)
         if remark and answer:
             prepared[number] = dict(remark=remark, answer=answer,
                                     correction=it.get("correction", ""), section=it.get("section", ""))
@@ -280,8 +315,11 @@ def _update(project, items, *, decisions=None, add=True):
 
 
 def record_one(*, remark: str, answer: str, correction: str = "", section: str = "",
-               project: str = "", number: str | int = "") -> bool:
+               project: str = "", number: str | int = "", decision: dict | None = None) -> bool:
     """Добавить одну пару (замечание→ответ) в базу. Дедуп по (project, number)."""
+    from ..output.common import final_answer_text
+    if decision is not None and (not _usable(decision) or final_answer_text(decision) != answer.strip()):
+        return False
     return bool(record_many(project, [dict(number=number, remark=remark, answer=answer,
                                            correction=correction, section=section)]))
 
@@ -298,12 +336,11 @@ def sync_decisions(project: str, previous: list[dict], current: list[dict]) -> i
     """
     if not _store_path().exists():
         return 0
-    from ..output.common import final_answer_text
     from ..output.source_review import current_source_problems
     from ..pipeline.volumes import checks_failed
 
     with _write_lock():
-        existing = _by_number(project, _load_cached()[0])
+        existing = _by_number(project, _snapshot()["history"])
         if not existing:
             return 0
         prior = {str(a.get("number", "")): a for a in previous}
@@ -315,8 +352,7 @@ def sync_decisions(project: str, previous: list[dict], current: list[dict]) -> i
             if number not in numbers:
                 continue
             approved = (counts[number] == 1 and a.get("status") in ("accepted", "edited")
-                        and not (a.get("flags_stale") or a.get("needs_ai") or a.get("error")
-                                 or checks_failed(a)) and final_answer_text(a))
+                        and _usable(a) and not checks_failed(a))
             if not approved:
                 if all(r.get("suspended") for r in existing[number]):
                     numbers.discard(number)
@@ -343,7 +379,7 @@ def record_accepted(project: str) -> int:
         try:
             if len(numbers) != len(rows):
                 raise ValueError("Повторяющиеся номера замечаний. Проверьте ответы перед обучением.")
-            accepted = checked_answers(project, data)
+            accepted = [a for a in checked_answers(project, data) if _usable(a)]
         except ValueError:
             sync_decisions(project, [], rows)
             raise
@@ -392,8 +428,7 @@ def _set_retracted(project: str, number: str | int, value: bool) -> bool:
 def list_kb(include_retracted: bool = True) -> list[dict]:
     """Записи для управления с независимыми признаками retracted и suspended.
     Новые — сверху (по ts). Возвращаемые dict — копии, мутировать безопасно."""
-    out = [dict(r) for r in _read_raw()
-           if include_retracted or _active(r)]
+    out = [dict(r) for r in _read_raw()] if include_retracted else [dict(r) for r in _load_cached()[0]]
     out.sort(key=lambda r: r.get("ts", ""), reverse=True)
     return out
 
@@ -423,8 +458,6 @@ def similar_past(remark_text: str, *, k: int = 2, exclude_project: str | None = 
     records, tokens = _load_cached()  # токены замечаний предвычислены один раз
     scored: list[tuple[float, dict]] = []
     for r, d in zip(records, tokens):
-        if not _active(r):
-            continue  # отозванный ответ не подсказываем
         if exclude_project and r.get("project") == exclude_project:
             continue
         if r.get("remark", "").strip().lower() == rt_low:
@@ -443,7 +476,8 @@ def similar_past(remark_text: str, *, k: int = 2, exclude_project: str | None = 
         rr = dict(r)
         rr["score"] = round(score, 3)
         out.append(rr)
-    return out
+    # После отзыва согласования параллельным запросом пропускаем эту подсказку.
+    return out if _load_cached()[0] is records else []
 
 
 def fewshot_block(remark_text: str, *, k: int = 2, exclude_project: str | None = None,

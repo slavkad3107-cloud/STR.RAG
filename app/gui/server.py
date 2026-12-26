@@ -734,6 +734,7 @@ def _verify_card(body, data, number):
 
 
 def api_answers(q, body):
+    from pmoos.output.answer_pending import pending_reason
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers
     from pmoos.output.answers_table import review_flags, ready_info, source_warning
     out = []
@@ -810,6 +811,7 @@ def api_answers(q, body):
                # с пометками спрашивает подтверждение (перекрёстная проверка Т8)
                "review_flags": review_flags(a, any_status=True),
                "correction_warning": a.get("_corr_unapplied") or "",
+               "pending_reason": pending_reason(a),
                "not_ready": bool(not_ready),
                "not_ready_reason": why if not_ready else "",
                # тома, куда идёт правка по тому, а не верхнее «стало» (Т9, п. 1: предупреждение в карточке)
@@ -862,6 +864,7 @@ def api_missing_docs(q, body):
     """Дозагрузка по ответам, включая текущие предложения и прерванные запросы."""
     from pmoos.pipeline import block1_answers as B, reask
     from pmoos.pipeline.supplement_index import inventory
+    from pmoos.output.answer_pending import missing_text, pending_reason
     p = q["project"]
     with B._ANSWERS_LOCK:
         data = B.load_answers(p) or {}
@@ -871,14 +874,15 @@ def api_missing_docs(q, body):
     for a in data.get("answers", []):
         n = str(a.get("number"))
         att = [str(x) for x in (a.get("attachments") or []) if str(x).strip()]
-        miss = str(a.get("missing_data") or "").strip()
+        miss = missing_text(a)
+        task = pending_reason(a)
         ans = str(a.get("user_answer") or a.get("answer") or "")
-        need = ans.lstrip().lower().startswith("требуется")
+        need = ans.lstrip().lower().startswith("требуется") or bool(not miss and task)
         if not (att or miss or need or n in loaded or n in jobs):
             continue
         files = sorted(loaded.get(n, []))
         items.append({"number": n, "remark": (a.get("remark") or "")[:160], "status": a.get("status"),
-                      "attachments": att, "missing_data": miss, "requires": need,
+                      "attachments": att, "missing_data": miss, "requires": need, "pending_reason": task,
                       "loaded": files, "revision": reask.revision(a, files), "proposal": jobs.get(n),
                       "previous_job": a.get("reask_from") if a.get("status") == "draft" else None})
     return {"items": items, "total": len(items), "warnings": warnings, "running": B.answers_running(p),
@@ -1018,11 +1022,13 @@ def _check_force_targets(a, changes):
 
 
 def _require_force(project, a):
+    from pmoos.pipeline.block1_answers import _require_final_text
     from pmoos.output.source_review import require_current_sources
     st, number = a.get("status"), a.get("number")
     if st not in ("accepted", "edited") or a.get("needs_ai") or a.get("error"):
         raise ValueError(f"ответ №{number} {'отклонён' if st == 'rejected' else 'ещё не принят'} — сначала примите "
                          "ответ (кнопка «Принять»), затем поставьте отметку «Проверено — внести».")
+    _require_final_text(a)
     require_current_sources(project, [a])
 
 
@@ -1483,6 +1489,7 @@ def api_decide(q, body):
     review_flags пуст); пометки считаются без скидки на статус (any_status)."""
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, answer_by_number, load_answers, set_decisions
     from pmoos.output.answers_table import review_flags
+    from pmoos.output.answer_pending import pending_reason
     requested = body.get("numbers") or []
     if not isinstance(requested, list) or any(n is None or not str(n).strip() for n in requested):
         raise ValueError("Укажите номера замечаний.")
@@ -1526,6 +1533,12 @@ def api_decide(q, body):
                                                       fields={"answer": body["user_answer"]}), raw),
                             count=1, message="Правка сохранена. Проверьте пометки перед согласованием.")
             status = str(a.get("status") or "proposed")
+            reason = pending_reason(a) if st == "accepted" and not (bulk and status != "proposed") else ""
+            if reason:
+                if bulk:
+                    kept.append(n)
+                    continue
+                raise ValueError(f"№{n}. До согласования нужно {reason}.")
             if bulk and st == "accepted" and (status == "draft" or
                                                (status == "proposed" and "source_history" in raw)):
                 kept.append(n)
