@@ -492,7 +492,34 @@ def _polarity(text):
         yield key, negative
 
 
-def check_values(sources, answer, correction, shall, volume_edits, target_files=(), remark=""):
+def _statements(text):
+    plain = _plain(text).casefold().rstrip(".")
+    yield plain
+    for sub in re.split(r"(?<=[.!?;])\s+|\n+", text):
+        phrase = _plain(sub).casefold().rstrip(".;")
+        if phrase and phrase != plain:
+            yield phrase
+
+
+def _opposites(text, snippets, individual):
+    def clauses(value):
+        return _statements(value) if individual else [_plain(value).casefold().rstrip(".")]
+    statements = {s for snippet in snippets for s in clauses(snippet)}
+    for statement in clauses(text):
+        if statement in statements:
+            continue
+        for before, after in (("отсутствуют", "присутствуют"), ("отсутствует", "присутствует"),
+                              ("не согласованы", "согласованы"), ("не согласовано", "согласовано"),
+                              ("не согласована", "согласована"), ("не согласован", "согласован"),
+                              ("не превышает", "превышает"), ("не превышают", "превышают")):
+            opposite = statement.replace(before, after) if before in statement else statement.replace(after, before)
+            if opposite != statement and opposite in statements:
+                yield statement
+                break
+
+
+def check_values(sources, answer, correction, shall, volume_edits, target_files=(), remark="", *,
+                 individual=False, paragraphs=""):
     """Точное совпадение цитаты не гарантирует, что в ответ перенесено её число."""
     from .volumes import unsupported_numbers
     from .source_dates import check_dates
@@ -594,20 +621,22 @@ def check_values(sources, answer, correction, shall, volume_edits, target_files=
                     if _conflict(local_roles, role, key):
                         missing[f"{prefix} — {name} {raw}"] = None
         if only_target:
-            issues.append(f"{label}. Только в исправляемом томе найдены значения "
-                          + ", ".join(dict.fromkeys(only_target)) + ". Нужен независимый источник.")
+            values = list(dict.fromkeys(only_target))
+            for value in (values if individual else [", ".join(values)]):
+                issues.append(f"{label}. Только в исправляемом томе найдены значения "
+                              + value + ". Нужен независимый источник.")
         # Простые явные инверсии одного и того же высказывания.
-        statement = _plain(text).casefold().rstrip(".")
-        statements = {_plain(s).casefold().rstrip(".") for s in snippets}
-        for before, after in (("отсутствуют", "присутствуют"), ("отсутствует", "присутствует"),
-                              ("не превышает", "превышает"), ("не превышают", "превышают")):
-            opposite = statement.replace(before, after) if before in statement else statement.replace(after, before)
-            if opposite != statement and opposite in statements and statement not in statements:
-                issues.append(f"{label}. Утверждение противоположно цитате. Проверьте отрицание.")
+        marked = paragraphs if paragraphs and label == "Стало" else text
+        for statement in _opposites(marked, snippets, individual):
+            detail = f" «{statement[:160]}»" if individual else ""
+            issues.append(f"{label}. Утверждение противоположно цитате. Проверьте отрицание.{detail}")
+            if not individual:
                 break
         if missing:
-            issues.append(f"{label}. По выбранным цитатам не подтверждены значения "
-                          + ", ".join(list(missing)[:6]) + ".")
+            # В окне достаточно первых примеров. Для разницы двух редакций
+            # нужны отдельные значения, в том числе за границей видимого списка.
+            for value in (missing if individual else [", ".join(list(missing)[:6])]):
+                issues.append(f"{label}. По выбранным цитатам не подтверждены значения " + value + ".")
     issues.extend(diagnose(sources, answer, correction, shall, volume_edits, target_files, remark))
     return list(dict.fromkeys(issues))
 

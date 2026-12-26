@@ -80,11 +80,16 @@ def _evidence(token, rows, proposed, keys, ambiguous, missing):
             evidence["reason"] = "Строка не привязана к текущему ответу. Сформируйте раздел заново."
         elif kind in ("manual", "auto") and item["filename"]:
             if kind == "manual":
+                from .word_targets import consistent
                 if (item["source"] != "returned" or comp.get("accepted") is not True
+                        or not consistent(row.get("target"), comp)
                         or comp.get("match") is not True):
                     evidence["reason"] = "В файле для выдачи ручная правка не подтверждена."
                     return evidence
                 before, after = comp.get("before"), comp.get("after")
+                if comp.get("fragments"):
+                    evidence["fragments"] = comp["fragments"]
+                    evidence["proposed"] = after
                 evidence["place"] = comp.get("place") or evidence["place"]
             else:
                 if row.get("verified") is not True or row.get("mode") not in ("replace", "insert"):
@@ -185,6 +190,10 @@ def evaluate(data, rep, files, excluded, context, checked_sources, current, avai
         parts = [_evidence(t, assigned[n][t], proposed.get(t, ""), accepted.get(n),
                            tokens[t] > 1, t in absent[n]) for t in required]
         proof = [(v["stamp"], r["review"]["revision"]) for entries in assigned[n].values() for v, r, _ in entries]
+        for part in parts:
+            if part["kind"] == "manual":
+                from .word_targets import content_issues
+                flags.extend(content_issues(a, part))
         bases[n] = _digest([rep["review_release"], context, a, sources, parts, proof])
         rows = [r for entries in assigned[n].values() for _, r, _ in entries]
         titles = table.issue_attachment_titles(a, rows)

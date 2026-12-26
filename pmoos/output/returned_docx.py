@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from ..paths import check_directory, project_paths
+from . import word_targets
 from .docx_writer import _atomic_save, _file_key
 from .manual_review import STALE, _checked, _digest, _path, _read, _validate_note
 
@@ -70,11 +71,7 @@ def _read_state(folder, release, vol):
                 or not re.fullmatch("[0-9a-f]{32}", record["revision"])
                 or not isinstance(record["targets"], dict) or not isinstance(record["events"], list)):
             raise ValueError
-        for ri, target in record["targets"].items():
-            if (not ri.isdecimal() or vol["rows"][int(ri)]["mode"] != "manual"
-                    or type(target["index"]) is not int or target["index"] < 0
-                    or any(not isinstance(target[k], str) for k in ("place", "before", "after"))):
-                raise ValueError
+        word_targets.validate(record["targets"], vol["rows"])
         result = record.get("result")
         if result:
             if (not re.fullmatch("[0-9a-f]{32}", result["id"])
@@ -82,8 +79,9 @@ def _read_state(folder, release, vol):
                     or result["targets_key"] != _digest(record["targets"])
                     or not re.fullmatch("[0-9a-f]{64}", result["sha256"])):
                 raise ValueError
-            for row, item in zip(vol["rows"], result["rows"]):
+            for ri, (row, item) in enumerate(zip(vol["rows"], result["rows"])):
                 if (type(item["match"]) is not bool or type(item["accepted"]) is not bool
+                        or not word_targets.consistent(record["targets"].get(str(ri)), item)
                         or (item["match"] and row["mode"] != "manual")
                         or (item["accepted"] and (not item["match"] or not item["comment"].strip()))):
                     raise ValueError
@@ -256,8 +254,12 @@ def _plan(vol):
     for row in vol["rows"]:
         copy = dict(row)
         copy.pop("_target_index", None)
-        target = row.get("target")
-        if target:
+        copy.pop("_sites", None)
+        sites = word_targets.items(row.get("target"))
+        if len(sites) > 1:
+            copy["_sites"] = sites
+        elif sites:
+            target = sites[0]
             copy.update(was=target["before"], shall=target["after"], _target_index=target["index"])
         result.append(copy)
     return result
@@ -320,11 +322,8 @@ def _choose(project, body, vol, state, folder, src):
     from .docx_compare import text_blocks
     ri = _row(vol, body)
     action = body["action"]
-    evt = dict(action=action, row=ri, number=body["number"])
-    if action == "clear":
-        if not state["targets"].pop(str(ri), None):
-            raise ValueError(CHANGED)
-    else:
+    target = None
+    if action != "clear":
         blocks = text_blocks(src)
         if action == "search":
             return _search(blocks, body)
@@ -336,14 +335,14 @@ def _choose(project, body, vol, state, folder, src):
             raise ValueError("Укажите текст одного абзаца до 32 000 знаков без переносов строк.")
         if after.strip() == before.strip():
             raise ValueError("Текст не изменился. Введите исправленный вариант абзаца.")
-        if any(t["index"] == index for key, t in state["targets"].items() if key != str(ri)):
-            raise ValueError("Для этого абзаца уже есть задание в другом замечании. Сверьте оба замечания.")
         target = dict(index=index, place=blocks[index][0], before=before, after=after)
-        old = state["targets"].get(str(ri), {})
-        if all(old.get(k) == v for k, v in target.items()):
-            raise ValueError("Это задание уже сохранено.")
         target.update(_surroundings(blocks, index))
-        state["targets"][str(ri)] = evt["target"] = target
+    original = body.get("target_index")
+    word_targets.change(state["targets"], ri, action, original, target)
+    evt = dict(action="target" if str(ri) in state["targets"] else "clear", row=ri, number=body["number"],
+               operation=action, target_index=original)
+    if evt["action"] == "target":
+        evt["target"] = state["targets"][str(ri)]
     previous = state.pop("result", None)
     if previous:
         evt["superseded"] = previous["id"]
@@ -372,6 +371,7 @@ def _draft(src, dst, plan, *, marked=False):
     from .docx_compare import compare_docx
 
     w = _W
+    plan = list(word_targets.flatten(plan))
     targets = [row for row in plan if "_target_index" in row]
     if not targets:
         raise ValueError("Сначала выберите абзац и сохраните исправленный текст в карточке.")
@@ -536,7 +536,6 @@ def _copy(project, body, folder, state, vol, src):
 
 
 def _upload(project, body, raw, rep, vol, folder, state, src):
-    from .docx_compare import compare_docx
     name = body.get("name")
     if (not isinstance(name, str) or Path(name).name != name or not name.lower().endswith(".docx")
             or name.startswith("~$") or len(name) > 255 or any(ord(c) < 32 for c in name)):
@@ -552,7 +551,7 @@ def _upload(project, body, raw, rep, vol, folder, state, src):
             raise ValueError("Эта редакция уже сверена. Прежние решения сохранены.")
         _check_archive(incoming)
         _check_return_origin(project, rep, vol, incoming)
-        checked = compare_docx(src, incoming, _plan(vol))
+        checked = word_targets.compare(src, incoming, _plan(vol))
         if not checked["changes"]:
             raise ValueError("Текст не изменился. Проверьте, что выбрана исправленная копия.")
         for item in checked["rows"]:
@@ -574,7 +573,7 @@ def process(project, body, raw=None):
     action = body.get("action")
     if action in ("copy", "open", "draft", "marked", "history", "history_open"):
         return _copy(project, body, folder, state, vol, src)
-    if action in ("search", "target", "clear"):
+    if action in ("search", "target", "append", "clear"):
         return _choose(project, body, vol, state, folder, src)
     if action not in ("accept", "revoke"):
         raise ValueError("Неизвестное действие со сверкой Word.")

@@ -2768,7 +2768,7 @@ function bindReturnVolume(view,selected) {
     view.returnVi=vi;
     const controls=view.returnControls={};
     const current=()=>returnCurrent(view) && view.returnControls===controls;
-    const ret=v.returned||{}, targets=(v.rows||[]).filter(r=>r.target).length;
+    const ret=v.returned||{}, targets=(v.rows||[]).reduce((n,r)=>n+wordPlaces(r.target).length,0);
     const available=returnAvailable(view,v), disabled=available?"":"disabled";
     const loaded=!!(ret.name && ret.revision), checked=loaded && !ret.warning && !ret.broken;
     const manual=(v.rows||[]).some(r=>r.mode==="manual");
@@ -2916,10 +2916,13 @@ function bindReturnVolume(view,selected) {
   select.onchange=()=>{draw();if(returnCurrent(view)) view.draw();};
   draw();
 }
+function wordPlaces(target){
+  return target?(target.items||[target]):[];
+}
 function returnBadge(x) {
   if(x.r.mode!=="manual") return "—";
   const c=x.r.comparison;
-  if(!c) return x.r.target?"Уточнён абзац":"—";
+  if(!c) return x.r.target?(x.r.target.items?"Выбрано мест · "+x.r.target.items.length:"Уточнён абзац"):"—";
   const state=c.accepted?"accepted":c.match?"match":"missing";
   const text=c.accepted?"Принято":c.match?"Совпадение":"Не подтверждено";
   return `<button class="reviewState returnState ${state}" data-inspect="${x.vi},${x.ri}">${text}</button>
@@ -3112,9 +3115,10 @@ function inspectChange(vi,ri) {
     <div class="reviewBtns">${r.shall?'<button class="sec" id="copyChange">Скопировать текст правки</button>':""}
     ${v.output_path?'<button class="sec" id="openResult">Открыть Word</button>':""}</div>
     ${v.output_path?'<p class="msg">Файл комплекта предназначен для просмотра. Рабочую копию создайте в блоке «Сверка исправленного Word».</p>':""}
-    ${target?`<h3>Задание для рабочей копии</h3><div class="msg">${esc(target.place)}</div>
-      <p class="reviewText">${esc(target.before)}</p><p class="reviewText next">${esc(target.after)}</p>`:""}
-    ${canTarget?`<button class="sec" id="returnTarget">Уточнить абзац и текст</button>
+    ${target?`<h3>Задание для рабочей копии · мест ${wordPlaces(target).length}</h3>
+      ${wordPlaces(target).map(t=>`<div class="msg">${esc(t.place)}</div>
+      <p class="reviewText">${esc(t.before)}</p><p class="reviewText next">${esc(t.after)}</p>`).join("")}`:""}
+    ${canTarget?`<button class="sec" id="returnTarget">${target?"Уточнить или добавить место":"Уточнить абзац и текст"}</button>
       ${ret.name?'<div class="msg">Изменение задания сбросит сверку и решения по этому тому. Копия останется в истории.</div>':""}`:""}
     <h3>Источники</h3><p>${esc((r.sources||[]).join("\n")||"Нет привязанных источников")}</p>
     ${r.attachments?.length?`<p><b>Приложить</b> · ${esc(r.attachments.join("; "))}</p>`:""}
@@ -3126,8 +3130,9 @@ function inspectChange(vi,ri) {
       <div class="msg">${esc(ret.name)} · ${esc(c.place||"Место не определено")}</div>
       <b>${c.accepted?"Принято после сверки":c.match?"Совпадение найдено. Проверьте текст.":"Совпадение не подтверждено"}</b>
       ${c.reason?`<div class="msg">${esc(c.reason)}</div>`:""}
-      <b>В выпущенном Word</b><p class="reviewText">${esc(c.before||"Фрагмент не определён")}</p>
-      <b>В исправленной копии</b><p class="reviewText ${c.match?"next":""}">${esc(c.after||"Фрагмент не определён")}</p>
+      ${(c.fragments||[c]).map(p=>`${c.fragments?`<h3>${esc(p.place||"Место не определено")}</h3><p class="${p.match?"msg":"warn"}">${esc(p.reason)}</p>`:""}
+      <b>В выпущенном Word</b><p class="reviewText">${esc(p.before||"Фрагмент не определён")}</p>
+      <b>В исправленной копии</b><p class="reviewText ${p.match?"next":""}">${esc(p.after||"Фрагмент не определён")}</p>`).join("")}
       ${c.comment?`<p><b>Комментарий к решению</b><br>${esc(c.comment)}</p>`:""}
       ${canDecide?`<label>${c.accepted?"Причина отзыва":"Что вы сверили"} · обязательно
         <textarea id="returnComment" maxlength="4000" rows="2" placeholder="${c.accepted?"Почему нужно пересмотреть решение":"Подтвердите место и содержание правки"}"></textarea></label>
@@ -4111,6 +4116,7 @@ function pollFail(e) {
 
 function chooseReturnTarget(view,x) {
   const {v,r,n,vi,ri}=x;
+  const saved=wordPlaces(r.target);
   if(!returnCurrent(view)||!returnAvailable(view,v)||view.returning||r.mode!=="manual") return;
   const dlg=document.createElement("dialog");
   dlg.className="reviewSheet";
@@ -4119,6 +4125,10 @@ function chooseReturnTarget(view,x) {
     <b>Точный абзац · № ${esc(n)} · ${esc(v.volume)}</b>
     <button class="sec" id="targetClose">К карточке</button></div>
     <p>${esc(r.remark||"")}</p>
+    ${saved.length?`<div class="nextAction"><b>Места для правки · ${saved.length}</b>
+      <div class="reviewBtns">${saved.map((t,i)=>`<button class="sec" id="savedPlace${i}">${esc(t.place)}</button>`).join("")}
+        <button class="sec" id="placeAdd">+ Ещё одно место</button></div>
+      <div class="msg">Новый абзац добавится к выбранным. Сверка и решение будут общими для всех мест в этом томе.</div></div>`:""}
     <div class="reviewContent">
     <article>
       <h3>1. Найдите место в рабочем Word</h3>
@@ -4147,7 +4157,7 @@ function chooseReturnTarget(view,x) {
       ${v.returned?.name?'<p class="nextAction">Изменение задания сбросит сверку и решения для этого тома. Файл останется в истории. Загрузите исправленную копию повторно.</p>':""}
       <p class="warn" role="alert" id="targetMessage"></p>
       <div class="reviewBtns"><button class="act" id="targetSave" disabled>Сохранить задание</button>
-      ${r.target?'<button class="sec" id="targetClear">Снять задание</button>':""}</div>
+      ${r.target?'<button class="sec" id="targetClear">Снять это место</button>':""}</div>
     </aside></div>`;
   document.body.appendChild(dlg);
   const el=id=>dlg.querySelector("#"+id);
@@ -4186,6 +4196,10 @@ function chooseReturnTarget(view,x) {
   function choose(hit,init) {
     if(locked||!active() || (dirty()&&!confirm("Выбрать другой абзац и отменить ввод?"))) return;
     selected=hit; showError("");
+    const existing=saved.find(t=>t.index===hit.index);
+    if(existing) init=existing.after;
+    el("targetSave").textContent=existing?"Обновить это место":saved.length?"Добавить место":"Сохранить задание";
+    if(el("targetClear"))el("targetClear").hidden=!existing;
     el("targetPlace").textContent=hit.place;
     el("targetPrev").textContent=hit.prev||"";
     el("targetNext").textContent=hit.next||"";
@@ -4195,6 +4209,16 @@ function chooseReturnTarget(view,x) {
     busy(false);
     if(init===undefined) text.focus();
   }
+  saved.forEach((t,i)=>{el("savedPlace"+i).onclick=()=>choose({...t,text:t.before},t.after);});
+  if(el("placeAdd"))el("placeAdd").onclick=()=>{
+    if(locked||!active()||(dirty()&&!confirm("Перейти к поиску без сохранения введённого текста?")))return;
+    selected=null;initial=text.value="";query.value="";
+    el("targetBefore").textContent=el("targetPrev").textContent=el("targetNext").textContent="";
+    el("targetPlace").textContent="Найдите и выберите ещё один абзац";
+    el("targetMatches").innerHTML="";el("targetHits").textContent="";el("targetMore").hidden=true;
+    el("targetClear").hidden=true;el("targetSave").textContent="Добавить место";
+    preview();busy(false);showError("");query.focus();
+  };
   async function search(more=false) {
     if(!active()||locked) return;
     const q=query.value.trim(),start=more&&last===q?cursor:0;
@@ -4227,24 +4251,28 @@ function chooseReturnTarget(view,x) {
     if(!removing && (!text.value.trim()||text.value.trim()===selected.text.trim()||/[\r\n]/.test(text.value))){
       showError("Введите исправленный текст одного абзаца без переноса строк.");text.focus();return;
     }
-    if((removing||v.returned?.name) && !confirm((removing?"Снять задание? ":"Сохранить новое задание? ")+
+    const existing=saved.find(t=>t.index===selected.index);
+    if(removing&&!existing)return;
+    if(!removing&&saved.length&&!existing)action="append";
+    if((removing||v.returned?.name) && !confirm((removing?"Снять задание «"+selected.place+"»? ":"Сохранить новое задание? ")+
         (v.returned?.name?"Прежняя сверка и решения этого тома будут сброшены.":""))) return;
     busy(true);showError("Сохраняю…");view.returning=true;
     try{
-      const data=await api("corr_return",{...args,action,index:selected.index,before:selected.text,after:text.value});
+      const location=existing&&saved.length>1?{target_index:existing.index}:{};
+      const data=await api("corr_return",{...args,action,...location,index:selected.index,before:selected.text,after:text.value});
       if(!active()) return;
       const rep=returnReport(data,view,vi);
       window._reviewFilter={...window._reviewFilter,returnVi:vi};
       close();renderCorrReport(rep);
-      toast(removing?"Задание снято.":"Задание сохранено. Подставьте выбранные правки в копию Word.");
+      toast(removing?"Задание снято.":"Задание сохранено. Выбрано мест · "+(saved.length+(existing?0:1))+". Подставьте правки в копию Word.");
       $("returnVolume")?.scrollIntoView({block:"center"});
     }catch(e){if(!closed)showError(returnError(e));}
     finally{view.returning=false;if(!closed)busy(false);}
   }
   el("targetSave").onclick=()=>submit("target");
   if(el("targetClear")) el("targetClear").onclick=()=>submit("clear");
-  if(r.target) choose({...r.target,text:r.target.before},r.target.after);
-  query.value=(r.target?.before||r.was||"").split(/[\r\n]/)[0].trim().slice(0,55);
+  if(saved.length) choose({...saved[0],text:saved[0].before},saved[0].after);
+  query.value=(saved[0]?.before||r.was||"").split(/[\r\n]/)[0].trim().slice(0,55);
   dlg.showModal();
   query.focus();query.select();
   if(query.value) search();

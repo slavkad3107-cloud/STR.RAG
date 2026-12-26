@@ -253,7 +253,9 @@ def export_review(project, body):
             pin = pins[0] if unique and len(pins) == 1 and vol.get("from_pdf", True) else {}
             ret = vol.get("returned") or {}
             cmp = row.get("comparison") or {}
-            target = row.get("target") or {}
+            from .word_targets import items, text as target_text
+            places = items(row.get("target"))
+            target = {key: target_text(places, key) for key in ("place", "before", "after")}
             decision = ("Принято" if cmp.get("accepted") else
                         "Отозвано" if cmp.get("decision_revision") else "Нет решения")
             values = [row["number"], vol["volume"], LABELS[rev["state"]], rev["note"],

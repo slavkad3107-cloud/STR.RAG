@@ -128,7 +128,10 @@ def _check_auto(book, paragraphs, blocks, changed, rows):
     if "word/comments.xml" in book.namelist():
         comments = _part(book, "word/comments.xml")
         for comment in comments.findall(_W + "comment"):
-            text = "".join(node.text or "" for node in comment.iter(_T))
+            # Первая строка содержит номер, следующая начинается с «было:».
+            # В старых комментариях w:t мог лежать прямо в w:comment.
+            heading = next(comment.iter(_P), comment)
+            text = "".join(node.text or "" for node in heading.iter(_T))
             m = re.match(r"\s*" + re.escape(writer._MARK_TEXT) + r"\s*№\s*(\S+)", text)
             if m:
                 marks[comment.get(_W + "id")] = m.group(1)
@@ -258,6 +261,7 @@ def _decisions(state, rows, checked):
              and current["matches"] == sum(x["match"] for x in checked["rows"])
              and checked["blocks"] == result["blocks"]
              and len(checked["rows"]) == len(rows) == len(result["rows"]))
+    from . import word_targets
     accepted = []
     for i, (row, item, check) in enumerate(zip(rows, result["rows"], checked["rows"])):
         event = decisions.get(i, {})
@@ -272,6 +276,10 @@ def _decisions(state, rows, checked):
             _require(row["mode"] == "manual" and check["match"] is True)
             _require(row["review"]["state"] != "blocked",
                      f"Для правки №{row['number']} в разборе отмечено «Нужны данные».")
+            _require(word_targets.consistent(row.get("target"), check))
+            if check.get("fragments"):
+                accepted.extend(check["fragments"])
+                continue
             if row.get("target"):
                 _require(all(row["target"][key] == check[key] for key in ("place", "before", "after")))
             accepted.append(check)
@@ -301,9 +309,9 @@ def _verified_return(project, rep, vi, vol, src):
     dst = returned._returned_file(folder, result)
     returned._check_archive(dst)
     returned._check_return_origin(project, rep, vol, dst)
-    checked = compare.compare_docx(src, dst, returned._plan(vol))
+    checked = returned.word_targets.compare(src, dst, returned._plan(vol))
     accepted = _decisions(state, rows, checked)
-    _require(info["accepted"] == info["matches"] == len(accepted))
+    _require(info["accepted"] == info["matches"] == sum(x["match"] for x in checked["rows"]))
     _check_parts(src, dst, accepted, [r for r in rows if _auto(r)])
     _require(returned._read_state(folder, release, vol) == state)
     return returned._returned_file(folder, result), result["sha256"]
