@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -197,7 +198,91 @@ def _date_from_name(filename: str) -> str | None:
     return None
 
 
-def analyze_versions(project: str, *, object_type: str = "площадной") -> dict[str, Any]:
+_versions_lock = threading.RLock()
+
+
+def _read_versions(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise ValueError("Не удалось прочитать реестр редакций. Проверьте копию объекта.") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("groups"), dict):
+        raise ValueError("Нарушена структура реестра редакций. Проверьте копию объекта.")
+    return data
+
+
+def _save_versions(path, data):
+    from tempfile import NamedTemporaryFile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                            delete=False, prefix=".versions-") as stream:
+        temp = Path(stream.name)
+    try:
+        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def analyze_versions(project: str, *, object_type: str = "площадной", preview=False) -> dict[str, Any]:
+    """Не пересоздавать реестр индекса по временному каталогу при просмотре."""
+    from ..index.indexer import read_state
+    with _versions_lock:
+        paths = project_paths(project)
+        old = _read_versions(paths["versions"])
+        state = read_state(project)
+        if state.get("state_broken"):
+            if old is not None:
+                return old
+            raise ValueError("Индекс недоступен. Проверьте копию проекта перед определением редакций.")
+        indexed = {Path(name).name for name in state.get("files") or {}}
+        registered = {v["file"] for g in (old or {}).get("groups", {}).values() for v in g["versions"]}
+        if preview and indexed:
+            if old and registered and indexed.issubset(registered):
+                return old
+            if not registered and (old is not None or len(indexed) > 1):
+                return dict(project=project, groups={}, object_type=object_type,
+                            content_warnings=["Индекс есть, но реестр редакций отсутствует или пуст. "
+                                              "Восстановите versions.json из копии проекта."])
+        data = _analyze_uploads(project, object_type=object_type)
+        def files(group):
+            return sorted(v["file"] for v in group["versions"])
+        present = {name for group in data["groups"].values() for name in files(group)}
+        known = indexed | registered
+        if not known.issubset(present) or (preview and indexed and present - known):
+            if old is not None:
+                if preview and indexed - registered:
+                    return dict(old, content_warnings=[*(old.get("content_warnings") or []),
+                                "Индекс и реестр редакций расходятся. Сохранены прежние группы. "
+                                "Сверьте состав проекта и восстановите недостающие документы."])
+                return old
+            # Восстановленный объект без реестра. Не объявляем неполный набор актуальным.
+            return dict(project=project, groups={}, object_type=object_type,
+                        content_warnings=["Не все файлы индекса есть в загрузках. "
+                                          "Для выбора редакций восстановите реестр из копии проекта."])
+        if old is not None:
+            for key, group in data["groups"].items():
+                previous = old["groups"].get(key)
+                if not previous or files(previous) != files(group):
+                    continue
+                chosen = previous.get("current_file")
+                if chosen in files(group):
+                    group["current_file"] = chosen
+                    for v in group["versions"]:
+                        v["is_current"] = v["file"] == chosen
+            if {k: v for k, v in old.items() if k != "generated_at"} == {
+                    k: v for k, v in data.items() if k != "generated_at"}:
+                return old
+        if _read_versions(paths["versions"]) != old:
+            raise ValueError("Список редакций изменился. Откройте его заново.")
+        if present:
+            _save_versions(paths["versions"], data)
+        return data
+
+
+def _analyze_uploads(project: str, *, object_type: str) -> dict[str, Any]:
     """Группирует файлы из tmp_uploads по разделам и версиям.
 
     Файлы не сохраняются (требование пользователя): читаем только имена и mtime.
@@ -251,31 +336,25 @@ def analyze_versions(project: str, *, object_type: str = "площадной") -
     result = {"project": project, "object_type": object_type, "groups": groups,
               "content_warnings": content_warnings,
               "generated_at": datetime.now().isoformat(timespec="seconds")}
-    out = paths["versions"]
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     return result
 
 
 def set_current_version(project: str, group_key: str, filename: str) -> dict:
+    with _versions_lock:
+        return _choose_version(project, group_key, filename)
+
+
+def _choose_version(project: str, group_key: str, filename: str) -> dict:
     """Пользователь вручную выбирает актуальную версию (требование: дать выбрать)."""
     paths = project_paths(project)
-    data = json.loads(paths["versions"].read_text(encoding="utf-8"))
+    data = json.loads(paths["versions"].read_text(encoding="utf-8-sig"))
     g = data["groups"].get(group_key)
     if not g or not any(v["file"] == filename for v in g["versions"]):
         raise ValueError("Такой редакции в группе документов больше нет. Обновите список версий.")
     for v in g["versions"]:
         v["is_current"] = (v["file"] == filename)
     g["current_file"] = filename
-    from tempfile import NamedTemporaryFile
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=paths["versions"].parent,
-                            delete=False, prefix=".versions-") as stream:
-        temp = Path(stream.name)
-        json.dump(data, stream, ensure_ascii=False, indent=2)
-    try:
-        temp.replace(paths["versions"])
-    finally:
-        temp.unlink(missing_ok=True)
+    _save_versions(paths["versions"], data)
     return data
 
 
@@ -295,7 +374,7 @@ def inactive_files(project: str) -> set[str]:
     if not p.exists():
         return set()
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
     except Exception:  # noqa: BLE001
         return set()
     out: set[str] = set()
@@ -314,7 +393,7 @@ def change_timeline(project: str) -> list[dict]:
     paths = project_paths(project)
     if not paths["versions"].exists():
         return []
-    data = json.loads(paths["versions"].read_text(encoding="utf-8"))
+    data = json.loads(paths["versions"].read_text(encoding="utf-8-sig"))
     events = []
     for gkey, g in data.get("groups", {}).items():
         for v in g["versions"]:

@@ -678,7 +678,7 @@ def _answer_context(project, answers):
     root = project_paths(project)["root"]
     sources = []
     basis = [root / "content_sigs.json", root / "bm25_corpus.pkl"] if any(
-        "source_history" in a for a in answers) else []
+        "source_history" in a or a.get("retrieved_sources") for a in answers) else []
     for path in [root / "index_state.json", root / "versions.json", *basis,
                  *sorted((root / "corr_sources").glob("*.docx"))]:
         try:
@@ -701,7 +701,7 @@ def _answer_card(raw, context):
     # согласовать старую карточку с уже другим листом. Статистика файла
     # общая для всех ссылок на него в рамках одного запроса списка.
     stamps = {}
-    refs = list(raw.get("sources") or (raw.get("retrieved_sources") or [])[:4])
+    refs = [*(raw.get("sources") or []), *(raw.get("retrieved_sources") or [])]
     for src in [*refs, raw.get("edit_was_src")]:
         if not isinstance(src, dict) or not src.get("file"):
             continue
@@ -746,7 +746,9 @@ def api_answers(q, body):
     texts = _card_texts(q["project"]) if any("unsupported_entities_shall" not in a for a in answers) else None
     for raw in answers:
         a, revision = _answer_card(raw, context)
+        from pmoos.output.source_review import already_used
         srcs = [s for s in a.get("sources") or [] if isinstance(s, dict)]
+        found = [s for s in a.get("retrieved_sources") or [] if isinstance(s, dict)]
         unverified = False
         if not srcs:
             # ИИ не атрибутировал фрагменты — показываем найденные поиском,
@@ -844,6 +846,9 @@ def api_answers(q, body):
                "force_blocked": _force_blocked(a, q["project"], texts),
                "attachments": a.get("attachments") or [],
                "edit_was_src": a.get("edit_was_src") or {},
+               "found_sources": [dict(file=s.get("file") or "", loc=s.get("loc") or "",
+                                      section=s.get("section") or "", used=already_used(a, s),
+                                      snippet=s.get("snippet") or s.get("text") or "") for s in found],
                "sources": [{"file": s.get("file", ""), "loc": s.get("loc", ""),
                             "attribution": s.get("attribution", ""), "n": s.get("n"),
                             "section": s.get("section", ""),
@@ -1276,14 +1281,14 @@ def api_source_review(q, body):
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, _save, answers_running
     from pmoos.index.indexer import is_running
     action = body.get("action")
-    if action not in ("inspect", "apply"):
+    if action not in ("inspect", "apply", "inspect_found", "add_found"):
         raise ValueError("Неизвестное действие с источником.")
     with _ANSWERS_LOCK:
         _, answer = _citation_card(body)
     project = body["project"]
     ordinal = body.get("ordinal")
-    if action == "inspect":
-        view, _ = source_review.inspect(project, answer, ordinal)
+    if action in ("inspect", "inspect_found"):
+        view, _ = source_review.inspect(project, answer, ordinal, found=action == "inspect_found")
         with _ANSWERS_LOCK:
             _citation_card(body)
         return view
@@ -1292,7 +1297,7 @@ def api_source_review(q, body):
         if answers_running(project) or is_running(project):
             raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
         data, answer = _citation_card(body)
-        view, choices = source_review.inspect(project, answer, ordinal)
+        view, choices = source_review.inspect(project, answer, ordinal, found=action == "add_found")
         _citation_card(body)
         source_review.apply(answer, body, view, choices)
         _save(project, data)
@@ -1304,7 +1309,7 @@ def api_source_page(q, raw):
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK
     with _ANSWERS_LOCK:
         _, answer = _citation_card(q)
-        source, _, _ = source_review.reference(answer, int(q.get("ordinal", "-1")))
+        source, _, _ = source_review.reference(answer, int(q.get("ordinal", "-1")), found=q.get("pool") == "found")
     name = issue_sources._relative(source.get("file"))
     root = issue_sources._root(q["project"])
     index = issue_sources._read_json(root / "index_state.json")
@@ -2180,56 +2185,6 @@ def _import_base_note(name: str) -> str:
 
 
 # ───────────── ВЕРСИИ ДОКУМЕНТОВ (ТЗ: видно и выбрано, что использовать) ─────────────
-def _versions_sig(d) -> str:
-    """Содержание versions.json без времени пересчёта (generated_at)."""
-    if not isinstance(d, dict):
-        return ""
-    return json.dumps({k: v for k, v in d.items() if k != "generated_at"}, ensure_ascii=False, sort_keys=True)
-
-
-def _versions_refresh(p: str, analyze) -> dict:
-    """Пересчёт версий для вкладки — versions.json ПИШЕТСЯ ТОЛЬКО ПРИ РЕАЛЬНОМ ИЗМЕНЕНИИ (v0.58; приёмки Т9–Т11:
-    «versions.json меняется от одного открытия вкладок»). analyze_versions пересчитывает группы и всегда
-    перезаписывает файл: новое время generated_at и расчётная «актуальная» версия вместо выбранной вручную
-    (set_current_version) — открытие вкладки молча сбрасывало выбор эксперта, а с ним и то, какие файлы поиск
-    считает неактуальными (inactive_files). Здесь: прежний файл читается до пересчёта; ручной выбор сохраняется, пока
-    состав версий группы прежний; если по содержанию ничего не изменилось — файл возвращается побайтно, с прежним
-    временем изменения."""
-    import os
-    from pmoos.paths import project_paths
-    vp = project_paths(p)["versions"]
-    old, old_raw, old_st = None, None, None
-    try:
-        old_raw, old_st = vp.read_bytes(), vp.stat()
-        old = json.loads(old_raw.decode("utf-8"))
-    except (OSError, ValueError):
-        old = None
-    data = analyze(p, object_type=_ot(p))
-    if not isinstance(old, dict):
-        return data
-    for gk, g in (data.get("groups") or {}).items():
-        og = (old.get("groups") or {}).get(gk)
-        if not isinstance(og, dict):
-            continue
-        vers = g.get("versions") or []
-        files = sorted(str(v.get("file")) for v in vers)
-        chosen = og.get("current_file")
-        if chosen and chosen != g.get("current_file") and chosen in files and \
-                files == sorted(str(v.get("file")) for v in (og.get("versions") or [])):
-            for v in vers:
-                v["is_current"] = (v.get("file") == chosen)
-            g["current_file"] = chosen
-    try:
-        if _versions_sig(old) == _versions_sig(data):
-            vp.write_bytes(old_raw)                                  # ничего не изменилось — файл как был
-            os.utime(vp, ns=(old_st.st_atime_ns, old_st.st_mtime_ns))
-            return old
-        vp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError as e:
-        _log(f"versions: {p}: не удалось записать versions.json ({e})")
-    return data
-
-
 def api_versions(q, body):
     from pmoos.versioning.versions import analyze_versions, inactive_files
     from pmoos.paths import data_root, slugify
@@ -2239,7 +2194,7 @@ def api_versions(q, body):
         # объекта нет / ещё ничего не загружено — не создаём versions.json
         # (иначе удалённый объект «воскресает» папкой-призраком)
         return {"groups": [], "warnings": [], "inactive": []}
-    data = _versions_refresh(p, analyze_versions)
+    data = analyze_versions(p, object_type=_ot(p), preview=True)
     groups = []
     for gkey, g in (data.get("groups") or {}).items():
         groups.append({"key": gkey, "section": g.get("section"), "base": g.get("base"),

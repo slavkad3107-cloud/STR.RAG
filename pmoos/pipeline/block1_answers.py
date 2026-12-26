@@ -3288,7 +3288,8 @@ def answer_by_number(data: dict, number: str) -> dict:
 def _accept_placement(project: str, number: str, volume: str, text: str, mode: str, heading: str) -> dict:
     data = load_answers(project)
     a = answer_by_number(data, number)
-    if "source_history" in a or a.get("source_issues"):
+    if ("source_history" in a or a.get("source_issues")
+            or any(isinstance(s, dict) and s.get("attribution") == "specialist" for s in a.get("sources") or [])):
         if a.get("status") not in ("accepted", "edited"):
             raise ValueError(f"№{number}. Сначала проверьте ссылки и примите ответ отдельно.")
         from ..output.source_review import require_current_sources

@@ -222,7 +222,7 @@ def resolve_sources(data, cards, windows):
     return sources, list(dict.fromkeys(errors))
 
 
-_NUMBER = re.compile(r"(?<![\d.,])(?:[+−-]\s*)?(?:\d{1,3}(?:[ \u00a0\u202f\u2009]\d{3})+|\d+)"
+_NUMBER = re.compile(r"(?<![\d.,])(?:[+−-][^\S\n]*)?(?:\d{1,3}(?:[ \u00a0\u202f\u2009]\d{3})+|\d+)"
                      r"(?:[.,]\d+)?(?:[ЕеEe][+−-]?\d+)?(?!\d|[.,]\d)")
 
 
@@ -250,13 +250,14 @@ def _tables(text):
             previous = number
 
 
-_ROLE = re.compile(r"\b(ноч(?:ью|н\w*)|дн(?:[её]м|евн\w*)|высот\w*|длин\w*|ширин\w*|"
+_ROLE = re.compile(r"\b(ноч(?:ь[ю]?|н\w*)|день|дн(?:[её]м|евн\w*)|высот\w*|длин\w*|ширин\w*|"
+                   r"поливочн\w*|асфальтоукладчик\w*|фрез[аыоуе]|автогудронатор\w*|"
                    r"площад\w*|глубин\w*|количеств\w*)\b", re.I)
 
 
 def _roles(text):
     """Сравниваем явно подписанные величины, если подпись стоит перед числом."""
-    for clause in re.split(r"(?<!\d)[.;\n|]|[.;,](?!\d)", text):
+    for clause in re.split(r"[;\n|]|\.(?![\d/])", text):
         begin = 0
         for match in _NUMBER.finditer(clause):
             names = list(_ROLE.finditer(clause, begin, match.start()))
@@ -266,11 +267,76 @@ def _roles(text):
             measure = next(_measures(clause[match.start():]), None)
             if measure:
                 name = names[-1].group().lower()
-                yield name[:3] if not name.startswith("дн") else "дн", name, measure
-_UNIT = r"(?:м[³3]/(?:с|ч|сут|год)|м[³3²2]|г/с|т/год|дба?|км|мм|м|га|кг|шт\.?|чел\.?|%)"
-_VALUE = r"([+−-]?\s*\d+(?:[,.]\d+)?(?:[ЕеEe][+−-]?\d+)?)"
-_BRACKETED = re.compile(_VALUE + r"\s*\[(" + _UNIT + r")\]", re.I)
-_COLUMN = re.compile(r"(?:[,|\[]\s*)(" + _UNIT + r")\]?\s*\|\s*" + _VALUE + r"(?=\s*(?:\||$))", re.I)
+                yield "дн" if name.startswith("дн") or name == "день" else name[:3], name, measure
+
+
+_UNIT = (r"(?:м[³3]/(?:с|ч|сут|год)|м[³3²2]|мг/м[³3]|[км]?г/с|[км]г|т/год|т|дба?|км|мм|м|га|"
+         r"(?:ед|авт|шт)\.?/(?:ч(?:ас)?|сут)\.?|шт\.?|чел\.?|руб\.?|°[сc]|%)")
+_BRACKETED = re.compile(r"(?<=\d)[^\S\n]*\[(" + _UNIT + r")\]", re.I)
+_HEADING = re.compile(r"(?:(.*?)(?:,\s*|\s*\[)|\[?)(" + _UNIT + r")\]?", re.I)
+_DASH_VALUE = re.compile(r"(?<=\d)[ \t]+[–—][ \t]+(?=[+−-]?\s*\d+(?:[,.]\d+)?\s*" + _UNIT + r"(?!\w))", re.I)
+
+
+def _quantity_rows(text):
+    """Единица из соседней ячейки или из подписанного столбца той же ширины."""
+    header = None
+    labels = None
+    pending = None
+    for line in text.split("\n"):
+        cells = [cell.strip() for cell in line.split("|")]
+        for i in range(len(cells)-1):
+            if cells[i] in {"−", "+", "-"} and cells[i+1][:1].isdigit() and _NUMBER.fullmatch(cells[i+1]):
+                cells[i+1] = cells[i] + cells[i+1]
+                cells[i] = ""
+        heads = [_HEADING.fullmatch(c) for c in cells]
+        nums = [bool(_NUMBER.fullmatch(c)) for c in cells]
+        # Из PDF показания могут прийти в виде двух строк «... La, дБА» и «42,7».
+        if pending and len(cells) == 1 and nums[0]:
+            yield f"{pending[1] or ''} {cells[0]} {pending[2]}"
+            pending = None
+            continue
+        pending = heads[0] if len(cells) == 1 else None
+        if len(cells) == 1:
+            header = labels = None
+            yield line
+            continue
+        if not any(nums):
+            header = heads if any(heads) else None
+            labels = [c if _ROLE.fullmatch(c) else "" for c in cells]
+            yield line
+            continue
+        if (labels and len(labels) == len(cells) and sum(bool(c) for c in labels) >= 2
+                and heads[0] and not any(heads[1:]) and all(not n or labels[i] for i, n in enumerate(nums))):
+            for i, label in enumerate(labels):
+                if nums[i]:
+                    cells[i] = f"{label} {cells[i]} {heads[0][2]}"
+            yield " | ".join(cells)
+            continue
+        if header and len(header) == len(cells) and not any(heads):
+            for i, h in enumerate(header):
+                if h and nums[i]:
+                    cells[i] = f"{h[1] or ''} {cells[i]} {h[2]}"
+            yield " | ".join(cells)
+            continue
+        header = labels = None
+        # Не приписывать единицу обеим величинам в «42 | дБА | 47».
+        for i, h in enumerate(heads):
+            if not h:
+                continue
+            left = i > 0 and nums[i-1] and not h[1]
+            right = i+1 < len(cells) and nums[i+1]
+            if bool(left) == bool(right):
+                continue
+            j = i-1 if left else i+1
+            if (j > 0 and heads[j-1]) and (j+1 < len(heads) and heads[j+1]):
+                continue
+            cells[i] = ""
+            cells[j] = f"{h[1] or ''} {cells[j]} {h[2]}"
+            first = min(i, j)
+            if first and _ROLE.fullmatch(cells[first-1]):
+                cells[j] = cells[first-1] + " " + cells[j]
+                cells[first-1] = ""
+        yield " | ".join(cells)
 
 
 _SCI = re.compile(r"(?<![\d.,])(\d+(?:[.,]\d+)?)[eEеЕ]([+−-]?\d{1,2})(?!\d)")
@@ -283,9 +349,14 @@ def _decimal(m):
 
 
 def read_quantity(text):
-    """Привести к одной записи только явную соседнюю пару в ячейках одной строки."""
-    text = _BRACKETED.sub(r"\1 \2", text)
-    text = _COLUMN.sub(r"| \2 \1", text)
+    """Нормализация для проверки, без изменения сохранённого фрагмента."""
+    text = re.sub(r"дбa\b", "дБА", text, flags=re.I)
+    text = re.sub(r"(?<=\d),[ \u00a0\u202f]+(?=\d+[ \t]*" + _UNIT + r"(?!\w))", ",", text, flags=re.I)
+    text = re.sub(r"(?<=\d),[ \u00a0\u202f]+(?=\d+[ \t]*(?:\||$))", ",", text, flags=re.M)
+    text = re.sub(r"([−+-])[ \t]*\r?\n[ \t]*(?=\d)", r"\1", text)
+    text = _BRACKETED.sub(r" \1", text)
+    if "|" in text or "\n" in text:
+        text = "\n".join(_quantity_rows(text))
     return _SCI.sub(_decimal, text)
 
 
@@ -306,7 +377,10 @@ def _measures(text):
     from .volumes import _UNIT_AFTER_RX
     from decimal import Decimal, InvalidOperation
     for m in _NUMBER.finditer(text):
-        units = _UNIT_AFTER_RX.match(text[m.end():m.end()+32])
+        if m.start() and text[m.start()-1] in "мМ" and m[0] in ("2", "3"):
+            continue  # показатель степени в м2, м3/с
+        tail = text[m.end():m.end()+40].partition("\n")[0]
+        units = _UNIT_AFTER_RX.match(tail)
         token = re.sub(r"\s+", "", m.group()).lower().replace(",", ".").replace("−", "-").replace("е", "e")
         try:
             value = Decimal(token)
@@ -315,26 +389,90 @@ def _measures(text):
         family = units.lastgroup if units else ""
         if family == "db" and "а" in units.group().lower():
             family = "dba"
-        yield (value, family), m.group() + (units.group() if units else "")
+        suffix = units.group() if units else ""
+        # Не укорачивать неизвестную составную единицу до её числителя.
+        if compound := re.match(r"\s*(?:[а-яёa-z]+\s*\.?\s*/\s*[а-яёa-z0-9³²]+)", tail, re.I):
+            if not units or compound.end() > units.end():
+                suffix = compound.group()
+                family = re.sub(r"[\s.]", "", suffix.casefold())
+        if fraction := re.match(r"[ \t]*/[ \t]*(\d+)", tail):
+            family = "дробь/" + fraction[1]
+        elif numerator := re.search(r"(\d+)[ \t]*/[ \t]*$", text[max(0, m.start()-32):m.start()]):
+            family = "дробь/" + numerator[1] + "/" + family
+        yield (value, family), m.group() + suffix
+
+
+_PAGE = re.compile(r"\bстр(?:аниц[аеуы])?\.?\s*(\d+)\b", re.I)
+_STAMP = re.compile(r"(?im)^[ \t]*Дата[ \t]*\r?\n\s*\d{1,4}[ \t]*\r?$")
+
+
+def _value_text(text):
+    """Маскируем шифры и номера из основной проверки и повтор номера листа в штампе."""
+    from .volumes import _mask_not_values, _UNIT_AFTER_RX
+    # «Высота источника 27,8 м» — величина. «Источник №27» и «Источник 6001» — номера.
+    for m in reversed(list(re.finditer(r"\bисточник\w*\s+(?=[+−-]?\d)", text, re.I))):
+        number = _NUMBER.match(text, m.end())
+        if number and _UNIT_AFTER_RX.match(text[number.end():number.end()+32]):
+            text = text[:m.end()] + ": " + text[m.end():]
+    return _mask_not_values(_STAMP.sub("\n", _DASH_VALUE.sub(": ", text)))
+
+
+def _sections(text, pattern):
+    """Явный номер таблицы или страницы действует только до следующего номера."""
+    matches = list(pattern.finditer(text))
+    for i, match in enumerate(matches):
+        end = matches[i+1].start() if i+1 < len(matches) else len(text)
+        section = text[match.start():end]
+        if pattern is _TABLE and len(set(_tables(section))) != 1:
+            continue  # перечень таблиц не задаёт распределение по ним
+        yield match[1].casefold(), section
+
+
+def _observations(text):
+    masked = _value_text(text)
+    keys = {key for key, _ in _measures(masked)}
+    roles = {(role, key) for role, _, (key, _) in _roles(masked)}
+    return keys, roles
+
+
+def _conflict(roles, role, key):
+    if (role, key) in roles:
+        return False
+    return any(r == role or ({r, role} == {"дн", "ноч"} and k == key) for r, k in roles)
 
 
 def check_values(sources, answer, correction, shall, volume_edits, target_files=(), remark=""):
     """Точное совпадение цитаты не гарантирует, что в ответ перенесено её число."""
-    from .volumes import unsupported_numbers, _mask_not_values
+    from .volumes import unsupported_numbers
     snippets = []
+    target_keys = set()
+    scoped = {_TABLE: {}, _PAGE: {}}
+    pairs = []
+    measures, roles = set(), set()
     for s in sources:
         tag = str(s.get("tag") or "")
+        snippet = read_quantity(s.get("snippet") or s.get("text") or "")
+        keys, observations = _observations(snippet)
         if tag.startswith("ТОМ-АДРЕСАТ") or (s.get("file") in target_files and not tag.startswith("ПРИЛОЖЕНИЕ")):
+            target_keys.update(keys)
             continue
-        snippets.append(read_quantity(s.get("snippet") or s.get("text") or ""))
+        snippets.append(snippet)
+        measures.update(keys)
+        roles.update(observations)
+        if page := _PAGE.search(str(s.get("loc") or "")):
+            scoped[_PAGE].setdefault(page[1], []).append((keys, observations))
+        sections = list(_sections(_DASH_VALUE.sub(": ", snippet), _TABLE))
+        for title, fragment in sections or [(None, snippet)]:
+            group = _observations(fragment) if title else (keys, observations)
+            if title:
+                scoped[_TABLE].setdefault(title, []).append(group)
+            if {"дн", "ноч"} <= {r for r, _ in group[1]}:
+                pairs.append(group[1])
     evidence = "\n|\n".join(snippets)
-    measures = {key for text in snippets for key, _ in _measures(_mask_not_values(text))}
-    numbers = {v for v, _ in measures}
-    role_values = {}
-    for snippet in snippets:
-        for role, _, (key, _) in _roles(_mask_not_values(snippet)):
-            role_values.setdefault(role, set()).add(key)
-    tables = set(_tables(remark + "\n" + "\n".join(s.get("snippet", "") for s in sources)))
+    numbers = {v for v, unit in measures if not unit.startswith("дробь/")}
+    tables = set(_tables(remark))
+    for s in sources:
+        tables.update(_tables(_DASH_VALUE.sub(": ", s.get("snippet") or s.get("text") or "")))
     fields = [("Ответ", answer), ("Суть правки", correction), ("Стало", shall)]
     fields.extend((f"Том {key}", e.get("edit_shall", "")) for key, e in volume_edits.items())
     issues = []
@@ -343,20 +481,50 @@ def check_values(sources, answer, correction, shall, volume_edits, target_files=
         if not text or text in seen:
             continue
         seen.add(text)
-        value_text = read_quantity(text)
+        value_text = _DASH_VALUE.sub(": ", read_quantity(text))
         missing = dict.fromkeys(unsupported_numbers(value_text, evidence))
-        for key, raw in _measures(_mask_not_values(value_text)):
+        only_target = []
+        masked = _value_text(value_text)
+        for key, raw in _measures(masked):
             value, unit = key
             if unit and key not in measures:
                 missing[raw] = None
             if not unit and value not in numbers and not re.fullmatch(r"(?:19|20)\d{2}", raw):
                 missing[raw] = None
-        for role, name, (key, raw) in _roles(_mask_not_values(value_text)):
-            if role in role_values and key not in role_values[role]:
+            if raw in missing and (key in target_keys or not unit and any(v == value for v, _ in target_keys)):
+                only_target.append(raw)
+        named = list(_roles(masked))
+        for role, name, (key, raw) in named:
+            if _conflict(roles, role, key):
                 missing[f"{name} {raw}"] = None
-        for title in _tables(text):
+        # Не склеивать разные пары из двух расчётов. Отдельно названные
+        # таблицы и страницы сравниваем независимо друг от друга.
+        if pairs:
+            for block in re.split(r"(?=\bтабл|\bстр\.)", value_text, flags=re.I):
+                times = {(r, k) for r, _, (k, _) in _roles(_value_text(block)) if r in {"дн", "ноч"}}
+                if (len(times) == 2 and len({r for r, _ in times}) == 2
+                        and not any(times <= pair for pair in pairs)):
+                    missing["дневное и ночное значения в одной паре"] = None
+        for title in _tables(value_text):
             if title not in tables:
                 missing["таблица " + title] = None
+        for pattern, groups in scoped.items():
+            for title, fragment in _sections(value_text, pattern):
+                if title not in groups:
+                    continue
+                local_keys = set().union(*(k for k, _ in groups[title]))
+                local_roles = set().union(*(r for _, r in groups[title]))
+                local = _value_text(fragment)
+                prefix = ("таблица " if pattern is _TABLE else "стр. ") + title
+                for key, raw in _measures(local):
+                    if key[1] and key not in local_keys:
+                        missing[f"{prefix} — {raw}"] = None
+                for role, name, (key, raw) in _roles(local):
+                    if _conflict(local_roles, role, key):
+                        missing[f"{prefix} — {name} {raw}"] = None
+        if only_target:
+            issues.append(f"{label}. Только в исправляемом томе найдены значения "
+                          + ", ".join(dict.fromkeys(only_target)) + ". Нужен независимый источник.")
         # Простые явные инверсии одного и того же высказывания.
         statement = _plain(text).casefold().rstrip(".")
         statements = {_plain(s).casefold().rstrip(".") for s in snippets}

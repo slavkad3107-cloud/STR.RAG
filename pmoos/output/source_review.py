@@ -19,7 +19,7 @@ def _latest_sources(answer: dict, number: str) -> list[dict]:
     damaged = f"№{number}. История замен не соответствует источникам. Сверьте ответ и журнал ссылок."
     if not isinstance(history, list) or not history or not isinstance(sources, list):
         raise ValueError(damaged)
-    latest = {}
+    latest, added = {}, set()
     for event in history:
         pos = event.get("position") if isinstance(event, dict) else None
         if (type(pos) is not int or not 0 <= pos < len(sources)
@@ -27,10 +27,43 @@ def _latest_sources(answer: dict, number: str) -> list[dict]:
                 or not isinstance(event.get("replacement"), dict)
                 or (pos in latest and latest[pos] != event["previous"])):
             raise ValueError(damaged)
+        if event.get("action") == "add_found":
+            found = event.get("found_ordinal")
+            if (pos in latest or type(found) is not int or found < 0
+                    or not str(event.get("note") or "").strip() or not event.get("at")
+                    or event["replacement"].get("attribution") != "specialist"):
+                raise ValueError(damaged)
+            original, _, _ = reference(answer, found, found=True)
+            replacement = event["replacement"]
+            if (original != event["previous"]
+                    or original.get("file") != replacement.get("file")
+                    or original.get("loc") != replacement.get("loc")
+                    or (original.get("snippet") or original.get("text")) != replacement.get("snippet")
+                    or event.get("old_text") != replacement.get("snippet")
+                    or event.get("old_loc") != original.get("loc")
+                    or event.get("new_loc") != replacement.get("loc")
+                    or any(original.get(k) is not None and original.get(k) != replacement.get(k)
+                           for k in ("doc_sha", "raw_sha", "chunk_id", "chunk_index", "page_number", "version")
+                           if original.get(k) != "")):
+                raise ValueError(damaged)
+            added.add(pos)
         latest[pos] = event["replacement"]
+    if added != _specialist_positions(answer):
+        raise ValueError(damaged)
     if any(sources[pos] != replacement for pos, replacement in latest.items()):
         raise ValueError(damaged)
+    # При самостоятельном выборе инженер берёт ответственность за весь
+    # комплект оснований. Проверяем также ранее выбранные фрагменты.
+    if added:
+        if not sources or not all(isinstance(s, dict) for s in sources):
+            raise ValueError(damaged)
+        return sources
     return list(latest.values())
+
+
+def _specialist_positions(answer):
+    return {i for i, s in enumerate(answer.get("sources") or [])
+            if isinstance(s, dict) and s.get("attribution") == "specialist"}
 
 
 def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]:
@@ -42,7 +75,7 @@ def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]
             problems[number] = (f"№{number}. Не все ссылки подтверждают ответ. "
                                 "Сверьте замечания в карточке и сохраните исправления.")
             continue
-        if "source_history" not in answer:
+        if "source_history" not in answer and not _specialist_positions(answer):
             continue
         number = str(answer.get("number", ""))
         try:
@@ -83,15 +116,15 @@ def require_current_sources(project: str, answers: list[dict]) -> None:
         raise ValueError(next(iter(problems.values())))
 
 
-def reference(answer, ordinal):
+def reference(answer, ordinal, *, found=False):
     """Порядок такой же, как при заполнении карточки GUI, включая найденное без атрибуции."""
     used = answer.get("sources") or []
-    fallback = not used
+    fallback = found or not used
     refs = answer.get("retrieved_sources") if fallback else used
     if not isinstance(refs, list) or type(ordinal) is not int or ordinal < 0:
         raise ValueError(STALE)
     positions = [i for i, item in enumerate(refs) if isinstance(item, dict)]
-    if ordinal >= len(positions) or (fallback and ordinal >= 4):
+    if ordinal >= len(positions) or (fallback and not found and ordinal >= 4):
         raise ValueError(STALE)
     pos = positions[ordinal]
     return refs[pos], pos, fallback
@@ -115,7 +148,7 @@ def _whole(text, quote):
     return text[start:end] if end - start <= 1000 else ""
 
 
-def _choices(document, source, item):
+def _choices(document, source, item, *, add_found=False):
     """Ограниченный список точных совпадений. Части склейки можно только посмотреть."""
     places, info, doc_sha, _ = document
     snippet = item["text"]
@@ -135,11 +168,20 @@ def _choices(document, source, item):
                       kind=kind, snippet=fragment, key="")
         different = loc != item["loc"].strip() or (
             source.get("chunk_id") is not None and source["chunk_id"] != cid)
-        if selectable and (item.get("hint") or item["verified"] and different):
+        if add_found:
+            selectable = bool(selectable and item["verified"] and not different and
+                              (source.get("chunk_index") is None or source["chunk_index"] == pl["chunk_index"])
+                              and (not source.get("chunk_id") or source["chunk_id"] == cid)
+                              and fragment == item["text"])
+        if selectable and (add_found or item.get("hint") or item["verified"] and different):
             # Уточнение адреса не разрешает менять документ, раздел и редакцию.
             proposal = dict(source, loc=loc, snippet=fragment, chunk_index=pl["chunk_index"],
                             chunk_id=cid, doc_sha=doc_sha)
             proposal.pop("text", None)
+            if add_found:
+                proposal["attribution"] = "specialist"
+                if pl.get("section"):
+                    proposal["section"] = pl["section"]
             if info.get("raw_sha"):
                 proposal["raw_sha"] = info["raw_sha"]
             if pl.get("page_number") is not None:
@@ -151,7 +193,7 @@ def _choices(document, source, item):
             except corpus._Unconfirmed:
                 pass
             else:
-                option["key"] = _digest(proposal)
+                option["key"] = _digest(["add_found", proposal]) if add_found else _digest(proposal)
                 candidates[option["key"]] = proposal
         display.append(option)
 
@@ -182,16 +224,25 @@ def _choices(document, source, item):
     return display, candidates
 
 
-def inspect(project, answer, ordinal):
-    source, pos, fallback = reference(answer, ordinal)
+def already_used(answer, source):
+    """Исключить повторное добавление того же текста по тому же адресу."""
+    def key(ref):
+        snippet = (ref.get("snippet") or ref.get("text") or "")
+        return (str(ref.get("file") or "").replace("\\", "/").casefold(),
+                corpus._plain(ref.get("loc")), corpus._plain(snippet).strip("…").strip())
+    return any(isinstance(s, dict) and key(s) == key(source) for s in answer.get("sources") or [])
+
+
+def inspect(project, answer, ordinal, *, found=False):
+    source, pos, fallback = reference(answer, ordinal, found=found)
     root = corpus._root(project)
     index = corpus._read_json(root / "index_state.json")
     excluded = inactive_files(project)
     result = corpus.inspect_sources(project, [dict(number="1", sources=[source])], index, excluded)["1"][0]
-    view = dict(result, fallback=fallback, page=_page(result["loc"]), options=[], history=[])
+    view = dict(result, fallback=fallback, found=found, page=_page(result["loc"]), options=[], history=[])
     for ev in answer.get("source_history") or []:
         if isinstance(ev, dict) and ev.get("position") == pos and not fallback:
-            view["history"].append({k: ev.get(k) for k in ("old_loc", "new_loc", "note", "at", "old_text")})
+            view["history"].append({k: ev.get(k) for k in ("old_loc", "new_loc", "note", "at", "old_text", "action")})
     name = corpus._relative(result["file"])
     choices = {}
     if not view["verified"] and not view.get("hint"):
@@ -205,8 +256,18 @@ def inspect(project, answer, ordinal):
     except corpus._Unconfirmed as exc:
         view["warning"] = str(exc)
     else:
-        view["options"], choices = _choices(document, source, result)
-    if fallback or answer.get("status") not in ("draft", "proposed", "edited", "accepted"):
+        view["options"], choices = _choices(document, source, result, add_found=found)
+    if found:
+        if already_used(answer, source):
+            view["warning"] = "Этот фрагмент уже есть в источниках ответа."
+        elif not result["verified"]:
+            view["warning"] = "По указанному адресу текст не подтверждён. Выберите другой результат поиска."
+        elif answer.get("status") not in ("draft", "proposed", "edited", "accepted"):
+            view["warning"] = "Сначала верните ответ на рассмотрение."
+        elif not choices:
+            view["warning"] = view.get("warning") or "Нет подходящего фрагмента по этому адресу."
+    if ((fallback and not found) or (found and view.get("warning"))
+            or answer.get("status") not in ("draft", "proposed", "edited", "accepted")):
         choices.clear()
         for row in view["options"]:
             row["key"] = ""
@@ -222,18 +283,38 @@ def apply(answer, body, view, choices):
         raise ValueError("Выберите подтверждаемый фрагмент из текущей сверки.")
     if not isinstance(note, str) or not note.strip() or len(note) > 2000:
         raise ValueError("Опишите основание изменения источника, до 2000 знаков.")
-    current, pos, fallback = reference(answer, body["ordinal"])
-    if fallback:
+    adding = body.get("action") == "add_found"
+    if bool(view.get("found")) != adding:
+        raise ValueError(STALE)
+    current, pos, fallback = reference(answer, body["ordinal"], found=adding)
+    if fallback and not adding:
         raise ValueError(STALE)
     proposed = choices[key]
+    sources = answer.setdefault("sources", [])
+    if not isinstance(sources, list) or not all(isinstance(s, dict) for s in sources):
+        raise ValueError("Нарушена структура списка источников. Проверьте копию объекта.")
+    if adding:
+        if (not view.get("verified") or already_used(answer, proposed)
+                or proposed.get("attribution") != "specialist"):
+            raise ValueError(STALE)
+        pos = len(sources)
     event = dict(position=pos, old_loc=view["loc"], new_loc=proposed["loc"], old_text=view["text"],
                  note=note.strip(), at=datetime.now().astimezone().isoformat(timespec="seconds"),
                  previous=current, replacement=proposed, status=answer.get("status"))
     history = answer.setdefault("source_history", [])
     if not isinstance(history, list):
         raise ValueError("Журнал источников повреждён. Проверьте копию объекта.")
+    if adding:
+        event.update(action="add_found", found_ordinal=body["ordinal"],
+                     source_selection_issues=list(answer.get("source_selection_issues") or []),
+                     source_issues=list(answer.get("source_issues") or []))
+        # Это новый выбор специалиста. Ошибки выбора модели остаются в истории.
+        # Величины действующего ответа перепроверяются и требуют согласования.
+        answer["source_selection_issues"] = []
+        sources.append(proposed)
+    else:
+        sources[pos] = proposed
     history.append(event)
-    answer["sources"][pos] = proposed
     from ..pipeline.source_context import refresh
     refresh(answer)
     event.update(clear_approvals(answer))

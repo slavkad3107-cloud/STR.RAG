@@ -617,6 +617,7 @@ async function loadVersions() {
     box.textContent = (d.groups || []).length
       ? `Документов с несколькими редакциями нет (томов: ${single}).`
       : "Документы ещё не проиндексированы — версии определяются при индексации (вкладка БАЗА).";
+    if((d.warnings || []).length) box.textContent = d.warnings.join(" ");
     return;
   }
   box.innerHTML = multi.map(g => `
@@ -1425,25 +1426,26 @@ function candAnswerWarn(a) {
   const u = answerUnconfirmed(a);
   return u.length ? `<div class="warn">⚠ Перед нажатием: в ответе ${esc(u.join("; "))} — кнопка внесёт их в том как есть, сверьте по источникам.</div>` : "";
 }
-async function inspectSource(a,ordinal) {
+async function inspectSource(a,ordinal,found=false) {
   if(!answerCurrent(a)||!answerCanLeave()) return;
   const args={project:P,number:String(a.number),revision:a.revision,ordinal};
-  const source=a.sources[ordinal];
+  if(found)args.pool="found";
+  const source=(found?a.found_sources:a.sources)[ordinal];
   if(!source) return;
   const dlg=document.createElement("dialog");
   dlg.className="reviewSheet";
   dlg.setAttribute("aria-label","Проверка источника № "+(ordinal+1));
-  dlg.innerHTML=`<div class="actions"><b>Замечание № ${esc(a.number)} · источник ${ordinal+1}</b>
+  dlg.innerHTML=`<div class="actions"><b>Замечание № ${esc(a.number)} · ${found?"результат поиска":"источник"} ${ordinal+1}</b>
     <button class="sec" id="sourceClose">К ответу</button></div>
     <div class="reviewContent">
-      <article><b>${esc(source.file)}</b><h3>В карточке · ${esc(source.loc||"Место не указано")}</h3>
+      <article><b>${esc(source.file)}</b><h3>${found?"Найдено в проекте":"В карточке"} · ${esc(source.loc||"Место не указано")}</h3>
         <p class="reviewText">${esc(source.snippet||"Нет выдержки")}</p>
         <div id="sourceStatus" role="status">Сверяю с индексом…</div>
         <div id="sourceOptions"></div>
         <div id="sourceChange" hidden>
-          <p class="nextAction">Ссылка изменится только в этом ответе. Он вернётся в черновики. Привязка места и ручные подтверждения этого ответа будут сняты. Потребуется заново проверить ответ и сформировать тома.</p>
+          <p class="nextAction">${found?"Вы добавите ссылку от своего имени. Проверьте, достаточно ли оснований для всего ответа. Прежние ошибки выбора ИИ останутся в истории.":"Ссылка изменится только в этом ответе."} Ответ вернётся в черновики. Привязка места и ручные подтверждения будут сняты. Потребуется заново проверить ответ и сформировать тома.</p>
           <label>Основание изменения<textarea id="sourceNote" rows="2" maxlength="2000" style="width:100%" placeholder="Что вы сверили в оригинале"></textarea></label>
-          <button id="sourceApply" class="act" disabled>Обновить ссылку и вернуть в черновики</button>
+          <button id="sourceApply" class="act" disabled>${found?"Добавить источник в черновик":"Обновить ссылку и вернуть в черновики"}</button>
           <p id="sourceError" role="alert" class="warn"></p>
         </div><div id="sourceHistory"></div>
       </article>
@@ -1521,10 +1523,11 @@ async function inspectSource(a,ordinal) {
   };
   let view;
   try {
-    view=await api("source_review",{...args,action:"inspect"});
+    view=await api("source_review",{...args,action:found?"inspect_found":"inspect"});
     if(!current())return;
     const status=el("sourceStatus"),opts=el("sourceOptions");
-    status.innerHTML=(view.fallback?'<p class="warn">Это результат поиска. В ответе источник не использован.</p>':"")+
+    status.innerHTML=(view.fallback&&!source.used?'<p class="msg">Это результат поиска. В ответе источник не использован.</p>':"")+
+      (view.warning?`<p class="warn">${esc(view.warning)}</p>`:"")+
       `<p class="${view.verified?"msg":"warn"}">${esc(view.reason||"Выдержка совпала по указанному адресу в индексе.")}</p>`+
       (view.hint?`<p class="nextAction">${esc(view.hint)}</p>`:"");
     if(!view.verified && !view.fallback && !view.options.length) {
@@ -1534,7 +1537,7 @@ async function inspectSource(a,ordinal) {
       status.appendChild(help);
     }
     if(view.history.length) el("sourceHistory").innerHTML="<h3>История ссылки</h3>"+view.history.map(h=>
-      `<details><summary>${esc(h.old_loc)} → ${esc(h.new_loc)} · ${esc(h.at)}</summary><p>${esc(h.old_text)}</p><p>${esc(h.note)}</p></details>`).join("");
+      `<details><summary>${h.action==="add_found"?"Выбрал специалист":esc(h.old_loc)+" →"} ${esc(h.new_loc)} · ${esc(h.at)}</summary><p>${esc(h.old_text)}</p><p>${esc(h.note)}</p></details>`).join("");
     if(pdf && view.page) {
       const original=document.createElement("button");
       original.className="sec";original.textContent="Открыть указанный адрес · "+view.page;
@@ -1562,27 +1565,31 @@ async function inspectSource(a,ordinal) {
   note.oninput=()=>{button.disabled=!dirty()||!selected||saving;};
   button.onclick=async()=>{
     if(!selected||!dirty()||saving||!current()||!answerCanLeave())return;
-    if(!confirm("Заменить источник № "+(ordinal+1)+" на «"+selected.loc+"» и вернуть ответ № "+a.number+" в черновики?"))return;
+    const change=found?"Добавить в основания ответа «"+source.file+"», "+selected.loc:"Заменить источник № "+(ordinal+1)+" на «"+selected.loc+"»";
+    if(!confirm(change+" и вернуть ответ № "+a.number+" в черновики?"))return;
     saving=true;button.disabled=note.readOnly=true;el("sourceOptions").inert=true;
     try{
-      const saved=await api("source_review",{...args,action:"apply",choice:selected.key,note:note.value.trim(),stamp:view.stamp});
+      const saved=await api("source_review",{...args,action:found?"add_found":"apply",choice:selected.key,note:note.value.trim(),stamp:view.stamp});
       if(!current())return;
       if(String(saved.number)!==args.number||saved.status!=="draft")throw new Error("Обновите список ответов и сверьте статус.");
       close();invalidateIssue();clearAnswerPreview();await renderAnswers(a.number);
-      toast("Источник обновлён. Проверьте ответ, затем примите его и сформируйте тома заново.");
+      toast((found?"Источник добавлен. ":"Источник обновлён. ")+"Проверьте размещение правок, затем отдельно примите ответ и сформируйте тома заново.");
     }catch(e){if(current())el("sourceError").textContent=e.message;}
     finally{saving=false;button.disabled=note.readOnly=false;el("sourceOptions").inert=false;}
   };
 }
 
-function srcLine(s, unverified,ordinal) {
+function srcLine(s, unverified,ordinal,found=false) {
   const img = `/api/page_scan?project=${encodeURIComponent(P)}&file=${encodeURIComponent(s.file||"")}&loc=${encodeURIComponent(s.loc||"")}`;
   return `<div style="margin:4px 0;padding:4px 6px;border-left:3px solid var(--line)">
     <b>${esc(s.file||"—")}</b> ${esc(s.loc||"")}${s.section ? ` <span class="mut">(${esc(SEC_RU[s.section] || s.section)})</span>` : ""}
-    ${unverified ? ' <span class="badge w">найдено поиском, ИИ не подтвердил</span>' : ""}
+    ${found ? (s.used ? ' <span class="mut">уже в ответе</span>' : "") :
+      unverified ? ' <span class="badge w">найдено поиском, ИИ не подтвердил</span>' : ""}
+    ${s.attribution==="specialist" ? ' <span class="mut">Выбрал специалист</span>' : ""}
     ${s.attribution==="quote" ? ` <span class="mut">Цитата ИИ из фрагмента [${esc(String(s.n))}]. Проверьте смысл и страницу.</span>` : ""}
     ${s.attribution==="fragment" ? ' <span class="mut">ИИ указал фрагмент целиком, без отдельной цитаты.</span>' : ""}
-    ${ordinal!==undefined?`<button class="sec" data-review-source="${ordinal}">Сверить источник ${ordinal+1}</button>`:""}
+    ${found?`<button class="sec" data-review-found="${ordinal}">Сверить результат ${ordinal+1}</button>`:
+      ordinal!==undefined?`<button class="sec" data-review-source="${ordinal}">Сверить источник ${ordinal+1}</button>`:""}
     ${ordinal===undefined||!(/\.pdf$/i.test(s.file))?`<button class="sec" data-scan="${esc(img)}" style="padding:1px 6px">🖼 лист</button>`:""}
     ${s.snippet ? `<div class="msg" style="white-space:pre-wrap">${esc(s.snippet)}</div>` : ""}
   </div>`;
@@ -1608,13 +1615,17 @@ function showAns(i) {
     ${a.ai_fallback ? `<div class="warn">Ответ дал запасной ИИ: ${esc(a.ai_model)} — ${esc(a.ai_fallback)}</div>` : (a.ai_model ? `<div class="mut">Ответ ИИ: ${esc(a.ai_model)}</div>` : "")}
     ${(a.context_gaps || []).length ? `<div class="warn">⚠ Поиск источников выполнен не полностью: ${a.context_gaps.map(esc).join("; ")} — переспросите замечание.</div>` : ""}
     ${(a.source_issues||[]).length ? `<div class="warn"><b>Не все ссылки удалось проверить.</b> ${a.source_issues.map(esc).join(" ")}<br>Согласование приостановлено. ${a.source_selection_failed ?
-        "Сверьте оригинал, сохраните копию, отклоните этот ответ и нажмите «Найти ответы». Запрос к модели может обновить и другие отклонённые ответы." :
+        ((a.found_sources||[]).length?"Откройте результаты поиска ниже и выберите подтверждённый фрагмент вручную.":"Проверьте документы и индекс. Сохраните копию перед повторным поиском.") :
         "Сверьте величины и единицы с цитатами, проверьте ответ и правки каждого тома. Сохраните изменения для повторной проверки."}</div>` :
         a.low_support ? `<div class="warn">⚠ Источники ответа не подтверждены. Проверьте документ и адрес вручную.</div>` : ""}
     ${a.correction_warning ? `<div class="warn">${esc(a.correction_warning)}</div>` : ""}
     <h3>ОТВЕТ</h3>${ta("edAnswer", a.answer, 6)}
     <div class="mut">ИСТОЧНИКИ · сверьте фрагмент с индексом и страницей PDF</div>
-    ${(a.sources||[]).map((s,i) => srcLine(s, a.sources_unverified,i)).join("") || "<div class='msg'>источники не указаны</div>"}
+    ${!a.sources_unverified && (a.sources||[]).length ? a.sources.map((s,i) => srcLine(s,false,i)).join("") : "<div class='msg'>Нет выбранных источников</div>"}
+    ${(a.found_sources||[]).length?`<details class="foundSources" ${a.sources_unverified?"open":""}>
+      <summary style="cursor:pointer;padding:9px 0"><b>Результаты поиска (${a.found_sources.length}) · выбрать источник</b></summary>
+      <div class="msg">Сверьте текст и страницу с оригиналом. Можно добавить несколько ссылок по одной, без запроса к ИИ. Сначала сохраните изменения ответа.</div>
+      <div style="max-height:364px;overflow:auto">${a.found_sources.map((s,i)=>srcLine(s,false,i,true)).join("")}</div></details>`:""}
     ${(a.target_volumes||[]).length ? `<div class="mut">Тома-адресаты правки: <b>${esc(a.target_volumes.join(", "))}</b></div>` : ""}
     ${filledBox(a)}${forceBox(a)}
     ${(a.unsupported_requisites||[]).length ? `<div class="warn">⚠ Реквизиты, которых нет в источниках (проверить/заменить плейсхолдером): ${esc(a.unsupported_requisites.join("; "))}</div>` : ""}
@@ -1753,6 +1764,7 @@ function showAns(i) {
     } catch (e) { err(e); if (b.isConnected) b.disabled = false; }
   });
   $("ansDetail").querySelectorAll("[data-review-source]").forEach(b=>b.onclick=()=>inspectSource(a,Number(b.dataset.reviewSource)));
+  $("ansDetail").querySelectorAll("[data-review-found]").forEach(b=>b.onclick=()=>inspectSource(a,Number(b.dataset.reviewFound),true));
   $("ansDetail").querySelectorAll("[data-scan]").forEach(b => b.onclick = async () => {
     if (!answerCurrent(a)) return;
     const box = $("scanBox2"), id = box.dataset.request = String((+box.dataset.request || 0) + 1);
