@@ -1,0 +1,124 @@
+"""Поиск за пределами исходной выдачи. До явного выбора карточка остаётся неизменной."""
+from __future__ import annotations
+
+from collections import OrderedDict
+from copy import deepcopy
+from secrets import token_hex
+from threading import Lock
+from time import monotonic
+
+from . import issue_sources as corpus, source_letter_lookup as letters, source_review
+from .common import final_answer_text
+from ..pipeline.source_scope import targets as _targets, reason
+from ..versioning.versions import inactive_files
+
+# В браузер передаём ключ выбора. Обратно оттуда не принимаем ни путь, ни цитату.
+# Ключ живёт только в пределах редакции карточки и не заменяет сверку с индексом.
+_TTL = 15 * 60
+_LIMIT = 128
+_cache = OrderedDict()
+_lock = Lock()
+_EXPIRED = "Результат поиска устарел. Откройте карточку и выполните поиск ещё раз."
+
+
+def _scope(body):
+    return body["project"], str(body["number"]), body["revision"]
+
+
+def selection_stamp(project, source):
+    """До выбора найденного документа ещё нет в списке файлов карточки."""
+    root = corpus._root(project)
+    paths = (root / corpus._CACHE, root / corpus._SIGS, corpus._upload(root, source["file"]))
+    result = []
+    for path in paths:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            result.append(None)
+        else:
+            result.append((info.st_size, info.st_mtime_ns, info.st_ino, info.st_ctime_ns))
+    return tuple(result)
+
+
+def _prune(now):
+    while _cache and next(iter(_cache.values()))[0] <= now:
+        _cache.popitem(last=False)
+
+
+def _pairs(answer):
+    fields = [final_answer_text(answer), answer.get("correction"), answer.get("edit_shall")]
+    fields.extend(row.get("edit_shall") for row in (answer.get("volume_edits") or {}).values())
+    return set().union(*(letters.requested(text) for text in fields if text))
+
+
+def _found(answer):
+    rows = answer.get("retrieved_sources")
+    if rows is None:
+        return []
+    if not isinstance(rows, list) or not all(isinstance(s, dict) for s in rows):
+        raise ValueError("Повреждён список результатов поиска. Проверьте копию проекта.")
+    return rows
+
+
+def search(answer: dict, body: dict) -> dict:
+    mode, query = body.get("mode"), body.get("query", "")
+    if mode not in ("letters", "text", "target"):
+        raise ValueError("Выберите поиск по тексту или реквизитам писем.")
+    if not isinstance(query, str) or len(query) > 160 or (mode != "letters" and not query.strip()):
+        raise ValueError("Введите фрагмент для поиска длиной до 160 знаков.")
+    if answer.get("status") not in ("proposed", "edited", "accepted", "draft"):
+        raise ValueError("Сначала верните ответ на рассмотрение.")
+    position = len(_found(answer))
+    pairs = _pairs(answer) if mode == "letters" else set()
+    if mode == "letters" and not pairs:
+        raise ValueError("В ответе и правках не найдены пары номера и даты письма. Попробуйте поиск по тексту.")
+    project = body["project"]
+    index = corpus._read_json(corpus._root(project) / "index_state.json")
+    context = corpus._index(project, index, inactive_files(project))
+    targets = _targets(answer, context[1])
+    groups = {name: rows for name, rows in context[2].items() if (name in targets) == (mode == "target")}
+    selection = (*context[:2], groups, *context[3:])
+    missing = []
+    if mode == "letters":
+        matches = letters.lookup(project, selection, pairs)
+        options = [source for rows in matches.values() for source in rows]
+        missing = [f"№ {num} от {day}" for (num, day), rows in matches.items() if not rows]
+    else:
+        from .source_lookup_text import text_lookup
+        if mode == "target":
+            # В этом режиме выдаём только те тома, в которые вносят правку.
+            # Порядок файлов, регистрацию и подписи исходного индекса сохраняем.
+            if not targets:
+                raise ValueError("Исправляемый том не найден в индексе. Проверьте назначение тома и его загрузку.")
+        options = text_lookup(project, selection, query.strip())
+    result = []
+    for source in options[:12]:
+        if (source["file"] in targets) != (mode == "target"):
+            continue
+        key = token_hex(16)
+        with _lock:
+            now = monotonic()
+            _prune(now)
+            _cache[key] = (now + _TTL, _scope(body), position, deepcopy(source), mode)
+            while len(_cache) > _LIMIT:
+                _cache.popitem(last=False)
+        result.append(dict(key=key, ordinal=position, used=source_review.already_used(answer, source),
+                           warning=reason(answer, source, preliminary=True) if mode != "target" else "",
+                           file=source["file"], loc=source["loc"], snippet=source["snippet"]))
+    return dict(items=result, missing=missing, excluded=len(targets), preview_only=mode == "target")
+
+
+def candidate(answer: dict, body: dict, ordinal: int) -> tuple[dict, str]:
+    """Временный результат для штатного просмотра и применения через source_review."""
+    key = body.get("lookup")
+    if not isinstance(key, str) or type(ordinal) is not int:
+        raise ValueError(_EXPIRED)
+    with _lock:
+        _prune(monotonic())
+        hit = _cache.get(key)
+    if not hit or hit[1] != _scope(body) or ordinal != hit[2]:
+        raise ValueError(_EXPIRED)
+    rows = _found(answer)
+    if len(rows) != ordinal:
+        raise ValueError(_EXPIRED)
+    return dict(answer, retrieved_sources=[*rows, deepcopy(hit[3])]), hit[4]

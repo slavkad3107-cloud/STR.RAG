@@ -69,6 +69,7 @@ def _specialist_positions(answer):
 def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]:
     """Сверить последние замены за один проход по индексу. Проблемы относятся к своим номерам."""
     from ..pipeline.source_context import current_issues
+    from ..pipeline.source_scope import has_segment
     rows, problems = [], {}
     for answer in answers:
         if issues := current_issues(answer):
@@ -76,11 +77,15 @@ def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]
             problems[number] = (f"№{number}. Не все ссылки подтверждают ответ. {issues[0]} "
                                 "Откройте «Ответы» → «Сверить источники». Проверьте текст или замените выдержку.")
             continue
+        explicit = has_segment(answer)
         if "source_history" not in answer and not _specialist_positions(answer):
+            if explicit:
+                rows.append(dict(answer, number=str(answer.get("number", ""))))
             continue
         number = str(answer.get("number", ""))
         try:
-            rows.append(dict(number=number, sources=_latest_sources(answer, number)))
+            latest = _latest_sources(answer, number)
+            rows.append(dict(answer, number=number, sources=answer["sources"] if explicit else latest))
         except ValueError as exc:
             problems.setdefault(number, str(exc))
     if not rows:
@@ -258,6 +263,17 @@ def inspect(project, answer, ordinal, *, found=False):
         view["warning"] = str(exc)
     else:
         view["options"], choices = _choices(document, source, result, add_found=found)
+        from ..pipeline.source_scope import has_segment, with_context
+        if found or source.get("attribution") == "specialist" or has_segment(answer):
+            for option in view["options"]:
+                candidate = choices.get(option["key"])
+                if candidate and (message := with_context(answer, candidate, document)):
+                    choices.pop(option["key"])
+                    option.update(key="", kind=message)
+                    if found:
+                        view["warning"] = message
+            if not found and result["verified"] and (message := with_context(answer, source, document)):
+                view["warning"] = message
     if found:
         if already_used(answer, source):
             view["warning"] = "Этот фрагмент уже есть в источниках ответа."

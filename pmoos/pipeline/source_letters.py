@@ -11,6 +11,8 @@ from .volumes import _REQ_KIND_RX
 _MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
 _DASH = str.maketrans({ch: "-" for ch in "‑–‐−‒—"})
 _BREAK = re.compile(r"[;|…\f]|\.\.\.+|\n\s*\n|(?<!\b[Nn]\.)(?<=[.!?])\s+(?=[А-ЯЁA-MO-Z])")
+# «Администрация г. Северска» внутри названия. После цифры в «2025 г.» границу сохраняем.
+_CITY = re.compile(r"(?<=[А-Яа-яЁё])(\s+[Гг])\.(?=\s+[А-ЯЁ][А-Яа-яЁё-]+\b)")
 _DATE = (r"\d{1,3}\.\d{1,2}\.\d{2,4}|\d{4}-\d{1,2}-\d{1,2}|"
          r"\d{1,2}\s+(?:" + "|".join(_MONTHS) + r")\s+\d{4}")
 _NUM = r"[a-zа-яё0-9]+(?:(?:\s*[-/]\s*|\.)[a-zа-яё0-9]+)*"
@@ -60,6 +62,7 @@ def _day(raw: str) -> str:
 def _records(text: str) -> Iterator[_Pair]:
     """Дату связываем только с непосредственно примыкающим номером или их явным перечнем."""
     clean = _DECISION.sub(r" \1", (text or "").replace("\r\n", "\n").translate(_DASH))
+    clean = _CITY.sub(r"\1", clean)
     for block in _BREAK.split(clean):
         block = re.sub(r'\bот\s+(?:«(\d{1,2})»|"(\d{1,2})")(?=\s+[а-я]+)',
                        lambda m: "от " + (m[1] or m[2]), block, flags=re.I)

@@ -1259,18 +1259,36 @@ def _citation_card(body):
 
 
 def api_source_review(q, body):
-    from pmoos.output import source_review
+    from pmoos.output import source_lookup, source_review
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, _save, answers_running
     from pmoos.index.indexer import is_running
     action = body.get("action")
-    if action not in ("inspect", "apply", "inspect_found", "add_found"):
+    if action not in ("inspect", "apply", "inspect_found", "add_found", "lookup"):
         raise ValueError("Неизвестное действие с источником.")
+    if "lookup" in body and action not in ("inspect_found", "add_found"):
+        raise ValueError(source_review.STALE)
     with _ANSWERS_LOCK:
         _, answer = _citation_card(body)
     project = body["project"]
     ordinal = body.get("ordinal")
+    if action == "lookup":
+        if answers_running(project) or is_running(project):
+            raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
+        with _single("source_lookup", project, "Идёт поиск в документах проекта. Дождитесь окончания."):
+            result = source_lookup.search(answer, body)
+        with _ANSWERS_LOCK:
+            _citation_card(body)
+        return result
     if action in ("inspect", "inspect_found"):
+        preview = False
+        if "lookup" in body:
+            answer, mode = source_lookup.candidate(answer, body, ordinal)
+            preview = mode == "target"
         view, _ = source_review.inspect(project, answer, ordinal, found=action == "inspect_found")
+        if preview:
+            view["warning"] = "Исправляемый том открыт для просмотра. Для обоснования нужен независимый источник."
+            for item in view["options"]:
+                item["key"] = ""
         with _ANSWERS_LOCK:
             _citation_card(body)
         return view
@@ -1279,19 +1297,35 @@ def api_source_review(q, body):
         if answers_running(project) or is_running(project):
             raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
         data, answer = _citation_card(body)
+        if "lookup" in body:
+            candidate, mode = source_lookup.candidate(answer, body, ordinal)
+            if mode == "target":
+                raise ValueError("Исправляемый том можно только просмотреть.")
+            answer["retrieved_sources"] = candidate["retrieved_sources"]
+            hit = answer["retrieved_sources"][-1]
+            stamp = source_lookup.selection_stamp(project, hit)
         view, choices = source_review.inspect(project, answer, ordinal, found=action == "add_found")
         _citation_card(body)
         source_review.apply(answer, body, view, choices)
+        if "lookup" in body:
+            if stamp != source_lookup.selection_stamp(project, hit):
+                raise ValueError(source_review.STALE)
+            answer["source_history"][-1]["lookup"] = mode
         _save(project, data)
         return dict(number=answer["number"], status=answer["status"])
 
 
 def api_source_page(q, raw):
-    from pmoos.output import source_page, source_review, issue_sources
+    from pmoos.output import source_lookup, source_page, source_review, issue_sources
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK
     with _ANSWERS_LOCK:
         _, answer = _citation_card(q)
-        source, _, _ = source_review.reference(answer, int(q.get("ordinal", "-1")), found=q.get("pool") == "found")
+        ordinal = int(q.get("ordinal", "-1"))
+        if "lookup" in q:
+            if q.get("pool") != "found":
+                raise ValueError(source_review.STALE)
+            answer, _ = source_lookup.candidate(answer, q, ordinal)
+        source, _, _ = source_review.reference(answer, ordinal, found=q.get("pool") == "found")
     name = issue_sources._relative(source.get("file"))
     root = issue_sources._root(q["project"])
     index = issue_sources._read_json(root / "index_state.json")

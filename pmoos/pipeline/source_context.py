@@ -599,9 +599,18 @@ def current_issues(answer: dict) -> list[str]:
     sources = answer.get("sources") or []
     if sources:
         try:
+            from .source_scope import reason, targets
+            for source in sources:
+                if source.get("attribution") == "specialist" and (issue := reason(answer, source, preliminary=True)):
+                    issues.append(issue)
+            # В прежних карточках ссылки показывают и исходное положение
+            # в томе. Уточнение адреса такой ссылки не меняет её назначения.
+            destinations = answer.get("source_target_files") or ()
+            if any(s.get("attribution") == "specialist" for s in sources):
+                destinations = targets(answer, [s.get("file") for s in sources])
             issues.extend(check_values(sources, final_answer_text(answer), answer.get("correction"),
                                        answer.get("edit_shall"), answer.get("volume_edits") or {},
-                                       answer.get("source_target_files") or (), answer.get("remark") or ""))
+                                       destinations, answer.get("remark") or ""))
         except (AttributeError, TypeError, ValueError, KeyError, ArithmeticError):
             issues.append("Не удалось сверить поля ответа с выдержками. Проверьте текст и выберите источники заново.")
     elif "source_selection_issues" in answer and not issues:

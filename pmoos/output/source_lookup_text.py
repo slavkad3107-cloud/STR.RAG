@@ -1,0 +1,202 @@
+"""Локальный поиск непрерывных цитат для ручного выбора. Исправляемые тома исключены."""
+from __future__ import annotations
+
+import re
+from typing import Iterable, Iterator
+
+from . import issue_sources as corpus
+from . import source_review
+
+
+_HEADER = re.compile(r"(?im)(?:^|(?<=[.!?]))[ \t]*таблица\s*№?\s*\d")
+_NUMBER_GROUP = re.compile(r"(?<!\w)(?:\d \d{2} \d{3} \d{2} \d{2} [0-5]|\d{1,3}(?: \d{3})+)(?!\w)")
+_PAUSE = re.compile(r"(?<=\.)\s+(?=[А-ЯЁ])|\n[ \t]*\n")
+_LIMIT = 12
+
+
+def _query(query: str) -> tuple[str, tuple[str, ...]]:
+    if not isinstance(query, str) or len(query) > 300 or not any(c.isalnum() for c in query):
+        raise ValueError("Введите слова или число для поиска, до 300 знаков.")
+    phrase = corpus._plain(query).lower()
+    if phrase[0] + phrase[-1] in ('""', '«»', '“”'):
+        return phrase[1:-1].strip(), ()
+    # Группы цифр, включая разряды и коды, нельзя разносить по фрагменту.
+    if "…" in phrase or "..." in phrase or re.search(r"[+−-] \d", phrase):
+        return phrase, ()
+    grouped = _NUMBER_GROUP.sub(lambda m: m[0].replace(" ", "\n"), phrase)
+    words = tuple(dict.fromkeys(t.replace("\n", " ") for t in grouped.split(" ") if any(c.isalnum() for c in t)))
+    return phrase, words if 1 < len(words) <= 24 else ()
+
+
+def _matches(text: str, phrase: str) -> Iterator[tuple[int, int]]:
+    """Границы в исходном тексте. В частности, 42 не совпадает с 42,7 и −42."""
+    for m in re.finditer(r"\s+".join(map(re.escape, phrase.split())), text):
+        a, b = m.span()
+        if (a and text[a-1].isalnum() and text[a].isalnum()
+                or b < len(text) and text[b-1].isalnum() and text[b].isalnum()
+                or text[b-1].isdigit() and re.match(r"-\d", text[b:b+2])
+                or corpus._numeric_break(text, a) or corpus._numeric_break(text, b)):
+            continue
+        yield a, b
+
+
+def _spans(text: str, phrase: str, words: tuple[str, ...]) -> Iterator[tuple[int, int, int]]:
+    """Фраза имеет приоритет. Для нескольких ключей ищем ближайшее окно со всеми ключами."""
+    exact = list(_matches(text, phrase))
+    if exact:
+        for a, b in exact:
+            yield 0, a, b
+    elif words:
+        occurrences = []
+        for word in words:
+            hits = list(_matches(text, word))
+            if not hits:
+                return
+            occurrences.extend((a, b, word) for a, b in hits)
+        recent = {}
+        for a, b, word in sorted(occurrences):
+            recent[word] = a, b
+            if len(recent) == len(words):
+                left = min(x for x, _ in recent.values())
+                right = max(y for _, y in recent.values())
+                if right - left <= 450:
+                    yield 1, left, right
+                del recent[min(recent, key=recent.get)]
+
+
+def _window(text: str, a: int, b: int) -> str:
+    """Только срез оригинала, включая разделители ячеек и переводы строк."""
+    if len(text) <= 500 and ("|" in text or _HEADER.match(text)):
+        return text.strip()
+    start = max(0, a - 100)
+    end = min(len(text), b + 125)
+    # Не разрываем короткую строку таблицы, длинную режем по границе слова.
+    row_start = text.rfind("\n", 0, start) + 1
+    row_end = text.find("\n", end)
+    if row_end < 0:
+        row_end = len(text)
+    if start - row_start < 80:
+        start = row_start
+    if row_end - end < 80:
+        end = row_end
+    if "|" not in text and not _HEADER.match(text):
+        for cut in _PAUSE.finditer(text, start, end):
+            if cut.end() <= a:
+                start = cut.end()
+            elif cut.start() >= b and cut.start() - start > 35:
+                end = cut.start()
+                break
+        # Номер пункта после числовой ячейки может сливаться с ней при свёртке пробелов.
+        if prefix := re.match(r"\d+\)\s+", text[start:a]):
+            start += prefix.end()
+    while start and (not text[start-1].isspace() or corpus._numeric_break(text, start)):
+        start -= 1
+    while end < len(text) and (not text[end].isspace() or corpus._numeric_break(text, end)):
+        end += 1
+    return text[start:end].strip()
+
+
+def _broken_edge(text: str, quote: str, pl: dict, neighbors: dict) -> bool:
+    """Перекрытие соседних кусков иногда доказывает обрыв слова именно на краю чанка."""
+    i = pl.get("chunk_index")
+    if type(i) is not int:
+        return True
+    for step in (-1, 1):
+        other, loc = neighbors.get(i + step, ("", None))
+        if not other or loc != pl.get("loc"):
+            continue
+        if step < 0 and text.startswith(quote):
+            edge = other.rfind(text[:32])
+        elif step > 0 and text.endswith(quote):
+            pos = other.find(text[-32:])
+            edge = pos + len(text[-32:]) if pos >= 0 else -1
+        else:
+            continue
+        if 0 < edge < len(other) and (corpus._numeric_break(other, edge)
+                                      or other[edge-1].isalnum() and other[edge].isalnum()):
+            return True
+    return False
+
+
+def _search(rows, phrase: str, words: tuple[str, ...]):
+    tokens = phrase.split()
+    neighbors = {pl["chunk_index"]: (text, pl.get("loc")) for _, text, pl in rows
+                 if type(pl.get("chunk_index")) is int and isinstance(text, str)}
+    for cid, text, pl in rows:
+        if not isinstance(text, str) or not isinstance(cid, str):
+            continue
+        folded = text.lower()
+        if not all(token in folded for token in tokens):
+            continue
+        # Отдельные заголовки таблиц разделяют области поиска даже внутри одного чанка.
+        cuts = [0, *(m.start() for m in _HEADER.finditer(text) if m.start()), len(text)]
+        full = corpus._plain(text)
+        for left, right in zip(cuts, cuts[1:]):
+            part = text[left:right]
+            candidates = _spans(part.lower(), phrase, words)
+            for mode, a, b in candidates:
+                quote = _window(part, a, b)
+                if (not quote or len(quote) > 1000 or quote.startswith("…") or quote.endswith("…")
+                        or full.count(corpus._plain(quote)) != 1 or _broken_edge(text, quote, pl, neighbors)):
+                    continue
+                score = (mode, "|" not in part[a:b], (b-a)//30, abs(len(quote)-200), b-a)
+                yield score, cid, quote, pl
+                if quote == part.strip():
+                    break
+
+
+def _proposal(document, name, cid, quote, pl) -> dict | None:
+    _, info, fingerprint, _ = document
+    source = dict(file=name, loc=pl["loc"].strip(), snippet=quote, chunk_id=cid,
+                  chunk_index=pl["chunk_index"], doc_sha=fingerprint)
+    for field in ("version", "raw_sha"):
+        if info.get(field):
+            source[field] = info[field]
+    for field in ("section", "page_number"):
+        if pl.get(field) is not None:
+            source[field] = pl[field]
+    item = dict(loc=source["loc"], text=quote, sha256=info.get("raw_sha"), verified=False)
+    corpus._verify(source, item, document)
+    _, choices = source_review._choices(document, source, item, add_found=True)
+    if item["verified"] and len(choices) == 1:
+        return source
+    return None
+
+
+def text_lookup(project: str, context: tuple, query: str, target_files: Iterable[str] = ()) -> list[dict]:
+    """До 12 самостоятельных проверенных вариантов. Не изменяет карточку или корпус."""
+    phrase, words = _query(query)
+    _, files, groups, inactive, _ = context
+    if isinstance(target_files, str):
+        target_files = [target_files]
+    targets = {str(f).replace("\\", "/").rsplit("/", 1)[-1].casefold() for f in target_files or ()}
+    ranked = []
+    for name, rows in groups.items():
+        base = name.rsplit("/", 1)[-1].casefold()
+        if name not in files or base in targets or base in inactive or name.casefold() in inactive:
+            continue
+        for score, cid, quote, pl in _search(rows, phrase, words):
+            ranked.append((score, name, cid, quote, pl))
+    verified = {}
+    seen = {}
+    results = []
+    for _, name, cid, quote, pl in sorted(ranked, key=lambda x: x[:4]):
+        # Несколько близких наборов ключей могут дать вложенные окна одного адреса.
+        windows = seen.setdefault((name, cid), [])
+        if any(quote in old or old in quote for old in windows):
+            continue
+        try:
+            if name not in verified:
+                verified[name] = None
+                verified[name] = corpus._document(project, name, context)
+            if verified[name] is None:
+                continue
+            candidate = _proposal(verified[name], name, cid, quote, pl)
+        except corpus._Unconfirmed:
+            continue
+        if candidate:
+            windows.append(quote)
+            results.append(candidate)
+            if len(results) >= _LIMIT:
+                break
+    return results

@@ -505,6 +505,10 @@ def inspect_sources(project: str, answers: list[dict], index: dict, excluded: se
                 if isinstance(document, str):
                     raise _Unconfirmed(document)
                 _verify(source, item, document)
+                from ..pipeline.source_scope import has_segment, with_context
+                if source.get("attribution") == "specialist" or has_segment(answer):
+                    if issue := with_context(answer, source, document):
+                        item.update(verified=False, proof="", reason=issue)
             except _Unconfirmed as exc:
                 item["reason"] = str(exc)
             except Exception:
