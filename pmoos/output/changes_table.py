@@ -262,7 +262,7 @@ def _write_changes_xlsx(rows: list[dict], out: Path, sw: str, *, issue: bool = F
         c.font = Font(bold=True, color="FFFFFF", size=10)
         c.fill = head_fill
         c.alignment = Alignment(vertical="center", wrap_text=True)
-    st_ru = {"proposed": "не проверен", "accepted": "принят",
+    st_ru = {"proposed": "не проверен", "draft": "черновик", "accepted": "принят",
              "edited": "правка", "rejected": "отклонён"}
     warn_fill = PatternFill("solid", fgColor="FDE3D6")
     if sw:
@@ -280,7 +280,7 @@ def _write_changes_xlsx(rows: list[dict], out: Path, sw: str, *, issue: bool = F
         if issue:
             values += [r["plan_before"], r["plan_after"], r["sources"]]
         ws.append([xl_text(x) for x in values])
-        if r.get("flags") or r["status"] == "proposed" or str(r.get("vol_status") or "").startswith(
+        if r.get("flags") or r["status"] not in ("accepted", "edited") or str(r.get("vol_status") or "").startswith(
                 ("в томе: ⚠", "в томе: ✗")):
             ws.cell(row=ws.max_row, column=6).fill = warn_fill
     for col, width in zip("ABCDEFGH", (12, 30, 52, 52, 32, 22, 40, 40)):

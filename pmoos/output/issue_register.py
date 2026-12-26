@@ -10,6 +10,44 @@ from .manual_review import _digest
 from ..versioning.versions import inactive_sources
 
 
+_STATUS_NAMES = {
+    "draft": "Черновик", "proposed": "На рассмотрении", "rejected": "Отклонён",
+    "accepted": "Принят", "edited": "Отредактирован",
+}
+
+
+def _outside_plan(status):
+    """Причина, по которой ответ не прошёл отбор для записи в тома."""
+    if status == "draft":
+        return "Черновик не вошёл в перечень. Проверьте ответ и после согласования сформируйте раздел заново."
+    if status == "proposed":
+        return "Решение по предложенному ответу не принято. После согласования сформируйте раздел заново."
+    if status == "rejected":
+        return "Ответ отклонён и исключён из перечня. Уточните причину отклонения."
+    return "Статус ответа неизвестен. Проверьте ответ и решение специалиста."
+
+
+def _plan_reason(part, count, status, tokens, missing):
+    """Наличие строки в перечне и факт правки проверяются раздельно."""
+    token = part["token"]
+    if not token:
+        return "Номер тома не определён. Уточните назначение."
+    if missing or (not tokens[token] and not tokens[""]):
+        return "Том не загружен. Загрузите его и заново сформируйте раздел."
+    if not tokens[token]:
+        return "Не удалось определить нужный том по именам файлов. Уточните номера томов."
+    if tokens[token] > 1:
+        return "Несколько файлов с одним номером тома. Уточните редакцию и заново сформируйте раздел."
+    if count > 1:
+        return "Для этого замечания и тома в перечне несколько строк. Проверьте дубли."
+    if count:
+        return part["reason"]
+    if status in ("accepted", "edited"):
+        label = "принят" if status == "accepted" else "отредактирован"
+        return f"Ответ {label}, но в перечне нет строки. Проверьте назначение и заново сформируйте раздел."
+    return ""  # Общая причина для всех томов указана у ответа.
+
+
 def _filename(i, item):
     if not item["path"]:
         return ""
@@ -109,9 +147,13 @@ def evaluate(data, rep, files, excluded, context, checked_sources, current, avai
 
     cards, keys, bases = [], {}, {}
     for seq, (n, a) in enumerate(zip(nums, answers), 1):
+        status = str(a.get("status") or "")
+        pending_reason = "" if n in accepted else _outside_plan(status)
+        if a.get("error") or a.get("needs_ai"):
+            pending_reason = (pending_reason + " Подготовка ответа не завершена. Проверьте ответ.").strip()
         flags = list(table.review_flags(a, any_status=True))
-        if n not in accepted:
-            flags.insert(0, "Ответ отклонён." if a.get("status") == "rejected" else "Сначала примите ответ.")
+        if pending_reason:
+            flags.insert(0, pending_reason)
         answer = final_answer_text(a)
         remark = str(a.get("remark") or "").strip()
         sources = checked_sources.get(n, [])
@@ -147,20 +189,29 @@ def evaluate(data, rep, files, excluded, context, checked_sources, current, avai
         pending = sum(not it["verified"] for it in items)
         if pending:
             flags.append(f"Проверьте приложения. Без подтверждения {pending} из {len(items)}.")
-        explanation = not parts and table._explanation(a, attachments=items)
+        explanation = not parts and not pending_reason and table._explanation(a, attachments=items)
         if not parts and not explanation:
             flags.append("Назначьте правку тому или уточните разъяснение без правки.")
+        # Подписи для экрана и ведомости не входят в прежнее основание согласования
+        # приложений и ответа. Сами доказательства и их отпечаток выше не меняются.
         for part in parts:
-            if any(v["from_pdf"] for v, _, _ in assigned[n][part["token"]]):
-                flags.append(f'Том {part["token"]} — доступна только копия Word. Проверьте исходный PDF.')
-            if part["kind"] == "open":
-                flags.append(f'Том {part["token"] or "без номера"} — {part["reason"]}')
+            token = part["token"]
+            entries = assigned[n][token]
+            part["listed"] = bool(entries)
+            reason = _plan_reason(part, len(entries), status, tokens, token in absent[n])
+            part["reason"] = (pending_reason + " " + reason).strip() if not entries else reason
+            if any(v["from_pdf"] for v, _, _ in entries):
+                flags.append(f'Том {token} — доступна только копия Word. Проверьте исходный PDF.')
+            if part["kind"] == "open" and (reason or not pending_reason):
+                flags.append(f'Том {token or "без номера"} — {reason}')
         flags = list(dict.fromkeys(flags))
-        cards.append(dict(number=n, remark=remark, answer=answer, parts=parts, flags=flags, sources=sources,
+        cards.append(dict(number=n, status=status, remark=remark, answer=answer, parts=parts, flags=flags, sources=sources,
                           attachments=items, eligible=not flags, no_change=explanation))
         revisions = [current.get(it["slot"], {}).get("revision") for it in items]
         keys[n] = _digest([bases[n], items, revisions])
-    return dict(volumes=volumes, answers=cards, warnings=list(dict.fromkeys(warnings)), blocked=False), keys, bases
+    listed_rows = sum(len(v["rows"]) for v in rep["volumes"])
+    return dict(volumes=volumes, answers=cards, warnings=list(dict.fromkeys(warnings)),
+                listed_rows=listed_rows, blocked=False), keys, bases
 
 
 def apply_events(view, keys, events):
@@ -205,8 +256,9 @@ def write_register(path, view):
     sheet.title = "Контроль"
     sheet.freeze_panes = "C3"
     titles = ["№", "Замечание", "Решение", "Том", "Сверка", "Файл", "Место", "Было",
-              "Предложено", "В файле", "Основание по тому", "Ответ", "По замечанию", "Комментарий", "Время решения"]
-    for i, width in enumerate([10, 52, 23, 12, 24, 42, 38, 48, 48, 48, 48, 65, 50, 42, 23], 1):
+              "Предложено", "В файле", "Основание по тому", "Ответ", "По замечанию", "Комментарий", "Время решения",
+              "Статус ответа", "Строка в перечне"]
+    for i, width in enumerate([10, 52, 23, 12, 24, 42, 38, 48, 48, 48, 48, 65, 50, 42, 23, 23, 22], 1):
         sheet.column_dimensions[get_column_letter(i)].width = width
 
     def append(values, color):
@@ -223,7 +275,7 @@ def write_register(path, view):
     count = sum(not c["complete"] for c in view["answers"])
     status = "СВЕРЕННЫЙ" if view["ready"] else "РАБОЧИЙ · НЕ ДЛЯ ПЕРЕДАЧИ"
     append([f'{status}     {view["project"]}     Открыто {count} из {len(view["answers"])}'], "154D61")
-    sheet.merge_cells("A1:O1")
+    sheet.merge_cells("A1:Q1")
     append(titles, "154D61")
     for c in view["answers"]:
         for part in c["parts"] or [{}]:
@@ -232,9 +284,11 @@ def write_register(path, view):
             append([c["number"], c["remark"], "Подтверждено" if c["complete"] else "Открыто",
                     part.get("token", ""), kind, *(part.get(k, "") for k in (
                         "filename", "place", "before", "proposed", "after", "reason")),
-                    c["answer"], c["reason"], c["comment"], c["decided_at"]],
+                    c["answer"], c["reason"], c["comment"], c["decided_at"],
+                    _STATUS_NAMES.get(c.get("status"), "Неизвестен"),
+                    "Не требуется" if c["no_change"] else "Да" if part.get("listed") else "Нет"],
                    "DCF3E7" if c["complete"] else "FFF1D7")
-    sheet.auto_filter.ref = f"A2:O{sheet.max_row}"
+    sheet.auto_filter.ref = f"A2:Q{sheet.max_row}"
     sheet = book.create_sheet("Тома")
     sheet.freeze_panes = "B2"
     for col, width in zip("ABC", [45, 54, 95]):

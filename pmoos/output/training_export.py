@@ -34,9 +34,8 @@ def build_triples(project: str, *, accepted_only: bool = True) -> list[dict]:
     data = _answers(project)
     answers = data.get("answers", [])
     if accepted_only:
-        pool = [a for a in answers if a.get("status") in ("accepted", "edited")]
-        if not pool:  # если ещё ничего не принято — берём все с источниками
-            pool = [a for a in answers if a.get("sources")]
+        from .common import checked_answers
+        pool = checked_answers(project, data)
     else:
         pool = [a for a in answers if a.get("sources")]
 
@@ -74,17 +73,34 @@ def export_triples(project: str, *, accepted_only: bool = True,
                    also_global: bool = True) -> dict[str, Path | int]:
     """Записать тройки в out/training_triples.jsonl (+ в общий датасет). 
     Возвращает {'path':…, 'count':N, 'global':…}."""
-    triples = build_triples(project, accepted_only=accepted_only)
+    from ..pipeline.block1_answers import _ANSWERS_LOCK
+    with _ANSWERS_LOCK:
+        from copy import deepcopy
+        snapshot = deepcopy(_answers(project).get("answers", []))
+        triples = build_triples(project, accepted_only=accepted_only)
+        return _publish(project, triples, snapshot, accepted_only, also_global)
+
+
+def _publish(project, triples, snapshot, accepted_only, also_global):
     out_dir = project_paths(project)["out"]
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / "training_triples.jsonl"
-    with path.open("w", encoding="utf-8") as f:
-        for t in triples:
-            f.write(json.dumps(t, ensure_ascii=False) + "\n")
+    from .docx_writer import _atomic_save
+    path = out_dir / ("training_triples.jsonl" if accepted_only else "training_triples_preview.jsonl")
+    def write(tmp):
+        with tmp.open("w", encoding="utf-8") as f:
+            for t in triples:
+                f.write(json.dumps(t, ensure_ascii=False) + "\n")
+        current = _answers(project)
+        if current.get("answers", []) != snapshot:
+            raise ValueError("Ответы изменились. Сформируйте обучающие примеры заново.")
+        if accepted_only:
+            from .common import checked_answers
+            checked_answers(project, current)
+    _atomic_save(path, write)
 
     result: dict[str, Path | int] = {"path": path, "count": len(triples)}
 
-    if also_global and triples:
+    if accepted_only and also_global and triples:
         gdir = data_root() / "training"
         gdir.mkdir(parents=True, exist_ok=True)
         gpath = gdir / "triples_all.jsonl"

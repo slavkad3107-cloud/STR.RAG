@@ -1736,6 +1736,9 @@ def run_block1(project: str, cfg: Config | None = None, *,
 
     prev_by_num = {str(a.get("number")): a
                    for a in (load_answers(project) or {}).get("answers", [])}
+    # Снимок до первого запроса ИИ. Сами рабочие словари меняются по ходу поиска.
+    from copy import deepcopy
+    initial_answers = deepcopy(prev_by_num)
     rem_by_num = {str(r.number): r for r in remarks}
     # Готовым считаем ответ, только если ТЕКСТ замечания не изменился (ревью:
     # замена файла замечаний с теми же номерами иначе молча выдавала старые
@@ -1766,7 +1769,8 @@ def run_block1(project: str, cfg: Config | None = None, *,
     src_codes = source_section_codes(object_type, target)
     for p0 in range(0, len(pending), pack_size):
         if _ans_stop_requested(project):
-            _save_merged(project, remarks, by_num, cfg, object_type, partial=True, remarks_file=remarks_file)
+            _save_merged(project, remarks, by_num, cfg, object_type, partial=True,
+                         remarks_file=remarks_file, initial=initial_answers)
             _ans_progress(project, total, len(by_num),
                           f"⏹ Остановлено: готово {len(by_num)}/{total}. "
                           f"«① Найти ответы» доделает остальные.", status="paused")
@@ -1808,7 +1812,8 @@ def run_block1(project: str, cfg: Config | None = None, *,
                             _ed["edit_was"] = _q
                             _ed["was_verified"] = True
             by_num[str(a["number"])] = a
-        _save_merged(project, remarks, by_num, cfg, object_type, partial=True, remarks_file=remarks_file)
+        _save_merged(project, remarks, by_num, cfg, object_type, partial=True,
+                     remarks_file=remarks_file, initial=initial_answers)
         # ИИ МЁРТВ ЦЕЛИКОМ (все провайдеры упали на всём пакете) — дальше идти
         # бессмысленно: 06.09.2026 так «успешно» получились 39 пустых ответов
         # из 75. Останавливаемся с понятной причиной; готовое сохранено.
@@ -1824,7 +1829,8 @@ def run_block1(project: str, cfg: Config | None = None, *,
         _ans_progress(project, total, len(by_num),
                       f"Готово ответов: {len(by_num)}/{total}")
 
-    out = _save_merged(project, remarks, by_num, cfg, object_type, partial=False, remarks_file=remarks_file)
+    out = _save_merged(project, remarks, by_num, cfg, object_type, partial=False,
+                       remarks_file=remarks_file, initial=initial_answers)
     # v0.55: если тома уже загружены во ВЫГРУЗКУ — проверить «было» по их полному тексту
     try:
         rv = reverify_answers_locked(project)        # v0.59c, Т14в, п.3: без потери отметок/правок эксперта за это время
@@ -2819,7 +2825,15 @@ def _stub_answer(category: str, srcs: list[dict], error: str | None) -> str:
 
 
 def _save_merged(project: str, remarks: list, by_num: dict[str, dict],
-                 cfg: Config, object_type: str, *, partial: bool, remarks_file=None) -> dict:
+                 cfg: Config, object_type: str, *, partial: bool, remarks_file=None,
+                 initial: dict[str, dict] | None = None) -> dict:
+    # Проверка свежих решений и замена файла образуют одну операцию.
+    with _ANSWERS_LOCK:
+        return _merge_batch(project, remarks, by_num, cfg, object_type,
+                            partial=partial, remarks_file=remarks_file, initial=initial)
+
+
+def _merge_batch(project, remarks, by_num, cfg, object_type, *, partial, remarks_file, initial):
     """Собрать answers.json из готовых ответов (в порядке файла замечаний) и
     сохранить. partial=True — промежуточное сохранение между пакетами."""
     # РЕШЕНИЯ ПОЛЬЗОВАТЕЛЯ ПОБЕЖДАЮТ (ревью, high): пока фон генерирует,
@@ -2827,22 +2841,30 @@ def _save_merged(project: str, remarks: list, by_num: dict[str, dict],
     # С ДИСКА главнее нашей в памяти, иначе очередное пакетное сохранение
     # молча откатывало бы его решение в «proposed».
     previous = load_answers(project) or {}
+    if previous.get("reset_at") and initial:
+        raise ValueError("Ответы сброшены во время поиска. Запустите поиск заново.")
     archived = list(previous.get("superseded_answers") or [])
     wanted = {str(r.number): r.text.split() for r in remarks}
     for a in previous.get("answers", []):
         n = str(a.get("number"))
+        changed = initial is not None and initial.get(n) != a
         # Номер могли использовать повторно. Старое решение сохраняется отдельно,
         # не замещает новый черновик и не попадает в новый раунд выдачи.
         if (a.get("remark") or "").split() != wanted.get(n):
+            if changed:
+                raise ValueError(f"В ходе поиска изменился перечень замечаний у №{n}. "
+                                 "Проверьте редакцию и перезапустите поиск.")
             if a not in archived:
                 archived.append(a)
             continue
-        # ТОЛЬКО принятые/правленые: «отклонён» означает «переспроси заново», и
-        # возврат старого отклонённого ответа затирал бы свежесгенерированный
-        # (находка аудита, critical). Если нового ответа ещё нет — старый
-        # отклонённый остаётся как есть.
-        if a.get("status") in ("accepted", "edited") or (
-                a.get("status") == "rejected" and n not in by_num):
+        # Отказ до запуска разрешает повторный поиск. Отказ во время работы
+        # и новая ручная редакция важнее устаревшего пакета, даже на «Стоп».
+        status = a.get("status")
+        incoming = by_num.get(n, {})
+        keep = (changed or status in ("accepted", "edited") or
+                (status == "draft" and (initial is None or a.get("expert_fields") or a.get("source_history"))) or
+                (status == "rejected" and (n not in by_num or incoming.get("status") in ("accepted", "edited"))))
+        if keep:
             by_num[n] = a
         elif a.get("source_history") and a != by_num.get(n) and a not in archived:
             # Новая генерация не наследует выбранный адрес и его согласование.
@@ -2882,6 +2904,11 @@ _ANSWERS_LOCK = _threading.RLock()
 
 
 def _save(project: str, data: dict) -> Path:
+    with _ANSWERS_LOCK:
+        return _save_locked(project, data)
+
+
+def _save_locked(project: str, data: dict) -> Path:
     import os
     p = project_paths(project)["answers"]
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -2889,9 +2916,28 @@ def _save(project: str, data: dict) -> Path:
     # «Стоп»/чтение из GUI не должны оставить answers.json битым (ревью); v0.59c: имя tmp с номером потока — два потока
     # одного процесса (пути без замка) не переименуют один и тот же tmp
     tmp = p.with_suffix(f".{os.getpid()}-{_threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    _backup_answers(p)                          # v0.62, D-18: прежняя (целая) версия — в answers.json.bak
-    _replace_atomic(tmp, p)
+    previous = []
+    if p.is_file():
+        try:
+            previous = json.loads(p.read_text(encoding="utf-8")).get("answers") or []
+        except (ValueError, AttributeError):
+            pass  # Сохранить возможность восстановления повреждённых старых ответов.
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        _backup_answers(p)
+        _replace_atomic(tmp, p)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if previous:
+        try:
+            from ..memory import sync_decisions
+            sync_decisions(project, previous, data.get("answers") or [])
+        except Exception as exc:
+            # Не сообщать об откате уже записанного решения при ошибке старой базы.
+            print(f"[память] Ответы сохранены, не удалось обновить состояние примеров: {exc}", flush=True)
     return p
 
 
@@ -2902,7 +2948,7 @@ REVERIFY_KEEP_KEYS = ("sources", "source_history", "answer", "correction", "edit
                       "volume_edits", "status", "user_answer", "expert_fields", "placements", "force_apply", "needs_ai",
                       # v0.63, круг 3: подтверждения реквизитов («реквизит верен») — тоже решение эксперта: поставленное за
                       # время долгой перепроверки не затирается её итогом
-                      "confirmed_requisites")
+                      "confirmed_requisites", "error", "generation_errors")
 
 
 def reverify_answers_locked(project: str) -> dict:
@@ -2957,11 +3003,7 @@ def reverify_answers_locked(project: str) -> dict:
 def reset_answers(project: str) -> None:
     """№10-4: полный сброс предложенных ответов (кнопка «🗑 Сбросить» в М4).
     Файл answers.json очищается; журнал решений decisions.jsonl сохраняется."""
-    paths = project_paths(project)
-    paths["answers"].parent.mkdir(parents=True, exist_ok=True)
-    paths["answers"].write_text(
-        json.dumps({"answers": [], "reset_at": datetime.now().isoformat()},
-                   ensure_ascii=False, indent=1), encoding="utf-8")
+    _save(project, {"answers": [], "reset_at": datetime.now().isoformat()})
 
 
 def load_answers(project: str) -> dict[str, Any]:
@@ -3135,6 +3177,13 @@ def answer_by_number(data: dict, number: str) -> dict:
 def _accept_placement(project: str, number: str, volume: str, text: str, mode: str, heading: str) -> dict:
     data = load_answers(project)
     a = answer_by_number(data, number)
+    if "source_history" in a:
+        if a.get("status") not in ("accepted", "edited"):
+            raise ValueError(f"№{number}. После замены ссылки сначала примите ответ отдельно.")
+        from ..output.source_review import require_current_sources
+        require_current_sources(project, [a])
+    if a.get("status") == "proposed":
+        _require_answer(a)
     text = (text or "").strip()
     pls = a.setdefault("placements", {})
     if mode == "insert":
@@ -3176,23 +3225,45 @@ def _accept_placement(project: str, number: str, volume: str, text: str, mode: s
     return a
 
 
-def edit_answer(project: str, number: str, fields: dict, *, renew_approval: bool = False) -> dict:
+def edit_answer(project: str, number: str, fields: dict, *, renew_approval: bool = False,
+                force_changes: dict | None = None) -> dict:
     """РУЧНАЯ ПРАВКА ответа (ТЗ 08.09: таблица с возможностью редактирования):
     ответ / где / было / стало / приложить / не хватает. Статус → edited,
     user_answer = ответ; заглушка «без ИИ» снимается. След — в decisions.jsonl.
+    После смены основания или незавершённой проверки редакцию согласуют отдельно.
+    revoke_force — тома, отметки которых старая форма снимает с изменением текста.
     Т9: и правки по томам — fields["volume_edits"] = {"6.1": {"edit_shall", "edit_was", "edit_location"}} (только
     присланные поля). Возвращает ответ с ключом warnings (список; в answers.json не пишется): например, эксперт
     поправил только верхнее «стало», а в тома уходят правки по томам.
     v0.59c, Т14в, п.3: вся правка (чтение → изменение → перепроверка → запись) под замком записи answers.json — параллельная
     отметка «Проверено — внести» (server.set_force_apply) ждёт и не затирает правку (и наоборот)."""
+    if fields.get("revoke_force"):
+        force_changes = dict.fromkeys(fields["revoke_force"], False)
+        renew_approval = True
     with _ANSWERS_LOCK:
-        return _edit_answer(project, number, fields, renew_approval=renew_approval)
+        return _edit_answer(project, number, fields, renew_approval=renew_approval, force_changes=force_changes)
 
 
-def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: bool = False) -> dict:
+def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: bool = False,
+                 force_changes: dict | None = None) -> dict:
     import re as _re
     data = load_answers(project)
     a = answer_by_number(data, number)
+    # Старые вызовы edit_answer без смены согласования могли вручную
+    # заполнить предложение с needs_ai без ошибки генерации. В интерфейсе
+    # и CLI такие замены проходят отдельное согласование.
+    was_draft = (a.get("status") == "draft" or "source_history" in a or bool(a.get("error"))
+                 or (renew_approval and bool(a.get("needs_ai"))))
+    if force_changes:
+        if any(not isinstance(tok, str) or not tok.strip() or type(on) is not bool
+               for tok, on in force_changes.items()):
+            raise ValueError("Для каждого тома укажите, поставить или снять отметку.")
+        if any(force_changes.values()):
+            if was_draft or a.get("status") not in ("accepted", "edited", "proposed"):
+                raise ValueError(f"№{number}. Сохраните правку, проверьте и примите ответ отдельно.")
+            # У старых карточек корректировки поле ответа могло отсутствовать:
+            # в них отдельно согласовывался текст «стало».
+            _require_answer(a if "answer" in a else dict(a, answer=a.get("edit_shall")))
     # В прежних версиях окончательный ответ эксперта мог храниться отдельно.
     # Изменение другого поля не должно подменить его исходной версией ИИ.
     if str(a.get("user_answer") or "").strip():
@@ -3218,6 +3289,10 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
             return [str(v).strip() for v in (x or [])] == [str(v).strip() for v in (y or [])]
         return _re.sub(r"\s+", " ", str(x or "")).strip() == _re.sub(r"\s+", " ", str(y or "")).strip()
     _changed_f = [k for k in _before if k in fields and not _same(_before[k], a.get(k))]
+    if ("edit_was" in fields and not a.get("edit_was") and "edit_was" not in _changed_f
+            and (a.get("edit_was_unverified") or a.get("edit_was_candidates"))):
+        # Видимое поле уже пусто, но перепроверка могла бы вернуть скрытый старый фрагмент.
+        _changed_f.append("edit_was")
     warnings: list[str] = []
     # ПРАВКИ ПО ТОМАМ (Т9, приёмка Т9-А: у 15 из 75 ответов в том уходит volume_edits[том]["edit_shall"], а форма
     # правила только верхнее «стало» — правка эксперта до тома не доходила, флаги по правкам по томам не снимались).
@@ -3226,21 +3301,32 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     _ve_changed, _ve_fields = _merge_volume_edits(a, fields.get("volume_edits"), _same, warnings)
     _changed_f += _ve_fields
     if not _changed_f:
+        if force_changes and any(force_changes.values()):
+            raise ValueError("Текст не изменился. Сначала примите ответ, затем поставьте отметку отдельно.")
         return dict(a, warnings=warnings, unchanged=True)
     if "answer" in _changed_f and not str(a.get("answer") or "").strip():
         raise ValueError("Ответ не может быть пустым. Введите текст или отклоните предложение.")
-    if renew_approval and any(k.startswith(("edit_", "volume_edits.")) for k in _changed_f):
-        # Подпись эксперта под прежним текстом и местом не действует на новую правку.
-        cleared = []
-        for key, label in (("force_apply", "отметку «Проверено — внести»"),
-                           ("placements", "место внесения"), ("confirmed_requisites", "реквизиты")):
-            if a.pop(key, None):
-                cleared.append(label)
+    # GUI и CLI передают renew_approval при наличии прежних решений. Старый
+    # программный вызов сохраняет подтверждение при перепечатке реквизита.
+    if renew_approval or force_changes or was_draft or a.get("placements"):
+        from ..output.source_review import clear_approvals
+        previous = clear_approvals(a)
+        cleared = [label for key, label in (("force_apply", "отметку «Проверено — внести»"),
+                                            ("placements", "место внесения"), ("confirmed_requisites", "реквизиты"))
+                   if previous.get(key)]
         if cleared:
             warnings.append("правка изменилась. Подтвердите заново " + ", ".join(cleared))
-        if "edit_was" in _changed_f:
-            a.pop("edit_was_src", None)
-            a["was_verified"] = False
+    if "edit_was" in _changed_f:
+        a.pop("edit_was_src", None)
+        a["edit_was_unverified"] = ""
+        a["edit_was_candidates"] = []
+        a["was_verified"] = False
+    # Совместимость с ранней формой: её новые отметки действуют на итоговый
+    # текст. Запись произойдёт один раз, после проверки всех полей.
+    if force_changes and any(force_changes.values()):
+        if not any(k.startswith(("edit_", "volume_edits.")) or k == "answer" for k in _changed_f):
+            raise ValueError("Сначала примите ответ. Текст ответа и правки не изменился.")
+        a["force_apply"] = {tok: True for tok, on in force_changes.items() if on}
     # верхнее «стало» — «лицо» ответа, скопированное из правки по тому (генерация: верхние поля пустые — берётся
     # первая правка по тому): эксперт поправил правку по тому, а верхнее поле он не трогал и оно совпадало со старой
     # правкой — идёт вслед, иначе в таблицах ответов печаталось бы старое «стало» ИИ с его метками
@@ -3294,10 +3380,15 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
             warnings.append("верхнее «стало» осталось текстом ИИ и в тома не идёт (в тома уходят ваши правки по "
                             "томам) — сверьте его с правками по томам или очистите")
     pending = bool(a.get("needs_ai")) and "answer" not in _changed_f
-    a["status"] = "draft" if pending else "edited"
+    a["status"] = "draft" if pending or was_draft else "edited"
     a["user_answer"] = a.get("answer", "")
     a["needs_ai"] = pending
     a["edited_at"] = datetime.now().isoformat(timespec="seconds")
+    if "answer" in _changed_f and a.get("error"):
+        # Ошибка относится к исходному ответу генератора. Правка других полей
+        # не заменяет его, а после замены сохраняем причину в истории.
+        a.setdefault("generation_errors", []).append(dict(
+            error=a.pop("error"), answer=_before.get("answer"), replaced_at=a["edited_at"]))
     # ФЛАГИ ПО НОВОМУ ТЕКСТУ (ревью кода Т7: после ручной правки «стало» план брал старые
     # unsupported_entities_shall/shall_unverified — удалённая экспертом выдумка всё равно уводила
     # правку вручную, а новая не проверялась)
@@ -3332,11 +3423,18 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
             print(f"[m4] перепроверка пометок №{number} после правки не выполнена: {ex}", flush=True)
             warnings.append(f"пометки ответа не перепроверены после правки (сбой: {str(ex)[:120]}) — нажмите "
                             f"«🔎 Проверить размещение правок»")
+    if renew_approval and (a.get("flags_stale") or a.get("checks_failed")):
+        a["status"] = "draft"
+    if a["status"] == "draft" and not pending:
+        warnings.append("Сохранён черновик. Проверьте пометки и примите ответ отдельно.")
     _save(project, data)
     dec = project_paths(project)["decisions"]
     with dec.open("a", encoding="utf-8") as f:
         f.write(json.dumps(_audit_entry(data, str(number), a["status"], a["user_answer"]),
                            ensure_ascii=False) + "\n")
+        for tok, on in (force_changes or {}).items():
+            action = ("отмечено" if on else "снято") + f" «Проверено — внести», том {tok}"
+            f.write(json.dumps(_audit_entry(data, str(number), "force_apply", action), ensure_ascii=False) + "\n")
     # предупреждения — в ответе вызова (интерфейс их показывает), в answers.json не сохраняются
     return dict(a, warnings=warnings)
 
@@ -3372,7 +3470,8 @@ def _merge_volume_edits(a: dict, sent, same, warnings: list[str]) -> tuple[dict[
                 continue
             new = str(upd.get(k) or "").strip()
             old = str(ed.get(k) or "")
-            if same(old, new):
+            if same(old, new) and not (k == "edit_was" and not new and (
+                    ed.get("edit_was_unverified") or ed.get("edit_was_candidates"))):
                 continue
             if k == "edit_shall":
                 shall_changed[tok] = old
@@ -3380,6 +3479,8 @@ def _merge_volume_edits(a: dict, sent, same, warnings: list[str]) -> tuple[dict[
                 # «было» эксперта сверяется с томом заново (_verify_ve_was); прежняя цитата и её подтверждение — не его
                 ed["was_verified"] = False
                 ed["edit_was_unverified"] = ""
+                ed["edit_was_candidates"] = []
+                ed.pop("edit_was_src", None)
             ed[k] = new
             changed.append(ve_field(tok, k))
         ve[tok] = ed
@@ -3410,12 +3511,23 @@ def set_decisions(project: str, decisions: list[dict]) -> dict:
         return _set_decisions(project, decisions)
 
 
+def _require_answer(a: dict) -> None:
+    number = a.get("number")
+    if a.get("needs_ai") or not str(a.get("user_answer") or a.get("answer") or "").strip():
+        raise ValueError(f"№{number}. Сначала введите непустой ответ.")
+    if a.get("flags_stale") or a.get("checks_failed") or a.get("error"):
+        raise ValueError(f"№{number}. Проверка не завершена. Исправьте ошибки и нажмите "
+                         "«Проверить размещение правок», затем сверьте ответ.")
+
+
 def _set_decisions(project: str, decisions: list[dict]) -> dict:
+    from ..output.source_review import require_current_sources
     data = load_answers(project)
     applied: list[tuple[str, str, str | None]] = []
+    accepting = []
     seen = set()
     for d in decisions:
-        number = str(d.get("number"))
+        number = str(d.get("number", "")).strip()
         status = d.get("status", "proposed")
         user_answer = d.get("user_answer")
         if number in seen:
@@ -3424,12 +3536,26 @@ def _set_decisions(project: str, decisions: list[dict]) -> dict:
         a = answer_by_number(data, number)
         if "expected" in d and d["expected"] != a:
             raise ValueError(f"Ответ №{number} изменился. Обновите список и проверьте новую редакцию.")
+        if status == "edited":
+            if len(decisions) != 1 or not isinstance(user_answer, str) or not user_answer.strip():
+                raise ValueError("Для правки введите новый непустой текст одного ответа.")
+            _edit_answer(project, number, {"answer": user_answer}, renew_approval=True)
+            return load_answers(project)
+        if status not in ("proposed", "accepted", "rejected"):
+            raise ValueError("Неизвестный статус ответа.")
+        if user_answer is not None and user_answer != a.get("user_answer"):
+            raise ValueError("Измените текст ответа отдельно и затем примите проверенную редакцию.")
+        if status == "accepted":
+            if a.get("status") != status:
+                _require_answer(a)
+            if len(decisions) > 1 and (a.get("status") == "draft" or "source_history" in a):
+                raise ValueError(f"№{number}. Черновик нужно принять отдельно.")
+            accepting.append(a)
         if a.get("status") == status and (user_answer is None or a.get("user_answer") == user_answer):
             continue
         a["status"] = status
-        if user_answer is not None:
-            a["user_answer"] = user_answer
         applied.append((number, status, user_answer))
+    require_current_sources(project, accepting)
     if not applied:
         return data
     _save(project, data)

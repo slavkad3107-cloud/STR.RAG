@@ -112,7 +112,8 @@ def volume_parts(a: dict) -> list[dict]:
                         "was": (e.get("edit_was") or "").strip()})
         else:
             tvs = [str(t) for t in (a.get("target_volumes") or [])]
-            out.append({"volume": "", "volumes": [t for t in tvs if t not in own], "shall": s,
+            from ..pipeline.volumes import cleared_shall
+            out.append({"volume": "", "volumes": [t for t in tvs if t not in own and not cleared_shall(a, t)], "shall": s,
                         "location": (a.get("edit_location") or "").strip(), "was": (a.get("edit_was") or "").strip()})
     return out
 
@@ -1749,7 +1750,7 @@ def _number_mark(a: dict) -> str:
     принятые (Т8, C3: «Принять все» снимало «⚠НЕ ПРОВЕРЕН» вместе с выдумками)."""
     st = str(a.get("status") or "proposed")
     mark = ""
-    if st in ("proposed", "draft"):
+    if st not in ("accepted", "edited", "rejected"):
         mark = " ⚠НЕ ПРОВЕРЕН"
     elif st == "rejected":
         mark = " ✗ОТКЛОНЁН"
@@ -1823,6 +1824,8 @@ def unreviewed_stats(project: str) -> dict[str, int]:
     flags = sum(1 for a in rows if source_warning(a) or a.get("unsupported_refs"))
     return {"всего": len(rows),
             "не проверено (предложен)": st.count("proposed"),
+            "черновиков": st.count("draft"),
+            "не проверено всего": sum(s not in ("accepted", "edited", "rejected") for s in st),
             "отклонено": st.count("rejected"),
             "с предупреждениями": flags,
             # Т8, C3: принятые, но с пометками проверки (незавершённая правка, выдумки, числа без источника)
@@ -2032,7 +2035,7 @@ def _write_answers_xlsx(project, out_path, rows, _bn):
             cell = ws.cell(row=r, column=c, value=xl_text(v))      # v0.62, C-07
             cell.alignment = wrap
             cell.border = border
-        if str(a.get("status") or "proposed") == "proposed" or review_flags(a):
+        if a.get("status") not in ("accepted", "edited") or review_flags(a):
             ws.cell(row=r, column=len(values)).fill = warn_fill
         r += 1
 

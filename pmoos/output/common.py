@@ -2,7 +2,7 @@
 
 Содержит:
   • стиль-помощники python-docx (шрифт, заголовки, таблицы с явными ширинами);
-  • выбор ответов для вывода (принятые/правленые → иначе предлагаемые);
+  • выбор согласованных ответов для вывода;
   • формирование строки «ИСТОЧНИК» (раздел/файл/страница) по требованию М5.
 """
 from __future__ import annotations
@@ -17,16 +17,24 @@ from docx.oxml import OxmlElement
 
 # ─────────────────────────── выбор ответов ───────────────────────────
 def accepted_answers(data: dict) -> tuple[list[dict], bool]:
-    """Вернуть (answers, accepted_only).
-
-    Если есть принятые/отредактированные — берём только их (accepted_only=True).
-    Иначе — все предложенные, но с флагом accepted_only=False (для предупреждения).
-    """
+    """Вернуть решения специалиста и признак их наличия, без подстановки черновиков."""
     answers = list(data.get("answers", []))
     acc = [a for a in answers if a.get("status") in ("accepted", "edited")]
-    if acc:
-        return acc, True
-    return answers, False
+    return acc, bool(acc)
+
+
+def checked_answers(project: str, data: dict) -> list[dict]:
+    """Только согласованные записи. Не пропускаем молча испорченное решение."""
+    from ..pipeline.volumes import checks_failed
+    from .source_review import require_current_sources
+    answers, _ = accepted_answers(data)
+    for row in answers:
+        if (row.get("flags_stale") or row.get("needs_ai") or row.get("error") or checks_failed(row)
+                or not final_answer_text(row)):
+            raise ValueError(f"Замечание №{row.get('number', '?')} требует повторной проверки. "
+                             "Откройте ответ, проверьте текст и размещение правки.")
+    require_current_sources(project, answers)
+    return answers
 
 
 def final_answer_text(a: dict) -> str:

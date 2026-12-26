@@ -11,6 +11,73 @@ from .manual_review import _digest
 STALE = "Ссылка, ответ или база изменились. Откройте карточку заново."
 
 
+def _latest_sources(answer: dict, number: str) -> list[dict]:
+    if answer.get("flags_stale") or answer.get("checks_failed"):
+        raise ValueError(f"№{number}. После правки не завершена проверка. "
+                         "Нажмите «Проверить размещение правок» и сверьте ответ.")
+    history, sources = answer.get("source_history"), answer.get("sources")
+    damaged = f"№{number}. История замен не соответствует источникам. Сверьте ответ и журнал ссылок."
+    if not isinstance(history, list) or not history or not isinstance(sources, list):
+        raise ValueError(damaged)
+    latest = {}
+    for event in history:
+        pos = event.get("position") if isinstance(event, dict) else None
+        if (type(pos) is not int or not 0 <= pos < len(sources)
+                or not isinstance(event.get("previous"), dict)
+                or not isinstance(event.get("replacement"), dict)
+                or (pos in latest and latest[pos] != event["previous"])):
+            raise ValueError(damaged)
+        latest[pos] = event["replacement"]
+    if any(sources[pos] != replacement for pos, replacement in latest.items()):
+        raise ValueError(damaged)
+    return list(latest.values())
+
+
+def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]:
+    """Сверить последние замены за один проход по индексу. Проблемы относятся к своим номерам."""
+    rows, problems = [], {}
+    for answer in answers:
+        if "source_history" not in answer:
+            continue
+        number = str(answer.get("number", ""))
+        try:
+            rows.append(dict(number=number, sources=_latest_sources(answer, number)))
+        except ValueError as exc:
+            problems.setdefault(number, str(exc))
+    if not rows:
+        return problems
+    try:
+        index = corpus._read_json(corpus._root(project) / "index_state.json")
+        results = corpus.inspect_sources(project, rows, index, inactive_files(project))
+    except Exception:
+        for row in rows:
+            number = row["number"]
+            problems.setdefault(number, f"№{number}. Не удалось проверить изменённые ссылки. "
+                                "Проверьте доступность базы и повторите проверку.")
+        return problems
+    for row in rows:
+        number = row["number"]
+        checked = results.get(number, [])
+        if len(checked) != len(row["sources"]):
+            problems.setdefault(number, f"№{number}. Не все изменённые ссылки проверены. Сверьте источники.")
+            continue
+        for item in checked:
+            if item.get("verified") is not True:
+                reason = item.get("reason") or "Сверьте источник заново."
+                problems.setdefault(number, f"№{number}. Изменённая ссылка не подтверждена. {reason}")
+                break
+    return problems
+
+
+def require_current_sources(project: str, answers: list[dict]) -> None:
+    """Вызывающий выбирает согласуемые строки. Наличие иных ссылок с замечаниями
+    не отменяет прежний порядок их отдельного рассмотрения специалистом.
+    """
+    problems = current_source_problems(project, answers)
+    if problems:
+        raise ValueError(next(iter(problems.values())))
+
+
 def reference(answer, ordinal):
     """Порядок такой же, как при заполнении карточки GUI, включая найденное без атрибуции."""
     used = answer.get("sources") or []
@@ -162,6 +229,13 @@ def apply(answer, body, view, choices):
         raise ValueError("Журнал источников повреждён. Проверьте копию объекта.")
     history.append(event)
     answer["sources"][pos] = proposed
+    event.update(clear_approvals(answer))
+    answer.update(status="draft", flags_stale=True, edited_at=event["at"])
+
+
+def clear_approvals(answer):
+    """Снять решения по прежней правке, вернуть их для журнала изменений."""
+    event = {}
     places = answer.get("placements") or {}
     if isinstance(places, dict):
         for token, place in places.items():
@@ -179,4 +253,4 @@ def apply(answer, body, view, choices):
     for field in ("confirmed_requisites", "force_apply", "placements"):
         if field in answer:
             event[field] = answer.pop(field)
-    answer.update(status="draft", flags_stale=True, edited_at=event["at"])
+    return event

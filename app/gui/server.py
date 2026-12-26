@@ -677,7 +677,9 @@ def _answer_context(project, answers):
     from pmoos.paths import project_paths
     root = project_paths(project)["root"]
     sources = []
-    for path in [root / "index_state.json", root / "versions.json",
+    basis = [root / "content_sigs.json", root / "bm25_corpus.pkl"] if any(
+        "source_history" in a for a in answers) else []
+    for path in [root / "index_state.json", root / "versions.json", *basis,
                  *sorted((root / "corr_sources").glob("*.docx"))]:
         try:
             info = path.stat()
@@ -992,7 +994,8 @@ def _force_map(raw) -> dict:
 # v0.59c, Т14в, п.3: поля ответа, которые пишет ЭКСПЕРТ (edit_answer / accept_placement / set_decisions). Если за время
 # перепроверки флагов после отметки (до 30 с, вне замка) хоть одно из них изменилось — флаги, посчитанные по старому
 # «стало», в файл не сливаются (их уже пересчитала сама правка эксперта)
-_EXPERT_KEYS = ("sources", "source_history", "answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
+_EXPERT_KEYS = ("sources", "source_history", "error", "generation_errors", "needs_ai",
+                "answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
                 "volume_edits", "status", "user_answer", "expert_fields", "placements",
                 "confirmed_requisites")       # v0.63, круг 3: подтверждения реквизитов — тоже решение эксперта
 
@@ -1004,8 +1007,45 @@ def _force_volumes(a: dict) -> list[str]:
     return toks
 
 
+def _update_force(a, changes):
+    """Изменить отметки в одной копии, до записи и пересчёта пометок."""
+    fa = _force_map(a.get("force_apply"))
+    for tok, on in changes.items():
+        if on:
+            fa[tok] = True
+        elif tok == "*":
+            fa = {}
+        else:
+            if fa.pop("*", None):
+                fa.update({t: True for t in _force_volumes(a)})
+            fa.pop(tok, None)
+    if fa:
+        a["force_apply"] = fa
+    else:
+        a.pop("force_apply", None)
+    return fa
+
+
+def _check_force_targets(a, changes):
+    allowed = _force_volumes(a)
+    for tok, on in changes.items():
+        # Снять лишнюю отметку из прежней версии должно быть можно.
+        if on and tok != "*" and tok not in allowed:
+            raise ValueError(f"№{a.get('number')}. Том {tok} не среди томов-адресатов правки. "
+                             "Проверьте назначение и выберите нужный том.")
+
+
+def _require_force(project, a):
+    from pmoos.output.source_review import require_current_sources
+    st, number = a.get("status"), a.get("number")
+    if st not in ("accepted", "edited") or a.get("needs_ai") or a.get("error"):
+        raise ValueError(f"ответ №{number} {'отклонён' if st == 'rejected' else 'ещё не принят'} — сначала примите "
+                         "ответ (кнопка «Принять»), затем поставьте отметку «Проверено — внести».")
+    require_current_sources(project, [a])
+
+
 def set_force_apply(project: str, number: str, volume: str, on: bool, recheck: bool = True,
-                    allow_proposed: bool = False, *, card=None) -> dict:
+                    *, card=None) -> dict:
     """v0.59, п.1: «ПРОВЕРЕНО — ВНЕСТИ» (решение эксперта): отметка force_apply[том] ответа — правка этого тома при записи
     вносится, даже если программа увела её вручную содержательным правилом (чужой ПК, противоречие, заглушка, косметика,
     подставленные значения…); структурные защиты остаются. volume «*» — все тома. Снятие галочки — убрать отметку.
@@ -1019,8 +1059,7 @@ def set_force_apply(project: str, number: str, volume: str, on: bool, recheck: b
     это время эксперт правил поля ответа (_EXPERT_KEYS) — флаги не сливаются (их пересчитала сама правка).
     п.5а: снятие галочки тома при отметке «*» раскладывает «*» на явные тома минус снятый (раньше «*» оставалась — галочка
     не снималась). п.5б: у ответа «предложен»/«отклонён» отметка не ставится — запись берёт только принятые и
-    исправленные ответы, отметка молча ничего не давала; allow_proposed=True — для api_answer_edit, где правка полей в том
-    же запросе делает ответ исправленным."""
+    исправленные ответы. Совместную правку текста и отметок сохраняет edit_answer."""
     import copy
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, _audit_entry, _save, load_answers
     from pmoos.paths import project_paths
@@ -1029,27 +1068,12 @@ def set_force_apply(project: str, number: str, volume: str, on: bool, recheck: b
     with _ANSWERS_LOCK:
         data = load_answers(project) or {}
         a = _verify_card(card or {}, data, number)
-        st = str(a.get("status") or "proposed")
-        if on and st not in ("accepted", "edited") and not allow_proposed:
-            raise ValueError(f"ответ №{number} {'отклонён' if st == 'rejected' else 'ещё не принят'} — сначала примите "
-                             f"ответ (кнопка «Принять»): отметка «Проверено — внести» действует только у принятого или "
-                             f"исправленного ответа, в том идут только они")
-        fa = _force_map(a.get("force_apply"))
+        if type(on) is not bool:
+            raise ValueError("Укажите, поставить или снять отметку.")
         if on:
-            fa[tok] = True
-        else:
-            if tok != "*" and fa.get("*"):
-                fa.pop("*", None)
-                for t in _force_volumes(a):
-                    if t != tok:
-                        fa[t] = True
-            fa.pop(tok, None)
-            if tok == "*":
-                fa = {}
-        if fa:
-            a["force_apply"] = fa
-        else:
-            a.pop("force_apply", None)
+            _require_force(project, a)
+            _check_force_targets(a, {tok: on})
+        fa = _update_force(a, {tok: on})
         a["flags_stale"] = True              # до перепроверки (ниже или вызывающим)
         _save(project, data)
         snap = copy.deepcopy(a)
@@ -1112,7 +1136,7 @@ def api_corr_force(q, body):
     """v0.59, п.1: галочка «Проверено — внести в том …» в карточке ответа и в предпросмотре корректировки:
     {project, number, volume, on}."""
     return set_force_apply(body["project"], str(body.get("number", "")), str(body.get("volume", "")),
-                           bool(body.get("on", True)), card=body)
+                           body.get("on", True), card=body)
 
 
 def _force_blocked(a: dict, project: str, texts: dict | None = None) -> dict:
@@ -1156,6 +1180,9 @@ def set_requisite_confirmed(project: str, number: str, entity: str, on: bool, re
     with _ANSWERS_LOCK:
         data = load_answers(project) or {}
         a = _verify_card(card or {}, data, number)
+        if on and "source_history" in a:
+            from pmoos.output.source_review import require_current_sources
+            require_current_sources(project, [a])
         texts = [str(a.get("edit_shall") or "")] + [str((ve or {}).get("edit_shall") or "")
                                                     for ve in (a.get("volume_edits") or {}).values() if isinstance(ve, dict)]
         keys: list[str] = []
@@ -1202,8 +1229,10 @@ def set_requisite_confirmed(project: str, number: str, entity: str, on: bool, re
 def api_corr_requisite(q, body):
     """v0.63, круг 3: действие «реквизит верен» / «снять подтверждение» у записи в карточке ответа:
     {project, number, entity, on}."""
+    if type(body.get("on", True)) is not bool:
+        raise ValueError("Укажите, подтвердить реквизит или снять подтверждение.")
     return set_requisite_confirmed(body["project"], str(body.get("number", "")), str(body.get("entity", "")),
-                                   bool(body.get("on", True)), card=body)
+                                   body.get("on", True), card=body)
 
 
 _VE_FIELDS = ("edit_location", "edit_was", "edit_shall")
@@ -1298,10 +1327,28 @@ def api_answer_edit(q, body):
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers
     with _ANSWERS_LOCK:
         before = _verify_card(body, load_answers(body["project"]), str(body.get("number", "")))
-        fields = body.get("fields") or {}
-        if "answer" in fields and not str(fields.get("answer") or "").strip():
-            raise ValueError("Ответ не может быть пустым. Введите текст или отклоните предложение.")
         return _answer_edit_locked(body, before)
+
+
+def _edit_marks(project, number, changes):
+    """Сохранить группу отметок после общей проверки, под внешним замком карточки."""
+    from pmoos.paths import project_paths
+    from pmoos.pipeline.block1_answers import _audit_entry, _save, answer_by_number, load_answers
+    data = load_answers(project)
+    a = answer_by_number(data, number)
+    if any(changes.values()):
+        _require_force(project, a)
+    before = _force_map(a.get("force_apply"))
+    if _update_force(a, changes) == before:
+        return dict(a, unchanged=True)
+    a["flags_stale"] = True
+    _recheck_answer_flags(project, a)
+    _save(project, data)
+    with project_paths(project)["decisions"].open("a", encoding="utf-8") as f:
+        for tok, on in changes.items():
+            action = ("отмечено" if on else "снято") + f" «Проверено — внести», том {tok}"
+            f.write(json.dumps(_audit_entry(data, number, "force_apply", action), ensure_ascii=False) + "\n")
+    return a
 
 
 def _answer_edit_locked(body, before):
@@ -1311,36 +1358,62 @@ def _answer_edit_locked(body, before):
     тома). Карточка шлёт fields.volume_edits = {"6.1": {изменённые поля}}; принимает их
     block1_answers.edit_answer. Ответ сервера — с предупреждениями (warnings): от edit_answer и свои —
     правка по тому не сохранилась; эксперт поправил верхнее «стало», а в тома идут правки по томам."""
-    from pmoos.pipeline.block1_answers import edit_answer, load_answers
+    from pmoos.pipeline.block1_answers import _EDIT_FIELDS, edit_answer
     p, num = body["project"], str(body.get("number", ""))
-    fields = dict(body.get("fields") or {})
+    if not isinstance(body.get("fields"), dict):
+        raise ValueError("Укажите изменённые поля ответа.")
+    fields = dict(body["fields"])
+    if set(fields).difference((*_EDIT_FIELDS, "volume_edits", "attachments", "force_apply")):
+        raise ValueError("Есть неизвестные поля. Обновите карточку и проверьте правку.")
+    if any(not isinstance(fields[k], str) for k in _EDIT_FIELDS if k in fields):
+        raise ValueError("Текстовые поля ответа должны содержать строки.")
+    if "answer" in fields and not fields["answer"].strip():
+        raise ValueError("Ответ не может быть пустым. Введите текст или отклоните предложение.")
+    if "attachments" in fields and not isinstance(fields["attachments"], (str, list)):
+        raise ValueError("Укажите приложения списком или строкой.")
+    fa_req = fields.pop("force_apply", {})
+    if not isinstance(fa_req, dict) or any(
+        not isinstance(tok, str) or not tok.strip() or tok != tok.strip() or type(on) is not bool
+        for tok, on in fa_req.items()
+    ):
+        raise ValueError("Для каждого тома укажите, поставить или снять отметку.")
+    if "*" in fa_req and len(fa_req) > 1:
+        raise ValueError("Выберите либо все тома, либо отдельные тома.")
+    _check_force_targets(before, fa_req)
+    if fa_req and "volume_edits" in fields:
+        sent = fields["volume_edits"]
+        allowed = _force_volumes(before)
+        if not isinstance(sent, dict) or any(
+            tok not in allowed or not isinstance(row, dict) or not row
+            or any(k not in _VE_FIELDS or not isinstance(v, str) for k, v in row.items())
+            for tok, row in sent.items()
+        ):
+            raise ValueError("Проверьте номера томов и поля правки перед подтверждением.")
     ve_req = _clean_volume_edits(fields.pop("volume_edits", None))
     if ve_req:
         fields["volume_edits"] = ve_req
-    # v0.59, п.1: fields.force_apply = {"6.1": true, "6.2": false} — отметки «Проверено — внести» по томам
-    # (edit_answer поле не знает — ставим своей записью, после правки полей ответа)
-    fa_req = fields.pop("force_apply", None)
     top_before = str(before.get("edit_shall") or "")
-    # ревью v0.59b (F14, п.5): отметки — ДО правки полей и без своей перепроверки: флаги считаются один раз — в
-    # edit_answer (volumes._reflag по текстам томов, ~30 с на первой загрузке томов), а не по разу на каждую галочку и ещё
-    # раз за правку; без правки полей перепроверяет последняя отметка
-    if isinstance(fa_req, dict) and fa_req:
-        items = list(fa_req.items())
-        will = any(k in fields for k in ("edit_shall", "edit_was", "answer", "attachments", "correction", "volume_edits"))
-        for i, (tok, on) in enumerate(items):
-            # v0.59c, п.5б: правка полей в этом же запросе делает ответ исправленным — отметка у «предложен» допустима
-            set_force_apply(p, num, str(tok), bool(on), recheck=(i == len(items) - 1) and not will,
-                            allow_proposed=bool(fields))
-    if "revision" in body and fa_req is None:
-        res = edit_answer(p, num, fields, renew_approval=True)
+    renew = ("revision" in body or "source_history" in before
+             or bool(before.get("needs_ai") or before.get("error")))
+    if not fields and fa_req:
+        res = _edit_marks(p, num, fa_req)
+    elif any(fa_req.values()):
+        if renew:
+            raise ValueError("Сначала сохраните правку и проверьте ответ. Поставьте отметку отдельно.")
+        res = edit_answer(p, num, fields, force_changes=fa_req)
+    elif fa_req and not renew:
+        # Прежняя форма снимает галочки одновременно с текстовой правкой.
+        # Список снятий не даёт разрешения поставить новую отметку.
+        res = edit_answer(p, num, dict(fields, revoke_force=list(fa_req)))
+    elif renew or before.get("confirmed_requisites") or before.get("placements") or before.get("force_apply"):
+        res = edit_answer(p, num, fields, renew_approval=True, force_changes=fa_req)
     else:
-        res = edit_answer(p, num, fields) if (fields or fa_req is None) else (before, [])
-    if isinstance(fa_req, dict):
-        if isinstance(res, tuple):
-            res = (next((a for a in (load_answers(p) or {}).get("answers", []) if str(a.get("number")) == num), res[0]),) \
-                + tuple(res[1:])
-        elif isinstance(res, dict):
-            res = next((a for a in (load_answers(p) or {}).get("answers", []) if str(a.get("number")) == num), res)
+        res = edit_answer(p, num, fields)
+    # Снятие прежней отметки можно прислать и с неизменёнными полями.
+    if fields and fa_req and not any(fa_req.values()):
+        marks = _edit_marks(p, num, fa_req)
+        if not marks.get("unchanged"):
+            res = dict(marks, warnings=res.get("warnings", [])) if isinstance(res, dict) else (marks, res[1])
 
     def _lst(w) -> list[str]:
         w = [w] if isinstance(w, str) else list(w or []) if isinstance(w, (list, tuple)) else []
@@ -1430,6 +1503,10 @@ def api_decide(q, body):
     if st not in ("accepted", "rejected", "proposed", "edited"):
         raise ValueError("Неизвестный статус ответа.")
     bulk = bool(body.get("bulk") or len(requested) > 1)
+    if "user_answer" in body and body["user_answer"] is not None and (
+        not isinstance(body["user_answer"], str) or not body["user_answer"].strip()
+    ):
+        raise ValueError("Введите непустой текст ответа.")
     if body.get("user_answer") and bulk:
         raise ValueError("Сохраните текст каждого ответа отдельно.")
     kept: list[str] = []
@@ -1457,9 +1534,14 @@ def api_decide(q, body):
             if body.get("user_answer") and body["user_answer"] != a.get("answer"):
                 # Совместимость с ранней формой: новый текст проходит обычную
                 # перепроверку, его нельзя подставить в уже согласованную запись.
-                return dict(_answer_edit_locked(dict(body, number=n, fields={"answer": body["user_answer"]}), raw),
+                return dict(_answer_edit_locked(dict(body, number=n, revision=revision,
+                                                      fields={"answer": body["user_answer"]}), raw),
                             count=1, message="Правка сохранена. Проверьте пометки перед согласованием.")
             status = str(a.get("status") or "proposed")
+            if bulk and st == "accepted" and (status == "draft" or
+                                               (status == "proposed" and "source_history" in raw)):
+                kept.append(n)
+                continue
             if status == st or (bulk and st == "accepted" and status != "proposed"):
                 decided.append(n)
                 continue
@@ -1469,6 +1551,12 @@ def api_decide(q, body):
                 if a.get("needs_ai") or not str(a.get("answer") or "").strip():
                     skipped.append(n)
                     continue
+                if a.get("flags_stale") or a.get("checks_failed") or a.get("error"):
+                    if bulk:
+                        kept.append(n)
+                        continue
+                    raise ValueError(f"№{n}. Проверка не завершена. Исправьте ошибки и нажмите "
+                                     "«Проверить размещение правок», затем сверьте ответ.")
                 if review_flags(a, any_status=True) and (bulk or (checked and body.get("confirm_flags") is not True)):
                     kept.append(n)
                     continue
@@ -1788,7 +1876,7 @@ def api_corr_write(q, body):
 def _corr_write_do(q, body):
     """СФОРМИРОВАТЬ откорректированный раздел: *_КОРР.docx с правками
     («было»→«стало» по месту с жёлтой заливкой; остальное — по якорям)."""
-    from pmoos.output.docx_writer import _source_keys, write_corrected_volumes
+    from pmoos.output.docx_writer import _require_volume_answers, _source_keys, write_corrected_volumes
     p = body["project"]
     _check_corr_revision(_corr_dir(p), body)
     srcs = sorted(_corr_dir(p).glob("*.docx"))
@@ -1797,7 +1885,11 @@ def _corr_write_do(q, body):
     # как перед предпросмотром — перепроверка флагов по полному тексту томов (ревью кода Т7: запись
     # без предпросмотра брала флаги до ручных правок)
     try:
-        from pmoos.pipeline.block1_answers import reverify_answers_locked
+        from pmoos.output.source_review import require_current_sources
+        from pmoos.pipeline.block1_answers import load_answers, reverify_answers_locked
+        approved = [a for a in load_answers(p).get("answers", []) if a.get("status") in ("accepted", "edited")]
+        _require_volume_answers(approved)
+        require_current_sources(p, approved)
         source_keys = _source_keys(srcs)
         rv = reverify_answers_locked(p)
         if rv.get("skipped"):

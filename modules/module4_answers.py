@@ -59,21 +59,33 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--object-type", choices=["площадной", "линейный"], default=None)
     ap.add_argument("--block", choices=["1", "2", "3", "all"], help="Какой блок запустить")
     ap.add_argument("--list", action="store_true", help="Показать текущие ответы и статусы")
-    ap.add_argument("--accept", metavar="N", help="Принять предложение по замечанию N")
-    ap.add_argument("--reject", metavar="N", help="Отклонить предложение по замечанию N")
-    ap.add_argument("--edit", metavar="N", help="Заменить ответ по замечанию N (вместе с --text)")
+    decision = ap.add_mutually_exclusive_group()
+    decision.add_argument("--accept", metavar="N", help="Принять предложение по замечанию N")
+    decision.add_argument("--reject", metavar="N", help="Отклонить предложение по замечанию N")
+    decision.add_argument("--edit", metavar="N", help="Заменить ответ по замечанию N (вместе с --text)")
     ap.add_argument("--text", help="Текст пользовательского ответа (для --edit)")
     ap.add_argument("--kb", action="store_true", help="Показать размер памяти экспертизы")
     ap.add_argument("--learn", action="store_true",
                     help="Занести принятые/правленые ответы проекта в память экспертизы")
     args = ap.parse_args(argv)
+    if args.accept or args.edit or args.reject:
+        if args.kb or args.learn or args.list or args.block:
+            print("Выполните решение по ответу отдельно от просмотра, поиска и обучения.")
+            return 2
+    if args.text is not None and not args.edit:
+        print("Для замены текста укажите номер замечания в --edit.")
+        return 2
 
     project = args.project
 
     if args.kb or args.learn:
         from pmoos.memory import kb_size, record_accepted
         if args.learn:
-            n = record_accepted(project)
+            try:
+                n = record_accepted(project)
+            except (ValueError, RuntimeError, OSError) as exc:
+                print(f"Обновление памяти не завершено. {exc}")
+                return 2
             kv("Добавлено в память", f"{n} принятых ответов")
         kv("Всего в памяти экспертизы", f"{kb_size()} записей (по всем проектам)")
         return 0
@@ -81,18 +93,29 @@ def main(argv: list[str] | None = None) -> int:
     # — решения пользователя —
     if args.accept or args.reject or args.edit:
         from pmoos.pipeline.block1_answers import set_decision
-        if args.accept:
-            set_decision(project, args.accept, status="accepted")
-            kv("Принято", f"замечание №{args.accept}")
-        if args.reject:
-            set_decision(project, args.reject, status="rejected")
-            kv("Отклонено", f"замечание №{args.reject}")
-        if args.edit:
-            if not args.text:
-                print("Для --edit укажите --text \"...\"")
-                return 2
-            set_decision(project, args.edit, status="edited", user_answer=args.text)
-            kv("Отредактировано", f"замечание №{args.edit}")
+        if args.edit and not (args.text or "").strip():
+            print("Для --edit укажите непустой текст в --text.")
+            return 2
+        try:
+            if args.accept:
+                set_decision(project, args.accept, status="accepted")
+                kv("Принято", f"замечание №{args.accept}")
+            elif args.reject:
+                set_decision(project, args.reject, status="rejected")
+                kv("Отклонено", f"замечание №{args.reject}")
+            else:
+                data = set_decision(project, args.edit, status="edited", user_answer=args.text)
+                row = next((a for a in data.get("answers", []) if str(a.get("number")) == args.edit), {})
+                if row.get("status") == "draft":
+                    kv("Черновик", f"№{args.edit}. Проверьте текст и примите решение отдельно.")
+                elif row.get("status") == "edited":
+                    kv("Отредактировано", f"замечание №{args.edit}")
+                else:
+                    print("Текст не изменился. Решение по ответу осталось прежним.")
+                    return 2
+        except (ValueError, RuntimeError, OSError, KeyError) as exc:
+            print(f"Решение не сохранено. {exc}")
+            return 2
         return 0
 
     if args.list:

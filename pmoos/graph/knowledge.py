@@ -18,7 +18,9 @@ import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
+from ..core.filelock import file_lock
 from ..paths import data_root
 from ..ingest.sections import section_name
 from ..entities import find_equipment, find_pollutants
@@ -38,7 +40,7 @@ _KG_CACHE: dict[str, Any] = {"sig": None, "g": None}
 def _kg_sig(p: Path):
     try:
         stt = p.stat()
-        return (stt.st_mtime_ns, stt.st_size)
+        return (str(p), stt.st_ino, stt.st_mtime_ns, stt.st_size)
     except OSError:
         return None
 
@@ -62,10 +64,17 @@ def load_knowledge():
 
 def save_knowledge(g) -> Path:
     import networkx as nx
+    from ..pipeline.block1_answers import _replace_atomic
     p = _kg_path()
     data = nx.node_link_data(g, edges="links")
-    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    _KG_CACHE.update(sig=_kg_sig(p), g=g)  # кэш когерентен записи
+    with file_lock(p.with_suffix(".json.lock"), what="Граф знаний"):
+        tmp = p.with_suffix("." + uuid4().hex + ".tmp")
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            _replace_atomic(tmp, p)
+            _KG_CACHE.update(sig=_kg_sig(p), g=g)
+        finally:
+            tmp.unlink(missing_ok=True)
     return p
 
 
@@ -87,13 +96,22 @@ def _bump_edge(g, u: str, v: str, kind: str) -> None:
         g.add_edge(u, v, kind=kind, weight=1, first_seen=now, last_seen=now)
 
 
-def update_from_project(project: str) -> dict[str, int]:
-    """Влить сущности/связи проекта в накопительный граф. Идемпотентно (вес растёт).
-    Возвращает статистику {nodes, edges, entities}."""
+def update_from_project(project: str, *, answers: list[dict] | None = None) -> dict[str, int]:
+    """Модуль графа анализирует весь проект. При обучении используется только
+    переданный проверенный снимок, включая случай пустого списка."""
     from ..pipeline.block1_answers import load_answers
+    learning = answers is not None
+    if not learning:
+        answers = load_answers(project).get("answers", [])
+    with file_lock(_kg_path().with_suffix(".json.lock"), what="Граф знаний"):
+        return _update(project, answers, learning)
+
+
+def _update(project, answers, learning):
     from ..ingest.inventory import load_inventory
 
-    g = load_knowledge()
+    # Не показывать незаписанные правки читателям кэша.
+    g = load_knowledge().copy()
     pnode = f"proj:{project}"
     _ensure_node(g, pnode, kind="project", label=project, updated=datetime.now().isoformat(timespec="seconds"))
 
@@ -104,12 +122,12 @@ def update_from_project(project: str) -> dict[str, int]:
         _ensure_node(g, snode, kind="section", label=section_name(code), code=code)
         _bump_edge(g, pnode, snode, "HAS")
 
-    # сущности из принятых/предложенных ответов
-    data = load_answers(project)
     n_ent = 0
-    for a in data.get("answers", []):
+    for a in answers:
+        # При обучении заменённое специалистом предложение не является источником.
+        original = "" if learning and a.get("user_answer") else a.get("answer", "")
         text = " ".join(filter(None, [
-            a.get("answer", ""), a.get("correction", ""), a.get("user_answer", ""),
+            original, a.get("correction", ""), a.get("user_answer", ""),
             " ".join(s.get("snippet", "") for s in (a.get("sources") or [])),
         ]))
         # раздел-источник ответа

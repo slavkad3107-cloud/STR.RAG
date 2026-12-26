@@ -35,12 +35,12 @@ from ..paths import project_paths
 from ..organization_names import _QNAME_RX, _QNAME_STR_RX, named_organization
 from .common import clean_ctrl  # v0.62 (аудит, C-07)
 from .common import (
-    accepted_answers, final_answer_text, source_ref, set_default_font,
+    checked_answers, final_answer_text, source_ref, set_default_font,
     add_title, add_heading,
 )
 
 
-def _add_intro(doc: Document, project: str, object_type: str, n_corr: int, accepted_only: bool) -> None:
+def _add_intro(doc: Document, project: str, object_type: str, n_corr: int, total: int) -> None:
     from .. import VERSION
     p = doc.add_paragraph()
     run = p.add_run(
@@ -50,20 +50,17 @@ def _add_intro(doc: Document, project: str, object_type: str, n_corr: int, accep
     )
     run.font.size = Pt(10)
     p2 = doc.add_paragraph()
-    note = (
-        f"Включено корректировок: {n_corr} (только принятые пользователем)."
-        if accepted_only else
-        f"Включено корректировок: {n_corr} (ВНИМАНИЕ: показаны предлагаемые ответы — "
-        f"ни один пункт ещё не принят пользователем в Модуле 4)."
-    )
+    note = (f"Включены решения по {n_corr} из {total} замечаний. "
+            "Перечень для внутренней проверки. Внесение правок в исходные тома "
+            "и согласование комплекта проверяются отдельно.")
     r2 = p2.add_run(note)
     r2.font.size = Pt(10)
     r2.italic = True
-    if not accepted_only:
-        r2.font.color.rgb = RGBColor(0xB0, 0x00, 0x00)
+    r2.font.color.rgb = RGBColor(0xB0, 0x00, 0x00)
 
 
 def _add_corrections(doc: Document, answers: list[dict]) -> None:
+    from .answers_table import review_flags, volume_parts
     add_heading(doc, "1. Корректировки раздела ПМООС по замечаниям экспертизы", level=1)
     if not answers:
         doc.add_paragraph("Принятых корректировок нет.")
@@ -76,10 +73,16 @@ def _add_corrections(doc: Document, answers: list[dict]) -> None:
         pr.add_run("Замечание эксперта: ").bold = True
         pr.add_run(a.get("remark", "") or "—")
 
-        corr = (a.get("user_answer") or a.get("correction") or "").strip()
-        pc = doc.add_paragraph()
-        pc.add_run("Вносимая правка в ПМООС: ").bold = True
-        pc.add_run(corr or "—")
+        for flag in review_flags(a):
+            doc.add_paragraph("Проверить — " + flag)
+        parts = volume_parts(a)
+        for part in parts:
+            volumes = ", ".join(str(t) for t in part["volumes"] if t)
+            pc = doc.add_paragraph()
+            pc.add_run("Правка" + (f" в том {volumes}" if volumes else "") + ". ").bold = True
+            pc.add_run(part["shall"])
+        if not parts and a.get("correction"):
+            doc.add_paragraph("Предложение по корректировке. " + str(a["correction"]))
 
         ans = final_answer_text(a)
         if ans:
@@ -137,7 +140,7 @@ def _add_original_appendix(doc: Document, original_oos_path: str | Path, cfg) ->
 
 def build_corrected_oos_docx(project: str, *, original_oos_path: str | Path | None = None,
                              cfg=None, out_path: str | Path | None = None) -> Path:
-    """Сформировать .docx с откорректированным разделом ПМООС.
+    """Сформировать рабочий перечень решений в DOCX. Тома не изменяются.
 
     Возвращает путь к созданному файлу (по умолчанию в out-папке проекта).
     """
@@ -146,18 +149,21 @@ def build_corrected_oos_docx(project: str, *, original_oos_path: str | Path | No
     data = _load_answers(project)
     object_type = data.get("object_type") or cfg.get("object_type", "площадной")
 
-    answers, accepted_only = accepted_answers(data)
+    answers = checked_answers(project, data)
+    if not answers:
+        raise ValueError("Нет принятых ответов. Сначала согласуйте ответы или "
+                         "выгрузите таблицу всех замечаний с параметром --what table.")
 
     doc = Document()
     set_default_font(doc, "Arial", 11)
-    add_title(doc, "ОТКОРРЕКТИРОВАННЫЙ РАЗДЕЛ ПМООС/ООС")
+    add_title(doc, "РАБОЧИЙ ПЕРЕЧЕНЬ РЕШЕНИЙ ПО ПМООС/ООС")
     sub = doc.add_paragraph()
     sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
     rsub = sub.add_run("Перечень мероприятий по охране окружающей среды")
     rsub.font.size = Pt(12)
     rsub.bold = True
 
-    _add_intro(doc, project, object_type, len(answers), accepted_only)
+    _add_intro(doc, project, object_type, len(answers), len(data.get("answers", [])))
     _add_corrections(doc, answers)
 
     if original_oos_path:
@@ -165,8 +171,17 @@ def build_corrected_oos_docx(project: str, *, original_oos_path: str | Path | No
 
     out_dir = project_paths(project)["out"]
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = Path(out_path) if out_path else out_dir / f"ПМООС_откорректированный_{project}.docx"
-    doc.save(str(out))
+    out = Path(out_path) if out_path else out_dir / f"ПМООС_рабочий_перечень_{project}.docx"
+    if original_oos_path and Path(original_oos_path).resolve() == out.resolve():
+        raise ValueError("Выберите отдельный файл для рабочего перечня. Исходный том сохранён.")
+
+    def save(tmp):
+        doc.save(str(tmp))
+        if _load_answers(project).get("answers") != data.get("answers"):
+            raise ValueError("За время подготовки изменились ответы. Сформируйте перечень заново.")
+        checked_answers(project, data)
+
+    _atomic_save(out, save)
     return out
 
 
@@ -2369,6 +2384,30 @@ def _write_check_failed(e: dict, ex: BaseException, where: str) -> str:
     return _checks_hint([CHECK_WRITE])
 
 
+def _check_manual_destination(e: dict, ix: "_Index") -> None:
+    """Мягкое совпадение можно показать, но им нельзя изменить выбранную цитату."""
+    was = e.pop("_manual_was", None)
+    if was is None or e.get("mode") not in ("replace", "insert"):
+        return
+    phrase = _docx_text(was)
+    windows = _plan_windows(e)
+    reason = "В выбранном месте нет точной цитаты из поля «Было»."
+    if phrase and len(windows) == 1 and e["mode"] == "replace":
+        i, count = windows[0]
+        found = _docx_text(" ".join(ix.text[i:i + count]))
+        if found == phrase:
+            if not hasattr(ix, "_literal_text"):
+                ix._literal_text = _docx_text(" ".join(ix.text))
+            start = ix._literal_text.find(phrase)
+            if start >= 0 and ix._literal_text.find(phrase, start + 1) == -1:
+                return
+            reason = "Цитата из поля «Было» повторяется в томе."
+    elif not phrase:
+        reason = "Специалист очистил поле «Было»."
+    e.update(mode="manual", idx=-1, k=0, extra=[], forced=False, force_failed=bool(e.get("force")),
+             hint=reason + " Уточните место и текст в исходном томе. " + (e.get("hint") or ""))
+
+
 def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[list[dict], "_Index"]:
     """ПЛАН правок для одного тома: где и что менять. Общий для preview и записи.
     Элемент: {number, mode: replace|insert|manual|skip, idx, k, score,
@@ -2395,7 +2434,9 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         num = a.get("number", "?")
         # ДЕКОДИРУЕМ поля ответа: ИИ мог скопировать «ɢɧɬɟɧɫɢɜɧɨɫɬɶ» из индекса,
         # собранного до фикса кодировки, — иначе мусор уехал бы в том (05.08)
-        shall = decode_garbled((a.get("edit_shall") or a.get("correction") or "").strip())
+        manual = set(a.get("expert_fields") or [])
+        fallback = "" if "edit_shall" in manual else a.get("correction")
+        shall = decode_garbled((a.get("edit_shall") or fallback or "").strip())
         # литеральные «\n» из JSON-ответа ИИ — это переводы строк (приёмка: 8 штук в 6.3 №55)
         shall = shall.replace("\\n", "\n").replace("\\t", " ")
         shall = _clean_shall(shall)
@@ -2438,6 +2479,9 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
              "_reqs": [str(x) for x in (a.get("unsupported_requisites") or [])] + swap_requisites(a, shall)}
         # v0.62 (аудит, C-07): и в остальных полях, которые попадают в документы
         e["calc_task"] = clean_ctrl(e["calc_task"])
+        was_key = a.get("_was_field", "edit_was")
+        if was_key in manual and not a.get("_insert_after"):
+            e["_manual_was"] = str(a.get("edit_was") or "")
         e["sources"] = [clean_ctrl(x) for x in e["sources"]]
         e["attachments"] = [clean_ctrl(x) for x in e["attachments"]]
         # Т13, п.3: место правки в ответе не совпадает с адресом замечания — правка в том не вносится (место, принятое
@@ -2455,6 +2499,10 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         e["suspect"] = bool(a.get("unsupported_requisites")) or any(
             _entity_in(str(x), shall) and not _entity_in(str(x), was) for x in (a.get("unsupported_entities_shall") or []))
         if not shall or a.get("no_change") or _same_text(was, shall):
+            if not shall and (a.get("_manual_clear") or "edit_shall" in manual):
+                e["hint"] = "Специалист очистил поле «Стало». Проверьте, нужна ли правка в этом томе."
+                plan.append(e)
+                continue
             # нет текста правки / «стало» = «было»
             e["mode"] = "skip"
             if shall and e["filled"] and not e["filled_reviewed"]:
@@ -3091,6 +3139,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
     _mark_related(plan, ix)
     _force_rows(plan, ix, own_pk, used)
     for e in plan:
+        _check_manual_destination(e, ix)
         lw = (e.get("loc_why") or "").split(" — в том автоматически")[0]
         h0 = e.get("hint") or ""
         if e["mode"] == "manual" and lw and lw not in h0 and "не соответствует замечанию" not in h0:
@@ -7732,6 +7781,13 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
                 a = dict(a, edit_was=_orig, was_verified=bool((a.get("placements") or {}).get("_orig_verified")))
         ve = (a.get("volume_edits") or {}).get(tok) if tok else None
         top_shall = (a.get("edit_shall") or "").strip()
+        manual = set(a.get("expert_fields") or [])
+        was_key = f"volume_edits.{tok}.edit_was"
+        from ..pipeline.volumes import cleared_shall
+        if cleared_shall(a, tok):
+            # Явное снятие правки одного тома не разрешает заменить её общим текстом.
+            out.append(dict(a, edit_shall="", correction="", _manual_clear=True))
+            continue
         # v0.59, п.3: значения, подставленные программой, — те, что в «стало», которое идёт в этот том (правка по тому —
         # filled_values_volume[том], верхнее — filled_values). Проверка R-apply: если верхнего filled_values нет, а по
         # тому записано filled_values_volume[том] без своей правки по тому (№6: volume_edits пустой) — берём его,
@@ -7745,7 +7801,9 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
             # берём общий текст правки, место и «было» — из правки по тому
             a2 = dict(a)
             a2["edit_location"] = ve.get("edit_location") or a.get("edit_location", "")
-            a2["edit_was"] = ve.get("edit_was") or a.get("edit_was", "")
+            if ve.get("edit_was") or was_key in manual:
+                a2["edit_was"] = ve.get("edit_was") or ""
+                a2["_was_field"] = was_key
             if has_fill:
                 a2["_filled"] = top_fill
                 a2["_filled_field"] = "edit_shall"            # v0.59c, Т14в, п.4: в том идёт верхнее «стало»
@@ -7754,6 +7812,7 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
             a2 = dict(a)
             a2["edit_location"] = ve.get("edit_location") or a.get("edit_location", "")
             a2["edit_was"] = ve.get("edit_was") or ""
+            a2["_was_field"] = was_key
             a2["_top_shall"] = str(a.get("edit_shall") or "")     # круг 4 (R3-02): верхнее «стало» — текст ИИ для req_by_expert
             a2["edit_shall"] = ve["edit_shall"]
             if has_fill:
@@ -7817,6 +7876,17 @@ def _placed_text(e: dict) -> str:
                if e["location"] else ""))
 
 
+def _require_volume_answers(answers: list[dict]) -> None:
+    """Ранние версии могли принять заглушку, сохранив ошибку генерации.
+
+    У старых самостоятельных правок тома поля ответа могло не быть.
+    """
+    for a in answers:
+        if a.get("needs_ai") or a.get("error"):
+            raise ValueError(f"№{a.get('number')}. Вместо ответа осталась ошибка подготовки. "
+                             "Введите ответ специалиста, проверьте и согласуйте его заново.")
+
+
 def preview_corrections(project: str, sources: list) -> dict:
     _PLAN_PROJECT["name"] = project
     _use_pk_scheme(project)                       # v0.62 (A-10): схема пусковых комплексов объекта
@@ -7826,6 +7896,7 @@ def preview_corrections(project: str, sources: list) -> dict:
     data = _load_answers(project)
     answers = [a for a in data.get("answers", [])
                if a.get("status") in ("accepted", "edited")]
+    _require_volume_answers(answers)
     _PLAN_PROJECT["all_tv"] = (project, _all_target_tokens(data))   # R-D-07: тома-адресаты всех ответов
     srcs = [Path(s) for s in sources if s]
     result = {"volumes": [], "total": 0, "accepted": len(answers),
@@ -8094,6 +8165,7 @@ def write_corrected_volumes(project: str, sources: list, *,
     """Готовим комплект отдельно. До замены файлов повторно сверяем решения и исходники."""
     from tempfile import TemporaryDirectory
     from ..pipeline.block1_answers import _ANSWERS_LOCK
+    from .source_review import require_current_sources
 
     pp = project_paths(project)
     dest = pp["out"]
@@ -8108,6 +8180,9 @@ def write_corrected_volumes(project: str, sources: list, *,
     revision = _answers_key(data.get("answers") or [])
     if verified_answers is not None and verified_answers != revision:
         raise RuntimeError("За время проверки изменились ответы. Повторите запись после проверки.")
+    approved = [a for a in data.get("answers", []) if a.get("status") in ("accepted", "edited")]
+    _require_volume_answers(approved)
+    require_current_sources(project, approved)
     # Сервер перепроверяет ответы перед вызовом. За время сборки (на крупных томах — минуты)
     # эксперт может снять подтверждение или исправить текст в другой вкладке.
     with TemporaryDirectory(prefix=".corr-", dir=dest) as tmp:
@@ -8149,6 +8224,8 @@ def write_corrected_volumes(project: str, sources: list, *,
             if _source_keys(current) != original or _answers_key(_load_answers(project).get("answers") or []) != revision:
                 raise RuntimeError("За время формирования изменились исходные тома или решения по замечаниям. "
                                    "Новые файлы не записаны. Проверьте размещение и сформируйте раздел заново.")
+            # Файлы индекса могут смениться без изменений в answers.json и в томах.
+            require_current_sources(project, approved)
             previous = last_report(project)
             if not _publish_volumes(dest, publish, report, previous, project, failed):
                 _LAST_WRITTEN[project] = dict(previous, report_error=report["report_error"])

@@ -20,10 +20,13 @@ from __future__ import annotations
 import json
 import re
 import threading
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
+from ..core.filelock import file_lock
 from ..paths import data_root
 
 _STOP = {
@@ -57,25 +60,29 @@ _RECORDS_CACHE: dict[str, Any] = {"sig": object(), "records": [], "tokens": []}
 def _file_sig(p: Path):
     try:
         st = p.stat()
-        return (st.st_mtime_ns, st.st_size)
+        return (str(p), st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
         return None
 
 
-def _read_raw() -> list[dict]:
+def _read_raw(*, strict=False) -> list[dict]:
     """Чтение записей напрямую с диска (без кэша) — для веток с перезаписью."""
     p = _store_path()
     if not p.exists():
         return []
     out = []
-    for line in p.open("r", encoding="utf-8"):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            out.append(json.loads(line))
-        except Exception:  # noqa: BLE001
-            continue
+    with p.open("r", encoding="utf-8") as f:
+        for i, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError
+                out.append(row)
+            except ValueError:
+                if strict:
+                    raise ValueError(f"Повреждена строка {i} памяти экспертизы. Файл оставлен без изменений.")
     return out
 
 
@@ -83,13 +90,12 @@ def _load_cached() -> tuple[list[dict], list[set]]:
     """(records, предвычисленные токены замечаний); перечитывается лишь при
     изменении файла (mtime/size). Возвращаемые списки — НЕ мутировать."""
     p = _store_path()
-    sig = _file_sig(p)
     with _RECORDS_LOCK:
+        sig = _file_sig(p)
         if _RECORDS_CACHE["sig"] == sig:
             return _RECORDS_CACHE["records"], _RECORDS_CACHE["tokens"]
-    records = _read_raw()
-    tokens = [_tokens(r.get("remark", "")) for r in records]
-    with _RECORDS_LOCK:
+        records = _read_raw()
+        tokens = [_tokens(r.get("remark", "")) for r in records]
         _RECORDS_CACHE.update(sig=sig, records=records, tokens=tokens)
     return records, tokens
 
@@ -118,12 +124,14 @@ def _kb_vectors(records: list[dict], cfg=None):
     from ..index.embeddings import Embedder
     with _RECORDS_LOCK:
         sig = _RECORDS_CACHE["sig"]
-        if _VEC_CACHE["sig"] == sig and _VEC_CACHE["vecs"] is not None:
+        if (records is _RECORDS_CACHE["records"] and _VEC_CACHE["sig"] == sig
+                and _VEC_CACHE["vecs"] is not None):
             return _VEC_CACHE["vecs"]
     emb = Embedder(cfg or load_config())
     vecs = emb.embed([r.get("remark", "") for r in records])  # нормированные
     with _RECORDS_LOCK:
-        _VEC_CACHE.update(sig=sig, vecs=vecs)
+        if records is _RECORDS_CACHE["records"] and sig == _RECORDS_CACHE["sig"]:
+            _VEC_CACHE.update(sig=sig, vecs=vecs)
     return vecs
 
 
@@ -141,11 +149,13 @@ def _semantic_similar(remark_text: str, *, k: int, exclude_project: str | None,
     from ..index.embeddings import Embedder
     vecs = _kb_vectors(records, cfg)
     qv = Embedder(cfg).embed([remark_text])[0]
+    if _load_cached()[0] is not records:
+        return None  # За время вычисления изменились решения. Повторить лексический поиск по свежим записям.
     sims = vecs @ qv  # векторы нормированы → dot = cosine
     rt_low = (remark_text or "").strip().lower()
     scored: list[tuple[float, dict]] = []
     for r, s in zip(records, sims):
-        if r.get("retracted"):
+        if not _active(r):
             continue  # отозванный ответ не подсказываем
         if exclude_project and r.get("project") == exclude_project:
             continue
@@ -162,9 +172,12 @@ def _semantic_similar(remark_text: str, *, k: int, exclude_project: str | None,
     return out
 
 
+def _active(record: dict) -> bool:
+    return not record.get("retracted") and not record.get("suspended")
+
+
 def kb_size() -> int:
-    # отозванные (retracted) записи не участвуют в few-shot — не считаем их
-    return sum(1 for r in _load_cached()[0] if not r.get("retracted"))
+    return sum(_active(r) for r in _load_cached()[0])
 
 
 def _iter_records() -> list[dict]:
@@ -172,128 +185,183 @@ def _iter_records() -> list[dict]:
     return _load_cached()[0]
 
 
-def _seen_keys() -> set[str]:
-    return {f"{r.get('project')}|{r.get('number')}" for r in _load_cached()[0]}
+def _write_lock():
+    return file_lock(_store_path().with_suffix(".jsonl.lock"), what="Память экспертизы")
+
+
+def _save_records(records):
+    """Пишется под общим замком для всех проектов и процессов."""
+    from ..pipeline.block1_answers import _replace_atomic
+    path = _store_path()
+    tmp = path.with_suffix("." + uuid4().hex + ".tmp")
+    try:
+        with tmp.open("x", encoding="utf-8") as f:
+            for r in records:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        _replace_atomic(tmp, path)
+        _invalidate_cache()
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _from_answer(a: dict) -> dict:
+    from ..output.common import final_answer_text
+    srcs = a.get("sources") or a.get("retrieved_sources") or []
+    first = srcs[0] if isinstance(srcs, list) and srcs and isinstance(srcs[0], dict) else {}
+    return dict(number=str(a.get("number", "")), remark=a.get("remark", ""),
+                answer=final_answer_text(a), correction=a.get("correction", ""),
+                section=first.get("section", ""))
+
+
+def _by_number(project, records):
+    grouped = defaultdict(list)
+    for r in records:
+        if r.get("project") == project:
+            grouped[str(r.get("number", ""))].append(r)
+    return grouped
+
+
+def _update(project, items, *, decisions=None, add=True):
+    """При синхронизации невошедшие в items номера из decisions остаются в истории.
+    Только проверенное решение вправе снять приостановку, в том числе после перезапуска.
+    """
+    prepared = {}
+    for it in items:
+        number = str(it.get("number", ""))
+        remark = (it.get("remark") or "").strip()
+        answer = (it.get("answer") or "").strip()
+        if remark and answer:
+            prepared[number] = dict(remark=remark, answer=answer,
+                                    correction=it.get("correction", ""), section=it.get("section", ""))
+    if not prepared and not decisions:
+        return 0
+    now = datetime.now().isoformat(timespec="seconds")
+    with _write_lock():
+        records = _read_raw(strict=True)
+        changed = learned = 0
+        for number, matches in _by_number(project, records).items():
+            if number not in prepared and (decisions is None or number not in decisions):
+                continue
+            row = prepared.pop(number, None)
+            # В старой памяти после одновременных записей бывают дубли.
+            # Не удаляем историю и не обходим ручной отзыв через другую копию.
+            r = next((entry for entry in matches if entry.get("retracted")), matches[0])
+            for entry in matches:
+                if (row is None or entry is not r) and not entry.get("suspended"):
+                    entry.update(suspended=True, suspended_ts=now)
+                    changed += 1
+            if row is None:
+                continue
+            if decisions is None:
+                # Поздняя запись старого снимка не должна отменять более новое решение.
+                if r.get("suspended"):
+                    continue
+                if r.get("retracted"):
+                    if r.get("answer") == row["answer"]:
+                        continue
+                    # Прежний порядок ручного внесения исправленного текста.
+                    r.pop("retracted", None)
+                    r.pop("retracted_ts", None)
+            elif not add and not r.get("suspended") and all(r.get(k, "") == v for k, v in row.items()):
+                continue
+            r.pop("suspended", None)
+            r.pop("suspended_ts", None)
+            r.update(row, ts=now)
+            changed += 1
+            learned += int(_active(r))
+        if add:
+            for number, row in prepared.items():
+                records.append(dict(row, project=project, number=number, ts=now))
+                changed += 1
+                learned += 1
+        if changed:
+            _save_records(records)
+        return learned if add else changed
 
 
 def record_one(*, remark: str, answer: str, correction: str = "", section: str = "",
                project: str = "", number: str | int = "") -> bool:
     """Добавить одну пару (замечание→ответ) в базу. Дедуп по (project, number)."""
-    remark = (remark or "").strip()
-    answer = (answer or "").strip()
-    if not remark or not answer:
-        return False
-    key = f"{project}|{number}"
-    if key in _seen_keys():
-        # обновим существующую запись (перезапись answer) — простая реализация.
-        # Читаем СВЕЖИЕ записи с диска (не кэш), т.к. ниже мутируем и перезаписываем.
-        records = _read_raw()
-        changed = False
-        for r in records:
-            if f"{r.get('project')}|{r.get('number')}" == key:
-                # ОТЗЫВ: если запись отозвана, а ответ не изменился — не воскрешаем
-                # (тот же плохой ответ, всё ещё «принятый» в проекте, не должен
-                # тихо вернуться в few-shot). Отредактированный ответ снимает отзыв.
-                if r.get("retracted") and answer == r.get("answer", ""):
-                    continue
-                r["answer"] = answer
-                r["correction"] = correction
-                r["section"] = section
-                r["ts"] = datetime.now().isoformat(timespec="seconds")
-                r.pop("retracted", None)
-                r.pop("retracted_ts", None)
-                changed = True
-        if changed:
-            with _store_path().open("w", encoding="utf-8") as f:
-                for r in records:
-                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
-            _invalidate_cache()
-        return changed
-    rec = {
-        "remark": remark, "answer": answer, "correction": correction,
-        "section": section, "project": project, "number": str(number),
-        "ts": datetime.now().isoformat(timespec="seconds"),
-    }
-    with _store_path().open("a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    _invalidate_cache()
-    return True
+    return bool(record_many(project, [dict(number=number, remark=remark, answer=answer,
+                                           correction=correction, section=section)]))
 
 
 def record_many(project: str, items: list[dict]) -> int:
-    """ПАКЕТНОЕ пополнение базы: один проход чтения + одна запись + одна
-    инвалидация кэша (record_one в цикле давал O(M×N): каждый вызов
-    инвалидировал кэш, и следующий перечитывал всю базу с диска)."""
-    now = datetime.now().isoformat(timespec="seconds")
-    prepared = []
-    for it in items:
-        remark = (it.get("remark") or "").strip()
-        answer = (it.get("answer") or "").strip()
-        if remark and answer:
-            prepared.append({"remark": remark, "answer": answer,
-                             "correction": it.get("correction", ""),
-                             "section": it.get("section", ""),
-                             "project": project, "number": str(it.get("number", "")),
-                             "ts": now})
-    if not prepared:
+    """Пакетное пополнение за одну запись. Для одинаковых номеров берём последнее исправление."""
+    return _update(project, items)
+
+
+def sync_decisions(project: str, previous: list[dict], current: list[dict]) -> int:
+    """Сверить уже сохранённые примеры с решениями по номерам, включая исчезнувшие.
+    Снятие согласования временно скрывает пример, не меняя ручной отзыв.
+    Новые записи создаются отдельно при обучении или согласовании.
+    """
+    if not _store_path().exists():
         return 0
-    records = _read_raw()
-    by_key = {f"{r.get('project')}|{r.get('number')}": r for r in records}
-    appended = []
-    n_skipped = 0
-    for rec in prepared:
-        key = f"{rec['project']}|{rec['number']}"
-        old = by_key.get(key)
-        if old is not None:
-            # ОТЗЫВ: отозванный и не изменённый ответ не воскрешаем (см. record_one)
-            if old.get("retracted") and rec["answer"] == old.get("answer", ""):
-                n_skipped += 1
+    from ..output.common import final_answer_text
+    from ..output.source_review import current_source_problems
+    from ..pipeline.volumes import checks_failed
+
+    with _write_lock():
+        existing = _by_number(project, _load_cached()[0])
+        if not existing:
+            return 0
+        prior = {str(a.get("number", "")): a for a in previous}
+        counts = Counter(str(a.get("number", "")) for a in current)
+        numbers = existing.keys() & (prior.keys() | counts.keys())
+        candidates = []
+        for a in current:
+            number = str(a.get("number", ""))
+            if number not in numbers:
                 continue
-            old.update(answer=rec["answer"], correction=rec["correction"],
-                       section=rec["section"], ts=rec["ts"])
-            old.pop("retracted", None)
-            old.pop("retracted_ts", None)
-        else:
-            appended.append(rec)
-            by_key[key] = rec
-    with _store_path().open("w", encoding="utf-8") as f:
-        for r in records + appended:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    _invalidate_cache()
-    return len(prepared) - n_skipped
+            approved = (counts[number] == 1 and a.get("status") in ("accepted", "edited")
+                        and not (a.get("flags_stale") or a.get("needs_ai") or a.get("error")
+                                 or checks_failed(a)) and final_answer_text(a))
+            if not approved:
+                if all(r.get("suspended") for r in existing[number]):
+                    numbers.discard(number)
+            elif (a == prior.get(number) and len(existing[number]) == 1
+                  and not existing[number][0].get("suspended")):
+                numbers.discard(number)
+            else:
+                candidates.append(a)
+        if not numbers:
+            return 0
+        problems = current_source_problems(project, candidates)
+        valid = (_from_answer(a) for a in candidates if str(a.get("number", "")) not in problems)
+        return _update(project, valid, decisions=numbers, add=False)
 
 
 def record_accepted(project: str) -> int:
-    """Собрать в базу все принятые/правленые ответы проекта. Возвращает число
-    добавленных/обновлённых записей."""
-    from ..pipeline.block1_answers import load_answers
-    data = load_answers(project)
-    items = []
-    for a in data.get("answers", []):
-        if a.get("status") in ("accepted", "edited"):
-            # sources может быть пуст (честный провенанс v0.26) — раздел из поиска
-            srcs = a.get("sources") or a.get("retrieved_sources") or []
-            items.append({"remark": a.get("remark", ""),
-                          "answer": (a.get("user_answer") or a.get("answer") or "").strip(),
-                          "correction": a.get("correction", ""),
-                          "section": (srcs[0].get("section", "") if srcs else ""),
-                          "number": a.get("number", "")})
-    n = record_many(project, items)
-    # параллельно обновляем накопительный граф знаний по проектам (пункт 1B)
-    try:
-        from ..graph.knowledge import update_from_project
-        update_from_project(project)
-    except Exception:  # noqa: BLE001
-        pass
-    return n
+    """Обучить память и граф на одном и том же проверенном снимке ответов."""
+    from ..pipeline.block1_answers import _ANSWERS_LOCK, load_answers
+    from ..output.common import checked_answers
+    with _ANSWERS_LOCK, _write_lock():
+        data = load_answers(project)
+        rows = data.get("answers", [])
+        numbers = {str(a.get("number", "")) for a in rows}
+        try:
+            if len(numbers) != len(rows):
+                raise ValueError("Повторяющиеся номера замечаний. Проверьте ответы перед обучением.")
+            accepted = checked_answers(project, data)
+        except ValueError:
+            sync_decisions(project, [], rows)
+            raise
+        n = _update(project, map(_from_answer, accepted), decisions=numbers)
+        if accepted:
+            try:
+                from ..graph.knowledge import update_from_project
+                update_from_project(project, answers=accepted)
+            except Exception:  # noqa: BLE001 — граф знаний не обязателен для работы памяти
+                pass
+        return n
 
 
 def retract(project: str, number: str | int) -> bool:
     """Отозвать запись памяти: пометить retracted, чтобы она больше НЕ подмешивалась
     как few-shot пример (аудитор: «неверный ответ, принятый в спешке, размножается»).
     Запись НЕ удаляется (аудит-след); тот же неизменённый ответ не вернётся при
-    повторном record_accepted (см. record_many). Снять отзыв — принять в М4
-    ИСПРАВЛЕННЫЙ (отличающийся текстом) ответ, либо unretract()."""
+    повторном record_accepted. Для возврата после согласования служит unretract()."""
     return _set_retracted(project, number, True)
 
 
@@ -303,31 +371,29 @@ def unretract(project: str, number: str | int) -> bool:
 
 
 def _set_retracted(project: str, number: str | int, value: bool) -> bool:
-    key = f"{project}|{number}"
-    records = _read_raw()
-    changed = False
-    for r in records:
-        if f"{r.get('project')}|{r.get('number')}" == key and bool(r.get("retracted")) != value:
-            if value:
-                r["retracted"] = True
-                r["retracted_ts"] = datetime.now().isoformat(timespec="seconds")
-            else:
-                r.pop("retracted", None)
-                r.pop("retracted_ts", None)
-            changed = True
-    if changed:
-        with _store_path().open("w", encoding="utf-8") as f:
-            for r in records:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-        _invalidate_cache()
-    return changed
+    with _write_lock():
+        records = _read_raw(strict=True)
+        changed = False
+        for r in records:
+            if (r.get("project") == project and str(r.get("number")) == str(number)
+                    and bool(r.get("retracted")) != value):
+                if value:
+                    r["retracted"] = True
+                    r["retracted_ts"] = datetime.now().isoformat(timespec="seconds")
+                else:
+                    r.pop("retracted", None)
+                    r.pop("retracted_ts", None)
+                changed = True
+        if changed:
+            _save_records(records)
+        return changed
 
 
 def list_kb(include_retracted: bool = True) -> list[dict]:
-    """Все записи памяти для управления в интерфейсе (с флагом retracted).
+    """Записи для управления с независимыми признаками retracted и suspended.
     Новые — сверху (по ts). Возвращаемые dict — копии, мутировать безопасно."""
     out = [dict(r) for r in _read_raw()
-           if include_retracted or not r.get("retracted")]
+           if include_retracted or _active(r)]
     out.sort(key=lambda r: r.get("ts", ""), reverse=True)
     return out
 
@@ -357,7 +423,7 @@ def similar_past(remark_text: str, *, k: int = 2, exclude_project: str | None = 
     records, tokens = _load_cached()  # токены замечаний предвычислены один раз
     scored: list[tuple[float, dict]] = []
     for r, d in zip(records, tokens):
-        if r.get("retracted"):
+        if not _active(r):
             continue  # отозванный ответ не подсказываем
         if exclude_project and r.get("project") == exclude_project:
             continue

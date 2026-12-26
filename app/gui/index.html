@@ -52,7 +52,7 @@ tr:hover td{background:#f7fafd}
        -webkit-box-orient:vertical;overflow:hidden}
 .split{display:flex;gap:12px;align-items:flex-start}
 .split>.l{flex:1;min-width:340px}.split>.r{flex:1.4}
-#ansDetail{white-space:pre-wrap;background:#fff;border:1px solid var(--line);
+#ansDetail{white-space:normal;background:#fff;border:1px solid var(--line);
            border-radius:8px;padding:12px;font-size:14px;max-height:70vh;overflow:auto}
 #toast{position:fixed;right:16px;bottom:16px;background:#223;color:#fff;padding:10px 16px;
        border-radius:8px;opacity:0;transition:opacity .3s;max-width:460px;z-index:99}
@@ -1268,7 +1268,7 @@ function forceBox(a) {
   const toks = vols.length ? vols : ["*"];
   // v0.59c, Т14в, п.5б: у ответа «предложен» галочка недоступна — в том идут только принятые и исправленные ответы, отметка
   // молча ничего не давала (тост обещал «правка встанет в том»); сервер такую отметку тоже не принимает
-  const dis = a.status === "proposed" || !a.status;
+  const dis = !["accepted","edited"].includes(a.status);
   // v0.63, круг 7: расчёт предупреждения у галочки упал (сервер кладёт причину под ключ «!») — не молчать
   const viewFail = ((a.force_placeholders || 0)["!"] || (a.force_blocked || 0)["!"] || [])[0] || "";
   return `<div class="mut" style="margin-top:4px"><b>ПРОВЕРЕНО — ВНЕСТИ</b> (ваше решение: правка вносится в том при записи, даже если программа увела её вручную — чужой ПК, противоречие с другой правкой, косметика, подставленные значения; защиты структуры тома и запрет на заглушки «<…>»/«____»/«{…}» и служебный текст в «стало» остаются; в документах — «⚠ внесено по решению эксперта»):</div>` +
@@ -1527,6 +1527,12 @@ async function inspectSource(a,ordinal) {
     status.innerHTML=(view.fallback?'<p class="warn">Это результат поиска. В ответе источник не использован.</p>':"")+
       `<p class="${view.verified?"msg":"warn"}">${esc(view.reason||"Выдержка совпала по указанному адресу в индексе.")}</p>`+
       (view.hint?`<p class="nextAction">${esc(view.hint)}</p>`:"");
+    if(!view.verified && !view.fallback && !view.options.length) {
+      const help=document.createElement("p");
+      help.className="nextAction";
+      help.textContent="Проверьте редакцию и индекс документа. Если нужна новая редакция, сохраните копию ответа и исходников. Затем загрузите и проиндексируйте документ, отклоните устаревший ответ и нажмите «Найти ответы». Это повторный запрос к выбранной модели. Проверьте остальные отклонённые ответы — они тоже могут обновиться.";
+      status.appendChild(help);
+    }
     if(view.history.length) el("sourceHistory").innerHTML="<h3>История ссылки</h3>"+view.history.map(h=>
       `<details><summary>${esc(h.old_loc)} → ${esc(h.new_loc)} · ${esc(h.at)}</summary><p>${esc(h.old_text)}</p><p>${esc(h.note)}</p></details>`).join("");
     if(pdf && view.page) {
@@ -1590,7 +1596,9 @@ function showAns(i) {
   const ta = (id, v, rows) => `<textarea id="${id}" rows="${rows}" style="width:100%">${esc(v||"")}</textarea>`;
   $("ansDetail").innerHTML = `
     <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${(a.target_volumes||[]).length > 1 ? ` <span class="mut">· тома: ${esc(a.target_volumes.join(", "))}</span>` : (a.oos_volume ? ` <span class="mut">· том: ${esc(a.oos_volume)}</span>` : "")}
-      <span class="badge ${flagCls(a)}">${esc(({proposed:"новый", accepted:"принят", edited:"правка", rejected:"отклонён"})[a.status] || a.status)}${flagged(a) ? " · ⚠ " + esc(a.review_flags.join(" · ")) : ""}</span></h3>
+      <span class="badge ${flagCls(a)}">${esc(answerStatusName(a.status))}${flagged(a) ? " · ⚠ " + esc(a.review_flags.map(v=>v.replace(/^⚠\s*/,"")).join(" · ")) : ""}</span></h3>
+    ${a.flags_stale ? `<div class="nextAction"><b>Нужна повторная проверка.</b> Сохраните изменения и проверьте размещение. Если том ещё не загружен, добавьте его во вкладке «Выгрузка».
+      <button class="sec" onclick="checkPlacement()">Проверить размещение правок</button></div>` : ""}
     ${flagged(a) ? `<div class="warn">⚠ Пометки проверки (так же помечено в сдаточных документах; «Принять все» такой ответ не принимает): ${esc(a.review_flags.join("; "))}.</div>` : ""}
     ${flagged(a) ? `<div class="nextAction"><b>${a.status==="accepted" ? "Текст принят. Остались вопросы к выпуску." : "Перед согласованием"}</b> Сверьте «${esc(a.review_flags[0])}» с источником. После исправления проверьте размещение правки.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>
@@ -1633,7 +1641,8 @@ function showAns(i) {
     ${((window._placeCands||{})[String(a.number)]||[]).length ? `<div class="warn">Программа предлагает место для этой правки — проверьте и подтвердите кнопкой. «Принять место»: найденный абзац тома станет «было» и при записи заменится текстом правки. «Вставить после заголовка»: текст правки встанет сразу после заголовка пункта, прежний текст пункта останется — проверьте, нет ли противоречия.</div>` +
       candAnswerWarn(a) +
       (window._placeCands[String(a.number)]).map((c, j) => `<div style="margin:2px 0;padding:4px 6px;border-left:3px solid #c90">
-        <button class="act" data-placecand="${j}" style="padding:1px 8px">${c.mode === "insert" ? `✔ Вставить после заголовка п. ${esc(c.heading)} (том ${esc(c.volume)})` : `✔ Принять место (том ${esc(c.volume)}, сходство ${candPct(c)} %)`}</button>
+        ${a.status==="draft"||a.status==="rejected" ? `<div class="msg">Том ${esc(c.volume)}. Чтобы выбрать место, сначала примите ответ.</div>` :
+        `<button class="act" data-placecand="${j}" style="padding:1px 8px">${c.mode === "insert" ? `✔ Вставить после заголовка п. ${esc(c.heading)} (том ${esc(c.volume)})` : `✔ Принять место (том ${esc(c.volume)}, сходство ${candPct(c)} %)`}</button>`}
         ${candScoreWarn(c)}${candBody(c)}</div>`).join("") : ""}
     ${(a.edit_was_candidates||[]).length ? `<div class="mut">Похожие фрагменты тома (выберите дословное «было»):</div>` +
       a.edit_was_candidates.map((c, i) => `<div style="margin:2px 0;padding:3px 6px;border-left:3px solid var(--line)">
@@ -1654,7 +1663,7 @@ function showAns(i) {
     <div style="margin-top:8px">
       <button class="act" onclick="saveAnsEdit()">💾 Сохранить правку</button>
       <button class="sec" onclick="resetAnsEdit()">Отменить ввод</button>
-      <button class="act" onclick="decideSel('accepted')" ${a.needs_ai || !(a.answer||"").trim() || a.status==="accepted" ? "disabled" : ""}>✅ Принять</button>
+      <button class="act" onclick="decideSel('accepted')" ${a.needs_ai || a.flags_stale || a.checks_failed_note || !(a.answer||"").trim() || a.status==="accepted" ? "disabled" : ""}>✅ Принять</button>
       <button class="sec" onclick="decideSel('rejected')">✖ Отклонить</button>
     </div>
     <div id="ansSaveWarn">${saveWarnHtml((window._saveWarn||{})[String(a.number)])}</div>
@@ -1794,9 +1803,9 @@ async function saveAnsEdit() {
     const w = (r && r.warnings) || [];
     window._saveWarn = window._saveWarn || {};
     window._saveWarn[String(a.number)] = w;            // предупреждения — в карточке до следующего сохранения
-    toast(w.length ? `Правка сохранена, но: ${w[0]}${w.length > 1 ? ` (+${w.length - 1})` : ""}` : "Правка сохранена (статус: правка).", w.length > 0);
     if (r.unchanged) toast(w[0] || "Нет изменений. Решение осталось прежним.", w.length > 0);
-    else if (r.status==="draft") toast("Правка сохранена в черновике. Текст ответа ещё требуется.", true);
+    else if (r.status==="draft") toast("Сохранён черновик. Проверьте ответ и размещение правки, затем примите ответ отдельно.", true);
+    else toast(w.length ? `Правка сохранена. ${w[0]}${w.length > 1 ? ` (+${w.length - 1})` : ""}` : "Правка сохранена.", w.length > 0);
     await renderAnswers(a.number);
   } catch (e) { err(e); } finally { unlock(); }
 }
@@ -1958,6 +1967,8 @@ async function decideSel(status) {
   if (!answerCurrent(a) || !answerCanLeave()) return;
   if (status==="accepted" && (a.needs_ai || !(a.answer||"").trim()))
     return toast("Сначала напишите и сохраните ответ.", true);
+  if (status==="accepted" && (a.flags_stale || a.checks_failed_note))
+    return toast(a.checks_failed_note || "Пометки устарели. Нажмите «Проверить размещение правок».", true);
   // принять ответ с пометками можно только осознанно: пометки остаются в сдаточных документах (Т8, C3);
   // и отклонённый — его пометки появятся в документах после принятия (перекрёстная проверка Т8)
   if (status === "accepted" && (a.review_flags||[]).length && !confirm(`У ответа №${a.number} есть пометки проверки: ${a.review_flags.join("; ")}.\n` +
@@ -1976,11 +1987,13 @@ async function decideAll(status) {
   // «Принять все» — только ответы БЕЗ пометок проверки (Т8, C3: раньше принимались и с выдумками/незавершёнными
   // правками, и «⚠НЕ ПРОВЕРЕН» пропадал из таблицы). Сервер (bulk) повторяет то же правило.
   const cand = (window._ans||[]).filter(a => (a.answer||"").trim() && a.status === "proposed" && !a.needs_ai);
-  const clean = cand.filter(a => !(a.review_flags||[]).length), marked = cand.length - clean.length;
-  if (!clean.length) return toast(marked ? `Принять без просмотра нечего: у всех ${marked} непринятых ответов есть пометки — проверьте и примите их по одному.`
-                                         : "Непустых непринятых ответов нет.");
+  const clean = cand.filter(a => !a.flags_stale && !a.checks_failed_note && !(a.review_flags||[]).length), marked = cand.length - clean.length;
+  const drafts=(window._ans||[]).filter(a=>a.status==="draft").length;
+  const draftNote=drafts ? ` Черновиков на отдельном рассмотрении — ${drafts}.` : "";
+  if (!clean.length) return toast((marked ? `Предложений с пометками — ${marked}. Проверьте каждое отдельно.`
+                                         : "Нет новых ответов для массового принятия.")+draftNote);
   if (!confirm(`Принять ${clean.length} ответов без пометок?` +
-      (marked ? `\nОтветы с пометками (${marked}) останутся на проверке — их принимают по одному после просмотра.` : ""))) return;
+      (marked ? `\nОтветы с пометками (${marked}) останутся на проверке — их принимают по одному после просмотра.` : "")+draftNote)) return;
   try {
     const revisions = Object.fromEntries(clean.map(a => [String(a.number), a.revision || ""]));
     const r = await api("decide", {project: P, numbers: clean.map(a => a.number), status, bulk: true, revisions});
@@ -2051,12 +2064,13 @@ async function renderExport() {
     <button class="sec" onclick="showLog('server', 'corrLog')" title="журнал программы: запись томов, что не записано и почему">📄 Журнал</button>
     <div id="corrLog"></div>
   </div>
-  <div class="card"><h3>Документы для экспертизы (папка out проекта)</h3>
+  <div class="card"><h3>Рабочие документы для проверки</h3>
+    <p class="msg">В таблицу ответов входят все замечания, включая черновики и отклонённые ответы. Файлы сохраняются в папке out. Перед передачей используйте «Проверить комплект».</p>
     <button class="act" onclick="doExport('answers_docx')">📋 Таблица ответов (docx)</button>
     <button class="act" onclick="doExport('answers_xlsx')">📋 Таблица ответов (xlsx)</button>
     <button class="act" onclick="doExport('changes')">📋 Таблица изменений «что на что» (xlsx)</button>
     <button class="act" onclick="doExport('gaps')">📋 Ведомость недостающих данных (xlsx)</button>
-    <button class="act" onclick="doExport('deliverables')" title="таблица ответов (docx и xlsx), таблица изменений и ведомость — заново, по текущим ответам и пометкам">📋 Все сдаточные документы заново</button>
+    <button class="act" onclick="doExport('deliverables')" title="Таблица ответов (docx и xlsx), таблица изменений и ведомость по текущим ответам и пометкам">📋 Обновить все таблицы и ведомость</button>
     <button class="act" onclick="doExport('draft')">🏗 Каркас раздела из базы (docx)</button>
     <div class="msg" id="expMsg"></div>
     <button class="sec" onclick="showLog('server', 'expLog')" title="журнал программы: выгрузка документов и причина сбоя">📄 Журнал</button>
@@ -2429,8 +2443,8 @@ function reviewShort(s,length=130) {
 }
 function reviewPin(x) {
   if(!x.pin?.page) return x.v.from_pdf ? "Нет точной привязки" : "—";
-  if(/сводка/i.test(x.pin.status||"")) return "Место не найдено · сводка на листе "+esc(x.pin.page);
-  return "Лист "+esc(x.pin.page)+" · "+esc(x.pin.status);
+  if(/сводка/i.test(x.pin.status||"")) return "Место не найдено · сводка на странице PDF "+esc(x.pin.page);
+  return "Страница PDF "+esc(x.pin.page)+" · "+esc(x.pin.status);
 }
 function reviewLabel(x,rep) {
   if(rep.stale) return "Предыдущий комплект";
@@ -2455,7 +2469,7 @@ function renderCorrReport(rep) {
     ["returned","Word · все строки сверки"],["matches","Word · совпадения"],["accepted","Word · принято"],
     ["undecided","Word · без решения"]];
   box.innerHTML=`<h3>Разбор правок по томам</h3>
-    <div class="msg">Комплект ${esc(reviewTime(rep.at))} · замечаний ${new Set(rows.map(x=>x.n)).size} · назначений в тома ${rows.length}</div>
+    <div class="msg">Комплект ${esc(reviewTime(rep.at))} · замечаний в перечне ${new Set(rows.map(x=>x.n)).size} · строк перечня ${rows.length}</div>
     ${rep.stale?`<div class="nextAction" role="alert"><b>Комплект устарел.</b> ${esc(rep.stale_note)} Сформируйте раздел заново. Отметки показаны для прежней редакции.</div>`:""}
     ${rep.report_error||rep.review_error?`<div class="warn">${esc(rep.report_error || rep.review_error)}</div>`:""}
     <div class="reviewSummary"><b id="reviewCounts"></b>
@@ -2550,7 +2564,8 @@ function inspectChange(vi,ri) {
   dlg.setAttribute("aria-label","Проверка замечания №"+n);
   const address=r.location||r.where||"Адрес правки не определён";
   const declared=String(address).match(/(?:стр(?:аниц[аыуе])?\.?|лист(?:е|а)?)\s*(\d{1,5})\b/i);
-  const different=pin?.page && declared && Number(declared[1])!==Number(pin.page);
+  const sheet=declared && /^лист/i.test(declared[0]);
+  const different=pin?.page && declared && (sheet || Number(declared[1])!==Number(pin.page));
   dlg.innerHTML=`<div class="actions">
     <b>№ ${esc(n)} · ${esc(v.volume)} <span class="msg">${pos+1} из ${view.visible.length}</span></b>
     <button class="sec" id="prevReview" ${pos===0?"disabled":""}>← Назад</button>
@@ -2602,7 +2617,7 @@ function inspectChange(vi,ri) {
       <button class="sec" id="saveReview">Сохранить</button></div>`:""}</div>`:""}
     <div role="status" id="reviewMessage" class="msg"></div>
     ${pin?.page?`<h3>${reviewPin(x)}</h3>
-    ${different?`<div class="nextAction">В адресе указан лист ${esc(declared[1])}. Выноска находится на листе ${esc(pin.page)}. Сверьте оба места.</div>`:""}
+    ${different?`<div class="nextAction">В адресе ${sheet?"лист":"страница"} ${esc(declared[1])}. Выноска на странице PDF ${esc(pin.page)}. Сверьте номер листа в штампе и сам фрагмент.</div>`:""}
     <p class="msg">${esc(pin.note||"")} Сверьте текст с оригиналом. Подсветка может охватывать только часть фрагмента.</p>
     <div class="reviewBtns"><button class="sec" id="zoomReview">Увеличить</button><button class="sec" id="openPdf">Открыть PDF</button></div>
     <div class="reviewImageBox"><img alt="Лист PDF с выносками" id="reviewImage"></div>
@@ -2794,11 +2809,23 @@ function issueChecks(a) {
   if(a.attachments?.length) checks.push("Приложения "+a.attachments.filter(f=>f.available&&f.verified).length+"/"+a.attachments.length);
   return checks.length?`<div class="reason">${checks.join(" · ")}</div>`:"";
 }
+function answerStatusName(code) {
+  return ({proposed:"новый",draft:"черновик",accepted:"принят",edited:"правка",rejected:"отклонён"})[code] || "статус неизвестен";
+}
+function issueAssignments(answers,listed) {
+  const parts=answers.flatMap(a=>a.parts||[]).filter(p=>p.token);
+  if(!Number.isInteger(listed))return "";
+  const missing=parts.filter(p=>p.listed===false).length;
+  return `<div class="msg">Назначений в тома · ${parts.length} · Строк в перечне · ${listed}`+
+    (missing ? ` · <button class="sec" id="issueUnlisted">Без строки в перечне · ${missing}</button>` : "")+"</div>";
+}
 function issueRows(answers,mode,query) {
   const n=query.trim().replace(/^[№#]\s*/,"");
   return answers.filter(a=>(!n || n===String(a.number)) &&
     (mode==="all" || (mode==="open" && !a.complete) || (mode==="eligible" && a.eligible && !a.complete) ||
      (mode==="confirmed" && a.complete) ||
+     (mode==="unlisted" && a.parts?.some(p=>p.token && p.listed===false)) ||
+     (mode==="undecided" && !["accepted","edited"].includes(a.status)) ||
      (mode==="attachments" && a.attachments?.some(f=>!f.available || !f.verified)) ||
      (mode==="sources" && a.sources && (!a.sources.length || a.sources.some(s=>!s.verified)))));
 }
@@ -2821,12 +2848,15 @@ function renderIssue(ui) {
       <button id="issueBuild" class="act" ${locked?"disabled":""}>${locked?"Собрать комплект":data.ready?"Собрать комплект с ZIP":"Собрать рабочую папку"}</button>
     </div>
     ${(data.warnings||[]).map(s=>`<div class="warn">${esc(s)}</div>`).join("")}
+    ${issueAssignments(answers,data.listed_rows)}
     <details ${missing?"open":""}><summary><b>Томов · ${volumes.length}</b> · Из выпуска · ${original} · Исправленный Word · ${returned} · Отсутствуют · ${missing}</summary>
       <div class="issueVolumes">${volumes.map(issueVolume).join("")||"Тома не найдены."}</div></details>
     <div class="reviewBar filters">
       <label>Замечания<select id="issueFilter">
         <option value="all">Все (${answers.length})</option>
         <option value="open">Открытые (${answers.length-done})</option>
+        <option value="unlisted">Есть назначение без строки (${issueRows(answers,"unlisted","").length})</option>
+        <option value="undecided">Ответ не принят (${issueRows(answers,"undecided","").length})</option>
         <option value="eligible">${locked?"Ранее доступны":"Можно подтвердить"} (${available})</option>
         <option value="confirmed">Подтверждённые (${done})</option>
         <option value="attachments">Проверить приложения (${issueRows(answers,"attachments","").length})</option>
@@ -2855,7 +2885,7 @@ function renderIssue(ui) {
     const rows=issueRows(answers,ui.mode,ui.query);
     $("issueCount").textContent=`Подтверждено ${done} из ${answers.length} · открыто ${answers.length-done} · показано ${rows.length}`;
     list.innerHTML=rows.map((a,i)=>`<tr>
-      <td><button class="sec" data-issue-row="${i}">№ ${esc(a.number)}</button></td>
+      <td><button class="sec" data-issue-row="${i}">№ ${esc(a.number)}</button><div class="reason">${esc(answerStatusName(a.status))}</div></td>
       <td>${reviewShort(a.remark,155)}<div class="reason">${esc((a.parts||[]).map(p=>p.token).filter(Boolean).join(" · "))}</div>${issueChecks(a)}</td>
       <td><span class="reviewState ${locked?"":a.complete?"reviewed":a.eligible?"working":"blocked"}">${issueLabel(a,locked)}</span>
         <div class="reason">${reviewShort(a.complete?a.comment:a.reason,105)}</div></td></tr>`).join("")||
@@ -2865,6 +2895,7 @@ function renderIssue(ui) {
     });
   }
   filter.onchange=search.oninput=draw;
+  if($("issueUnlisted")) $("issueUnlisted").onclick=()=>{filter.value="unlisted";search.value="";draw();};
   $("issueReset").onclick=()=>{if(active()){filter.value="all";search.value="";draw();}};
   $("issueBuild").onclick=()=>{if(active()&&!locked)return requestIssue(ui,"build");};
   $("issueHistory").querySelectorAll("[data-issue-open],[data-issue-restore]").forEach(b=>{
@@ -2990,7 +3021,7 @@ function issuePart(part,volumes) {
   return `<div class="issuePart">
     <b>Том ${esc(part.token||v?.volume||"не определён")}</b>
     <span class="reviewState ${part.kind==="open"?"blocked":"working"}">${esc(label||"Проверьте размещение")}</span>
-    <div class="msg">${esc(part.filename||v?.filename||"Файл не найден")} · ${esc(part.place||"Место не определено")}</div>
+    <div class="msg">${part.listed===false?"Без строки в перечне":esc(part.filename||"Файл не указан")+" · "+esc(part.place||"Место не определено")}</div>
     ${part.reason?`<p>${esc(part.reason)}</p>`:""}
     ${v?.warning?`<p class="warn">${esc(v.warning)}</p>`:""}
     <h3>Предложение для тома целиком</h3>
@@ -3060,7 +3091,7 @@ function issueCard(ui,a,draft={}) {
       <div id="issueFeedback" role="status" class="msg"></div></div>
     <div class="nextAction">Сверьте все требования, полный ответ и предложение по каждому тому. Совпадение отдельного фрагмента недостаточно для подтверждения всего замечания.</div>
     <h3>Требование экспертизы</h3><p>${esc(a.remark)}</p>
-    <h3>Итоговый ответ</h3><p>${esc(a.answer||"Текст ответа отсутствует.")}</p>
+    <h3>Ответ · ${esc(answerStatusName(a.status))}</h3><p>${esc(a.answer||"Текст ответа отсутствует.")}</p>
     ${(a.flags||[]).map(s=>`<p class="warn">${esc(s)}</p>`).join("")}
     ${enabled?`<button id="reviewInAnswers" class="sec">Перейти к ответу и сверить источники</button>`:""}
     ${issueSources(a.sources||[])}

@@ -267,10 +267,16 @@ def reverify_answers(project: str, answers: list[dict] | None = None) -> dict:
     windows = {tok: _sliced(t) for tok, t in texts.items()}
     checked = verified = 0
 
-    def _check(was: str, toks: list[str]) -> dict | None:
+    def _check(was: str, toks: list[str], *, exact: bool = False) -> dict | None:
         best = None
         for tok in toks or list(windows):
             if tok not in windows:
+                continue
+            if exact:
+                # Для поля специалиста сохраняем регистр, числа, знаки и единицы.
+                phrase = " ".join(was.split())
+                if phrase and phrase in " ".join(texts[tok].split()):
+                    return dict(volume=tok, quote=was, score=1.0)
                 continue
             r = verify_was(was, windows[tok])
             if r["verified"] and (best is None or r["score"] > best["score"]):
@@ -299,11 +305,16 @@ def reverify_answers(project: str, answers: list[dict] | None = None) -> dict:
         return out
     for a in data.get("answers", []):
         toks = list(a.get("target_volumes") or [])
-        if not a.get("was_verified"):
-            was = (a.get("edit_was") or a.get("edit_was_unverified") or "").strip()
+        manual = set(a.get("expert_fields") or [])
+        top_manual = "edit_was" in manual
+        if not a.get("was_verified") or top_manual:
+            fallback = "" if top_manual else a.get("edit_was_unverified")
+            was = (a.get("edit_was") or fallback or "").strip()
+            if top_manual:
+                a["was_verified"] = False
             if was:
                 checked += 1
-                r = _check(was, toks)
+                r = _check(was, toks, exact=top_manual)
                 if r:
                     a["edit_was"] = r["quote"] or was
                     a["was_verified"] = True
@@ -319,12 +330,16 @@ def reverify_answers(project: str, answers: list[dict] | None = None) -> dict:
                 else:
                     a["edit_was_candidates"] = _candidates(was, toks)
         for tok, ed in (a.get("volume_edits") or {}).items():
-            if not isinstance(ed, dict) or ed.get("was_verified"):
+            own_manual = f"volume_edits.{tok}.edit_was" in manual
+            if not isinstance(ed, dict) or (ed.get("was_verified") and not own_manual):
                 continue
-            was = (ed.get("edit_was") or ed.get("edit_was_unverified") or "").strip()
+            fallback = "" if own_manual else ed.get("edit_was_unverified")
+            was = (ed.get("edit_was") or fallback or "").strip()
+            if own_manual:
+                ed["was_verified"] = False
             if was:
                 checked += 1
-                r = _check(was, [tok])
+                r = _check(was, [tok], exact=own_manual)
                 if r:
                     ed["edit_was"] = r["quote"] or was
                     ed["was_verified"] = True
@@ -690,6 +705,13 @@ def ve_field(tok, field: str) -> str:
     return f"volume_edits.{tok}.{field}"
 
 
+def cleared_shall(a: dict, tok: str) -> bool:
+    """Специалист явно убрал правку одного тома. Общий текст её не замещает."""
+    own = (a.get("volume_edits") or {}).get(tok)
+    return (ve_field(tok, "edit_shall") in (a.get("expert_fields") or [])
+            and (not isinstance(own, dict) or not str(own.get("edit_shall") or "").strip()))
+
+
 def shall_parts(a: dict) -> list[tuple[str, str, str]]:
     """«Стало», которые уходят в тома (Т9, как docx_writer._volume_answers): (том или «», текст, имя поля в
     expert_fields). Своя правка по тому (кроме ссылки «см. поле edit_shall») идёт в свой том; верхнее «стало» —
@@ -704,7 +726,7 @@ def shall_parts(a: dict) -> list[tuple[str, str, str]]:
             own[str(tok)] = s
     tvs = [str(t) for t in (a.get("target_volumes") or [])] or list(own)
     out: list[tuple[str, str, str]] = []
-    if top and (not tvs or any(t not in own for t in tvs)):
+    if top and (not tvs or any(t not in own and not cleared_shall(a, t) for t in tvs)):
         out.append(("", top, "edit_shall"))
     out += [(tok, s, ve_field(tok, "edit_shall")) for tok, s in own.items()]
     return out
