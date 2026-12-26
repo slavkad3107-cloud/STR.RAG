@@ -701,6 +701,9 @@ def _answer_card(raw, context):
     # общая для всех ссылок на него в рамках одного запроса списка.
     stamps = {}
     refs = [*(raw.get("sources") or []), *(raw.get("retrieved_sources") or [])]
+    if "source_journal" in raw:
+        from pmoos.output.source_review import choices_summary
+        refs.extend(choices_summary(raw))
     for src in [*refs, raw.get("edit_was_src")]:
         if not isinstance(src, dict) or not src.get("file"):
             continue
@@ -748,7 +751,7 @@ def api_answers(q, body):
     texts = _card_texts(q["project"]) if any("unsupported_entities_shall" not in a for a in answers) else None
     for raw in answers:
         a, revision = _answer_card(raw, context)
-        from pmoos.output.source_review import already_used
+        from pmoos.output.source_review import already_used, choices_summary
         srcs = [s for s in a.get("sources") or [] if isinstance(s, dict)]
         found = [s for s in a.get("retrieved_sources") or [] if isinstance(s, dict)]
         unverified = False
@@ -852,6 +855,7 @@ def api_answers(q, body):
                "force_blocked": _force_blocked(a, q["project"], texts),
                "attachments": a.get("attachments") or [],
                "edit_was_src": a.get("edit_was_src") or {},
+               "excluded_sources": choices_summary(a) if "source_journal" in a else [],
                "found_sources": [dict(file=s.get("file") or "", loc=s.get("loc") or "",
                                       section=s.get("section") or "", used=already_used(a, s),
                                       snippet=s.get("snippet") or s.get("text") or "") for s in found],
@@ -985,7 +989,7 @@ def _force_map(raw) -> dict:
 # v0.59c, Т14в, п.3: поля ответа, которые пишет ЭКСПЕРТ (edit_answer / accept_placement / set_decisions). Если за время
 # перепроверки флагов после отметки (до 30 с, вне замка) хоть одно из них изменилось — флаги, посчитанные по старому
 # «стало», в файл не сливаются (их уже пересчитала сама правка эксперта)
-_EXPERT_KEYS = ("sources", "source_history", "error", "generation_errors", "needs_ai",
+_EXPERT_KEYS = ("sources", "source_history", "source_journal", "error", "generation_errors", "needs_ai",
                 "answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
                 "volume_edits", "status", "user_answer", "expert_fields", "placements",
                 "confirmed_requisites")       # v0.63, круг 3: подтверждения реквизитов — тоже решение эксперта
@@ -1269,7 +1273,8 @@ def api_source_review(q, body):
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, _save, answers_running
     from pmoos.index.indexer import is_running
     action = body.get("action")
-    if action not in ("inspect", "apply", "inspect_found", "add_found", "lookup"):
+    if action not in ("inspect", "apply", "inspect_found", "add_found", "lookup",
+                      "check_set", "exclude", "restore"):
         raise ValueError("Неизвестное действие с источником.")
     if "lookup" in body and action not in ("inspect_found", "add_found"):
         raise ValueError(source_review.STALE)
@@ -1277,6 +1282,13 @@ def api_source_review(q, body):
         _, answer = _citation_card(body)
     project = body["project"]
     ordinal = body.get("ordinal")
+    if action == "check_set":
+        if answers_running(project) or is_running(project):
+            raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
+        checks = source_review.check_set(project, answer)
+        with _ANSWERS_LOCK:
+            _citation_card(body)
+        return dict(checks=checks, number=answer["number"])
     if action == "lookup":
         if answers_running(project) or is_running(project):
             raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
@@ -1303,6 +1315,11 @@ def api_source_review(q, body):
         if answers_running(project) or is_running(project):
             raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
         data, answer = _citation_card(body)
+        if action in ("exclude", "restore"):
+            source_review.change_selection(answer, body)
+            _citation_card(body)
+            _save(project, data)
+            return dict(number=answer["number"], status=answer["status"])
         if "lookup" in body:
             candidate, mode = source_lookup.candidate(answer, body, ordinal)
             if mode == "target":
@@ -1311,12 +1328,13 @@ def api_source_review(q, body):
             hit = answer["retrieved_sources"][-1]
             stamp = source_lookup.selection_stamp(project, hit)
         view, choices = source_review.inspect(project, answer, ordinal, found=action == "add_found")
+        if "lookup" in body:
+            view["lookup_mode"] = mode
         _citation_card(body)
         source_review.apply(answer, body, view, choices)
         if "lookup" in body:
             if stamp != source_lookup.selection_stamp(project, hit):
                 raise ValueError(source_review.STALE)
-            answer["source_history"][-1]["lookup"] = mode
         _save(project, data)
         return dict(number=answer["number"], status=answer["status"])
 

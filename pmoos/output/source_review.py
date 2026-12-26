@@ -15,50 +15,8 @@ def _latest_sources(answer: dict, number: str) -> list[dict]:
     if answer.get("flags_stale") or answer.get("checks_failed"):
         raise ValueError(f"№{number}. После правки не завершена проверка. "
                          "Нажмите «Проверить размещение правок» и сверьте ответ.")
-    history, sources = answer.get("source_history"), answer.get("sources")
-    damaged = f"№{number}. История замен не соответствует источникам. Сверьте ответ и журнал ссылок."
-    if not isinstance(history, list) or not history or not isinstance(sources, list):
-        raise ValueError(damaged)
-    latest, added = {}, set()
-    for event in history:
-        pos = event.get("position") if isinstance(event, dict) else None
-        if (type(pos) is not int or not 0 <= pos < len(sources)
-                or not isinstance(event.get("previous"), dict)
-                or not isinstance(event.get("replacement"), dict)
-                or (pos in latest and latest[pos] != event["previous"])):
-            raise ValueError(damaged)
-        if event.get("action") == "add_found":
-            found = event.get("found_ordinal")
-            if (pos in latest or type(found) is not int or found < 0
-                    or not str(event.get("note") or "").strip() or not event.get("at")
-                    or event["replacement"].get("attribution") != "specialist"):
-                raise ValueError(damaged)
-            original, _, _ = reference(answer, found, found=True)
-            replacement = event["replacement"]
-            if (original != event["previous"]
-                    or original.get("file") != replacement.get("file")
-                    or original.get("loc") != replacement.get("loc")
-                    or (original.get("snippet") or original.get("text")) != replacement.get("snippet")
-                    or event.get("old_text") != replacement.get("snippet")
-                    or event.get("old_loc") != original.get("loc")
-                    or event.get("new_loc") != replacement.get("loc")
-                    or any(original.get(k) is not None and original.get(k) != replacement.get(k)
-                           for k in ("doc_sha", "raw_sha", "chunk_id", "chunk_index", "page_number", "version")
-                           if original.get(k) != "")):
-                raise ValueError(damaged)
-            added.add(pos)
-        latest[pos] = event["replacement"]
-    if added != _specialist_positions(answer):
-        raise ValueError(damaged)
-    if any(sources[pos] != replacement for pos, replacement in latest.items()):
-        raise ValueError(damaged)
-    # При самостоятельном выборе инженер берёт ответственность за весь
-    # комплект оснований. Проверяем также ранее выбранные фрагменты.
-    if added:
-        if not sources or not all(isinstance(s, dict) for s in sources):
-            raise ValueError(damaged)
-        return sources
-    return list(latest.values())
+    from .source_ledger import read
+    return read(answer).reviewed
 
 
 def _specialist_positions(answer):
@@ -72,6 +30,13 @@ def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]
     from ..pipeline.source_scope import has_segment
     rows, problems = [], {}
     for answer in answers:
+        from .source_ledger import read
+        if "source_history" in answer or "source_journal" in answer or _specialist_positions(answer):
+            try:
+                read(answer)
+            except ValueError as exc:
+                problems[str(answer.get("number", ""))] = str(exc)
+                continue
         if issues := current_issues(answer):
             number = str(answer.get("number", ""))
             problems[number] = (f"№{number}. Не все ссылки подтверждают ответ. {issues[0]} "
@@ -230,13 +195,27 @@ def _choices(document, source, item, *, add_found=False):
     return display, candidates
 
 
-def already_used(answer, source):
+def _same_reference(left, right):
     """Исключить повторное добавление того же текста по тому же адресу."""
     def key(ref):
         snippet = (ref.get("snippet") or ref.get("text") or "")
         return (str(ref.get("file") or "").replace("\\", "/").casefold(),
                 corpus._plain(ref.get("loc")), corpus._plain(snippet).strip("…").strip())
-    return any(isinstance(s, dict) and key(s) == key(source) for s in answer.get("sources") or [])
+    for field in ("raw_sha", "doc_sha"):
+        if left.get(field) and right.get(field):
+            if left[field] != right[field]:
+                return False
+            break
+    return key(left) == key(right)
+
+
+def already_used(answer, source, *, skip=None):
+    return any(i != skip and isinstance(s, dict) and _same_reference(s, source)
+               for i, s in enumerate(answer.get("sources") or []))
+
+
+def _excluded(log, candidate):
+    return any(_same_reference(event["previous"], candidate) for event in log.hidden.values())
 
 
 def inspect(project, answer, ordinal, *, found=False):
@@ -246,8 +225,11 @@ def inspect(project, answer, ordinal, *, found=False):
     excluded = inactive_files(project)
     result = corpus.inspect_sources(project, [dict(number="1", sources=[source])], index, excluded)["1"][0]
     view = dict(result, fallback=fallback, found=found, page=_page(result["loc"]), options=[], history=[])
+    from .source_ledger import read
+    log = read(answer)
+    slot = log.slots[pos] if not fallback else None
     for ev in answer.get("source_history") or []:
-        if isinstance(ev, dict) and ev.get("position") == pos and not fallback:
+        if isinstance(ev, dict) and ev.get("position") == slot and not fallback:
             view["history"].append({k: ev.get(k) for k in ("old_loc", "new_loc", "note", "at", "old_text", "action")})
     name = corpus._relative(result["file"])
     choices = {}
@@ -274,8 +256,19 @@ def inspect(project, answer, ordinal, *, found=False):
                         view["warning"] = message
             if not found and result["verified"] and (message := with_context(answer, source, document)):
                 view["warning"] = message
+    restore = "Эту цитату уже исключили. Откройте «Исключённые цитаты» и нажмите «Вернуть на сверку»."
+    for option in view["options"]:
+        candidate = choices.get(option["key"])
+        if candidate and _excluded(log, candidate):
+            choices.pop(option["key"])
+            option.update(key="", kind=restore)
+        elif candidate and not fallback and already_used(answer, candidate, skip=pos):
+            choices.pop(option["key"])
+            option.update(key="", kind="Такая цитата уже есть в ответе. Проверьте и исключите лишнюю.")
     if found:
-        if already_used(answer, source):
+        if _excluded(log, source):
+            view["warning"] = restore
+        elif already_used(answer, source):
             view["warning"] = "Этот фрагмент уже есть в источниках ответа."
         elif not result["verified"]:
             view["warning"] = "По указанному адресу текст не подтверждён. Выберите другой результат поиска."
@@ -310,11 +303,19 @@ def apply(answer, body, view, choices):
     sources = answer.setdefault("sources", [])
     if not isinstance(sources, list) or not all(isinstance(s, dict) for s in sources):
         raise ValueError("Нарушена структура списка источников. Проверьте копию объекта.")
+    from .source_ledger import read, seal
+    log = read(answer)
+    if _excluded(log, proposed):
+        raise ValueError("Цитата исключена. Воспользуйтесь действием «Вернуть на сверку».")
+    if not adding and already_used(answer, proposed, skip=pos):
+        raise ValueError("Эта выдержка уже есть в ответе. Проверьте и исключите лишнюю.")
     if adding:
         if (not view.get("verified") or already_used(answer, proposed)
                 or proposed.get("attribution") != "specialist"):
             raise ValueError(STALE)
-        pos = len(sources)
+        pos = len(log.slots) + len(log.hidden)
+    else:
+        pos = log.slots[pos]
     event = dict(position=pos, old_loc=view["loc"], new_loc=proposed["loc"], old_text=view["text"],
                  note=note.strip(), at=datetime.now().astimezone().isoformat(timespec="seconds"),
                  previous=current, replacement=proposed, status=answer.get("status"))
@@ -330,11 +331,16 @@ def apply(answer, body, view, choices):
         answer["source_selection_issues"] = []
         sources.append(proposed)
     else:
-        sources[pos] = proposed
+        sources[log.slots.index(pos)] = proposed
+    if "lookup" in body:
+        event["lookup"] = view["lookup_mode"]
     history.append(event)
+    event.update(clear_approvals(answer))
+    if "source_journal" in answer:
+        seal(answer)
+    read(answer)
     from ..pipeline.source_context import refresh
     refresh(answer)
-    event.update(clear_approvals(answer))
     answer.update(status="draft", flags_stale=True, edited_at=event["at"])
 
 
@@ -359,3 +365,87 @@ def clear_approvals(answer):
         if field in answer:
             event[field] = answer.pop(field)
     return event
+
+
+def check_set(project, answer):
+    """Один проход по индексу для всех активных ссылок карточки. Решений не принимаем."""
+    from .source_ledger import read
+    log = read(answer)
+    if not log.slots:
+        raise ValueError("Сначала выберите источник ответа.")
+    index = corpus._read_json(corpus._root(project) / "index_state.json")
+    values = corpus.inspect_sources(project, [answer], index, inactive_files(project))
+    rows = values.get(str(answer.get("number", "")), [])
+    if len(rows) != len(log.slots):
+        raise ValueError("Не все ссылки проверены. Откройте карточку заново.")
+    return [dict(ordinal=i, verified=row.get("verified") is True,
+                 reason=row.get("reason") or "", hint=row.get("hint") or "")
+            for i, row in enumerate(rows)]
+
+
+def choices_summary(answer):
+    from .source_ledger import read
+    try:
+        log = read(answer)
+    except ValueError:
+        return []
+    return [dict(slot=pos, index=event["index"], at=event["at"], note=event["note"],
+                 file=event["previous"].get("file"), loc=event["old_loc"], snippet=event["old_text"])
+            for pos, event in sorted(log.hidden.items())]
+
+
+def change_selection(answer, body):
+    """Снять одну цитату с рассмотрения или вернуть её на сверку. Документы и поиск неизменны."""
+    from ..pipeline.source_context import refresh
+    from .source_ledger import read, seal, valid_note
+    log = read(answer)
+    sources = answer.get("sources") or []
+    action, ordinal, note = body.get("action"), body.get("ordinal"), body.get("note")
+    if body.get("confirmed") is not True:
+        raise ValueError("Подтвердите изменение состава источников и возврат в черновики.")
+    if not valid_note(note):
+        raise ValueError("Укажите причину изменения состава источников, до 2000 знаков.")
+    if (type(ordinal) is not int or ordinal < 0
+            or answer.get("status") not in ("proposed", "edited", "accepted", "draft")):
+        raise ValueError(STALE)
+    if action == "exclude":
+        if ordinal >= len(sources):
+            raise ValueError(STALE)
+        if len(sources) < 2:
+            raise ValueError("Сначала добавьте другой проверенный источник. Нельзя исключить последнюю ссылку.")
+        slot, item = log.slots[ordinal], sources[ordinal]
+    elif action == "restore":
+        slot = ordinal
+        if slot not in log.hidden or type(body.get("undo")) is not int or log.hidden[slot]["index"] != body["undo"]:
+            raise ValueError(STALE)
+        item = log.hidden[slot]["previous"]
+        if already_used(answer, item):
+            raise ValueError("Эта выдержка уже есть в ответе. Сверьте выбранные источники.")
+    else:
+        raise ValueError(STALE)
+    event = dict(action=action, confirmed=True, position=slot, previous=item, replacement=item, status=answer.get("status"),
+                 old_text=item.get("snippet") or item.get("text") or "", old_loc=item.get("loc") or "",
+                 note=note.strip(), at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                 source_issues=list(answer.get("source_issues") or []),
+                 source_selection_issues=list(answer.get("source_selection_issues") or []))
+    if action == "exclude":
+        sources.pop(ordinal)
+    else:
+        event["undo"] = body["undo"]
+        sources.insert(sum(i < slot for i in log.slots), item)
+    history = answer.setdefault("source_history", [])
+    history.append(event)
+    event.update(clear_approvals(answer))
+    answer.update(status="draft", flags_stale=True, edited_at=event["at"])
+    if _specialist_positions(answer):
+        answer["source_selection_issues"] = []
+    else:
+        # При снятии последнего выбора специалиста исходная ошибка модели
+        # снова относится к оставшемуся набору, пока не найдена замена.
+        answer["source_selection_issues"] = next((list(e["source_selection_issues"]) for e in history
+                                                  if e.get("action") == "add_found"
+                                                  and e.get("source_selection_issues")),
+                                                 list(event["source_selection_issues"]))
+    seal(answer)
+    read(answer)
+    refresh(answer)

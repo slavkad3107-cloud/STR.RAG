@@ -628,7 +628,8 @@ def source_texts(project: str | None, a: dict, *, max_pages: int = 24,
     pages = corpus.get("pages") or {}
     out: list[tuple[str, str]] = []
     seen: set = set()
-    for s in list(a.get("sources") or []) + list(a.get("retrieved_sources") or []):
+    from ..output.source_ledger import evidence
+    for s in evidence(a):
         if not isinstance(s, dict) or (skip_tags and str(s.get("tag") or "").startswith(skip_tags)):
             continue
         f = str(s.get("file") or "")
@@ -3247,8 +3248,8 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         # источники ответа без фрагментов томов ООС (ТОМ-АДРЕСАТ и «ПО ТЕМЕ» из их приложений):
         # неисправленный том не подтверждает «стало» (ревью кода Т7, дефект 1: 68 фрагментов
         # «ПО ТЕМЕ» из файлов томов ООС в 18 ответах подтверждали сущности)
-        ext_sources = [x for x in (a.get("sources") or []) + (a.get("retrieved_sources") or [])
-                       if not _is_oos_source(x, oos_files)]
+        from ..output.source_ledger import evidence
+        ext_sources = [x for x in evidence(a) if not _is_oos_source(x, oos_files)]
         ctx = "\n".join(near_parts) + "\n" + (a.get("remark") or "") + "\n" + passport_txt + "\n" + \
             "\n".join(str(x.get("snippet") or "") for x in ext_sources) + "\n" + "\n".join(fill_ctx)
         # v0.63, круг 7: числа «стало», задания расчётчику и расчётные числа — одна защитная проверка. Раньше она шла без

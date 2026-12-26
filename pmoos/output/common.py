@@ -34,6 +34,12 @@ def checked_answers(project: str, data: dict, *, examples: bool = False) -> list
             raise ValueError(f"Замечание №{row.get('number', '?')} требует повторной проверки. "
                              "Откройте ответ, проверьте текст и размещение правки.")
     if examples:
+        # Неполный журнал согласованного решения требует явного отказа
+        # до отбора отдельных пригодных примеров.
+        from .source_ledger import read
+        for a in answers:
+            if "source_history" in a or "source_journal" in a or a.get("sources"):
+                read(a)
         # Один неподтверждённый фрагмент исключаем до выбора положительных
         # и отрицательных примеров. Не удаляем другие пригодные решения.
         from ..pipeline.source_context import current_issues

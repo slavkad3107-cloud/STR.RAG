@@ -2968,7 +2968,7 @@ def _save_locked(project: str, data: dict) -> Path:
 # v0.59c, Т14в, п.3 (ревизия R, apply: гонка_reverify): поля ответа, которые меняют эксперт и его отметки (edit_answer /
 # accept_placement / set_decisions / set_force_apply / api_reask). Если за время долгой перепроверки они изменились — её
 # результат для этого ответа не сливается (правка эксперта уже перепроверила ответ сама, отметка — тоже)
-REVERIFY_KEEP_KEYS = ("sources", "source_history", "answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
+REVERIFY_KEEP_KEYS = ("sources", "source_history", "source_journal", "answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
                       "volume_edits", "status", "user_answer", "expert_fields", "placements", "force_apply", "needs_ai",
                       # v0.63, круг 3: подтверждения реквизитов («реквизит верен») — тоже решение эксперта: поставленное за
                       # время долгой перепроверки не затирается её итогом
