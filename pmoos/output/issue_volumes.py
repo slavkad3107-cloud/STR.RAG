@@ -208,7 +208,7 @@ def _check_parts(src, dst, accepted, autos):
             _check_auto(a, p, blocks, changed, autos)
         for i in changed:
             if any(child.tag not in (_R, _W + "pPr") and child.tag not in _TECH
-                   for par in (p[i], q[i]) for child in par):
+                   for par in (p[i], q[i]) for child in returned._edit_children(par)):
                 raise ValueError("В месте ручной правки есть сложные элементы Word. Нужна проверка.")
         if not _equal_parts(before, after, {p[i]: i for i in changed}, {q[i]: i for i in changed}):
             raise ValueError("В возвращённом Word изменены поля, оформление или другие элементы документа.")
@@ -300,6 +300,7 @@ def _verified_return(project, rep, vi, vol, src):
     _require(all(result[k] == info[k] for k in ("name", "at", "changes", "blocks", "sha256")))
     dst = returned._returned_file(folder, result)
     returned._check_archive(dst)
+    returned._check_return_origin(project, rep, vol, dst)
     checked = compare.compare_docx(src, dst, returned._plan(vol))
     accepted = _decisions(state, rows, checked)
     _require(info["accepted"] == info["matches"] == len(accepted))
@@ -345,10 +346,6 @@ def _inspect(project, rep, current, vi):
                                          for row in rows), _STALE)
         fresh = current["volumes"][vi]
         _require(_base(vol) == _base(fresh), _STALE)
-        if (str(fresh.get("output") or "").upper().endswith("_РАБОЧАЯ_КОПИЯ.DOCX")
-                or any(str(key).casefold() == (Path(name).stem + ".pdf").casefold()
-                       for key in current.get("source_keys") or {})):
-            selected["from_pdf"] = True
         output = fresh.get("output_path")
         _require(not fresh.get("error") and output, _NO_DOC)
         src = Path(output)
@@ -363,6 +360,7 @@ def _inspect(project, rep, current, vi):
                  and src.resolve().parent == project_paths(project)["out"].resolve()
                  and writer._file_key(src) == expected, _NO_DOC)
         returned._check_archive(src)
+        selected["from_pdf"] = returned._from_pdf(project, current, fresh)
         warning = ""
         verified = None
         try:

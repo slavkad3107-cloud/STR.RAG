@@ -245,6 +245,9 @@ def to_docx(src: str | Path, dst_dir: str | Path, *,
 
     def _done(method: str, note: str, produced: Path | None = None) -> dict:
         p = produced or tmp
+        if ext == ".pdf":
+            from ..output.working_copy import mark_converted_file
+            mark_converted_file(p, src)
         if dst.exists():
             dst.unlink()
         shutil.move(str(p), str(dst))

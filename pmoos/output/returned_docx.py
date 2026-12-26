@@ -6,6 +6,7 @@ import re
 import shutil
 import zipfile
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -101,6 +102,61 @@ def _returned_file(folder, result):
     return path
 
 
+def _pdf_path(project, vol):
+    """Парный PDF ищем только среди исходников этого объекта."""
+    root = project_paths(project)["root"] / "corr_sources"
+    check_directory(root)
+    check_directory(root / "_orig")
+    pdf = root / "_orig" / (Path(vol["volume"]).stem + ".pdf")
+    if pdf.is_symlink():
+        raise ValueError("Исходный PDF не должен быть ссылкой на другой файл.")
+    return pdf if pdf.is_file() else None
+
+
+@lru_cache(maxsize=32)
+def _checked_origin(path, pdf, doc_key, pdf_key):
+    """В журнале многократно открывают один том. Храним только результат для проверенных байтов."""
+    from .working_copy import copy_reason, validate_pdf_pair
+    with zipfile.ZipFile(path) as book:
+        reason = copy_reason(book)
+        if reason and pdf:
+            validate_pdf_pair(book, pdf)
+    if _file_key(path) != doc_key or (pdf and _file_key(pdf) != pdf_key):
+        raise ValueError(CHANGED)
+    return reason
+
+
+def _copy_reason(path, pdf=None):
+    try:
+        path = Path(path)
+        return _checked_origin(path, pdf, _file_key(path), _file_key(pdf) if pdf else None)
+    except (OSError, zipfile.BadZipFile, KeyError, NotImplementedError, RuntimeError) as exc:
+        raise ValueError("Не удалось проверить происхождение Word. Проверьте копию тома.") from exc
+
+
+def _from_pdf(project, rep, vol):
+    """Происхождение основы определяет выпуск, а не файл, присланный на сверку."""
+    name = Path(vol["volume"])
+    pdf = _pdf_path(project, vol)
+    marked = _copy_reason(vol["output_path"], pdf)
+    if (marked or pdf or vol.get("from_pdf") or vol.get("pdf") or name.suffix.lower() == ".pdf"
+            or str(vol.get("output") or "").upper().endswith("_РАБОЧАЯ_КОПИЯ.DOCX")
+            or any(str(key).casefold() == (name.stem + ".pdf").casefold()
+                   for key in rep.get("source_keys") or {})):
+        return True
+    # В прежних выпусках при записи результата могли потеряться свойства исходника.
+    original = project_paths(project)["root"] / "corr_sources" / name.name
+    if original.is_symlink():
+        raise ValueError("Исходный Word не должен быть ссылкой на другой файл.")
+    return bool(original.is_file() and _copy_reason(original))
+
+
+def _check_return_origin(project, rep, vol, path):
+    reason = _copy_reason(path, _pdf_path(project, vol))
+    if reason and not _from_pdf(project, rep, vol):
+        raise ValueError(f"{reason} Для сверки с исходным Word выберите правку на основе этого тома.")
+
+
 def annotate(project, rep):
     """Только локальный журнал может добавлять состояния к отображаемым строкам."""
     for vi, vol in enumerate(rep["volumes"]):
@@ -125,9 +181,10 @@ def annotate(project, rep):
                 info["warning"] = STALE
                 continue
             try:
-                _returned_file(folder, result)
-            except ValueError:
-                info["warning"] = UNAVAILABLE
+                path = _returned_file(folder, result)
+                _check_return_origin(project, rep, vol, path)
+            except ValueError as exc:
+                info["warning"] = str(exc) or UNAVAILABLE
                 continue
             for row, item in zip(vol["rows"], result["rows"]):
                 row["comparison"] = item
@@ -293,6 +350,22 @@ def _choose(project, body, vol, state, folder, src):
     return _save(project, body, folder, state, evt)
 
 
+def _edit_children(para):
+    """При проверке сложности абзаца пропустить только пустую пару метки происхождения."""
+    from .working_copy import _PREFIX, _SHORT
+    for node in para:
+        if node.tag in (_W+"bookmarkStart", _W+"bookmarkEnd"):
+            start = node if node.tag == _W+"bookmarkStart" else node.getprevious()
+            end = start.getnext() if start is not None else None
+            if (start is not None and start.tag == _W+"bookmarkStart"
+                    and re.fullmatch(re.escape(_PREFIX) + rf"[0-9a-f]{{{_SHORT}}}", start.get(_W+"name", ""), re.I)
+                    and end is not None and end.tag == _W+"bookmarkEnd"
+                    and start.get(_W+"id", "").isdecimal() and start.get(_W+"id") == end.get(_W+"id")
+                    and not len(start) and not len(end)):
+                continue
+        yield node
+
+
 def _draft(src, dst, plan, *, marked=False):
     """Только простой абзац. Внутренние файлы и форматирование Word не пересобираем."""
     from lxml import etree
@@ -316,7 +389,7 @@ def _draft(src, dst, plan, *, marked=False):
             failure = (f"№{row['number']}. В абзаце есть сложное оформление. "
                        "Создайте обычную рабочую копию и внесите изменения в Word вручную.")
             if (not parts or "".join(t.text or "" for t in parts) != before or "\t" in after
-                    or any(elem.tag not in (w+"r", w+"pPr") for elem in para)
+                    or any(elem.tag not in (w+"r", w+"pPr") for elem in _edit_children(para))
                     or any(child.tag not in (w+"t", w+"rPr") for run in para.findall(w+"r") for child in run)):
                 raise ValueError(failure)
             # Участок между общими началом и концом должен лежать в одном w:t.
@@ -462,7 +535,7 @@ def _copy(project, body, folder, state, vol, src):
     return {"path": str(path)}
 
 
-def _upload(project, body, raw, vol, folder, state, src):
+def _upload(project, body, raw, rep, vol, folder, state, src):
     from .docx_compare import compare_docx
     name = body.get("name")
     if (not isinstance(name, str) or Path(name).name != name or not name.lower().endswith(".docx")
@@ -478,6 +551,7 @@ def _upload(project, body, raw, vol, folder, state, src):
         if old and old["sha256"] == digest and not vol["returned"]["warning"]:
             raise ValueError("Эта редакция уже сверена. Прежние решения сохранены.")
         _check_archive(incoming)
+        _check_return_origin(project, rep, vol, incoming)
         checked = compare_docx(src, incoming, _plan(vol))
         if not checked["changes"]:
             raise ValueError("Текст не изменился. Проверьте, что выбрана исправленная копия.")
@@ -496,7 +570,7 @@ def process(project, body, raw=None):
     src = Path(vol["output_path"])
     state = _read_state(folder, rep["review_release"], vol)
     if raw is not None:
-        return _upload(project, body, raw, vol, folder, state, src)
+        return _upload(project, body, raw, rep, vol, folder, state, src)
     action = body.get("action")
     if action in ("copy", "open", "draft", "marked", "history", "history_open"):
         return _copy(project, body, folder, state, vol, src)

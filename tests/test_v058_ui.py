@@ -447,13 +447,14 @@ const docV = {volume: "том 6.2.docx", output: "том 6.2_КОРР.docx", fro
 const oldV = {volume: "том 6.3.docx", pdf: {output: "Y_ПРАВКИ.pdf"}};
 console.log(JSON.stringify({t1: corrVolTitle(pdfV), t2: corrVolTitle(docV), t3: corrVolTitle(oldV),
   s: [corrPdfShown(pdfV), corrPdfShown(docV), corrPdfShown(oldV), corrPdfShown({volume: "z.docx"})],
-  n1: corrOrigNote({from_pdf: true, orig: "том 6.1.pdf"}), n2: corrOrigNote({from_pdf: false})}));
+  n1: corrOrigNote({from_pdf: true, orig: "том 6.1.pdf"}), n2: corrOrigNote({from_pdf: false}),
+  n3: corrOrigNote({from_pdf: true, blocked: true, orig: "том 6.1.pdf"})}));
 """)
     assert o["t1"].startswith("<b>Раздел ПД №6_ООС_том 6.1.pdf</b>") and "исходник PDF" in o["t1"]
     assert o["t2"] == '<b>том 6.2.docx</b> <span class="msg">→ «том 6.2_КОРР.docx»</span>'
     assert "<b>том 6.3.pdf</b>" in o["t3"]                                     # старый отчёт без признака
     assert o["s"] == [True, False, True, False]
-    assert "исходник — PDF «том 6.1.pdf»" in o["n1"] and o["n2"] == ""
+    assert "исходник — PDF «том 6.1.pdf»" in o["n1"] and o["n2"] == o["n3"] == ""
     html = HTML.read_text(encoding="utf-8")
     assert "${corrVolTitle(v)}" in html and "${corrPdfShown(v) ?" in html and "${corrOrigNote(v)}" in html
 
@@ -474,7 +475,20 @@ def test_p1_docx_upload_retires_stale_pdf_original(tmp_path, monkeypatch):
         d = Document(); d.add_paragraph(stem); d.save(str(cdir / f"{stem}.docx"))
     lst = {v["name"]: v for v in S.api_corr_list({"project": "Т58pdf"}, None)["volumes"]}
     assert lst["том 6.1.docx"]["from_pdf"] and lst["том 6.1.docx"]["orig"] == "том 6.1.pdf"
-    raw = (cdir / "том 6.1.docx").read_bytes()
+    # 0.73. Для смены исходного PDF на Word нужен сам том, а не те же
+    # байты его конверсии. Прежний сценарий с теми же байтами теперь опасен.
+    before = (cdir / "том 6.1.docx").read_bytes()
+    import pytest
+    with pytest.raises(ValueError, match="рабочей копией"):
+        S.api_corr_upload({"project": "Т58pdf", "name": "том 6.1.docx"}, before)
+    assert (cdir / "_orig" / "том 6.1.pdf").is_file()
+    assert (cdir / "том 6.1.docx").read_bytes() == before
+    from io import BytesIO
+    stream = BytesIO()
+    word = Document()
+    word.add_paragraph("Подлинная новая редакция тома 6.1")
+    word.save(stream)
+    raw = stream.getvalue()
     r = S.api_corr_upload({"project": "Т58pdf", "name": "том 6.1.docx"}, raw)
     assert r["saved"] == "том 6.1.docx" and "том 6.1.pdf" in r["note"]
     assert not (cdir / "_orig" / "том 6.1.pdf").exists()

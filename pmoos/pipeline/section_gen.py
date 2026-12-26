@@ -7979,6 +7979,15 @@ def _partial_path(project: str) -> Path:
     return _stop_path(project).parent / "section_gen_partial.json"
 
 
+def _reserve_path(project: str) -> Path:
+    return _partial_path(project).with_suffix(".reserve.json")
+
+
+def _write_snapshot(path: Path, payload: str) -> None:
+    from ..output.docx_writer import _atomic_save
+    _atomic_save(path, lambda tmp: tmp.write_text(payload, encoding="utf-8"))
+
+
 def context_path(project: str) -> Path:
     return _stop_path(project).parent / "section_gen_context.json"
 
@@ -7992,13 +8001,12 @@ def _save_context(project: str, results: list[dict], indicators: str, indicators
                                    "fragments": r.get("ctx_fragments", ""), "raw": r.get("raw_text", "")}
                  for r in results}
         p = context_path(project)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"saved": datetime.now().isoformat(timespec="seconds"), "indicators": indicators,
-                                   "indicators_target": indicators_t, "units": units},
-                                  ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(p)
-    except Exception:  # noqa: BLE001 — вспомогательный файл
-        pass
+        _write_snapshot(p, json.dumps({"saved": datetime.now().isoformat(timespec="seconds"),
+                                       "indicators": indicators, "indicators_target": indicators_t,
+                                       "units": units}, ensure_ascii=False, indent=1))
+    except OSError as exc:
+        raise RuntimeError("Не удалось сохранить источники подразделов. Проверьте доступ к папке "
+                           "проекта и свободное место, затем продолжите формирование.") from exc
 
 
 # ревизия пост-обработки: кэш прерванного запуска с другой обработкой текста (сторожа, форма) не переиспользуется
@@ -8016,30 +8024,58 @@ _GEN_REV = "0.58.0-r2"           # r3 — Т8: сверка значений с�
 #      отхода», цитата подсказки — с ячейки, где стоят слова просьбы
 
 
-def _partial_sig(target: str, indicators: str, units: list[dict]) -> str:
+def _partial_sig(target: str, indicators: str, units: list[dict], *, project: str,
+                 indicators_t: str, object_type: str) -> str:
     import hashlib
     from .. import __version__
     raw = "|".join([__version__, _GEN_REV, target, indicators, _SYS, _USER, _USER_PARTIAL]
                    + [f"{u['n']}:{u['title']}" for u in units])
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha256(raw.encode("utf-8"))
+    digest.update(json.dumps([indicators_t, object_type]).encode())
+    # При смене редакции или состава индекса прежний результат уже не проверен.
+    root = _partial_path(project).parent
+    for name in ("index_state.json", "content_sigs.json", "versions.json", "pk_scheme.json"):
+        try:
+            data = (root / name).read_bytes()
+        except FileNotFoundError:
+            continue
+        digest.update(name.encode())
+        digest.update(hashlib.sha256(data).digest())
+    return digest.hexdigest()
 
 
 def _load_partial(project: str, sig: str) -> dict[str, dict]:
-    try:
-        d = json.loads(_partial_path(project).read_text(encoding="utf-8"))
-        return dict(d.get("units") or {}) if d.get("sig") == sig else {}
-    except Exception:  # noqa: BLE001 — нет файла/битый — начинаем заново
-        return {}
+    saved = []
+    for path in (_partial_path(project), _reserve_path(project)):
+        try:
+            d = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(d, dict) or d.get("sig") != sig:
+                continue
+            units = d.get("units")
+            if isinstance(units, dict) and all(isinstance(u, dict) and str(u.get("n")) == n
+                                               for n, u in units.items()):
+                saved.append((path.stat().st_mtime_ns, len(units), units))
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            print(f"[gen] Не удалось разобрать {path.name}. Проверяю другие сохранённые результаты.", flush=True)
+        except OSError as exc:
+            raise RuntimeError(f"Не удалось прочитать {path.name}. Проверьте доступ к папке проекта.") from exc
+    return max(saved, key=lambda x: x[:2])[2] if saved else {}
 
 
 def _save_partial(project: str, sig: str, units: dict[str, dict]) -> None:
+    payload = json.dumps({"sig": sig, "units": units}, ensure_ascii=False)
     try:
-        p = _partial_path(project)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"sig": sig, "units": units}, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(p)
-    except Exception:  # noqa: BLE001 — кэш вторичен
-        pass
+        _write_snapshot(_partial_path(project), payload)
+    except OSError:
+        try:
+            _write_snapshot(_reserve_path(project), payload)
+        except OSError as exc:
+            raise RuntimeError("Не удалось сохранить промежуточный результат. Формирование остановлено. "
+                               "Проверьте доступ к папке проекта и свободное место, затем продолжите.") from exc
+        print(f"[gen] Сохранено в резервный файл {_reserve_path(project).name}, подразделов {len(units)}.",
+              flush=True)
 
 
 # ───────────── журнал генерации по подразделам (Т9: в журнале прогона 7 было 4 строки — ни провайдеров, ни повтора) ─────────────
@@ -8186,7 +8222,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
     # ПРОДОЛЖЕНИЕ ПОСЛЕ ОБРЫВА (18.09: процесс умер на 21-м подразделе из 31 —
     # полчаса работы пропали): готовые подразделы пишутся в section_gen_partial.json
     # и при повторном запуске с теми же показателями берутся оттуда
-    sig = _partial_sig(target, indicators, units)
+    sig = _partial_sig(target, indicators, units, project=project, indicators_t=indicators_t, object_type=object_type)
     cached = _load_partial(project, sig)
     pk_vals = pk_only_values(project)
     # сверка значений со страницами базы (Т8, Б-Т8-4): корпус поиска и пусковые комплексы объекта
@@ -8687,10 +8723,11 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
           + (", ".join(f"{a} {b}" for a, b in tot_m.items()) or "нет")
           + (f"; {(time.time() - t_all) / 60:.1f} мин" if 't_all' in locals() else ""), flush=True)
     if done_all and not failed_n and not redo_n:   # D-15: пока есть сбойные подразделы — готовые хранятся для повтора
-        try:
-            _partial_path(project).unlink()
-        except OSError:
-            pass
+        for path in (_partial_path(project), _reserve_path(project)):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                print(f"[gen] Не удалось убрать завершённый промежуточный файл {path.name}.", flush=True)
 
     def _lst(xs: list[str]) -> str:
         return ", ".join(xs[:8]) + ("…" if len(xs) > 8 else "")

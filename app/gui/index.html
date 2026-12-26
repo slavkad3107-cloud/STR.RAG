@@ -2065,7 +2065,7 @@ async function renderExport() {
     <input type="file" id="corrInp" hidden multiple accept=".docx,.doc,.pdf,.rtf,.odt,.docm" onchange="corrUpload(this.files, ${view.seq})">
     <button class="sec" onclick="renderExport()">Обновить список</button>
     <table style="margin:6px 0"><tbody>${cv.volumes.map(v =>
-      `<tr><td>${esc(v.name)}${corrOrigNote(v)}${v.note ? ` <span class="msg">· ${esc(v.note)}</span>` : ""}</td><td style="width:80px">${v.kb} КБ</td>
+      `<tr><td>${esc(v.name)}${corrOrigNote(v)}${v.note ? ` <span class="${v.blocked?"warn":"msg"}">· ${esc(v.note)}</span>` : ""}</td><td style="width:80px">${v.kb} КБ</td>
        <td style="width:60px"><button class="sec" data-cdel="${esc(v.name)}" title="Убрать том в архив" ${disabled}>✖</button></td></tr>`).join("") ||
       (cv.error ? `<tr><td class='warn'>⚠ Список загруженных томов не получен: ${esc(cv.error)} — обновите страницу; подробности — «Журнал»</td></tr>`
                 : "<tr><td class='msg'>исходные тома не загружены</td></tr>")}</tbody></table>
@@ -2076,7 +2076,8 @@ async function renderExport() {
       • всегда — «…_РУЧНЫЕ_ПРАВКИ.docx» (правки для ручного внесения и место под недостающие документы) и перечень
         изменений «КОРР_финал-проверка».<br>
       Куда встанет каждая правка — во вкладке ОТВЕТЫ («🔎 Проверить размещение правок»), там же правки редактируются.</div>
-    <button class="act" onclick="corrWrite(${view.seq})" ${cv.volumes.length ? disabled : "disabled"}>📝 Сформировать откорректированный раздел</button>
+    ${cv.volumes.some(v=>v.blocked)?'<div class="warn" role="alert">Формирование приостановлено. Замените отмеченный файл исходным томом или уберите его в архив.</div>':""}
+    <button class="act" onclick="corrWrite(${view.seq})" ${cv.volumes.length && !cv.volumes.some(v=>v.blocked) ? disabled : "disabled"}>📝 Сформировать откорректированный раздел</button>
     <div id="corrBox" class="msg"></div>
     <button class="sec" onclick="showLog('server', 'corrLog')" title="журнал программы: запись томов, что не записано и почему">📄 Журнал</button>
     <div id="corrLog"></div>
@@ -2193,6 +2194,7 @@ async function corrUpload(files, seq) {
 /* исходник тома в списке загруженных томов (v0.58, приёмки Т9–Т11: «PDF поверх оригинала» у томов «.docx» — в
    списке и в финал-проверке том из PDF назывался своей Word-конверсией, и было не понять, что исходник — PDF) */
 function corrOrigNote(v) {
+  if (v && v.blocked) return "";
   return v && v.from_pdf ? ` <span class="msg">· исходник — PDF${v.orig ? ` «${esc(v.orig)}»` : ""}: правки лягут выносками поверх него («_ПРАВКИ.pdf»), этот Word — рабочая копия</span>` : "";
 }
 /* заголовок тома в финал-проверке: том из PDF — именем PDF-исходника (а не его Word-конверсии); «PDF поверх

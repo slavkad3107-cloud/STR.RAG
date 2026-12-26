@@ -22,6 +22,7 @@ import json
 import re
 import threading
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -516,6 +517,73 @@ def _md_table_rows(text: str) -> list[list[str]]:
     return rows
 
 
+def _protected_form(doc, pars) -> set[int]:
+    """Титул, содержание и результат многоабзацного поля не являются текстом для автозамены."""
+    from docx.oxml.ns import qn
+    title = {"title", "subtitle", "название", "подзаголовок", "титул", "титульныйлист"}
+    protected_styles, parents, titles = set(), {}, set()
+    for st in doc.styles:
+        sid = st.style_id
+        if not sid:
+            continue
+        keys = {_norm(sid), _norm(st.name or "")}
+        if keys & title:
+            titles.add(sid)
+        if keys & title or any(re.fullmatch(r"(?:toc|оглавление|содержание)(?:[1-9]|heading)?", s)
+                               for s in keys):
+            protected_styles.add(sid)
+        base = st.element.find(qn("w:basedOn"))
+        if base is not None:
+            parents[sid] = base.get(qn("w:val"))
+    for group in (titles, protected_styles):
+        while derived := {sid for sid, base in parents.items() if base in group} - group:
+            group.update(derived)
+
+    protected = set()
+    field_depth = 0
+    first_page = True
+    has_title = has_volume = False
+    tag_field, attr_kind = qn("w:fldChar"), qn("w:fldCharType")
+    for i, par in enumerate(pars):
+        el = par._p
+        style = el.style
+        if style in protected_styles or field_depth:
+            protected.add(i)
+        for field in el.iter(tag_field):
+            kind = field.get(attr_kind)
+            if kind == "begin":
+                field_depth += 1
+            elif kind == "end" and field_depth:
+                field_depth -= 1
+        if first_page and i < 80:
+            # В учебном/рабочем томе часто лишь одна строка титула имеет стиль Title.
+            # Соседние строки защищаем только при распознанном титуле с явной границей.
+            before = el.xpath('./w:pPr/w:pageBreakBefore[not(@w:val="0" or @w:val="false" or @w:val="off")]')
+            if before and i:
+                if has_title and has_volume:
+                    protected.update(range(i))
+                first_page = False
+                continue
+            has_title |= style in titles
+            has_volume |= bool(re.match(r"^\s*том\s*№?\s*\d", par.text, re.I))
+            if el.xpath('./w:pPr/w:sectPr | ./w:r/w:br[@w:type="page"]'):
+                if has_title and has_volume:
+                    protected.update(range(i + 1))
+                first_page = False
+    # Word хранит встроенный титул и некоторые оглавления в отдельном блоке.
+    by_element = None
+    for gallery in doc.element.body.iter(qn("w:docPartGallery")):
+        if _norm(gallery.get(qn("w:val"))) not in {
+                "coverpages", "tableofcontents", "титульныестраницы", "титульныелисты", "оглавления"}:
+            continue
+        sdt = next(gallery.iterancestors(qn("w:sdt")), None)
+        if sdt is not None:
+            if by_element is None:
+                by_element = {p._p: j for j, p in enumerate(pars)}
+            protected.update(by_element[p] for p in sdt.iter(qn("w:p")) if p in by_element)
+    return protected
+
+
 class _Index:
     """Индекс абзацев тома для быстрого нечёткого поиска."""
 
@@ -538,7 +606,8 @@ class _Index:
         # рамкой (в PDF-конверсиях один «пустой» абзац держит до 1500 рамок =
         # страницы тома) или полем. В окно замены такие абзацы НЕ попадают —
         # иначе очистка окна уносила рисунок/страницы (ревью 05.09)
-        self.holders: set[int] = set()
+        self.form = _protected_form(doc, self.pars)
+        self.holders: set[int] = set(self.form)
         for i, p in enumerate(self.pars):
             el = p._p
             for child in el.iter(_qn("w:drawing"), _qn("w:pict"), _qn("w:txbxContent"),
@@ -592,6 +661,7 @@ class _Index:
         if len(best_g) >= 5:
             self.toc = set(range(max(0, best_g[0] - 2), best_g[-1] + 1))
             self.noise |= self.toc
+        self.noise.update(self.form)
         # слово → множество индексов абзацев (для предфильтра кандидатов)
         self.inv: dict[str, set[int]] = {}
         for i, ws in enumerate(self.words):
@@ -6212,6 +6282,122 @@ def _list_boundary(ix: "_Index", i: int, k: int, was: str) -> str:
     return ""
 
 
+@dataclass(frozen=True)
+class _TextSpan:
+    """Границы дословной цитаты внутри обычных w:t, без полей и других объектов."""
+    first: Any
+    start: int
+    last: Any
+    stop: int
+    before: str
+    after: str
+
+
+def _literal_span(par, was: str) -> _TextSpan | None:
+    """Ищем непрерывный участок текста. Нельзя пересекать границы закладки,
+    гиперссылки, табуляцию или разрыв даже при склеенном Paragraph.text."""
+    from docx.oxml.ns import qn
+    phrase = was.strip()
+    visible = par.text
+    if not phrase or visible.count(phrase) != 1:
+        return None
+    before, _, after = visible.partition(phrase)
+    run, prop, text = qn("w:r"), qn("w:rPr"), qn("w:t")
+    groups = [[]]
+    for child in par._p:
+        if child.tag != run:
+            groups.append([])
+            continue
+        for node in child:
+            if node.tag == text:
+                if node.text:
+                    groups[-1].append(node)
+            elif node.tag != prop:
+                groups.append([])
+    for group in groups:
+        pos = "".join(t.text for t in group).find(phrase)
+        if pos < 0:
+            continue
+        offset, end = 0, pos + len(phrase)
+        for t in group:
+            nxt = offset + len(t.text)
+            if offset <= pos < nxt:
+                first, start = t, pos - offset
+            if end <= nxt:
+                return _TextSpan(first, start, t, end - offset, before, after)
+            offset = nxt
+    return None
+
+
+def _shape_reason(ix: "_Index", i: int, k: int, was: str) -> str:
+    """Сложный абзац нельзя пересобирать целиком из плоского текста."""
+    from docx.oxml.ns import qn
+    for pos, par in enumerate(ix.pars[i:i+k]):
+        if (pos and not par._p.xpath(".//w:t") and par._p.xpath("./m:oMath|./m:oMathPara|./w:r/w:sym")):
+            # Промежуточный абзац с формулой или символом Word не несёт
+            # заменяемого текста и защищён от удаления в _drop_if_empty.
+            continue
+        if par._p.xpath("./w:r/w:fldChar|./w:r/w:instrText|./w:ins|./w:del|./w:moveFrom|./w:moveTo"):
+            return "в месте замены есть поле или исправления Word — внесите правку вручную"
+        if k == 1 and _literal_span(par, was):
+            continue
+        if was.strip() and par.text.count(was.strip()) > 1:
+            return "цитата повторяется в одном абзаце — уточните границы правки вручную"
+        if par._p.xpath("./w:r[2]") and par._p.xpath("./w:r/w:rPr"):
+            return ("границы цитаты в абзаце с форматированием не определены дословно"
+                    " — внесите правку вручную, чтобы сохранить оформление")
+        for child in par._p:
+            if child.tag == qn("w:pPr"):
+                continue
+            if child.tag == qn("w:r") and all(t.tag in (qn("w:t"), qn("w:rPr")) for t in child):
+                continue
+            # В старых томах встречается оболочка без адреса, целиком входящая в цитату.
+            if (child.tag == qn("w:hyperlink") and not child.attrib and k == 1
+                    and par.text.strip() == was.strip()
+                    and all(node.tag in (qn("w:r"), qn("w:t"), qn("w:rPr")) for node in child.iterdescendants())):
+                continue
+            return ("границы цитаты пересекают объект Word или не совпадают с текстом сложного абзаца"
+                    " — внесите правку вручную, чтобы сохранить оформление")
+    return ""
+
+
+def _splice_text(par, span: _TextSpan, text: str):
+    """Заменить только выбранные w:t. Краевые части сохраняют стиль и порядок
+    всех соседних узлов, в том числе внутри одного и того же w:r."""
+    from copy import deepcopy
+    from docx.oxml.ns import qn
+    first = span.first.getparent()
+    last = span.last.getparent()
+    p = par._p
+
+    def edge(node, offset, left):
+        run = node.getparent()
+        fragment = deepcopy(run)
+        cut = fragment[run.index(node)]
+        for extra in list(cut.itersiblings(preceding=not left)):
+            if extra.tag != qn("w:rPr"):
+                fragment.remove(extra)
+        cut.text = node.text[:offset] if left else node.text[offset:]
+        if not cut.text:
+            fragment.remove(cut)
+        elif cut.text != cut.text.strip():
+            cut.set(qn("xml:space"), "preserve")
+        return fragment if any(c.tag != qn("w:rPr") for c in fragment) else None
+
+    left = edge(span.first, span.start, True)
+    right = edge(span.last, span.stop, False)
+    removed = p[p.index(first):p.index(last)+1]
+    base = par.add_run(text)
+    first.addprevious(base._r)
+    if left is not None:
+        base._r.addprevious(left)
+    if right is not None:
+        base._r.addnext(right)
+    for run in removed:
+        p.remove(run)
+    return base
+
+
 def _unsafe_replace(ix: "_Index", i: int, k: int, was: str) -> str:
     """Причина, по которой замену окна [i, i+k) делать нельзя («» — можно)."""
     # v0.62 (аудит, C-01): окно захватывает абзацы разных ячеек таблицы Word (или ячейку и текст вне таблицы)
@@ -6244,7 +6430,7 @@ def _unsafe_replace(ix: "_Index", i: int, k: int, was: str) -> str:
     # окно может быть длиннее «было» только на «до» в первой строке и «после» в последней
     if win - wn > first + last + 20:
         return "найденное окно заметно больше «было» — стёрся бы соседний текст"
-    return ""
+    return _shape_reason(ix, i, k, was)
 
 
 def _strip_heading(shall: str, heading: str) -> str:
@@ -6443,6 +6629,12 @@ def _docx_text(text: str) -> str:
     return " ".join((text or "").split())
 
 
+def _paragraph_signature(el) -> str:
+    """В частности, видимый текст не покажет перенос w:br, потерю поля или пустую закладку."""
+    from lxml import etree
+    return hashlib.sha256(etree.tostring(el, method="c14n", exclusive=True)).hexdigest()
+
+
 def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
     """aux_doc — отдельный документ для служебных разделов (ручные правки, место под
     приложения): узел 2 (Opus) — в тело тома они не дописываются."""
@@ -6481,25 +6673,27 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
         r.font.size = Pt(8)
         _yellow(r)
 
-    def _set_par(par, text, fmt_par=None):
+    def _set_par(par, text, fmt_par=None, span=None):
         """Заменить ТЕКСТ абзаца на «стало», сохранив нетекстовое содержимое:
         рисунки, разрывы, поля, вложенные рамки остаются (ревью: Run.text=''
         удалял w:drawing/w:pict/w:fldChar); стирается и текст внутри
         гиперссылок/w:ins/w:smartTag (ревью: оставался хвост «старое+новое»).
         Т9: формат нового текста — как у текста этого абзаца (или fmt_par — абзаца-соседа у вставки): стиль, шрифт,
         размер окна, а не жёсткий Times New Roman 12 (приёмка: соседние абзацы без явного шрифта, вставка — TNR 12)."""
-        src_rpr, src_text = _src_format(fmt_par if fmt_par is not None else par)
-        _blank_par_text(par)
-        base = par.add_run(text)
-        # новый текст — В НАЧАЛО абзаца (сразу после свойств), а не в хвост
-        # за рисунками
-        r_el = base._r
-        par._p.remove(r_el)
-        ppr = par._p.pPr
-        if ppr is not None:
-            ppr.addnext(r_el)
+        if span is not None:
+            src_rpr, src_text = span.first.getparent().rPr, span.first.text
+            base = _splice_text(par, span, text)
         else:
-            par._p.insert(0, r_el)
+            src_rpr, src_text = _src_format(fmt_par if fmt_par is not None else par)
+            _blank_par_text(par)
+            base = par.add_run(text)
+            r_el = base._r
+            par._p.remove(r_el)
+            ppr = par._p.pPr
+            if ppr is not None:
+                ppr.addnext(r_el)
+            else:
+                par._p.insert(0, r_el)
         _like_source(base, src_rpr, src_text, ix.garbled > 0.03)
         _yellow(base)
         return base
@@ -6547,6 +6741,14 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
     for e in plan:
         mode = e["mode"]
         e.pop("_docx_checks", None)
+        if mode == "replace":
+            # Проверка сразу всех вхождений, до первого изменения документа.
+            for idx, count in _plan_windows(e):
+                reason = _shape_reason(ix, idx, count, e.get("was") or "")
+                if reason:
+                    mode = "manual"
+                    e.update(mode=mode, forced=False, hint=reason, extra=[], idx=-1, k=0)
+                    break
         if mode == "skip":
             stats["skip"] += 1
             continue
@@ -6572,17 +6774,24 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                 # заголовки, шапки таблиц, полустроки): меняем только сам фрагмент
                 # «было», текст до и после него в окне сохраняется
                 lines = [ix.text[j] for j in range(w_idx, w_idx + w_k)]
-                pre, post = _span_context(lines, e.get("was") or "")
                 if w_head:
                     body = _strip_heading(body, w_head)
-                body_new = (pre + " " if pre else "") + body + (" " + post if post else "")
+                span = _literal_span(par, e.get("was") or "") if w_k == 1 else None
+                if span:
+                    if body[-1:] in (".", ",", ";", ":") and body[-1:] == span.after[:1]:
+                        body = body[:-1]
+                    body_new = span.before + body + span.after
+                else:
+                    pre, post = _span_context(lines, e.get("was") or "")
+                    body_new = (pre + " " if pre else "") + body + (" " + post if post else "")
                 removed = [_docx_text(ix.text[j]) for j in range(w_idx, w_idx + w_k)
                            if j not in w_keep and ix.text[j].strip()]
                 remaining.subtract(removed)
+                changed = _set_par(par, body if span else body_new, span=span)
                 body = body_new
                 # Т9: «было» для примечания — текст самого этого места тома (у второго места — его собственный)
                 was_here = re.sub(r"(\w)[-‐‑]\s*\n\s*(\w)", r"\1\2", _occ_core(ix, w_idx, w_k, e.get("was") or ""))
-                _mark(par, num, _set_par(par, body_new), re.sub(r"\s+", " ", was_here).strip())
+                _mark(par, num, changed, re.sub(r"\s+", " ", was_here).strip())
                 # остальные строки окна — стираем ТОЛЬКО текст (рисунки/рамки/поля
                 # остаются; текст перенесён в первую строку); штамп и номер листа не трогаем, а опустевший
                 # обычный абзац тела удаляем (Т8, A10: пустые абзацы на месте перенесённых строк)
@@ -6741,6 +6950,7 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
     for entry, target, body, rows, in_box, removed in targets:
         entry.setdefault("_docx_checks", []).append({
             "path": target.getroottree().getpath(target), "body": body, "rows": rows, "box": in_box,
+            "shape": _paragraph_signature(target),
             "old_counts": {t: remaining[t] for t in removed},
         })
     return stats
@@ -6984,6 +7194,8 @@ def _check_docx_place(par, check, mark: str, counts: Counter) -> str:
     actual = _docx_text(par.text.removesuffix(" " + mark))
     if actual != check["body"]:
         return "в отмеченном абзаце или ячейке текст отличается от согласованной правки"
+    if check.get("shape") and _paragraph_signature(el) != check["shape"]:
+        return "в отмеченном абзаце или ячейке изменились оформление, поля или границы правки"
     if any(counts[t] > allowed for t, allowed in check["old_counts"].items()):
         return "в томе остался прежний абзац заменяемого фрагмента"
     rows = check["rows"]
@@ -7714,6 +7926,11 @@ def _plan_for(src, mine: list[dict], *, fresh: bool = False):
     """Кэш для предпросмотра. Запись строит независимый план и не меняет документ в кэше."""
     import time as _t
     from docx import Document
+    from .volume_origin import check_volume
+    project = _PLAN_PROJECT.get("name")
+    paths = project_paths(project) if project else None
+    check_volume(src, folder=paths["root"] / "corr_sources" if paths else None,
+                 outputs=paths["out"] if paths else None)
     if fresh:
         with _PLAN_CACHE_LOCK:
             for old in [k for k in _PLAN_CACHE if k[0] == str(src)]:
@@ -8257,6 +8474,12 @@ def _prepare_volumes(project: str, srcs: list[Path], data: dict, out_dir: Path, 
         except PermissionError:
             raise
         except Exception as e:  # noqa: BLE001
+            from .volume_origin import WorkingCopyError
+            from .returned_docx import PreviewOnly
+            if isinstance(e, (WorkingCopyError, PreviewOnly)):
+                # Пересохранение файла под новым именем не восстанавливает вёрстку.
+                # Не меняем ни один документ предыдущего комплекта.
+                raise
             failed.append(f"{src.name}: {e}")
             plan_failed.append(src.name)
             report["volumes"].append({"volume": src.name, "error": str(e)[:200], "rows": []})
@@ -8315,6 +8538,9 @@ def _prepare_volumes(project: str, srcs: list[Path], data: dict, out_dir: Path, 
         out = out_dir / (f"{src.stem}_РАБОЧАЯ_КОПИЯ.docx" if from_pdf else f"{src.stem}_КОРР.docx")
         aux_path = None
         try:
+            if from_pdf:
+                from .working_copy import mark_pdf_copy
+                mark_pdf_copy(doc, orig_pdf)
             doc.save(str(out))
             if len(aux.paragraphs) > 1:
                 aux_path = out_dir / f"{src.stem}_РУЧНЫЕ_ПРАВКИ.docx"
@@ -8699,6 +8925,9 @@ def _whole_was_reason(ix: "_Index", was: str, long_only: bool = False) -> str:
                     f"таблицы программа сама не переписывает — внести в таблицу вручную")
         return (f"«было» есть в томе дословно, но занимает строк тома подряд: {n} — программа сама заменяет фрагменты "
                 f"не длиннее {WHOLE_WAS_MAX_LINES} строк: сократите «было» до изменяемого места или внесите вручную")
+    if not long_only and any(j in getattr(ix, "form", ()) for j in rows):
+        return ("Цитата найдена в титуле, оглавлении или поле Word. Автоматическая замена здесь отключена. "
+                "Уточните место в основном тексте или внесите правку вручную.")
     if not long_only and any(j in ix.noise for j in rows):
         return ("«было» есть в томе дословно, но часть его строк повторяется в томе пять и более раз (повторяющиеся "
                 "заголовки и строки) — по таким строкам программа место не определяет: внести вручную")

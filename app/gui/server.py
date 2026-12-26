@@ -1706,10 +1706,9 @@ def api_corr_upload(q, body_bytes):
                 Document(prepared)
             except Exception as exc:
                 raise ValueError("Не удалось открыть том в формате Word. Прежняя версия сохранена.") from exc
-            from zipfile import ZipFile
-            from pmoos.output.returned_docx import reject_preview
-            with ZipFile(prepared) as book:
-                reject_preview(book)
+            from pmoos.output.volume_origin import check_volume
+            from pmoos.paths import project_paths
+            check_volume(prepared, incoming=source, folder=cdir, outputs=project_paths(project)["out"])
             dest = cdir / prepared.name
             # Конвертация скана может занять минуты. Проверяем непосредственно перед заменой.
             _check_corr_revision(cdir, q)
@@ -1778,7 +1777,15 @@ def api_corr_list(q, body):
             pdf = d / "_orig" / f"{f.stem}.pdf"
             from_pdf = pdf.is_file()
             note = ""
-            if from_pdf:
+            blocked = False
+            try:
+                from pmoos.output.volume_origin import check_volume
+                from pmoos.paths import project_paths
+                check_volume(f, folder=d, outputs=project_paths(project)["out"])
+            except Exception as exc:
+                blocked = True
+                note = "Замените исходник перед формированием тома. " + str(exc)[:420]
+            if from_pdf and not blocked:
                 # Старые конверсии до 0.49 могли содержать «ɋɚɧɤɬ-ɉɟɬɟɪɛɭɪɝ».
                 try:
                     from docx import Document
@@ -1791,7 +1798,7 @@ def api_corr_list(q, body):
                 except Exception as e:  # noqa: BLE001
                     note = f"не удалось проверить кодировку: {str(e)[:80]}"
             vols.append({"name": f.name, "kb": f.stat().st_size // 1024, "note": note,
-                         "from_pdf": from_pdf, "orig": pdf.name if from_pdf else ""})
+                         "from_pdf": from_pdf, "orig": pdf.name if from_pdf else "", "blocked": blocked})
         return {"volumes": vols, "source_revision": revision}
 
 

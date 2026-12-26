@@ -281,12 +281,12 @@ def _inspect(project, paths, context):
     if rep.get("stale") or rep.get("changed"):
         raise ValueError(rep.get("stale_note") or STALE)
     if paths["versions"].exists():
-        versions = json.loads(paths["versions"].read_text(encoding="utf-8"))
+        versions = json.loads(paths["versions"].read_text(encoding="utf-8-sig"))
         if not isinstance(versions, dict) or not isinstance(versions.get("groups", {}), dict):
             raise ValueError("Проверьте перечень редакций исходных документов.")
     index = {}
     if paths["index_state"].exists():
-        index = json.loads(paths["index_state"].read_text(encoding="utf-8"))
+        index = json.loads(paths["index_state"].read_text(encoding="utf-8-sig"))
         if not isinstance(index, dict) or not isinstance(index.get("files", {}), dict):
             raise ValueError("Проверьте список файлов на вкладке «База».")
     files = inspect_volumes(project, rep)
