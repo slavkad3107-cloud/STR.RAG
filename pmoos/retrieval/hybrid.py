@@ -338,13 +338,93 @@ def _grid_distinct(extra: list[dict], index: dict, n: int) -> list[dict]:
     return out
 
 
+def _part_address(f, i, cell, pl):
+    """Адрес конкретной части, без подстановки метаданных соседней находки."""
+    address = dict(id=cell["id"], chunk_id=cell["id"], file=f, chunk_index=i,
+                   loc=str(pl.get("loc") or ""), page=_page_of(pl))
+    for key in ("doc_sha", "section", "page_number", "table_src", "is_table", "version", "raw_sha"):
+        if pl.get(key) is not None:
+            address[key] = pl[key]
+    return address
+
+
+def _pdf_table_marked(pl):
+    # У таблиц из PDF загрузчик указывает адрес «стр. N (таблица)». Старые
+    # наборы без адреса и без метаданных документа могут состоять из одних строк.
+    loc = str(pl.get("loc") or "")
+    return bool(pl.get("doc_sha") or pl.get("table_cut") or type(pl.get("page_number")) is int
+                or (pl.get("page_number") is None and _page_of(pl) is not None)
+                or ("(таблица)" in loc and _page_of({"loc": loc}) == _page_of(pl)))
+
+
+def _pdf_adjacent(left, right):
+    """Проверить переход вперёд. В индексе таблицы записаны ПОСЛЕ всех текстовых страниц."""
+    a, b = left.get("payload") or {}, right.get("payload") or {}
+    p, q = _page_of(a), _page_of(b)
+    if (p is None) != (q is None):
+        return False
+    if p is not None and q is not None and q not in (p, p + 1):
+        return False
+    first, second = bool(left.get("is_table")), bool(right.get("is_table"))
+    if not first and not second:
+        return True
+    if not (_pdf_table_marked(a) or _pdf_table_marked(b)):
+        return True
+    if first != second or p is None or q != p:
+        return False
+    # Граница двух разных таблиц бывает и внутри одного листа. У разрезанной
+    # строки есть row_cont, у продолжения — копия шапки и служебная строка.
+    if b.get("row_cont"):
+        return True
+    header = str(b.get("table_head") or "")
+    if not header:
+        header, marker, _ = right["text"].partition("\n" + _GRID_CONT_MARK + "\n")
+        if not marker:
+            return False
+    # В старой нарезке пробелы в шапке продолжения иногда удвоены.
+    # Сравниваем целые строки, а не вхождение номера одной таблицы в номер другой.
+    words = header.split()
+    return bool(words and (a.get("table_head") == header or
+                           any(line.split() == words for line in left["text"].splitlines())))
+
+
+def _neighbors(index, f, idx, neighbors, merge_tables, centers, used, *, by_page=False):
+    """Двигаться от попадания в обе стороны до разрыва, без прыжка через чужой фрагмент."""
+    own = index[f, idx]
+    old = own.get("payload") or {}
+    check_pages = by_page or str(f).lower().endswith(".pdf")
+    want = {idx}
+    for step in (-1, 1):
+        extend_table = merge_tables and own.get("is_table")
+        i, prev = idx, own
+        while True:
+            i += step
+            cell = index.get((f, i))
+            if (not cell or not cell.get("text") or cell.get("id") is None or (f, i) in centers or cell["id"] in used
+                    or _is_grid(cell.get("payload"))):
+                break
+            extend_table = extend_table and cell.get("is_table")
+            if abs(i - idx) > neighbors and not extend_table:
+                break
+            pl = cell.get("payload") or {}
+            if pl.get("chunk_index", i) != i or pl.get("file", f) != f:
+                break
+            if any(pl.get(k) and old.get(k) and pl[k] != old[k]
+                   for k in ("doc_sha", "file", "section", "version", "raw_sha")):
+                break
+            if check_pages and not (_pdf_adjacent(prev, cell) if step == 1 else _pdf_adjacent(cell, prev)):
+                break
+            want.add(i)
+            prev = cell
+    return want
+
+
 def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
                 merge_tables: bool = True, table_chars: int = 6000) -> list[dict]:
     """Расширить найденные чанки контекстом (пункт 3B).
 
     Для каждого попадания добавляет соседние чанки того же файла (±neighbors по
-    chunk_index); если чанк табличный и merge_tables=True — захватывает все ПОДРЯД
-    идущие табличные чанки (восстанавливает таблицу целиком, напр. таблицу выбросов).
+    chunk_index). Для PDF отдельно проверяет адрес страницы и продолжение таблицы.
     Текст попадания заменяется на склейку в порядке chunk_index. Дедупликация по
     id, чтобы один и тот же блок не уходил в ИИ много раз.
 
@@ -352,6 +432,10 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
     """
     if not index:
         return hits
+    # Заранее отвести каждому обычному попаданию его собственный фрагмент.
+    # Иначе второе окно могло состоять из одной чужой страницы под своей подписью.
+    centers = {(pl.get("file"), pl.get("chunk_index")) for h in hits
+               if not _is_grid(pl := h.get("payload") or {})}
     used: set[str] = set()
     out: list[dict] = []
     for h in hits:
@@ -359,8 +443,19 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
         f = pl.get("file")
         idx = pl.get("chunk_index")
         if f is None or idx is None or (f, idx) not in index:
-            out.append(h)
+            out.append(dict(h, source_conflict=True) if f is not None and idx is not None else h)
             continue
+        own = index[f, idx]
+        payload = own.get("payload") or {}
+        if (own.get("id") is None or not own.get("text") or own["id"] != h.get("id")
+                or payload.get("chunk_index", idx) != idx
+                or (pl.get("page_number") and payload.get("page_number") and _page_of(pl) != _page_of(payload))
+                or any(pl.get(k) and payload.get(k) and pl[k] != payload[k]
+                       for k in ("file", "loc", "section", "doc_sha", "version", "raw_sha"))):
+            out.append(dict(h, source_conflict=True))  # По этому адресу в индексе другая запись.
+            continue
+        if own["id"] in used:
+            continue  # Дубль той же находки или другой кусок уже показанной таблицы сетки.
         g_heads: set = set()      # первые куски частей таблицы сетки (по страницам): идут со своим названием
         g_first = None            # первый кусок всей таблицы
         g_note = ""               # признак неполной таблицы (части других страниц в окно не поместились)
@@ -394,17 +489,7 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
                     g_note = _grid_part_note([_page_of(_cell_pl(index, f, a)) for a, _b in _spans],
                                              next((k for k, (a, b) in enumerate(_spans) if a <= idx <= b), 0))
         else:
-            want = set(range(idx - neighbors, idx + neighbors + 1))
-            if merge_tables and pl.get("is_table"):
-                lo = idx
-                while (f, lo - 1) in index and index[(f, lo - 1)].get("is_table"):
-                    lo -= 1
-                hi = idx
-                while (f, hi + 1) in index and index[(f, hi + 1)].get("is_table"):
-                    hi += 1
-                want |= set(range(lo, hi + 1))
-            # v0.63: куски таблиц сетки в склейку других находок не входят (как если бы их в базе не было)
-            want = {i for i in want if i == idx or not _is_grid(_cell_pl(index, f, i))}
+            want = _neighbors(index, f, idx, neighbors, merge_tables, centers, used)
         parts, merged = [], []
         # v0.58: где в склейке сама находка и сколько в ней табличных чанков — окно фрагмента в контексте
         # ответа строится вокруг находки, а таблица показывается до конца (block1._format_context; Т11 №62:
@@ -433,7 +518,9 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
             if not cell or cell["id"] in used:
                 continue
             if cell.get("text"):
-                _cpl = cell.get("payload") if isinstance(cell.get("payload"), dict) else (pl if i == idx else {})
+                _cpl = cell.get("payload") if isinstance(cell.get("payload"), dict) else {}
+                if i == idx:
+                    _cpl = {**pl, **_cpl}
                 _piece, _sep = cell["text"], sep
                 if one_head and parts:
                     if i in g_heads:           # часть таблицы со следующей страницы: название — да, шапка — нет
@@ -449,8 +536,7 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
                 seps.append(_sep)
                 parts.append(_piece)
                 merged.append(cell["id"])
-                meta.append({"id": cell["id"], "loc": str((_cpl or {}).get("loc") or ""), "page": _page_of(_cpl or {}),
-                             "start": off, "end": off + len(_piece)})
+                meta.append(dict(_part_address(f, i, cell, _cpl), start=off, end=off + len(_piece)))
                 off += len(_piece)
                 n_tab += 1 if cell.get("is_table") else 0
         if not parts:
@@ -469,6 +555,12 @@ def expand_hits(hits: list[dict], index: dict, *, neighbors: int = 1,
         _n = len(new["text"])
         new["parts"] = [dict(p, start=min(_n, max(0, p["start"] - lead)), end=min(_n, max(0, p["end"] - lead)))
                         for p in meta]
+        # Удаление повторной шапки может сблизить строки, разделённые в источнике.
+        # Для проверки дословной цитаты нужен исходный чанк, в окно он не добавляется.
+        for part in new["parts"]:
+            original = index[f, part["chunk_index"]]["text"]
+            if original != new["text"][part["start"]:part["end"]]:
+                part["original_text"] = original
         new["hit_offset"] = max(0, hit_off - lead) if hit_off >= 0 else 0
         new["table_chunks"] = n_tab
         new["hit_text"] = h.get("text") or ""       # сам найденный чанк (проверки «это содержание?» — по нему)
@@ -599,8 +691,12 @@ class HybridRetriever:
         for (f, ci), cell in corp.by_index.items():
             if f != file:
                 continue
-            out.append({"chunk_index": ci, "page": _page_of(cell.get("payload") or {}), "id": cell.get("id"),
-                        "is_table": bool(cell.get("is_table")), "text": cell.get("text") or ""})
+            pl = cell.get("payload") or {}
+            if pl.get("file", f) != f or pl.get("chunk_index", ci) != ci:
+                continue
+            continuation = {k: pl[k] for k in ("table_cut", "row_cont", "table_head") if pl.get(k)}
+            out.append(dict(_part_address(f, ci, cell, pl), **continuation,
+                            is_table=bool(cell.get("is_table")), text=cell.get("text") or ""))
         out.sort(key=lambda c: c["chunk_index"])
         return out
 

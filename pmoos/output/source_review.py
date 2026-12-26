@@ -37,6 +37,11 @@ def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]
     """Сверить последние замены за один проход по индексу. Проблемы относятся к своим номерам."""
     rows, problems = [], {}
     for answer in answers:
+        if answer.get("source_issues"):
+            number = str(answer.get("number", ""))
+            problems[number] = (f"№{number}. Не все ссылки подтверждают ответ. "
+                                "Сверьте замечания в карточке и сохраните исправления.")
+            continue
         if "source_history" not in answer:
             continue
         number = str(answer.get("number", ""))
@@ -229,6 +234,8 @@ def apply(answer, body, view, choices):
         raise ValueError("Журнал источников повреждён. Проверьте копию объекта.")
     history.append(event)
     answer["sources"][pos] = proposed
+    from ..pipeline.source_context import refresh
+    refresh(answer)
     event.update(clear_approvals(answer))
     answer.update(status="draft", flags_stale=True, edited_at=event["at"])
 

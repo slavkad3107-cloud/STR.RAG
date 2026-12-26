@@ -327,6 +327,19 @@ def _numeric_break(text, i):
     if not 0 < i < len(text):
         return False
     a, b = text[i-1], text[i]
+    # Пробел после знака при извлечении из PDF не меняет знак числа.
+    if b.isdigit() and a.isspace() and re.search(r"[+−-]\s+$", text[max(0, i-10):i]):
+        return True
+    if a.isdigit() and re.match(r"[eEеЕ][+−-]?\d+", text[i:i+12]):
+        return True
+    if a in "eEеЕ" and i > 1 and text[i-2].isdigit() and re.match(r"[+−-]?\d+", text[i:i+12]):
+        return True
+    if (a.isdigit() and re.match(r",\s+\d", text[i:i+6])
+            or b.isdigit() and re.search(r"\d,\s+$", text[max(0, i-6):i])):
+        return True
+    if ((b == "/" and a.isalpha()) or (a == "/" and b.isalpha())) and re.search(
+            r"\d\s*(?:[а-яa-z]{1,4}[²³23]?)\s*/", text[max(0, i-12):i+1], re.I):
+        return True
     if a.isalnum() and b.isalnum() and (a.isdigit() or b.isdigit()):
         return True
     if a in "+-−" and b.isdigit():

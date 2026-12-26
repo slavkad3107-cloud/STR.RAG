@@ -763,6 +763,8 @@ def api_answers(q, body):
             | {"revision": revision, "needs_ai": bool(a.get("needs_ai")),
                "unsupported_refs": bool(a.get("unsupported_refs")),
                "low_support": bool(a.get("low_support")),
+               "source_issues": [v for v in a.get("source_issues") or [] if isinstance(v, str)],
+               "source_selection_failed": bool(a.get("source_selection_issues")),
                "sources_unverified": unverified,
                "source_warning": source_warning(a),
                "was_verified": bool(a.get("was_verified")),
@@ -843,6 +845,7 @@ def api_answers(q, body):
                "attachments": a.get("attachments") or [],
                "edit_was_src": a.get("edit_was_src") or {},
                "sources": [{"file": s.get("file", ""), "loc": s.get("loc", ""),
+                            "attribution": s.get("attribution", ""), "n": s.get("n"),
                             "section": s.get("section", ""),
                             "snippet": s.get("snippet") or s.get("text") or ""}
                            for s in srcs]})
@@ -1180,7 +1183,7 @@ def set_requisite_confirmed(project: str, number: str, entity: str, on: bool, re
     with _ANSWERS_LOCK:
         data = load_answers(project) or {}
         a = _verify_card(card or {}, data, number)
-        if on and "source_history" in a:
+        if on and ("source_history" in a or a.get("source_issues")):
             from pmoos.output.source_review import require_current_sources
             require_current_sources(project, [a])
         texts = [str(a.get("edit_shall") or "")] + [str((ve or {}).get("edit_shall") or "")

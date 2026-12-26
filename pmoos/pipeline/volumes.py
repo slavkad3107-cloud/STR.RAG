@@ -168,47 +168,174 @@ def _grams(s: str, n: int = 3) -> set[tuple[str, ...]]:
     return {tuple(w[i:i + n]) for i in range(len(w) - n + 1)}
 
 
+def _was_break(text: str, i: int) -> bool:
+    """Обрыв слова, числа или показателя степени из таблиц выбросов."""
+    from ..output.issue_sources import _numeric_break
+    if not 0 < i < len(text):
+        return False
+    return ((text[i-1].isalnum() and text[i].isalnum()) or _numeric_break(text, i)
+            or (text[i] == "/" and text[i-1].isalpha() and text[i+1:i+2].isalpha())
+            or bool(text[i].isalpha() and re.search(r"\b(?:не|ни|без)\s+$", text[max(0, i-10):i], re.I)))
+
+
+def _was_text(text: str) -> str:
+    # До нормализации сохраняем тире из отдельной ячейки OCR и минус
+    # перед числом. Внутри перенесённого слова дефис по-прежнему снимаем.
+    return normalize(re.sub(r"(?<![а-яёa-z])-(?=\s*\n)", "−", text or "", flags=re.I))
+
+
+def _exact_was(phrase: str, text: str) -> bool:
+    """Полная цитата с целыми значениями. Обе строки уже приведены к одному виду."""
+    if not phrase:
+        return False
+    start = text.find(phrase)
+    while start >= 0:
+        if not _was_break(text, start) and not _was_break(text, start + len(phrase)):
+            return True
+        start = text.find(phrase, start + 1)
+    return False
+
+
+def _was_values(text: str) -> list[tuple[str, str]]:
+    # Сохраняем знаки, порядок и повторения. Покрытие множеством троек слов
+    # не отличает «42,7» от «−42,7» и может скрыть последнюю цифру кода.
+    values = []
+    for m in re.finditer(r"(?:[+−-]\s*)?\d+(?:[.,/]\d+)*(?:[EeЕе][+−-]?\d+)?", text):
+        unit = _UNIT_AFTER_RX.match(text[m.end():m.end() + 24])
+        family = unit.lastgroup if unit else ""
+        number = re.sub(r"\s+", "", m[0])
+        # В записи «численность в смену - 66 человек» дефис отделяет
+        # количество, в «− 12 градусов» знак принадлежит числу.
+        if family == "chel" and re.match(r"-\s+", m[0]):
+            number = number[1:]
+        values.append((number, family))
+    return values
+
+
+def _was_negation(text: str) -> list[str]:
+    return re.findall(r"\b(?:не|ни|нет|без)\b(?:\s+\w+)?|\bне\w{3,}", text)
+
+
 def _best_window(was_n: str, text: str) -> str:
     """Дословный фрагмент текста (по предложениям), покрывающий цитату."""
     sents = re.split(r"(?<=[.;:])\s+", text)
+    widths = tuple(dict.fromkeys((1, 2, 3, 1 + len(re.findall(r"(?<=[.;:])\s+", was_n)))))
     gw = _grams(was_n)
-    best, best_cov = "", 0.0
+    best, rank = "", (False, 0.0, 0)
     for i in range(len(sents)):
-        for j in range(i, min(len(sents), i + 3)):
-            win = " ".join(sents[i:j + 1])
-            cov = len(gw & _grams(normalize(win))) / max(1, len(gw))
-            if cov > best_cov or (cov == best_cov and best and len(win) < len(best)):
-                best, best_cov = win, cov
-            if cov >= 0.999:
+        for width in widths:
+            if i + width > len(sents):
+                break
+            win = " ".join(sents[i:i + width])
+            wn = _was_text(win)
+            exact = _exact_was(was_n, wn)
+            cov = len(gw & _grams(wn)) / max(1, len(gw))
+            if (exact, cov, -len(win)) > rank:
+                best, rank = win, (exact, cov, -len(win))
+            if exact:
                 break
     return _trim_outer_lines(best.strip(), gw)      # v0.63: без чужих строк по краям (таблицы, штамп листа)
 
 
+def _ambiguous_extension(was: str, quote: str, hits: list[dict]) -> bool:
+    """Может ли исходная короткая фраза иметь другое продолжение в томе?
+
+    Сверяем каждое вхождение до расширения до предложения, включая е/ё
+    и переносы. Два перекрывающихся окна Word показывают одно место,
+    если в доступной им обоим части продолжение совпадает.
+    """
+    needle, offered = _was_text(was), _was_text(quote)
+    if not needle or needle == offered or not _exact_was(needle, offered):
+        return False
+    offset = offered.index(needle)
+    for hit in hits:
+        if hit.get("source_conflict"):
+            continue
+        text = _was_text(hit.get("text") or (hit.get("payload") or {}).get("text") or "")
+        pos = text.find(needle)
+        while pos >= 0:
+            if not _was_break(text, pos) and not _was_break(text, pos + len(needle)):
+                origin = pos - offset
+                lo, hi = max(0, origin), min(len(text), origin + len(offered))
+                if text[lo:hi] != offered[lo-origin:hi-origin]:
+                    return True
+            pos = text.find(needle, pos + 1)
+    return False
+
+
 def verify_was(was: str, hits: list[dict], threshold: float = 0.85) -> dict:
     """Проверить, что «было» действительно есть во фрагментах тома-адресата.
-    Возвращает {verified, score, file, loc, quote} — quote = дословный фрагмент
-    тома (им и надо заменить «было», если ИИ переставил слова)."""
-    was_n = normalize(was)
+    В quote возвращаем только проверенный фрагмент. При расхождении чисел
+    оставляем candidate для ручной сверки, без автоматической подстановки."""
+    result = _was_match(was, hits, threshold)
+    if result["verified"] and _ambiguous_extension(was, result["quote"], hits):
+        return dict(result, verified=False, file="", loc="", quote="", candidate=result["quote"])
+    # В документе Word сверяем текст без страниц. В результатах поиска
+    # место должно однозначно соответствовать полной цитате, в том числе
+    # если одна и та же страница попалась в нескольких соседних окнах.
+    if result["verified"] and any(h.get("parts") or (h.get("payload") or {}).get("loc") for h in hits):
+        from .block1_answers import _locate_in_hits
+        source = _locate_in_hits(result["quote"], hits)
+        # Расширение до предложения не должно выбирать первое из разных
+        # окончаний, если в запросе была только их общая часть.
+        original = " ".join(was.split()).lower()
+        offered = " ".join(result["quote"].split()).lower()
+        if source and original != offered and _exact_was(original, offered):
+            anchor = _locate_in_hits(was, hits)
+            if (not anchor or not anchor.get("page_ok") or anchor["file"] != source["file"]
+                    or anchor["loc"] != source["loc"]):
+                source = None
+        if not source or not source.get("page_ok"):
+            return dict(result, verified=False, file="", loc="", quote="", candidate=result["quote"])
+        result.update(source=source, file=source["file"], loc=source["loc"])
+    return result
+
+
+def _was_match(was: str, hits: list[dict], threshold: float) -> dict:
+    was_n = _was_text(was)
     if len(was_n) < 12:
         return {"verified": False, "score": 0.0, "file": "", "loc": "", "quote": ""}
     gw = _grams(was_n)
+    values = _was_values(was)
     best = {"verified": False, "score": 0.0, "file": "", "loc": "", "quote": ""}
+    best_rank = (False, 0.0)
     for h in hits:
+        if h.get("source_conflict"):
+            continue
         text = h.get("text") or (h.get("payload") or {}).get("text") or ""
-        tn = normalize(text)
+        tn = _was_text(text)
         if not tn:
             continue
-        if was_n in tn:
-            score = 1.0
-        else:
-            score = len(gw & _grams(tn)) / max(1, len(gw))
-        if score > best["score"]:
-            pl = h.get("payload") or {}
-            best = {"verified": score >= threshold, "score": round(score, 2),
-                    "file": pl.get("file", ""), "loc": pl.get("loc", ""),
-                    "quote": _best_window(was_n, text) if score >= threshold else ""}
-        if score >= 0.999:
-            break
+        literal = was_n in tn
+        score = 1.0 if literal else len(gw & _grams(tn)) / max(1, len(gw))
+        if not literal and (score >= threshold, score) <= best_rank:
+            continue
+        pl = h.get("payload") or {}
+        result = dict(verified=False, score=min(0.99, round(score, 2)), quote="",
+                      file=pl.get("file", ""), loc=pl.get("loc", ""))
+        if score >= threshold:
+            quote = _best_window(was_n, text)
+            qn = _was_text(quote)
+            proposal_values = _was_values(quote)
+            # Регистр важен, например МВт и мВт различаются.
+            wrong_units = (len(values) == len(proposal_values)
+                           and any(u and u != v for (_, u), (_, v) in zip(values, proposal_values)))
+            if not wrong_units and _exact_was(was_n, qn):
+                return dict(result, verified=True, score=1.0, quote=quote)
+            # В №64 Опочки цитата начинается с «/15-П…» внутри шифра.
+            # Разрешаем только полный дословный суффикс с самим разделителем,
+            # когда окно восстановило и предшествующую часть шифра.
+            if was_n.startswith("/") and was_n in qn:
+                prefix = re.search(r"\d+(?:/\d+)+$", qn[:qn.index(was_n)])
+                if prefix and _exact_was(prefix[0] + was_n, qn):
+                    return dict(result, verified=True, score=1.0, quote=quote)
+            if (quote and not literal and values == proposal_values
+                    and _was_negation(was_n) == _was_negation(qn)):
+                result.update(verified=True, quote=quote)
+            elif quote:
+                result["candidate"] = quote
+        if (result["verified"], score) > best_rank:
+            best, best_rank = result, (result["verified"], score)
     return best
 
 
@@ -248,8 +375,16 @@ _VOL_TEXTS: dict[str, tuple[str, str]] = {}
 
 
 def _sliced(text: str, size: int = 4000, step: int = 3000) -> list[dict]:
-    """Текст тома окнами (как фрагменты) для verify_was."""
-    return [{"text": text[i:i + size], "payload": {}} for i in range(0, max(1, len(text)), step)]
+    """Перекрывающиеся окна тома. Срез внутри 123 не должен подтверждать «12»."""
+    windows = []
+    for i in range(0, max(1, len(text)), step):
+        lo, hi = i, min(i + size, len(text))
+        while lo < hi and _was_break(text, lo):
+            lo += 1
+        while lo < hi and _was_break(text, hi):
+            hi -= 1
+        windows.append({"text": text[lo:hi], "payload": {}})
+    return windows
 
 
 def reverify_answers(project: str, answers: list[dict] | None = None) -> dict:
@@ -275,7 +410,7 @@ def reverify_answers(project: str, answers: list[dict] | None = None) -> dict:
             if exact:
                 # Для поля специалиста сохраняем регистр, числа, знаки и единицы.
                 phrase = " ".join(was.split())
-                if phrase and phrase in " ".join(texts[tok].split()):
+                if _exact_was(phrase, " ".join(texts[tok].split())):
                     return dict(volume=tok, quote=was, score=1.0)
                 continue
             r = verify_was(was, windows[tok])
@@ -290,8 +425,9 @@ def reverify_answers(project: str, answers: list[dict] | None = None) -> dict:
         for tok in toks or list(windows):
             for w in windows.get(tok, []):
                 r = verify_was(was, [w], threshold=0.5)
-                if r["verified"] and r["quote"]:
-                    found.append({"volume": tok, "score": r["score"], "quote": r["quote"][:500]})
+                candidate = r["quote"] or r.get("candidate")
+                if candidate:
+                    found.append({"volume": tok, "score": r["score"], "quote": candidate[:500]})
         found.sort(key=lambda x: -x["score"])
         out, seen = [], set()
         for c in found:
@@ -3471,6 +3607,14 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                 changed += 1
         except Exception as e:  # noqa: BLE001 — защитная (круг 7; раньше без «try» — падала вся перепроверка)
             _check_fail(a, failed, CHECK_READY, e)
+        if "source_selection_issues" in a:
+            try:
+                from .source_context import refresh
+                old_issues = a.get("source_issues")
+                refresh(a)
+                changed += int(a["source_issues"] != old_issues)
+            except Exception as e:
+                _check_fail(a, failed, CHECK_READY, e)
         changed += _set_checks_failed(a, failed)
     return {"changed": changed, "cleared": cleared, "added": added, "no_change": nochange}
 

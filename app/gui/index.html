@@ -1580,6 +1580,8 @@ function srcLine(s, unverified,ordinal) {
   return `<div style="margin:4px 0;padding:4px 6px;border-left:3px solid var(--line)">
     <b>${esc(s.file||"—")}</b> ${esc(s.loc||"")}${s.section ? ` <span class="mut">(${esc(SEC_RU[s.section] || s.section)})</span>` : ""}
     ${unverified ? ' <span class="badge w">найдено поиском, ИИ не подтвердил</span>' : ""}
+    ${s.attribution==="quote" ? ` <span class="mut">Цитата ИИ из фрагмента [${esc(String(s.n))}]. Проверьте смысл и страницу.</span>` : ""}
+    ${s.attribution==="fragment" ? ' <span class="mut">ИИ указал фрагмент целиком, без отдельной цитаты.</span>' : ""}
     ${ordinal!==undefined?`<button class="sec" data-review-source="${ordinal}">Сверить источник ${ordinal+1}</button>`:""}
     ${ordinal===undefined||!(/\.pdf$/i.test(s.file))?`<button class="sec" data-scan="${esc(img)}" style="padding:1px 6px">🖼 лист</button>`:""}
     ${s.snippet ? `<div class="msg" style="white-space:pre-wrap">${esc(s.snippet)}</div>` : ""}
@@ -1605,7 +1607,10 @@ function showAns(i) {
     ${a.needs_ai && a.error ? `<div class="warn">ПРИЧИНА ОТКАЗА ИИ: ${esc(a.error)}</div>` : ""}
     ${a.ai_fallback ? `<div class="warn">Ответ дал запасной ИИ: ${esc(a.ai_model)} — ${esc(a.ai_fallback)}</div>` : (a.ai_model ? `<div class="mut">Ответ ИИ: ${esc(a.ai_model)}</div>` : "")}
     ${(a.context_gaps || []).length ? `<div class="warn">⚠ Поиск источников выполнен не полностью: ${a.context_gaps.map(esc).join("; ")} — переспросите замечание.</div>` : ""}
-    ${a.low_support ? `<div class="warn">⚠ Поиск не нашёл опоры в ПД — ответ проверить особенно внимательно.</div>` : ""}
+    ${(a.source_issues||[]).length ? `<div class="warn"><b>Не все ссылки удалось проверить.</b> ${a.source_issues.map(esc).join(" ")}<br>Согласование приостановлено. ${a.source_selection_failed ?
+        "Сверьте оригинал, сохраните копию, отклоните этот ответ и нажмите «Найти ответы». Запрос к модели может обновить и другие отклонённые ответы." :
+        "Сверьте величины и единицы с цитатами, проверьте ответ и правки каждого тома. Сохраните изменения для повторной проверки."}</div>` :
+        a.low_support ? `<div class="warn">⚠ Источники ответа не подтверждены. Проверьте документ и адрес вручную.</div>` : ""}
     ${a.correction_warning ? `<div class="warn">${esc(a.correction_warning)}</div>` : ""}
     <h3>ОТВЕТ</h3>${ta("edAnswer", a.answer, 6)}
     <div class="mut">ИСТОЧНИКИ · сверьте фрагмент с индексом и страницей PDF</div>

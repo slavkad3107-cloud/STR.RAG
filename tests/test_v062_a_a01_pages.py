@@ -69,8 +69,12 @@ def test_a01_quote_across_two_pages_gets_both():
     from pmoos.pipeline.block1_answers import _locate_in_hits
     idx = _index()
     exp = expand_hits([_hit(idx, 271)], idx, neighbors=1)
-    got = _locate_in_hits(T94[-100:] + " " + T95[:100], exp)
+    # 0.71. Старая проба обрывала «отходов» до «дов», а «м3/год» — до «м3/».
+    # Проверяем переход между страницами целыми словами. Обрезанное начало
+    # пропускало в том числе «допустимое» вместо «недопустимое».
+    got = _locate_in_hits(T94[T94.index("отходов на один"):] + " " + T95.split(" Количество")[0], exp)
     assert got["loc"] == "стр. 94–95" and got["page_ok"] is True
+    assert _locate_in_hits(T94[-100:] + " " + T95[:100], exp) is None
 
 
 def test_a01_card_snippet_is_from_the_labelled_chunk():

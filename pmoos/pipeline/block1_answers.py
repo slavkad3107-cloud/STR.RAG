@@ -30,6 +30,7 @@ from ..retrieval.hybrid import HybridRetriever
 from ..core.ai_providers import batch_chat
 from ..core.json_utils import extract_json_safe
 from .consistency import compare
+from . import source_context
 from ..graph.cascade import explain_cascade, downstream
 
 _SYS_TMPL = (
@@ -62,25 +63,18 @@ _NUM_UNIT_LINE_RX = re.compile(
     r"[^.;\n]{0,50})", re.I)
 
 
-def _data_sheet(hits: list[dict], passport_lines: str, limit: int = 25) -> str:
+def _data_sheet(selected, passport_lines: str, limit: int = 25) -> str:
     """ЛИСТ ИСХОДНЫХ ДАННЫХ (узел 4, Opus): предложения с числом и единицей из фрагментов
     проекта (кроме тома-адресата) с адресом источника — вместо сырых фрагментов как
     единственный разрешённый источник чисел для «стало»."""
     lines: list[str] = []
-    seen: set[str] = set()
-    for h in hits:
-        pl = h.get("payload") or {}
-        tag = str(pl.get("_tag") or "")
-        if tag.startswith("ТОМ-АДРЕСАТ"):
-            continue
-        src = f"[{pl.get('file', '')}, {pl.get('loc', '')}]"
-        # v0.58: числа — из того окна фрагмента, что видит ИИ (вокруг находки), а не из начала склейки: табличные
-        # чанки документа нумеруются подряд, и склейка таблицы начиналась с первых таблиц тома (стр. 3–7)
-        wide = bool(pl.get("is_table")) or int(h.get("table_chunks") or 0) >= 2 or bool(h.get("wide"))
-        for m in _NUM_UNIT_LINE_RX.finditer(_center_snippet(h.get("text") or "", 6000 if wide else 3000,
-                                                            pos=h.get("hit_offset"))):
-            frag = re.sub(r"\s+", " ", m.group(1)).strip(" ,;:-–")
-            key = re.sub(r"\W+", "", frag.lower())[:60]
+    seen: set[tuple[str, str]] = set()
+    for n, part in selected:
+        pl = part.address
+        src = f"[{n}] [{pl.get('file', '')}, {pl.get('loc', '')}]"
+        for m in _NUM_UNIT_LINE_RX.finditer(part.text):
+            frag = source_context.complete_match(part.text, *m.span(1))
+            key = (src, frag.casefold())
             if len(frag) < 8 or key in seen:
                 continue
             seen.add(key)
@@ -90,7 +84,12 @@ def _data_sheet(hits: list[dict], passport_lines: str, limit: int = 25) -> str:
         if len(lines) >= limit:
             break
     if passport_lines:
-        lines.append("- показатели по пусковым комплексам: " + passport_lines.replace("\n", " | ")[:600])
+        selected_lines = []
+        for line in passport_lines.splitlines():
+            if len(" | ".join(selected_lines + [line])) <= 600:
+                selected_lines.append(line)
+        if selected_lines:
+            lines.append("- показатели по пусковым комплексам: " + " | ".join(selected_lines))
     return "\n".join(lines)
 
 
@@ -1307,6 +1306,12 @@ _USER_TMPL = (
     '  "attachments": ["какие документы приложить/получить: точное название и '
     'кто выдаёт, напр. «Справка Псковского ЦГМС о фоновых концентрациях»"],\n'
     '  "used_sources": [номера фрагментов, реально использованных, напр. [1,3]],\n'
+    '  "source_quotes": [{{"n": 1, "quote": "дословная цитата из фрагмента [1]"}}] — '
+    'для КАЖДОГО used_sources укажи непрерывную цитату длиной 8–300 знаков, '
+    'с названием показателя, значением и единицей, если они есть. '
+    'Бери текст из одной части, без служебной подписи, без сокращений и многоточий. '
+    'Для разных частей одного фрагмента повтори его номер с отдельными цитатами. '
+    'Если источников нет, оба списка пустые,\n'
     '  "confidence": "high|medium|low",\n'
     '  "missing_data": "какие ИСХОДНЫЕ ДАННЫЕ отсутствуют в документации '
     '(конкретно: что за данные и в каком томе/разделе их не хватает); пусто, '
@@ -1329,14 +1334,7 @@ def _center_snippet(text: str, max_chars: int, anchor: str = "", pos: int | None
     находка (например строка «ИТОГО: 12,345 т/год») в контекст не попадала.
     v0.58: pos — где в склейке сам найденный чанк (hybrid.expand_hits → hit_offset); anchor важнее."""
     text = text or ""
-    if len(text) <= max_chars:
-        return text
-    p = text.find(anchor) if anchor else -1
-    if p < 0:
-        p = pos if isinstance(pos, int) and 0 <= pos < len(text) else 0
-    start = max(0, min(p - max_chars // 3, len(text) - max_chars))
-    out = text[start:start + max_chars]
-    return ("…" if start else "") + out + ("…" if start + max_chars < len(text) else "")
+    return source_context.clip(text, *source_context.bounds(text, max_chars, anchor, pos))
 
 
 def _card_excerpt(text: str, anchor: str = "") -> str:
@@ -1373,7 +1371,8 @@ def _card_excerpt(text: str, anchor: str = "") -> str:
 
 
 def _format_context(hits: list[dict], limit: int = 8,
-                    max_chars: int = 3000, table_chars: int | None = None) -> tuple[str, list[dict]]:
+                    max_chars: int = 3000, table_chars: int | None = None,
+                    *, windows: list | None = None) -> tuple[str, list[dict]]:
     """table_chars (v0.58) — окно фрагмента-таблицы: таблица (склейка табличных чанков) показывается до конца,
     если влезает в table_chars (по умолчанию 2 × max_chars), иначе — окно вокруг найденной строки (Т11: «Итого
     стволов: 106», количества FREGAT LED 58/10/18 в конце ведомостей в окно 3000 знаков от начала не входили)."""
@@ -1387,31 +1386,24 @@ def _format_context(hits: list[dict], limit: int = 8,
         # 3000 символов вместо 900: окно моделей — десятки тысяч токенов, а
         # таблица выбросов со склеенным заголовком в 900 символов не влезала
         is_tab = bool(pl.get("is_table")) or int(h.get("table_chunks") or 0) >= 2 or bool(h.get("wide"))
-        snippet = _center_snippet(h.get("text", "") or "", table_chars if is_tab else max_chars,
-                                  (pl.get("match") or ""), pos=h.get("hit_offset"))
+        win = source_context.window(h, table_chars if is_tab else max_chars)
+        if windows is not None:
+            windows.append(win)
+        snippet = win.prompt
         tag = pl.get("_tag") or ""
-        lines.append(f"[{i}] {('{' + tag + '} ') if tag else ''}(раздел: {sec}; файл: {file}; место: {loc})\n{snippet}")
-        # v0.62 (A-01): выдержка для карточки — из того чанка, чья страница подписана (loc), а не начало склейки
-        # (обычно это предыдущий чанк с предыдущей страницы); текст фрагмента для ИИ (snippet выше) не меняется
-        _own = _own_part_text(h)
-        srcs.append({"n": i, "file": file, "loc": loc, "section": sec, "tag": tag,
+        places = list(dict.fromkeys(p.address.get("loc") or "?" for p in win.parts))
+        note = (" Части по порядку — " + " / ".join(places)) if len(places) > 1 else ""
+        lines.append(f"[{i}] {('{' + tag + '} ') if tag else ''}(раздел: {sec}; файл: {file}; место: {loc}){note}\n{snippet}")
+        central = next((p for p in win.parts if p.own), None)
+        own = central.text if central else ""
+        if central and central.original and own not in central.original:
+            # Повтор шапки сетки был исключён. Не показывать искусственный шов.
+            own = max((t.strip() for t in (h.get("text") or "").splitlines()
+                       if t.strip() and t.strip() in own and central.contains(t.strip())), key=len, default="")
+        srcs.append({"n": i, "file": file, "loc": loc, "section": sec, "tag": tag, **win.central,
                      "score": round(float(h.get("rerank_score", h.get("rrf_score", h.get("score", 0.0)))), 4),
-                     "snippet": _card_excerpt(_own or snippet, pl.get("match") or "")})
+                     "snippet": _card_excerpt(own, " ".join((pl.get("match") or "").split()))})
     return "\n\n".join(lines), srcs
-
-
-def _own_part_text(h: dict) -> str:
-    """v0.62 (A-01): текст самого найденного чанка внутри склейки (часть с id находки) — его страница и стоит в подписи
-    источника. Не склейка / нет частей — «» (выдержка как раньше)."""
-    parts = h.get("parts")
-    if not isinstance(parts, list) or len(parts) < 2:
-        return ""
-    hid = str(h.get("id"))
-    text = h.get("text") or ""
-    for p in parts:
-        if str(p.get("id")) == hid:
-            return text[int(p.get("start") or 0): int(p.get("end") or 0)].strip()
-    return ""
 
 
 def _process(raw: str) -> dict:
@@ -1592,18 +1584,7 @@ def _normalize_answer(data: dict) -> dict:
     c = str(out.get("confidence", "") or "").strip().lower()
     c = _CONF_MAP.get(c, c)
     out["confidence"] = c if c in _CONF_VALUES else ("low" if not out.get("answer") else "medium")
-    us = out.get("used_sources")
-    norm_us: list[int] = []
-    if isinstance(us, list):
-        for x in us:
-            try:
-                norm_us.append(int(x))
-            except (TypeError, ValueError):
-                try:
-                    norm_us.append(int(str(x).strip("[] .")))
-                except ValueError:
-                    pass
-    out["used_sources"] = norm_us
+    out["used_sources"], out["_bad_sources"] = source_context.normalize_numbers(out.get("used_sources"))
     return out
 
 
@@ -2231,21 +2212,45 @@ def _named_app_pages(project: str, retr, remark: str, fname: str, oos_map: dict,
 
 
 def _regroup_pages(h: dict, chunks: list[dict], pages: set) -> dict:
-    """Фрагмент = все чанки того же вида (текст/таблица) на страницах pages, по порядку (v0.58). Приложение-расчёт и
+    """Текст собираем по страницам, таблицу — по подтверждённым продолжениям в пределах pages. Приложение-расчёт и
     лист ведомости читаются страницами: «Дизель» по ДЭС 5501 — стр. 181–182 тома 6.2, а соседи ±1 чанк от шапки расчёта
     не доходили до строки «Qог=…=0.213467» (№34); склейка таблиц ведомости шла через все листы подряд (ВР1…ВР4), и
     лист ВР3 с FREGAT LED 55 — 18 шт в окно не попадал (№66). wide — окно фрагмента как у таблицы."""
     pl = h.get("payload") or {}
-    if pl.get("table_src") == "grid":
+    if pl.get("table_src") == "grid" or h.get("source_conflict"):
         # v0.63 (круг 3, Р2-01): таблица по линиям сетки самодостаточна — поиск уже собрал её целиком (все куски, одна
         # шапка); по страницам к ней приклеились бы все табличные куски страницы и следующей, с шапкой у каждого
         return h
     ci0 = pl.get("chunk_index")
-    is_tab = bool(pl.get("is_table"))
-    sel = sorted((c for c in chunks if c.get("page") in pages and bool(c.get("is_table")) == is_tab and c.get("id")),
-                 key=lambda c: c["chunk_index"])
-    if not sel or ci0 not in {c["chunk_index"] for c in sel}:
+    is_tab = bool(pl.get("is_table", h.get("is_table")))
+    if ci0 is None:
         return h
+    candidates = [c for c in chunks if c.get("page") in pages and bool(c.get("is_table")) == is_tab
+                  and c.get("id") and c.get("chunk_index") is not None and c.get("table_src") != "grid"]
+    own = next((c for c in candidates if c["chunk_index"] == ci0 and c["id"] == h.get("id")), None)
+    if own is None:
+        return dict(h, source_conflict=True) if any(c["chunk_index"] == ci0 for c in candidates) else h
+    keys = ("file", "section", "doc_sha", "version", "raw_sha")
+    page = _hit_page(h)
+    if (any(pl.get(k) and own.get(k) and pl[k] != own[k] for k in keys)
+            or (page is not None and page != own.get("page"))):
+        return dict(h, source_conflict=True)
+    # Старые file_chunks не содержали реквизитов файла. Если они есть, сверяем
+    # именно с записью находки и исключаем куски, у которых реквизиты потеряны.
+    sel = sorted((c for c in candidates if all(c.get(k) == own.get(k) for k in keys)),
+                 key=lambda c: c["chunk_index"])
+    if is_tab and len(sel) > 1:
+        from ..retrieval.hybrid import _neighbors
+        # Повторный отбор страниц не должен вернуть соседнюю таблицу, уже
+        # отброшенную поиском. Сырые табличные находки проверяем тем же способом.
+        file = own.get("file") or pl.get("file") or ""
+        shown = set(h.get("expanded_from") or ())
+        index = {(file, c["chunk_index"]): dict(c, payload=dict(c, page_number=c["page"]))
+                 for c in sel if not shown or c["id"] in shown}
+        if (file, ci0) not in index or index[file, ci0]["id"] != own["id"]:
+            return dict(h, source_conflict=True)
+        want = _neighbors(index, file, ci0, 0, True, set(), set(), by_page=True)
+        sel = [index[file, ci] for ci in sorted(want)]
     parts: list[str] = []
     off = hit_off = 0
     meta: list[dict] = []                    # v0.62 (A-01): части склейки со своими страницами (метаданные)
@@ -2256,8 +2261,11 @@ def _regroup_pages(h: dict, chunks: list[dict], pages: set) -> dict:
             hit_off = off
         parts.append(c.get("text") or "")
         _pg = c.get("page") if isinstance(c.get("page"), int) else None
-        meta.append({"id": c["id"], "page": _pg, "start": off, "end": off + len(parts[-1]),
-                     "loc": (f"стр. {_pg}" + (" (таблица)" if c.get("is_table") else "")) if _pg is not None else ""})
+        address = {k: c[k] for k in (*keys, "page_number", "chunk_index", "is_table", "table_src")
+                   if c.get(k) is not None}
+        fallback = (f"стр. {_pg}" + (" (таблица)" if c.get("is_table") else "")) if _pg is not None else ""
+        meta.append({**address, "id": c["id"], "chunk_id": c["id"], "page": _pg,
+                     "start": off, "end": off + len(parts[-1]), "loc": c.get("loc") or fallback})
         off += len(parts[-1])
     return dict(h, text="\n…\n".join(parts), expanded_from=[c["id"] for c in sel], hit_offset=hit_off, wide=True,
                 table_chunks=len(sel) if is_tab else 0, parts=meta)
@@ -2364,7 +2372,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
     use_mem = bool(cfg.get("memory.enabled", True))
     from ..retrieval.hybrid import _num_setting
     mem_k = _num_setting(cfg, "memory.k", 2, int)
-    jobs, ctx_sources, ctx_sel = [], [], []
+    jobs, ctx_sources = [], []
     for r, hits in zip(remarks, hits_per):
         # v0.58: отбор фрагментов — свой бюджет у тома-адресата, прицельные все, общий поиск ≥ 3 (_select_context)
         _sel = _select_context(hits, _num_setting(cfg, "retrieval.top_k", 8, int),
@@ -2374,11 +2382,11 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                            max_chars=_num_setting(cfg, "retrieval.snippet_chars", 3000, int),
                            table_chars=_num_setting(cfg, "retrieval.table_snippet_chars", 0, int) or None,
                            min_general=_num_setting(cfg, "answers.context_min_general", 3, int))
-        ctx, srcs = _format_context(_sel, limit=len(_sel),
+        windows = []
+        ctx, srcs = _format_context(_sel, limit=len(_sel), windows=windows,
                                     max_chars=_num_setting(cfg, "retrieval.snippet_chars", 3000, int),
                                     table_chars=_num_setting(cfg, "retrieval.table_snippet_chars", 0, int) or None)
-        ctx_sources.append((srcs, hits))
-        ctx_sel.append(_sel)
+        ctx_sources.append((srcs, hits, windows))
         _tv = tv_by_idx.get(len(jobs), [])
         _vb = ""
         if _tv:
@@ -2407,10 +2415,14 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         if len(_tv) == 1:
             from .volumes import pk_of as _pk_of3
             _own_pk = _pk_of3(_tv[0], project)
-        _hits_sheet = [h for h in hits
-                       if (not _own_pk or pk_of(volume_token((h.get("payload") or {}).get("file", "")), project)
+        # Не приписываем числа соседнего листа основному. Служебная подсказка
+        # использует уже отобранные фрагменты с теми же номерами и границами.
+        _hits_sheet = [(card["n"], part) for card, win in zip(srcs, windows)
+                       if not card["tag"].startswith(_TAG_VOL)
+                       for part in win.parts
+                       if (not _own_pk or pk_of(volume_token(part.address.get("file", "")), project)
                            in (None, _own_pk))
-                       and (h.get("payload") or {}).get("file", "") not in set(oos_map.values())]
+                       and part.address.get("file", "") not in set(oos_map.values())]
         _pl_lines = "\n".join(ln for ln in passport.splitlines() if not _own_pk or f"ПК {_own_pk} " in ln) if passport else ""
         _sheet = _data_sheet(_hits_sheet, _pl_lines)
         if _sheet:
@@ -2471,34 +2483,40 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
 
     # 4) сборка ответов + consistency + cascade
     answers = []
-    for idx, (r, (srcs, hits)) in enumerate(zip(remarks, ctx_sources)):
+    for idx, (r, (srcs, hits, windows)) in enumerate(zip(remarks, ctx_sources)):
         res = results[idx]
         data = res.get("result") if res.get("ok") else {}
         data = _normalize_answer(data or {})
-        used = data.get("used_sources") or []
-        matched = [s for s in srcs if s["n"] in set(used)]
-        # НЕ подменяем провенанс: если ИИ не указал использованные фрагменты —
-        # оставляем список пустым и помечаем флагом (раньше молча клеили srcs[:3]
-        # как «источники» — ложная атрибуция, недопустимая для экспертизы).
-        used_sources = matched
-        sources_unverified = not matched
+        used_sources, source_issues = source_context.resolve_sources(data, srcs, windows)
+        if not used_sources and not source_issues and res.get("ok") and data.get("answer"):
+            source_issues.append("ИИ не указал проверяемых источников ответа.")
+        selection_issues = list(source_issues)
+        sources_unverified = not used_sources or bool(source_issues)
 
         answer_text = data.get("answer", "").strip()
         # КОНТРАКТ «БЫЛО» (v0.55): цитата обязана встречаться в томе-адресате;
         # ИИ переставил слова — подставляем дословный фрагмент; нет — «место не
         # подтверждено» (такой ответ не станет заменой в томе)
         from .volumes import verify_was, unsupported_requisites
+        from ..output.docx_writer import _volume_tokens as _vt
         _vh_all = vol_hits_by_idx.get(idx) or {}
         # v0.62, D-16: без «or hits» — «было» сверяется ТОЛЬКО с фрагментами тома ООС; раньше при сбое поиска по тому
         # цитата из чужого документа (ПОС) получала «подтверждено в томе»
-        _pool = [h for hs in _vh_all.values() for h in hs] or [
-            h for h in hits if (h.get("payload") or {}).get("file") in oos_files]
+        _targets = tv_by_idx.get(idx) or list(_vh_all)
+        _named = _vt(data.get("edit_location") or "")
+        if _named:
+            _targets = [tok for tok in (_targets or list(oos_map)) if tok in _named]
+        _pool = [h for tok in _targets for h in _volume_quote_hits(str(tok), _vh_all, oos_map, hits)]
+        if not _targets and not _named:
+            _pool = [h for h in hits if (h.get("payload") or {}).get("file") in oos_files]
         was_verified, was_score = False, 0.0
+        _was_src = {}
         if (data.get("edit_was") or "").strip():
             vw = verify_was(data["edit_was"], _pool)
             was_verified, was_score = vw["verified"], vw["score"]
             if vw["verified"] and vw["quote"]:
                 data["edit_was"] = vw["quote"]
+                _was_src = vw.get("source") or {}
             elif not vw["verified"]:
                 data["edit_was_unverified"] = data["edit_was"]
                 data["edit_was"] = ""
@@ -2509,27 +2527,35 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                 continue
             _e = {k: _as_text(_ed.get(k)) for k in ("edit_location", "edit_was", "edit_shall")}
             if _e["edit_was"]:
-                _vw = verify_was(_e["edit_was"], _vh_all.get(str(_tok)) or _pool)
+                _vol_pool = _volume_quote_hits(str(_tok), _vh_all, oos_map, hits)
+                _ed_volumes = _vt(_e["edit_location"])
+                if _ed_volumes and str(_tok) not in _ed_volumes:
+                    _vol_pool = []
+                _vw = verify_was(_e["edit_was"], _vol_pool)
                 if _vw["verified"] and _vw["quote"]:
                     _e["edit_was"] = _vw["quote"]
                     _e["was_verified"] = True
+                    _e["edit_was_src"] = _vw.get("source") or {}
                 else:
                     _e["edit_was_unverified"] = _e["edit_was"]
                     _e["edit_was"] = ""
                     _e["was_verified"] = False
             clean_vol_edits[str(_tok)] = _e
-        # общее замечание: верхние поля правки пустые, а правки по томам есть —
-        # берём первый том как «лицо» ответа (экспорт таблиц, старые сценарии)
+        # Верхняя правка должна соответствовать указанному тому и найденному
+        # «было». Первый том остаётся запасным только при отсутствии адреса.
         if clean_vol_edits and not (data.get("edit_shall") or "").strip():
-            _first = next(iter(clean_vol_edits.values()))
-            data["edit_shall"] = _first.get("edit_shall", "")
-            data["edit_location"] = data.get("edit_location") or _first.get("edit_location", "")
-            if not (data.get("edit_was") or "").strip() and _first.get("edit_was"):
-                data["edit_was"] = _first["edit_was"]
-                was_verified = bool(_first.get("was_verified"))
+            _first = next((ed for tok, ed in clean_vol_edits.items()
+                           if (not _named or tok in _named) and
+                           (not _was_src.get("file") or oos_map.get(tok) == _was_src["file"])), None)
+            if _first:
+                data["edit_shall"] = _first.get("edit_shall", "")
+                data["edit_location"] = data.get("edit_location") or _first.get("edit_location", "")
+                if not (data.get("edit_was") or "").strip() and _first.get("edit_was"):
+                    data["edit_was"] = _first["edit_was"]
+                    was_verified = bool(_first.get("was_verified"))
+                    _was_src = _first.get("edit_was_src") or {}
         # «где править» указывает на ЧУЖОЙ том (ПОС/ТКР вместо тома ООС) —
         # правка не может лечь в том-адресат (проверка 15.09: «Том 5.1.3, п. 24»)
-        from ..output.docx_writer import _volume_tokens as _vt
         _loc_vols = _vt(data.get("edit_location") or "")
         _tv_set = set(tv_by_idx.get(idx, []))
         location_mismatch = bool(_loc_vols and _tv_set and not (_loc_vols & _tv_set))
@@ -2538,10 +2564,11 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         _oos_files = set(oos_map.values())
         # v0.58: приложение тома, НАЗВАННОЕ в адресе замечания как данные («согласно данным расчёта … (приложение
         # 3.1)»), — источник значений для «стало» (Qог из прил. 3.1 в таблицу прил. 4.2, №12/34/57), не «текст с ошибкой»
-        _ctx_full = "\n".join((h.get("text") or "") for h in hits
-                              if _tag(h).startswith(_TAG_APP) or (
-                                  not _tag(h).startswith(_TAG_VOL)
-                                  and (h.get("payload") or {}).get("file", "") not in _oos_files)) \
+        _ctx_full = "\n".join(source_context.read_quantity(part.text)
+                              for card, win in zip(srcs, windows) for part in win.parts
+                              if card["tag"].startswith(_TAG_APP) or (
+                                  not card["tag"].startswith(_TAG_VOL)
+                                  and part.address.get("file", "") not in _oos_files)) \
             + "\n" + passport
         from .volumes import requisite_pools     # v0.63 (B, п. 3): и база проекта, и том-адресат — свидетели реквизита
         # v0.63, круг 7: сбой защитной проверки при получении ответа — не «чисто» и не потеря всей пачки ответов: ответ
@@ -2648,29 +2675,29 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             _from_remark = location_from_remark(r.text)
             _tv0 = (tv_by_idx.get(idx) or [""])[0]
             data["edit_location"] = (f"Том {_tv0}, " if _tv0 else "") + (_from_remark or "место уточнить")
-        if was_verified:
-            _src = _locate_in_hits(data.get("edit_was", ""), _pool) or {}     # v0.62, D-16: страница — из тома
-            if _src.get("loc") and _src["loc"] not in (data.get("edit_location") or ""):
-                # v0.62 (A-04): страница — именно цитаты «было», а не таблицы/пункта, названных перед ней
-                data["edit_location"] = (data.get("edit_location") or "").rstrip(" ;") + " " + was_page_note(
-                    data.get("edit_location") or "", _src)
+        # Один результат для подписи и карточки. У старой склейки без границ
+        # loc может быть адресом соседней страницы, в «где» его не добавляем.
+        data["edit_location"] = _with_was_page(data.get("edit_location") or "", _was_src)
         # МЕСТО ПРАВКИ ПРОТИВ АДРЕСА ЗАМЕЧАНИЯ (v0.58; Т9/Т11: сверялся только номер тома) — пункт/таблица/приложение/
         # страница «где править» против адреса замечания; причина — в location_mismatch_reason
         location_item_why = _location_item_reason(project, {
             "remark": r.text, "edit_location": data.get("edit_location", ""), "target_volumes": tv_by_idx.get(idx, []),
             "volume_edits": clean_vol_edits})
-        # источник для consistency = ТЕ ЖЕ фрагменты, что ушли модели в контекст
-        # (раньше hits[:5] при контексте top_k=8 — сущности из фрагментов 6-8 давали
-        # ложные «unsupported_refs»). Плюс текст самого замечания: норматив,
-        # процитированный экспертом, — легитимная ссылка, а не «выдумка» ответа.
-        src_text = "\n".join((h.get("text") or "") for h in ctx_sel[idx])
-        cons = compare(src_text + "\n" + (r.text or ""),
-                       answer_text + " " + data.get("correction", ""))
+        # Само присутствие числа в соседнем фрагменте ещё не обосновывает
+        # его ссылкой. Содержимое замечания допустимо для проверки реквизитов.
+        src_text = "\n|\n".join(source_context.comparable(source["snippet"]) for source in used_sources)
+        if used_sources:
+            source_issues.extend(source_context.check_values(
+                used_sources, answer_text, data.get("correction", ""), _shall, clean_vol_edits,
+                _oos_files, r.text or ""))
+            sources_unverified = bool(source_issues)
+        cons = compare(src_text + "\n" + source_context.comparable(r.text or ""),
+                       source_context.comparable(answer_text + " " + data.get("correction", "")))
 
         # СЛАБАЯ ОПОРА НА ИСТОЧНИКИ (по итогам dex-ревью): для замечаний экспертизы
         # ответ «от себя» недопустим. Если retrieval НИЧЕГО не нашёл в ПД — помечаем
         # ответ, чтобы инженер проверил вручную (галлюцинация вероятна).
-        low_support = not hits or not used_sources
+        low_support = not hits or sources_unverified
         # ГЕЙТ ДОСТОВЕРНОСТИ: выдуманные нормативы/ЗВ/техника (consistency.issues)
         # или отсутствие опоры → принудительно снижаем confidence и помечаем.
         unsupported_refs = bool(cons.get("issues"))
@@ -2716,7 +2743,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             "edit_shall": data.get("edit_shall", ""),
             # ГДЕ НАЙДЕНО «БЫЛО» (ТЗ 08.09: «как было — том, страница, текст
             # страницы»): фрагмент контекста, в котором цитата действительно есть
-            "edit_was_src": _locate_in_hits(data.get("edit_was", ""), _pool) or {},   # v0.62, D-16: из тома
+            "edit_was_src": _was_src,
             "edit_was_unverified": data.get("edit_was_unverified", ""),
             "was_verified": was_verified,
             "was_score": was_score,
@@ -2746,6 +2773,9 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             "sources": used_sources,
             "retrieved_sources": srcs,          # что реально нашёл поиск (прозрачность)
             "sources_unverified": sources_unverified,
+            "source_issues": source_issues,
+            "source_selection_issues": selection_issues,
+            "source_target_files": sorted(_oos_files),
             "unsupported_refs": unsupported_refs,
             "low_support": low_support,
             "consistency": cons,
@@ -3058,46 +3088,114 @@ def _memorize(project: str, data: dict, number: str) -> None:
         pass
 
 
+def _volume_quote_hits(token, by_volume, files, hits):
+    """В отсутствие прицельного результата допустим поиск только в том же файле."""
+    direct = by_volume.get(token) or []
+    filename = files.get(token)
+    if not filename:
+        return direct
+    return [h for h in (direct or hits) if (h.get("payload") or {}).get("file") == filename]
+
+
+def _with_was_page(location, source):
+    """В новом ответе отметка страницы цитаты принадлежит только проверке."""
+    location = re.sub(r"\s*\(\s*«было»:\s*(?:том\s+[\d.]+,\s*)?стр\.\s*\d+(?:[–-]\d+)?"
+                      r"(?:\s*\(таблица\))?\s*\)", "", location, flags=re.I)
+    if not source.get("page_ok") or not source.get("loc"):
+        return location
+    if re.search(re.escape(source["loc"]) + r"(?!\d)", location):
+        return location
+    return (location.rstrip(" ;") + " " + was_page_note(location, source)).strip()
+
+
+def _quote_windows(h: dict):
+    """Текст поиска с границами исходных частей в тех же координатах.
+
+    У обычных соседей разделитель «…», у строк сетки перевод строки
+    или пробел. Только служебный шов между частями можно пропустить.
+    """
+    raw = h.get("text") or (h.get("payload") or {}).get("text") or ""
+    parts = h.get("parts")
+    if not parts:
+        yield " ".join(raw.split()), []
+        return
+    if not isinstance(parts, list):
+        return
+    previous = 0
+    pieces = []
+    for part in parts:
+        if not isinstance(part, dict):
+            return
+        start, end = part.get("start"), part.get("end")
+        if type(start) is not int or type(end) is not int or not previous <= start < end <= len(raw):
+            return
+        gap = raw[previous:start].strip()
+        piece = " ".join(raw[start:end].split())
+        if not piece or gap not in ("", "…"):
+            return
+        pieces.append((gap, piece, part))
+        previous = end
+    for keep in ([True, False] if any(gap for gap, _, _ in pieces) else [True]):
+        words, spans = [], []
+        offset = 0
+        for gap, piece, part in pieces:
+            if keep and gap:
+                words.append(gap)
+                offset += len(gap) + 1
+            words.append(piece)
+            spans.append((offset, offset + len(piece), part))
+            offset += len(piece) + 1
+        yield " ".join(words), spans
+
+
 def _locate_in_hits(text: str, hits: list[dict], limit: int = 8) -> dict | None:
-    """В каком фрагменте контекста встречается цитата «было»: файл, место,
-    выдержка страницы вокруг найденного. Точное вхождение — 1.0; иначе доля
-    совпавших значимых слов (порог 0.5)."""
-    import re as _re
-    t = _re.sub(r"\s+", " ", (text or "")).strip().lower()
+    """Единственное подтверждённое место полной цитаты «было» во всём пуле тома.
+
+    limit оставлен для прежних вызовов. Ограничение первых восьми теряло
+    точную цитату или её повтор на другой странице.
+    """
+    from .volumes import _was_break, _was_values
+    phrase = " ".join((text or "").split())
+    t = phrase.lower()
     if len(t) < 12:
         return None
-    words = set(_re.findall(r"[а-яёa-z0-9]{4,}", t))
-    best, best_score, best_pos = None, 0.0, 0
-    for h in hits[:limit]:
-        ht = _re.sub(r"\s+", " ", (h.get("text") or ""))
-        htl = ht.lower()
-        pos = htl.find(t[:80])
-        if pos >= 0:
-            score = 1.0
-        else:
-            hw = set(_re.findall(r"[а-яёa-z0-9]{4,}", htl))
-            score = len(words & hw) / max(1, len(words))
-            first = next((w for w in _re.findall(r"[а-яёa-z0-9]{4,}", t) if w in hw), "")
-            pos = htl.find(first) if first else 0
-        if score > best_score:
-            best, best_score, best_pos = h, score, max(0, pos)
-    if not best or best_score < 0.5:
-        return None
-    pl = best.get("payload") or {}
-    ht = _re.sub(r"\s+", " ", (best.get("text") or ""))
-    lo = max(0, best_pos - 160)
-    out = {"file": pl.get("file", ""), "loc": pl.get("loc", ""),
-           "section": pl.get("section", ""), "score": round(best_score, 2),
-           "snippet": ht[lo:lo + 600]}
-    # v0.62 (A-01): находка — склейка соседних чанков (часто с соседних страниц), а подписана страницей найденного
-    # чанка: место цитаты — у той части склейки, где стоит её начало (№50: «стр. 94» при цитате на стр. 95)
-    if best_score >= 1.0:
-        loc, ok = _part_loc(best, ht, best_pos, t)
-        if loc:
-            out["loc"] = loc
-        if ok:
-            out["page_ok"] = True
-    return out
+    matches, hints = {}, {}
+    values = _was_values(phrase)
+    for h in hits:
+        if h.get("source_conflict"):
+            continue
+        pl = h.get("payload") or {}
+        for ht, spans in _quote_windows(h):
+            folded = ht.lower()
+            pos = folded.find(t)
+            located = False
+            while pos >= 0:
+                end = pos + len(t)
+                # У сетки удалённая шапка искусственно сближает числа из
+                # названия и строки. Их границы проверяем по original_text.
+                if all(not _was_break(ht, edge) or any(
+                        lo <= point < hi and part.get("original_text") for lo, hi, part in spans)
+                       for edge, point in ((pos, pos), (end, end-1))):
+                    loc, ok = _part_loc(h, ht, pos, t, spans=spans)
+                    if (ok or (not h.get("parts") and h.get("expanded_from"))) and _was_values(ht[pos:end]) == values:
+                        if located:
+                            return None  # Несколько разных мест внутри одного окна.
+                        located = True
+                        excerpt_end = min(pos + 600, end)
+                        while pos < excerpt_end < end and _was_break(ht, excerpt_end):
+                            excerpt_end -= 1
+                        out = {"file": pl.get("file", ""), "loc": loc or pl.get("loc", ""),
+                               "section": pl.get("section", ""), "score": 1.0,
+                               "snippet": ht[pos:excerpt_end].rstrip()}
+                        if ok:
+                            out["page_ok"] = True
+                        key = (out["file"], out["loc"], pl.get("doc_sha"))
+                        (matches if ok else hints)[key] = out
+                        if len(matches) > 1:
+                            return None
+                pos = folded.find(t, pos + 1)
+    found = matches or hints
+    return next(iter(found.values())) if len(found) == 1 else None
 
 
 # v0.62 (A-04): образец вида адреса в подсказке ИИ — не адрес; ИИ, переписавший его, адреса не назвал
@@ -3112,40 +3210,53 @@ def was_page_note(loc: str, src: dict) -> str:
     return was_note(loc, src)
 
 
-def _part_loc(h: dict, ht: str, pos: int, t: str) -> tuple[str, bool]:
-    """v0.62 (A-01): (место цитаты, проверено ли) для точного вхождения цитаты t в находку h: ht — текст находки с
-    одиночными пробелами, pos — начало цитаты в нём. Находка без склейки — её собственное место (проверено). Склейка с
-    частями (hybrid.expand_hits / _regroup_pages → parts) — место той части, где стоит начало цитаты; цитата переходит в
-    следующую часть с другой страницей — «стр. 94–95». Склейка без частей (старые данные) — («», False): как раньше."""
+def _part_loc(h: dict, ht: str, pos: int, t: str, *, spans=None) -> tuple[str, bool]:
+    """Страница или диапазон фактических частей, полностью покрывающих цитату."""
+    from .volumes import _exact_was
     pl = h.get("payload") or {}
-    parts = h.get("parts")
-    if not isinstance(parts, list) or not parts:
-        return ("", False) if h.get("expanded_from") else (str(pl.get("loc") or ""), True)
-    text = h.get("text") or ""
-    # границы частей в тексте с одиночными пробелами: длины частей (без крайних пробелов) + разделитель « … »
-    bounds: list[int] = []
-    acc = 0
-    for k, p in enumerate(parts):
-        bounds.append(acc)
-        seg = re.sub(r"\s+", " ", text[int(p.get("start") or 0): int(p.get("end") or 0)]).strip()
-        acc += len(seg) + len(" … ")
-
-    def _at(x: int) -> dict:
-        k = 0
-        for i, b in enumerate(bounds):
-            if x >= b:
-                k = i
-        return parts[k]
-    a = _at(pos)
-    loc = str(a.get("loc") or pl.get("loc") or "")
-    tail = t[-60:]
-    e = ht.lower().find(tail, pos) if len(t) > 80 else pos
-    if e >= 0 and abs((e + len(tail)) - (pos + len(t))) <= max(20, len(t) // 10):
-        b = _at(e + len(tail) - 1)
-        pa, pb = a.get("page"), b.get("page")
-        if isinstance(pa, int) and isinstance(pb, int) and pb > pa:
-            loc = f"стр. {pa}–{pb}"
-    return loc, True
+    end = pos + len(t)
+    if not t or pos < 0 or ht[pos:end].lower() != t.lower():
+        return "", False
+    if not h.get("parts"):
+        loc = str(pl.get("loc") or "")
+        return ("", False) if h.get("expanded_from") else (loc, bool(loc and pl.get("file")))
+    if spans is None:
+        spans = next((ranges for original, ranges in _quote_windows(h) if ht == original), [])
+    covered = [(lo, hi, part) for lo, hi, part in spans if lo < end and hi > pos]
+    if not covered or covered[0][0] > pos or covered[-1][1] < end or not pl.get("file"):
+        return "", False
+    if len(covered) > 1 and pl.get("is_table") and pl.get("table_src") != "grid":
+        # У соседних табличных страниц без идентификатора общей сетки
+        # совпадение через шов могло соединить название с чужой строкой.
+        return "", False
+    pages = []
+    prev = None
+    for lo, hi, part in covered:
+        if (not part.get("loc") or any(part.get(k) and pl.get(k) and part[k] != pl[k]
+                                       for k in ("file", "doc_sha"))):
+            return "", False
+        if "original_text" in part:
+            # У сетки между названием и строкой могла быть убрана шапка.
+            # Не подтверждаем фразу, которой не было в исходной части.
+            original = " ".join((part["original_text"] or "").split()).lower()
+            segment = ht[max(lo, pos):min(hi, end)].lower()
+            if not _exact_was(segment, original):
+                return "", False
+        page = part.get("page")
+        if not isinstance(page, int):
+            page = _hit_page({"payload": part})
+        ci = part.get("chunk_index")
+        if ci is not None and type(ci) is not int:
+            return "", False
+        if prev is not None and ci is not None and ci != prev + 1:
+            return "", False
+        if pages and (page is None or pages[-1] is None or page - pages[-1] not in (0, 1)):
+            return "", False
+        prev = ci
+        pages.append(page)
+    if pages[0] != pages[-1]:
+        return f"стр. {pages[0]}–{pages[-1]}", True
+    return str(covered[0][2]["loc"]), True
 
 
 _EDIT_FIELDS = ("answer", "correction", "edit_location", "edit_was", "edit_shall",
@@ -3177,9 +3288,9 @@ def answer_by_number(data: dict, number: str) -> dict:
 def _accept_placement(project: str, number: str, volume: str, text: str, mode: str, heading: str) -> dict:
     data = load_answers(project)
     a = answer_by_number(data, number)
-    if "source_history" in a:
+    if "source_history" in a or a.get("source_issues"):
         if a.get("status") not in ("accepted", "edited"):
-            raise ValueError(f"№{number}. После замены ссылки сначала примите ответ отдельно.")
+            raise ValueError(f"№{number}. Сначала проверьте ссылки и примите ответ отдельно.")
         from ..output.source_review import require_current_sources
         require_current_sources(project, [a])
     if a.get("status") == "proposed":
@@ -3253,6 +3364,7 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     # заполнить предложение с needs_ai без ошибки генерации. В интерфейсе
     # и CLI такие замены проходят отдельное согласование.
     was_draft = (a.get("status") == "draft" or "source_history" in a or bool(a.get("error"))
+                 or "source_selection_issues" in a or bool(a.get("source_issues"))
                  or (renew_approval and bool(a.get("needs_ai"))))
     if force_changes:
         if any(not isinstance(tok, str) or not tok.strip() or type(on) is not bool
@@ -3423,6 +3535,7 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
             print(f"[m4] перепроверка пометок №{number} после правки не выполнена: {ex}", flush=True)
             warnings.append(f"пометки ответа не перепроверены после правки (сбой: {str(ex)[:120]}) — нажмите "
                             f"«🔎 Проверить размещение правок»")
+    source_context.refresh(a)
     if renew_approval and (a.get("flags_stale") or a.get("checks_failed")):
         a["status"] = "draft"
     if a["status"] == "draft" and not pending:

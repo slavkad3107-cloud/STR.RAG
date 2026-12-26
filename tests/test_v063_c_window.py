@@ -30,10 +30,14 @@ def test_two_cells_stay_two_cells():
 def test_one_cell_and_not_verbatim_cell():
     r = _quote("Отходы синтетические тестовые первой строки", STAMP + TABLE + AFTER)
     assert r["quote"] == "Отходы синтетические тестовые первой строки"
-    # цитата не дословна (код с опечаткой в последнем знаке): фрагмент — те же строки тома, без шапки и штампа
+    # 0.71. Различие последней цифры ФККО меняет код. Прежде такая строка
+    # автоматически подменяла исходное «было». Показываем её только как
+    # вариант для сверки, по-прежнему без шапки и штампа.
     r2 = _quote("Отходы синтетические тестовые первой строки 4 06 110 01 31 2", STAMP + TABLE + AFTER)
-    assert r2["verified"] and r2["score"] < 1.0
-    assert r2["quote"] == "Отходы синтетические тестовые первой строки\n4 06 110 01 31 3"
+    assert not r2["verified"] and r2["score"] < 1.0 and not r2["quote"]
+    assert r2["candidate"] == "Отходы синтетические тестовые первой строки\n4 06 110 01 31 3"
+    same = _quote("Отходы синтетические тестовые первой строки 4 06 110 01 31 3", STAMP + TABLE + AFTER)
+    assert same["verified"] and same["quote"] == r2["candidate"]
 
 
 def test_prose_sentence_wrapped_over_lines_stays_whole():
