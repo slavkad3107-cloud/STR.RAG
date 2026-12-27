@@ -523,6 +523,7 @@ async function switchProject() {
   P = next; localStorage.setItem("strrag_prj", P);
   resetAnswerView();
   remarksPath = "";
+  upRemarks.latest = null;
   window._placeWarn = ""; window._placeMissing = {};                    // проверка R_D, R-D-06: предупреждения размещения — от прежнего объекта
   window._reidx = null;                                                  // v0.63: отказ переиндексации — тоже от прежнего объекта
   await refreshHeader();
@@ -566,6 +567,7 @@ async function reloadProjects(selectName) {
   resetAnswerView();
   $("prj").value = P; localStorage.setItem("strrag_prj", P);
   remarksPath = "";
+  upRemarks.latest = null;
   window._ans=[]; window._placement={}; window._upReport=""; window._reidx=null; window._info=null;
   window._placeWarn = ""; window._placeMissing = {};                    // проверка R_D, R-D-06
   await refreshHeader(); showTab(0);
@@ -1354,7 +1356,8 @@ async function renderAnswers(number, preview) {
     <button class="sec" onclick="$('remInp').click()">📄 Файл замечаний…</button>
     <input type="file" id="remInp" hidden onchange="upRemarks(this.files[0])">
     <span class="msg" id="remName">${remarksPath ? "файл: " + esc(remarksPath.split(/[\\/]/).pop()) :
-      ((window._info||{}).remarks||[]).length ? "ранее загружено: " + esc((window._info.remarks||[]).join(", ")) : "файл не выбран"}</span><br>
+      remarksPath === null ? "Дождитесь загрузки или выберите файл заново." :
+      ((window._info||{}).remarks||[]).length ? "последний файл: " + esc(window._info.remarks[0]) : "файл не выбран"}</span><br>
     <button class="act" onclick="ansCtl('start')">① Найти ответы (фоном)</button>
     <button class="sec" onclick="ansCtl('stop')" title="после текущего пакета, всё готовое сохранится">⏹ Стоп</button>
     <button class="sec" onclick="ansCtl('stop', true)" title="немедленно: текущий пакет не сохранится">✋ Прервать</button>
@@ -3364,14 +3367,29 @@ async function checkPlacement() {
 }
 async function upRemarks(f) {
   if (!f) return;
+  const project=P, request={};
+  upRemarks.latest=request;
+  remarksPath=null;
+  const active=()=>P===project && upRemarks.latest===request;
+  const label=t=>{ if ($("remName")) $("remName").textContent=t; };
+  label("Загружаю файл…");
+  if ($("remInp")) $("remInp").value="";
   try {
-    const r = await apiRaw("remarks_upload", {name: encodeURIComponent(f.name)}, f);
+    const r = await apiRaw("remarks_upload", {project, name: encodeURIComponent(f.name)}, f);
+    if (!active()) return;
     remarksPath = r.path;
-    $("remName").textContent = "файл: " + r.name;
+    label("файл: " + r.name);
     toast("Файл замечаний загружен.");
-  } catch (e) { err(e); }
+  } catch (e) {
+    if (!active()) return;
+    label("Не удалось загрузить. Выберите файл заново.");
+    err(e);
+  }
 }
 async function ansCtl(action, hard) {
+  if (action==="start" && remarksPath===null)
+    return toast("Дождитесь загрузки или выберите файл замечаний заново.",true);
+  if (action==="start" && !answerCanLeave()) return;
   if (hard && !confirm("Прервать немедленно? Текущий пакет ответов не сохранится.")) return;
   try {
     const r = await api("answers_ctl", {project: P, action, hard: !!hard, remarks_path: remarksPath});

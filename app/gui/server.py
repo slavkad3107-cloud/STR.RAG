@@ -208,7 +208,8 @@ def api_info(q, body):
     except Exception:  # noqa: BLE001
         pass
     rd = project_paths(p)["remarks_dir"]
-    remarks = sorted(f.name for f in rd.iterdir() if f.is_file()) if rd.exists() else []
+    from pmoos.ingest.remark_files import versions
+    remarks = [f.name for f in versions(rd)]
     # текущая единая модель — свежая при каждом обновлении шапки (health может
     # автоматически переключить провайдера при исчерпанном лимите)
     cfg = _cfg()
@@ -465,10 +466,9 @@ def api_scan(q, body):
 def api_remarks_upload(q, body_bytes):
     from pmoos.paths import project_paths
     name = Path(urllib.parse.unquote(q.get("name", "замечания.docx"))).name
+    from pmoos.ingest.remark_files import save_version
     rd = project_paths(q["project"])["remarks_dir"]
-    rd.mkdir(parents=True, exist_ok=True)
-    dest = rd / re.sub(r'[<>:"|?*]', "_", name)
-    dest.write_bytes(body_bytes)
+    dest = save_version(rd, re.sub(r'[<>:"|?*]', "_", name), body_bytes)
     return {"path": str(dest), "name": dest.name}
 
 
@@ -478,16 +478,10 @@ def api_answers_ctl(q, body):
     if action == "start":
         from pmoos.projects import require_no_leftover
         require_no_leftover(p)                  # v0.63, D-14: не отвечать по документам удалённого объекта
-        rp = body.get("remarks_path") or None
-        if not rp:
-            # после F5 браузер теряет выбор — берём СВЕЖАЙШИЙ файл замечаний
-            from pmoos.paths import project_paths
-            rd = project_paths(p)["remarks_dir"]
-            cand = sorted((f for f in rd.iterdir() if f.is_file()),
-                          key=lambda f: f.stat().st_mtime,
-                          reverse=True) if rd.exists() else []
-            if cand:
-                rp = str(cand[0])
+        from pmoos.paths import project_paths
+        from pmoos.ingest.remark_files import current_file
+        selected = current_file(project_paths(p)["remarks_dir"], body.get("remarks_path"))
+        rp = str(selected) if selected else None
         pid = B.start_answers_background(p, object_type=_ot(p), remarks_path=rp)
         if not pid:   # D-08: процесс не запустился — причина, а не «Уже идёт.»
             st0 = B.read_answers_state(p)

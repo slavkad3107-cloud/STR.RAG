@@ -43,36 +43,31 @@ def _hash(path):
 
 
 def _remark_files(paths):
-    directory = paths["remarks_dir"]
-    check_directory(directory)
-    if not directory.exists():
-        return []
-    files = [f for f in directory.iterdir() if f.is_file() and not f.name.startswith("~$")]
-    return sorted(files, key=lambda f: (f.stat().st_mtime_ns, f.name), reverse=True)
+    from ..ingest.remark_files import versions
+    return versions(paths["remarks_dir"])
 
 
 def _check_requirements(paths, data):
     """Старые табличные задания читаем локально, без ИИ и запуска Word."""
-    from ..ingest.remarks import _remarks_from_rows, _docx_tables_rows, _xlsx_rows
+    from ..ingest.remarks import table_remarks
     files = _remark_files(paths)
     expected = data.get("remarks_file")
     if expected:
         if not files or expected != {"name": files[0].name, "sha256": _hash(files[0])}:
             raise ValueError("Файл замечаний изменился или недоступен. Обновите ответы и сформируйте раздел.")
-        return
     if not files:
         return
     path = files[0]
     try:
-        if path.suffix.lower() == ".docx":
-            rows = max((_remarks_from_rows(r) for r in _docx_tables_rows(path)), key=len, default=[])
-        elif path.suffix.lower() in (".xlsx", ".xlsm"):
-            rows = _remarks_from_rows(_xlsx_rows(path))
-        else:
-            rows = []
+        # Даже при той же сумме старый импорт мог взять графу с ответами.
+        rows = table_remarks(path)
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError("Не удалось прочитать файл замечаний. Проверьте его и обновите ответы.") from exc
     if not rows:
+        if expected:  # Нет табличного разбора. Не вызываем ни Word, ни модель.
+            return
         raise ValueError("Старый список не привязан к файлу замечаний. Обновите ответы и сформируйте раздел.")
     if [(str(r.number), r.text.split()) for r in rows] != [
             (str(a.get("number")), (a.get("remark") or "").split()) for a in data["answers"]]:

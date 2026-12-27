@@ -65,11 +65,9 @@ def fetch_to(url: str, dest_dir: Path, *, default_stem: str = "файл_по_с�
     name = Path(str(name).replace("\\", "/")).name
     name = re.sub(r'[<>:"|?*]', "_", name).strip() or f"{default_stem}.bin"
     dest_dir.mkdir(parents=True, exist_ok=True)
-    out = dest_dir / name
-    out.write_bytes(r.content)
-    if out.stat().st_size < 64:
-        size = out.stat().st_size
-        out.unlink(missing_ok=True)   # огрызок не оставляем в проекте (ревью)
+    if len(r.content) < 64:
+        size = len(r.content)
         raise RuntimeError(f"скачан подозрительно маленький файл ({size} байт) — "
                            f"проверьте доступ по ссылке.")
-    return out
+    from .remark_files import save_version
+    return save_version(dest_dir, name, r.content)

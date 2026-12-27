@@ -24,65 +24,43 @@ class Remark:
         return asdict(self)
 
 
-_HEADER_HINTS = ("замечан", "п/п", "№", "номер", "содержан", "текст")
-
-
-def _looks_like_header(cells: list[str]) -> bool:
-    joined = " ".join(c.lower() for c in cells)
-    return any(h in joined for h in _HEADER_HINTS)
+def unique_numbers(remarks: list[Remark]) -> list[Remark]:
+    """Резервируем настоящие номера до добавления суффиксов при дублях."""
+    reserved = {str(r.number).strip() for r in remarks}
+    if "" in reserved:
+        raise ValueError("Есть замечание без номера. Проверьте нумерацию.")
+    count: dict[str, int] = {}
+    for r in remarks:
+        key = str(r.number).strip()
+        n = count.get(key, 0) + 1
+        if n > 1:
+            while f"{key}.{n}" in reserved:
+                n += 1
+            r.number = f"{key}.{n}"
+            reserved.add(r.number)
+        else:
+            r.number = key
+        count[key] = n
+    return remarks
 
 
 def _remarks_from_rows(rows: list[list[str]]) -> list[Remark]:
-    """Из строк таблицы: номер — первый короткий числовой столбец, текст —
-    самый «длинный» столбец."""
-    rows = [r for r in rows if any((c or "").strip() for c in r)]
-    if not rows:
+    from .remark_tables import Table, parse_tables
+    return unique_numbers([Remark(*r) for r in parse_tables([Table("Таблица", rows)])])
+
+
+def table_remarks(path: Path) -> list[Remark]:
+    """Общий локальный разбор для приёма и сверки перед выдачей."""
+    from .remark_tables import parse_tables, read_tables
+    if path.suffix.lower() not in {".docx", ".xlsx", ".xlsm"} or _is_ole(path):
         return []
-    start = 1 if _looks_like_header(rows[0]) else 0
-    body = rows[start:]
-    if not body:
-        return []
-    ncols = max(len(r) for r in body)
-    # индекс столбца с самым длинным средним текстом = текст замечания
-    avg_len = [0.0] * ncols
-    for r in body:
-        for i in range(ncols):
-            if i < len(r):
-                avg_len[i] += len(r[i] or "")
-    text_col = max(range(ncols), key=lambda i: avg_len[i])
-    out: list[Remark] = []
-    for i, r in enumerate(body, start=1):
-        text = (r[text_col] if text_col < len(r) else "").strip()
-        if len(text) < 8:
-            continue
-        # номер: первый столбец, если он короткий/числовой, иначе порядковый
-        num = ""
-        if r and r[0] and text_col != 0:
-            cand = r[0].strip()
-            if len(cand) <= 12:
-                num = cand
-        out.append(Remark(number=num or str(i), text=text))
-    return out
-
-
-def _docx_tables_rows(path: Path) -> list[list[list[str]]]:
-    import docx
-    d = docx.Document(str(path))
-    tables = []
-    for t in d.tables:
-        rows = [[(c.text or "").strip() for c in row.cells] for row in t.rows]
-        tables.append(rows)
-    return tables
-
-
-def _xlsx_rows(path: Path) -> list[list[str]]:
-    import openpyxl
-    wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
-    ws = wb.active
-    rows = [[("" if c is None else str(c)) for c in row]
-            for row in ws.iter_rows(values_only=True)]
-    wb.close()
-    return rows
+    tables = read_tables(path)
+    rows = parse_tables(tables)
+    if not rows and (path.suffix.lower() != ".docx" or any(
+            len(t.rows) > 1 and any(len(row) > 1 for row in t.rows) for t in tables)):
+        raise ValueError("Не удалось определить графу замечаний. Укажите в копии файла "
+                         "заголовки «№» и «Замечание».")
+    return unique_numbers([Remark(*r) for r in rows])
 
 
 def _ai_extract(text: str, cfg: Config) -> list[Remark]:
@@ -113,12 +91,8 @@ def _is_ole(path: Path) -> bool:
         return False
 
 
-def _convert_doc_with_word(path: Path) -> Path:
-    """Старый бинарный .doc → .docx через установленный Microsoft Word (COM).
-    Возвращает путь к сконвертированному файлу (рядом, *.converted.docx)."""
-    out = path.with_suffix(".converted.docx")
-    if out.exists() and out.stat().st_size > 0:
-        return out
+def _convert_doc_with_word(path: Path, out: Path) -> Path:
+    """Старый .doc. Отдельная временная копия только на время чтения."""
     try:
         import win32com.client  # pywin32 уже стоит на Windows (зависимость qdrant)
     except Exception as e:  # noqa: BLE001
@@ -128,9 +102,10 @@ def _convert_doc_with_word(path: Path) -> Path:
             f"пересохраните как .docx, затем загрузите заново.") from e
     word = None
     try:
-        word = win32com.client.Dispatch("Word.Application")
+        word = win32com.client.DispatchEx("Word.Application")
         word.Visible = False
-        doc = word.Documents.Open(str(path))
+        word.AutomationSecurity = 3
+        doc = word.Documents.Open(str(path), ReadOnly=True, AddToRecentFiles=False)
         doc.SaveAs2(str(out), FileFormat=16)  # 16 = wdFormatXMLDocument (.docx)
         doc.Close(False)
     except Exception as e:  # noqa: BLE001
@@ -152,19 +127,15 @@ def load_remarks(path: Path, cfg: Config) -> list[Remark]:
     ext = path.suffix.lower()
     # старый бинарный .doc (или .doc, переименованный в .docx) → конвертация через Word
     if ext == ".doc" or (ext == ".docx" and _is_ole(path)):
-        path = _convert_doc_with_word(path)
-        ext = ".docx"
-    remarks: list[Remark] = []
-    if ext == ".docx":
-        best: list[Remark] = []
-        for rows in _docx_tables_rows(path):
-            cand = _remarks_from_rows(rows)
-            if len(cand) > len(best):
-                best = cand
-        remarks = best
-    elif ext in (".xlsx", ".xlsm"):
-        remarks = _remarks_from_rows(_xlsx_rows(path))
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as temp:
+            converted = _convert_doc_with_word(path, Path(temp) / "remarks.docx")
+            return _read_remarks(converted, cfg)
+    return _read_remarks(path, cfg)
 
+
+def _read_remarks(path: Path, cfg: Config) -> list[Remark]:
+    remarks = table_remarks(path)
     if remarks:
         return remarks
 

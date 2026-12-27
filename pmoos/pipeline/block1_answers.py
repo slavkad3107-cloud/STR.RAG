@@ -1636,22 +1636,9 @@ def run_block1(project: str, cfg: Config | None = None, *,
 
     # 1) замечания
     if remarks_path is None:
-        # ищем файл замечаний: постоянная папка remarks/ — приоритет имени со
-        # словом «замечания»; если такого нет — единственный файл папки или
-        # новейший (ревью: «⏯ Продолжить» после перезапуска приложения не
-        # находил файл с произвольным именем и падал). Затем — старое место.
-        cand = []
+        from ..ingest.remark_files import versions
         rd = paths.get("remarks_dir")
-        if rd and rd.exists():
-            allf = [fp for fp in sorted(rd.rglob("*")) if fp.is_file()]
-            # среди нескольких файлов «замечаний» берём СВЕЖАЙШИЙ, а не первый
-            # по алфавиту (ревью: после F5 стартовал старый раунд замечаний)
-            kw = sorted((fp for fp in allf
-                         if any(k in fp.name.lower() for k in ("замечан", "remark"))),
-                        key=lambda f: f.stat().st_mtime, reverse=True)
-            cand = kw[:1] or (allf if len(allf) == 1 else
-                              sorted(allf, key=lambda f: f.stat().st_mtime,
-                                     reverse=True)[:1])
+        cand = versions(rd)[:1] if rd else []
         if not cand and paths["uploads"].exists():
             cand = [fp for fp in sorted(paths["uploads"].rglob("*"))
                     if fp.is_file() and any(k in fp.name.lower()
@@ -1700,15 +1687,9 @@ def run_block1(project: str, cfg: Config | None = None, *,
                       "⏹ Остановлено до начала генерации.", status="paused")
         return load_answers(project) or {"answers": []}
 
-    # ДУБЛИ НОМЕРОВ (ревью): «перезапуск нумерации с 1» из PDF/таблиц давал два
-    # замечания №N — by_num схлопывал бы их в один ответ. Перенумеровываем:
-    # второй дубль становится «N.2» и живёт своей жизнью.
-    _seen: dict[str, int] = {}
-    for r in remarks:
-        k = str(r.number)
-        _seen[k] = _seen.get(k, 0) + 1
-        if _seen[k] > 1:
-            r.number = f"{k}.{_seen[k]}"
+    # Разделение дублей для всех входов, включая PDF и распознавание моделью.
+    from ..ingest.remarks import unique_numbers
+    unique_numbers(remarks)
 
     import re as _re
 
@@ -2890,7 +2871,8 @@ def _merge_batch(project, remarks, by_num, cfg, object_type, *, partial, remarks
                 (status == "rejected" and (n not in by_num or incoming.get("status") in ("accepted", "edited"))))
         if keep:
             by_num[n] = a
-        elif a.get("source_history") and a != by_num.get(n) and a not in archived:
+        elif (a.get("source_history") or status == "rejected" or a.get("user_answer")) and (
+                a != by_num.get(n) and a not in archived):
             # Новая генерация не наследует выбранный адрес и его согласование.
             archived.append(a)
     ordered = [by_num[str(r.number)] for r in remarks if str(r.number) in by_num]

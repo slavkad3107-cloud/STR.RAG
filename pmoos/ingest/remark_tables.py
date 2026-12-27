@@ -1,0 +1,240 @@
+"""Чтение таблиц замечаний без обращения к модели и без выбора по длине ответа."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+@dataclass
+class Table:
+    name: str
+    rows: list[list[str]]
+    formulas: set[tuple[int, int]] = field(default_factory=set)
+
+
+@dataclass(frozen=True)
+class Columns:
+    header: int
+    number: int | None
+    text: int
+    details: tuple[int, ...] = ()
+    exported: bool = False
+
+
+def read_tables(path: Path) -> list[Table]:
+    if path.suffix.lower() == ".docx":
+        import docx
+        tables = []
+        for i, t in enumerate(docx.Document(str(path)).tables, 1):
+            rows = []
+            for row in t.rows:
+                # В Word часть ячеек по краям строки может отсутствовать.
+                cells = [""] * getattr(row, "grid_cols_before", 0)
+                cells.extend((c.text or "").strip() for c in row.cells)
+                rows.append(cells)
+            tables.append(Table(f"Таблица {i}", rows))
+        return tables
+    import openpyxl
+    wb = openpyxl.load_workbook(str(path), read_only=True, data_only=False)
+    try:
+        tables = []
+        for ws in wb.worksheets:
+            if ws.sheet_state != "visible":
+                continue
+            table = Table(f"Лист «{ws.title}»", [])
+            for i, row in enumerate(ws.iter_rows()):
+                values = []
+                for j, cell in enumerate(row):
+                    val = cell.value
+                    if cell.data_type in ("f", "e"):
+                        table.formulas.add((i, j))
+                        val = "…"
+                    elif isinstance(val, int) and re.fullmatch("0{2,64}", cell.number_format or ""):
+                        val = str(val).zfill(len(cell.number_format))
+                    values.append(str(val).strip() if val is not None else "")
+                table.rows.append(values)
+            tables.append(table)
+        return tables
+    finally:
+        wb.close()
+
+
+def _key(value: str) -> str:
+    return " ".join((value or "").casefold().replace("ё", "е").split()).strip(" .:;,«»")
+
+
+def _number(key: str) -> int:
+    k = re.sub(r"[\s./()-]+", "", key)
+    if k in {"№замечания", "номерзамечания", "№замечаний", "номерзамечаний",
+             "№пункта", "номерпункта", "№зам", "№замечанияэкспертизы"}:
+        return 2
+    return int(k in {"№", "номер", "пп", "№пп", "nпп", "n", "no", "порядковыйномер"})
+
+
+_REMARK = re.compile(
+    r"(?:(?:суть|текст|содержание|формулировка|описание|перечень|существо) )?"
+    r"замечани(?:е|я|й)(?: (?:эксперта|экспертов|экспертизы|госэкспертизы|"
+    r"государственной экспертизы|по проектной документации))?"
+    r"|вывод(?:ы)? о несоответствии(?: .+)?|выявленн(?:ое несоответствие|ые несоответствия)")
+_ANSWER = re.compile(r"(?:.* )?(?:ответ(?:ы|а|ов)?|устранение|пояснения|реакция)(?: |$)")
+_REF = re.compile(r"ссылк[аи] на (?:представленные )?материалы(?: .+)?")
+_BASIS = re.compile(r"основание(?: замечания| несоответствия| вывода(?: о несоответствии)?)?")
+_ADDRESS = {"том": "Том", "номер тома": "Том", "№ тома": "Том", "том оос": "Том",
+            "том пд": "Том", "раздел": "Раздел", "раздел пд": "Раздел ПД",
+            "раздел проекта": "Раздел", "адрес замечания": "Адрес замечания",
+            "пункт": "Пункт", "лист": "Лист", "страница": "Страница"}
+_FLAGS = re.compile(r"(?:\s+(?:⚠НЕ ПРОВЕРЕН|⚠ПРОВЕРИТЬ|✗ОТКЛОНЁН|⚠БЕЗ ОПОРЫ))+$")
+_NUMBERED = re.compile(r"(?:№\s*)?\d+(?:[.-]\d+)*[.)]?")
+
+
+def _problem(table: Table, msg: str) -> ValueError:
+    return ValueError(f"{table.name}. {msg} Проверьте исходную таблицу. "
+                      "Для загрузки можно оставить в копии две графы «№» и «Замечание».")
+
+
+def _heading(table: Table, pos: int) -> Columns | None:
+    keys = [_key(c) for c in table.rows[pos]]
+    ids = [_number(k) for k in keys]
+    main = [i for i, k in enumerate(keys) if _REMARK.fullmatch(k) and not _ANSWER.match(k)]
+    if not main and any(ids):
+        main = [i for i, k in enumerate(keys) if k in {"текст", "содержание", "вопрос"}]
+    if not main:
+        return None
+    if len(set(keys) - {""}) == 1 and len(keys) > 1 and len(main) > 1:
+        return None  # общая надпись над объединёнными ячейками
+    if len(main) != 1:
+        raise _problem(table, f"Строка {pos+1}. Найдено несколько граф с замечаниями.")
+    best = max(ids)
+    if best and ids.count(best) > 1:
+        raise _problem(table, f"Строка {pos+1}. Неясно, где номер замечания.")
+    details = []
+    for pattern in (_REF, _BASIS):
+        cols = [i for i, k in enumerate(keys) if pattern.fullmatch(k) and not _ANSWER.match(k)]
+        if len(cols) > 1:
+            raise _problem(table, f"Строка {pos+1}. Неясно, какие сведения дополняют замечание.")
+        details.extend(cols)
+    exported = {"тип", "том оос", "замечание", "ответ", "источник", "статус"} <= set(keys)
+    if not exported:
+        details.extend(i for i, key in enumerate(keys) if key in _ADDRESS)
+    return Columns(pos, ids.index(best) if best else None, main[0], tuple(details), exported)
+
+
+def _get(row: list[str], idx: int | None) -> str:
+    return (row[idx] or "").strip() if idx is not None and idx < len(row) else ""
+
+
+def explicit(table: Table) -> Columns | None:
+    # Ищем ниже титульных строк, включая повторные шапки на границах страниц.
+    for pos, row in enumerate(table.rows):
+        if not any(row) or not any("замечан" in v.casefold() or "несоответств" in v.casefold()
+                                   or _key(v) in {"текст", "содержание", "вопрос"} for v in row):
+            continue
+        result = _heading(table, pos)
+        if result is None:
+            continue
+        if sum(bool(c) for c in row) == 1 and any(
+                sum(bool(c) for c in other) > 1 for other in table.rows[pos+1:]):
+            continue  # титул в одной ячейке перед таблицей
+        return result
+    return None
+
+
+def _fallback(table: Table) -> Columns | None:
+    """Простые списки без шапки. Пара свободных текстов требует выбора."""
+    rows = [(i, row) for i, row in enumerate(table.rows) if any(row)]
+    if not rows:
+        return None
+    pos, first = rows[0]
+    keys = [_key(c) for c in first]
+    cols = sorted({i for _, row in rows for i, value in enumerate(row) if value})
+    ids = [i for i, k in enumerate(keys) if _number(k)]
+    for _, row in rows:
+        words = [_key(c) for c in row]
+        if any(_ANSWER.match(k) for k in words) and (
+                any(_number(k) for k in words) or any(k in {
+                    "ответ", "ответы", "ответ на замечание", "ответы на замечания", "текст ответа"
+                } for k in words)):
+            raise _problem(table, "Есть графа ответа, но не найдена графа замечания.")
+    if ids and any("замечан" in k or "ответ" in k or k in {"срок", "статус", "источник"}
+                   for i, k in enumerate(keys) if i not in ids):
+        raise _problem(table, "Не найдена однозначная графа замечания.")
+    if len(cols) == 1 and not ids:
+        if len(rows) == 1 and len(first) > 1:
+            return None
+        return Columns(-1, None, cols[0])
+    if len(cols) >= 2:
+        body = rows[1:] if ids else rows
+        numbers = [i for i in cols if body and all(_NUMBERED.fullmatch(_get(r, i)) for _, r in body)]
+        if len(cols) == 2 and len(ids) == 1:
+            return Columns(pos, ids[0], next(i for i in cols if i != ids[0]))
+        if len(cols) == 2 and len(numbers) == 1:
+            return Columns(-1, numbers[0], next(i for i in cols if i != numbers[0]))
+        if ids or numbers:
+            raise _problem(table, "Несколько граф без понятного заголовка.")
+    return None
+
+
+def _extract(table: Table, spec: Columns) -> list[tuple[str, str]]:
+    result = []
+    header = ([_key(v) for v in table.rows[spec.header]] if spec.header >= 0 else [])
+    for i, row in enumerate(table.rows):
+        if i <= spec.header or not any(row):
+            continue
+        if any((i, col) in table.formulas for col in (spec.number, spec.text, *spec.details)):
+            raise _problem(table, f"Строка {i+1}. В данных замечания формула или ошибка Excel. "
+                           "Сохраните проверенное значение как текст.")
+        if header and [_key(v) for v in row] == header:
+            continue
+        num = _get(row, spec.number)
+        text = _get(row, spec.text)
+        if header and _heading(table, i) is not None:
+            raise _problem(table, f"Строка {i+1}. Заголовки изменились внутри таблицы.")
+        if spec.exported:
+            num = _FLAGS.sub("", num).strip()
+        if not text:
+            if num or spec.header >= 0:
+                raise _problem(table, f"Строка {i+1}. Нет текста замечания.")
+            continue
+        if spec.number is not None and not num:
+            raise _problem(table, f"Строка {i+1}. Нет номера замечания.")
+        if spec.header < 0 and spec.number is None and len(text) < 8:
+            continue
+        if len(set(filter(None, row))) == 1 and sum(map(bool, row)) > 1:
+            raise _problem(table, f"Строка {i+1}. Проверьте объединённые ячейки.")
+        parts = [text]
+        for col in spec.details:
+            value = _get(row, col)
+            if not value:
+                continue
+            label = _ADDRESS.get(header[col])
+            if label and not re.match(rf"^{re.escape(label.split()[0])}\b", value, re.I):
+                value = f"{label} {value}"
+            parts.append(value)
+        text = " ".join(parts)
+        result.append((num or str(len(result) + 1), text))
+    if not result and header:
+        raise _problem(table, "Под заголовком нет замечаний.")
+    return result
+
+
+def parse_tables(tables: list[Table]) -> list[tuple[str, str]]:
+    identified = [(t, c) for t in tables if (c := explicit(t)) is not None]
+    if not identified:
+        identified = [(t, c) for t in tables if (c := _fallback(t)) is not None]
+    if len(identified) > 1:
+        names = ", ".join(t.name for t, _ in identified[:5])
+        raise ValueError(f"Файл содержит несколько списков замечаний ({names}). "
+                         "Оставьте в копии только нужный список.")
+    if identified:
+        selected, spec = identified[0]
+        for other in tables:
+            if other is selected:
+                continue
+            if any(_NUMBERED.fullmatch(_get(row, spec.number)) and _get(row, spec.text)
+                   for row in other.rows):
+                raise _problem(other, "Возможно, здесь продолжение списка без заголовков.")
+        if any(i == spec.header for i, _ in selected.formulas):
+            raise _problem(selected, "В заголовке формула или ошибка Excel.")
+        return _extract(selected, spec)
+    return []
