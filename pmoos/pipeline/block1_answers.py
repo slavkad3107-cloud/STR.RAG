@@ -3378,10 +3378,24 @@ def edit_answer(project: str, number: str, fields: dict, *, renew_approval: bool
 
 
 def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: bool = False,
-                 force_changes: dict | None = None) -> dict:
+                 force_changes: dict | None = None, archive_return=None) -> dict:
     import re as _re
     data = load_answers(project)
     a = answer_by_number(data, number)
+    if archive_return:
+        from copy import deepcopy
+        key, expected = archive_return
+        if expected != data:
+            raise ValueError("Карточка изменилась. Откройте архив заново.")
+        data.setdefault("superseded_answers", []).append(deepcopy(a))
+        # Возврат готового фрагмента не равнозначен ручному вводу реквизита.
+        # Учитываем содержимое только выбранных полей. Остальные части
+        # старой карточки не являются основанием нынешнего ответа.
+        imported = list(dict.fromkeys(fields.values()))
+        a.setdefault("archive_returns", []).append({
+            "at": datetime.now().astimezone().isoformat(), "key": key, "fields": sorted(fields),
+            "imported": imported})
+        renew_approval = True
     # Старые вызовы edit_answer без смены согласования могли вручную
     # заполнить предложение с needs_ai без ошибки генерации. В интерфейсе
     # и CLI такие замены проходят отдельное согласование.
@@ -3541,7 +3555,7 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
             warnings.append("верхнее «стало» осталось текстом ИИ и в тома не идёт (в тома уходят ваши правки по "
                             "томам) — сверьте его с правками по томам или очистите")
     pending = bool(a.get("needs_ai")) and "answer" not in _changed_f
-    a["status"] = "draft" if pending or was_draft or unfinished else "edited"
+    a["status"] = "draft" if archive_return or pending or was_draft or unfinished else "edited"
     a["user_answer"] = a.get("answer", "")
     a["needs_ai"] = pending
     a["edited_at"] = datetime.now().isoformat(timespec="seconds")
@@ -3595,6 +3609,10 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
         a["status"] = "draft"
     if a["status"] == "draft" and not pending:
         warnings.append("Сохранён черновик. Проверьте пометки и примите ответ отдельно.")
+    if archive_return:
+        if load_answers(project) != expected or answers_running(project):
+            raise ValueError("Во время возврата данные изменились. Откройте архив заново.")
+        a["status"] = "draft"
     _save(project, data)
     dec = project_paths(project)["decisions"]
     with dec.open("a", encoding="utf-8") as f:

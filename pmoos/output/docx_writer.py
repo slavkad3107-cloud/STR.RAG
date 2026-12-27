@@ -2007,6 +2007,11 @@ def _req_ai_texts(a: dict, field: str = "") -> list:
                 if isinstance(x, str) and x.strip():
                     out.append(x)
     base: set = set()
+    # Старые реквизиты нельзя признавать введёнными специалистом только
+    # потому, что он выбрал вариант из архива ответов.
+    for event in a.get("archive_returns") or []:
+        if isinstance(event, dict):
+            add(event.get("imported"))
     for key in ("ai_shall", "ai_text"):
         d = a.get(key) if isinstance(a.get(key), dict) else {}
         for k, v in d.items():

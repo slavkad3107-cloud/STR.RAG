@@ -327,6 +327,20 @@ dialog.remReview{color:#193545;border:1px solid var(--line);border-radius:14px;w
 .remReview mark.added{background:#b4edda;color:#095a42}
 .remReview input[type=search]{min-width:0;flex:1}.remReview label{display:block;color:#873606}
 @media(max-height:610px){.remReview[open]{display:block}.remReview .remRows{max-height:50vh}}
+dialog.oldAnswers{width:min(1140px,96vw);height:90vh}
+.oldAnswers .remTop .row{justify-content:space-between;margin:5px 0}
+.oldPane{display:grid;grid-template-columns:220px minmax(0,1fr);flex:1;min-height:0;border-top:1px solid var(--line)}
+.oldList,.oldBody{overflow:auto;overflow-wrap:anywhere;padding:10px 14px}
+.oldList{background:var(--bg)}.oldList button{width:100%;padding:10px;margin-bottom:6px;border-radius:6px;background:white;border:1px solid var(--line);color:#163d50;font:inherit;text-align:left;cursor:pointer}
+.oldList button span,.oldList button small{display:block;margin-top:3px}
+.oldList button[aria-pressed=true]{border:1px solid var(--b);box-shadow:inset 4px 0 var(--b);background:#e2f1f3}
+.oldCompare{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:6px 0}
+.oldCompare section{padding:10px 12px;border-radius:6px;background:#eef4f7}
+.oldCompare section:first-child{background:#fff5e8}.oldCompare p{white-space:pre-wrap;margin:6px 0}
+.oldGroup{padding:12px 0;border-top:1px solid var(--line)}.oldGroup label{color:var(--b);font-weight:bold}
+.oldAnswers [data-note]{color:var(--warn)}.oldAnswers .remFoot:has([data-restore]:empty):has([data-note]:empty){display:none}
+@media(max-width:720px){.oldPane{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(65px,24%) minmax(0,1fr)}.oldCompare{grid-template-columns:1fr}}
+@media(max-height:610px){.oldPane{min-height:350px}.oldAnswers .remFoot{position:sticky;bottom:0}}
 </style>
 </head>
 <body>
@@ -1370,6 +1384,7 @@ async function renderAnswers(number, preview) {
   <div class="card"><h3>Ответы на замечания экспертизы</h3>
     ${d.correction_warning ? `<div class="warn">${esc(d.correction_warning)}</div>` : ""}
     <button class="sec" onclick="$('remInp').click()">📄 Файл замечаний…</button>
+    <button class="sec" onclick="openAnswerArchive()">Архив ответов</button>
     <input type="file" id="remInp" hidden onchange="upRemarks(this.files[0])">
     <span class="msg" id="remName">${remarksPath ? "файл: " + esc(remarksPath.split(/[\\/]/).pop()) :
       remarksPath === null ? "Дождитесь загрузки или выберите файл заново." :
@@ -3382,6 +3397,116 @@ async function checkPlacement() {
   }
   } finally { unlock(); }
 }
+async function openAnswerArchive(){
+  if(!answerCanLeave()) return;
+  const project=P, epoch=window._ansEpoch, dlg=document.createElement("dialog");
+  dlg.className="remReview oldAnswers";
+  dlg.setAttribute("aria-labelledby","oldAnswerTitle");
+  dlg.innerHTML=`<div class="remTop">
+    <div class="row"><h2 id="oldAnswerTitle">Архив ответов</h2><button class="sec" data-close>Закрыть</button></div>
+    <div class="mut">${esc(project)} · Здесь хранятся прежние варианты. Ведомость и согласования остаются текущими до возврата текста.</div>
+    <div class="row"><input type="search" aria-label="Поиск в архиве" placeholder="Номер или текст замечания">
+    <select aria-label="Фильтр архива"><option value="">Все варианты</option><option value="manual">С отмеченными правками</option>
+    <option value="different">Вопрос изменился</option><option value="missing">Нет в ведомости</option></select>
+    <span class="mut" aria-live="polite" data-count></span></div></div>
+    <div class="oldPane"><div class="oldList" aria-label="Варианты ответа">Читаю архив…</div>
+    <div class="oldBody"></div></div>
+    <div class="remFoot"><div data-note role="status"></div><div data-restore></div></div>`;
+  document.body.append(dlg);
+  const el=k=>dlg.querySelector(k), search=el("input"), list=el(".oldList"), body=el(".oldBody");
+  const bar=el("[data-restore]"), note=el("[data-note]"), close=el("[data-close]"), filter=el("select");
+  let serial=0, saving=false;
+  const current=()=>dlg.open && P===project && window._ansEpoch===epoch;
+  const states={proposed:"предложен",draft:"черновик",accepted:"принят",edited:"правка",rejected:"отклонён"};
+  const status=a=>esc(states[a.status]||a.status||"неизвестен");
+  const hint=a=>a.missing?"нет в ведомости":a.different?"вопрос изменился":"тот же вопрос";
+  dlg.onclose=()=>dlg.remove();
+  close.onclick=()=>{if(!saving)dlg.close()};
+  dlg.oncancel=e=>{if(saving)e.preventDefault()};
+  dlg.showModal();
+  function info(a,title){
+    if(!a) return `<section><b>${title}</b><p>Нет однозначной текущей карточки.</p></section>`;
+    const edits=a.variants.map(row=>`<details><summary>Том ${esc(row.volume)}</summary>
+      <p>${esc(row.location)}</p><b>Было</b><p>${esc(row.before)}</p><b>Стало</b><p>${esc(row.after)}</p></details>`).join("");
+    return `<section><b>${title} · №${esc(a.number)}</b><p>${esc(a.remark||"Текст отсутствует")}</p>
+      <small>Статус «${status(a)}» · Тома ${esc(a.targets.join(", ")||"не указаны")} · Источников ${a.sources}</small>
+      ${a.section||a.files.length?`<p>${esc(({OOS:"ООС",IEI:"ИЭИ"})[a.section]||a.section)} ${esc(a.files.join("\n"))}</p>`:""}${edits}</section>`;
+  }
+  async function inspect(item,button){
+    if(saving||!current())return;
+    const seq=++serial;
+    list.querySelectorAll("button").forEach(b=>b.setAttribute("aria-pressed",b===button?"true":"false"));
+    bar.innerHTML=""; note.textContent=""; body.textContent="Сравниваю карточки…";
+    try{
+      const data=await api("answer_archive",{project,action:"inspect",key:item.key});
+      if(!current()||seq!==serial)return;
+      const diff=data.fields.map(f=>`<div class="oldGroup">
+        <b>${esc(f.title)}</b> ${f.marked?" · есть отметка о ручной правке":""}
+        <div class="oldCompare"><section><small>В архиве</small><p>${esc(f.before||"—")}</p></section>
+        <section><small>Сейчас</small><p>${esc(f.now||"—")}</p></section></div>
+        ${!data.problem&&!f.reason?`<label><input type="checkbox" value="${esc(f.key)}" data-field> Вернуть «${esc(f.title)}»</label>`:
+           `<small>${esc(f.reason||"Доступно для чтения")}</small>`}</div>`).join("");
+      const released=data.released.map(c=>`<div class="oldGroup"><b>При снятии места изменится «Было» ${esc(c.volume)}</b>
+        <div class="oldCompare"><section><small>Сейчас</small><p>${esc(c.before||"—")}</p></section>
+        <section><small>После возврата</small><p>${esc(c.after||"Поле очистится")}</p></section></div></div>`).join("");
+      body.innerHTML=`<div class="oldCompare">${info(data.previous,"В архиве")}${info(data.current,"Сейчас")}</div>${released}
+        ${data.problem?`<p class="warn">${esc(data.problem)} Можно выделить и скопировать нужный текст.</p>`:""}${diff}`;
+      body.scrollTop=0;
+      if(data.problem) return;
+      bar.innerHTML=`<div class="row"><label><input type="checkbox" data-consent> Сохранить выбранный текст как черновик. Согласование и подтверждённые места будут сняты.</label>
+        <button class="act" disabled data-save>Вернуть в черновик</button></div>
+        <small>Прежний текст останется в архиве. Ссылки и места не переносятся. Реквизиты из архива требуют повторной проверки.</small>`;
+      const consent=el("[data-consent]"), save=el("[data-save]");
+      const selected=()=>Array.from(body.querySelectorAll("[data-field]:checked"),n=>n.value);
+      function update(){save.disabled=saving||!consent.checked||!selected().length}
+      consent.onchange=update;
+      body.querySelectorAll("[data-field]").forEach(c=>c.onchange=()=>{consent.checked=false;update()});
+      save.onclick=async()=>{
+        if(!current()||seq!==serial||saving||!consent.checked||!selected().length||!answerCanLeave())return;
+        saving=close.disabled=search.disabled=filter.disabled=save.disabled=consent.disabled=true;
+        body.inert=list.inert=true;
+        note.textContent="Проверяю редакцию и сохраняю черновик…";
+        try{
+          const answer=await api("answer_archive",{project,action:"restore",key:item.key,
+            revision:data.revision,fields:selected(),confirm:true});
+          if(!current())return;
+          dlg.close();
+          if(!answerCanLeave())return;
+          resetAnswerView();window._requestedAnswer=answer.number;showTab(3);
+          toast("Черновик №"+answer.number+" сохранён. Проверьте текст, источники и место правки.");
+        }catch(e){
+          if(!current())return;
+          note.textContent=e.message;bar.innerHTML="";
+        }finally{
+          saving=close.disabled=search.disabled=filter.disabled=body.inert=list.inert=false;
+        }
+      };
+    }catch(e){if(current()&&seq===serial)body.textContent=e.message}
+  }
+  try{
+    const {items}=await api("answer_archive",{project,action:"list"});
+    if(!current())return;
+    const render=()=>{
+      if(saving||!current())return;
+      ++serial; bar.innerHTML="";note.textContent="";
+      const q=search.value.toLowerCase().trim().replace(/^№\s*/,"");
+      const shown=items.filter(a=>(!filter.value||a[filter.value]) &&
+        (!q||a.number.toLowerCase()===q||(!/^\d+(?:\.\d+)*$/.test(q)&&a.remark.toLowerCase().includes(q))));
+      el("[data-count]").textContent="Показано "+shown.length+" из "+items.length;
+      list.innerHTML=shown.map(a=>`<button aria-pressed="false"><b>№${esc(a.number)} · запись ${a.position}</b>
+        <span>${esc(hint(a))} · ${status(a)}</span><small>${esc(a.edited||"Дата правки неизвестна")}</small>
+        ${a.manual?"<span>Есть отметки правок</span>":""}</button>`).join("");
+      list.scrollTop=0;
+      const buttons=list.querySelectorAll("button");
+      buttons.forEach((b,i)=>b.onclick=()=>inspect(shown[i],b));
+      if(shown.length) inspect(shown[0],buttons[0]);
+      else body.textContent=items.length?"Нет вариантов по заданным условиям.":"Архив пока пуст. Здесь появятся сохранённые варианты после изменения ведомости или повторного запроса.";
+    };
+    search.oninput=filter.onchange=render;
+    render();
+  }catch(e){if(current()) list.textContent=e.message}
+}
+
 function reviewWindow(d, fresh) {
   // Оставляем исходные пробелы, регистр, числа и пунктуацию. Выделяем
   // отличающийся фрагмент между общими началом и концом без изменения текста.

@@ -1550,6 +1550,19 @@ def api_source_page(q, raw):
     return result
 
 
+def api_answer_archive(q, body):
+    from pmoos.pipeline.answer_archive import archive
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK
+    project = body["project"]
+
+    def revision(raw, data):
+        context = _answer_context(project, data.get("answers", []))
+        return _answer_card(raw, context)[1]
+
+    with _ANSWERS_LOCK:
+        return archive(project, body, revision)
+
+
 def api_answer_edit(q, body):
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers
     with _ANSWERS_LOCK:
@@ -2845,6 +2858,7 @@ def api_correction_page(q, body):
 
 ROUTES_BIN = {"scan": api_scan, "page_scan": api_page_scan, "correction_page": api_correction_page}
 ROUTES_JSON["answer_edit"] = api_answer_edit
+ROUTES_JSON["answer_archive"] = api_answer_archive
 ROUTES_JSON["destination"] = api_destination
 ROUTES_JSON["source_review"] = api_source_review
 ROUTES_RAW["source_page"] = api_source_page
