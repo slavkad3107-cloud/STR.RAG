@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..paths import project_paths, APP_ROOT
+from . import claim_conditions
 from .source_purpose import purpose_warning, value_subject
 from .value_units import SCALED_LABELS, SCALED_UNITS
 
@@ -3748,28 +3749,95 @@ def _ref_replace_page(inner: str, fname: str, p: int, q: "int | str") -> str:
     return inner[:start] + seg + inner[end:] if k else inner
 
 
-def fix_ref_pages(text: str, src: "_Src | None", log: list | None = None) -> str:
+_CONDITION_BREAK = ". ◈ ПРОВЕРИТЬ: "
+
+
+def _condition_notes(text: str, src: _Src, chapter: str = "", *,
+                     blocked: set[tuple[int, int]] | None = None) -> dict[int, str]:
+    """Сверяем до смены адреса. У нескольких утверждений может быть одна ссылка в конце."""
+    if not src.pages or "[" not in text:
+        return {}
+    cache = {}
+
+    def page(f, n):
+        if (f, n) not in cache:
+            s = _claim_page_text(src, f, n)
+            cache[f, n] = claim_conditions.Page(src.label(f), n, claim_conditions.normalize(s))
+        return cache[f, n]
+
+    def nearby(keys):
+        for f, n in keys:
+            for other in (n - 1, n + 1):
+                if other > 0 and (f, other) not in keys:
+                    candidate = page(f, other)
+                    if candidate.text:
+                        yield candidate
+
+    notes = {}
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if line.count("|") >= 2 or "[" not in line or line.lstrip().startswith("◈"):
+            continue
+        start, first, warnings = 0, 0, []
+        previous = lines[i - 1].strip() if i else chapter
+        nearby_soil = bool(re.search(r"хранен\w*[^\n]{0,90}\bПСП\b", previous, re.I))
+        groups = list(_REF_RX.finditer(line))
+        keys = {}
+        for j, m in enumerate(groups):
+            for name, nums in _parse_refs(m[1]):
+                f = src.resolve(name)
+                if f:
+                    for n in nums:
+                        keys[f, n] = None
+            if j + 1 < len(groups) and not line[m.end():groups[j + 1].start()].strip(" ,;\t"):
+                continue
+            claim = _REF_RX.sub(" ", line[start:m.start()]).split("◈")[0]
+            if not start and i and _ref_only(line) and previous and not re.search(r"[\[|◈]", previous):
+                claim = previous
+            start = m.end()
+            cited = [page(f, n) for f, n in keys if page(f, n).text]
+            if cited:
+                issues = claim_conditions.check_conditions(claim, cited, lambda: nearby(keys),
+                                                           soil_heading=nearby_soil and not first)
+                if issues and blocked is not None:
+                    blocked.update((i, k) for k in range(first, j + 1))
+                warnings.extend(issues)
+            keys.clear()
+            first = j + 1
+        if warnings:
+            notes[i] = _CONDITION_BREAK.join(dict.fromkeys(warnings))
+    return notes
+
+
+def fix_ref_pages(text: str, src: "_Src | None", log: list | None = None, *,
+                  reviews: dict[int, str] | None = None, chapter: str = "") -> str:
     """Ссылки «[файл, стр. N]» текста ИИ: утверждение не подтверждается на стр. N, а подтверждается на соседней (N±1,
     N±2) того же файла — номер исправляется сам (log — журнал подраздела). Без страниц корпуса — как было."""
     if src is None or not src.pages or "[" not in (text or ""):
         return text
+    if reviews is None:
+        reviews = {}
+    blocked = set()
+    reviews.update(_condition_notes(text, src, chapter, blocked=blocked))
     out_lines = []
-    for line in text.split("\n"):
+    for i, line in enumerate(text.split("\n")):
         st = line.strip()
         if not st or line.count("|") >= 2 or st.startswith("◈") or not _REF_RX.search(line):
             out_lines.append(line)
             continue
         new_sents = []
         changed = False
+        ref_index = -1
         for sent in _split_sentences(line):
             core, tail = (sent.split("◈", 1) + [""])[:2]
             tail = ("◈" + tail) if "◈" in sent else ""
             pos, pieces = 0, []
             for m in _REF_RX.finditer(core):
+                ref_index += 1
                 claim = re.sub(r"^\s*(?:[—–\-•*]|\d{1,2}[.)])\s*", "", _REF_RX.sub(" ", core[pos:m.start()]))
                 inner = inner0 = _norm_chars(m.group(1))
                 nums, stems = _claim_tokens(claim)
-                if len(nums) + len(stems) >= _CL_MIN_TOKENS:
+                if (i, ref_index) not in blocked and len(nums) + len(stems) >= _CL_MIN_TOKENS:
                     for f0, pgs in _parse_refs(inner):
                         f = src.resolve(f0)
                         if not f or not pgs or len(pgs) > 4:
@@ -3806,6 +3874,15 @@ def fix_ref_pages(text: str, src: "_Src | None", log: list | None = None) -> str
                             if nb[q] >= _CL_NEAR_MIN and nb[q] - sc[p] >= _CL_GAIN_MIN:
                                 new = _ref_replace_page(inner, f0, p, q)
                                 if new != inner:
+                                    # Совпадения основ слов мало. До записи проверяем
+                                    # смысл на самой странице-кандидате, включая отрицание.
+                                    candidate = claim_conditions.Page(src.label(f), q, claim_conditions.normalize(
+                                        _claim_page_text(src, f, q)))
+                                    issues = claim_conditions.check_conditions(claim, [candidate], lambda: (),
+                                                                                allow_literal=False)
+                                    if issues:
+                                        reviews[i] = _CONDITION_BREAK.join(filter(None, (reviews.get(i), *issues)))
+                                        continue
                                     inner = new
                                     if log is not None:
                                         log.append(f"страница ссылки исправлена: {src.label(f)}, стр. {p} → {q} "
@@ -3999,15 +4076,16 @@ def _toc_target(src: "_Src", f: str, p: int, claim: str) -> tuple[int | None, st
     return None, ""
 
 
-def fix_toc_refs(text: str, src: "_Src | None", log: list | None = None) -> str:
+def fix_toc_refs(text: str, src: "_Src | None", log: list | None = None, *,
+                 protected: dict[int, str] | None = None) -> str:
     """Ссылки «[файл, стр. N]» текста ИИ, где стр. N — оглавление тома: номер меняется на страницу раздела (по строке
     оглавления и тексту заголовка в теле тома; журнал); не нашлось — «◈ ПРОВЕРИТЬ: ссылка на оглавление»."""
     if src is None or not src.pages or "[" not in (text or ""):
         return text
     out_lines = []
-    for line in text.split("\n"):
+    for i, line in enumerate(text.split("\n")):
         st = line.strip()
-        if not st or line.count("|") >= 2 or st.startswith("◈") or not _REF_RX.search(line):
+        if (protected and i in protected) or not st or line.count("|") >= 2 or st.startswith("◈") or not _REF_RX.search(line):
             out_lines.append(line)
             continue
         new_sents = []
@@ -7903,19 +7981,34 @@ def finalize_unit_text(text: str, n: str, chapter: str, *, context: str = "",
             t, vt_plan = _wind_prepare(t, chapter, src, vt_plan, log)
         except Exception as e:  # noqa: BLE001 — вторично: таблица ИИ остаётся под сторожами
             print(f"[gen] роза ветров: {type(e).__name__}: {e}", flush=True)
+        conditions = {}
+        ref_check_failed = False
         # v0.58 (Т12, п. 3): страница ссылки — соседняя, где утверждение подтверждается (до сверки значений)
         try:
-            t = fix_ref_pages(t, src, log)
+            t = fix_ref_pages(t, src, log, reviews=conditions, chapter=chapter)
         except Exception as e:  # noqa: BLE001
+            ref_check_failed = True
             print(f"[gen] страницы ссылок: {type(e).__name__}: {e}", flush=True)
         # v0.59 (Т13б, п. 2): ссылка на страницу оглавления → страница раздела
         try:
-            t = fix_toc_refs(t, src, log)
+            if not ref_check_failed:
+                t = fix_toc_refs(t, src, log, protected=conditions)
         except Exception as e:  # noqa: BLE001
+            ref_check_failed = True
             print(f"[gen] ссылки на оглавление: {type(e).__name__}: {e}", flush=True)
         t = mark_value_sources(t, context, pages=pages, valid_pks=valid_pks, src=src, chapter=chapter)
         t = mark_unsupported_numbers(t, context, src=src)
         t = mark_unsupported_requisites(t, context, pages=pages)   # v0.62, аудит B-10: реквизиты — как в ответах
+        if conditions:
+            lines = t.split("\n")
+            for i, why in conditions.items():
+                lines[i] += f" ◈ ПРОВЕРИТЬ: {why}."
+                log.append(f"проверить условия ссылки без замены адреса — {why}")
+            t = "\n".join(lines)
+        if ref_check_failed:
+            warning = "◈ ПРОВЕРИТЬ: сверка страниц и условий не завершена. Сопоставьте утверждения с исходными листами."
+            t = t.rstrip() + "\n" + warning
+            log.append(warning)
     t = mark_pk_only_values(t, pk_vals or [])
     t = mark_period_mismatch(t, meanings, chapter)
     t = mark_stale_normatives(t)               # v0.62, аудит B-09: по справочнику программы норматив заменён/отменён
