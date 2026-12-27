@@ -312,6 +312,21 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .reviewRows .returnState.accepted{color:#15634f;background:#def4e9}
 .reviewRows .returnState.missing{color:#8f4807;background:#fef0da}
 @media(max-width:850px){.reviewContent{display:block}.returnSteps{grid-template-columns:1fr;gap:8px}}
+dialog.remReview{color:#193545;border:1px solid var(--line);border-radius:14px;width:min(920px,94vw);padding:0;max-height:92vh}
+.remReview[open]{display:flex;flex-direction:column}.remReview::backdrop{background:#10283973}
+.remReview h2{margin:4px 0 8px;font-size:22px}.remReview .remTop,.remReview .remFoot{padding:14px 20px;overflow-wrap:anywhere}
+.remReview .remFoot{border-top:1px solid var(--line);background:#f8fafb}.remReview .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.remReview .remFoot .row{margin:9px 0}.remReview small,.remReview .mut{color:var(--mut)}
+.remReview .remCounts{display:flex;gap:8px 25px;flex-wrap:wrap;background:#e6f4f3;border-radius:6px;margin:12px 0;padding:10px 12px}
+.remReview .remCounts b{font-size:17px;margin-left:4px}.remReview .remRows{overflow:auto;padding:0 20px;min-height:0}
+.remReview details{padding:10px 12px;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.remReview summary{cursor:pointer;color:var(--b)}.remReview summary span{display:block;color:#2c414f;margin-top:3px}
+.remReview details[open] summary span{display:none}.remReview details p{white-space:pre-wrap;margin:4px 0}
+.remReview details div{margin-top:10px}.remReview .rr-change,.remReview .rr-remove,.remReview .rr-replace{background:#fff5e8}
+.remReview mark{color:#7b2c09;background:#ffd8bd;font-weight:700;padding:1px 2px}
+.remReview mark.added{background:#b4edda;color:#095a42}
+.remReview input[type=search]{min-width:0;flex:1}.remReview label{display:block;color:#873606}
+@media(max-height:610px){.remReview[open]{display:block}.remReview .remRows{max-height:50vh}}
 </style>
 </head>
 <body>
@@ -523,7 +538,7 @@ async function switchProject() {
   P = next; localStorage.setItem("strrag_prj", P);
   resetAnswerView();
   remarksPath = "";
-  upRemarks.latest = null;
+  upRemarks.latest = null; upRemarks.busy="";
   window._placeWarn = ""; window._placeMissing = {};                    // проверка R_D, R-D-06: предупреждения размещения — от прежнего объекта
   window._reidx = null;                                                  // v0.63: отказ переиндексации — тоже от прежнего объекта
   await refreshHeader();
@@ -567,7 +582,7 @@ async function reloadProjects(selectName) {
   resetAnswerView();
   $("prj").value = P; localStorage.setItem("strrag_prj", P);
   remarksPath = "";
-  upRemarks.latest = null;
+  upRemarks.latest = null; upRemarks.busy="";
   window._ans=[]; window._placement={}; window._upReport=""; window._reidx=null; window._info=null;
   window._placeWarn = ""; window._placeMissing = {};                    // проверка R_D, R-D-06
   await refreshHeader(); showTab(0);
@@ -1349,7 +1364,8 @@ async function renderAnswers(number, preview) {
       window._placeWarn = '<div class="warn">За время проверки ответы или тома изменились. Проверьте размещение заново.</div>';
     }
   }
-  const noAi = d.answers.filter(a => a.needs_ai || !(a.answer||"").trim()).length;
+  const noAi = d.answers.filter(a => !a.manual_input && (a.needs_ai || !(a.answer||"").trim())).length;
+  const manualAi = d.answers.filter(a => a.manual_input && a.needs_ai).map(a => "№"+a.number);
   $("tab3").innerHTML = `
   <div class="card"><h3>Ответы на замечания экспертизы</h3>
     ${d.correction_warning ? `<div class="warn">${esc(d.correction_warning)}</div>` : ""}
@@ -1358,13 +1374,14 @@ async function renderAnswers(number, preview) {
     <span class="msg" id="remName">${remarksPath ? "файл: " + esc(remarksPath.split(/[\\/]/).pop()) :
       remarksPath === null ? "Дождитесь загрузки или выберите файл заново." :
       ((window._info||{}).remarks||[]).length ? "последний файл: " + esc(window._info.remarks[0]) : "файл не выбран"}</span><br>
-    <button class="act" onclick="ansCtl('start')">① Найти ответы (фоном)</button>
+    <button class="act" onclick="ansCtl('start')">① Сверить и найти ответы</button>
     <button class="sec" onclick="ansCtl('stop')" title="после текущего пакета, всё готовое сохранится">⏹ Стоп</button>
     <button class="sec" onclick="ansCtl('stop', true)" title="немедленно: текущий пакет не сохранится">✋ Прервать</button>
     <button class="sec" onclick="decideAll('accepted')" title="принимаются только ответы без пометок проверки; ответы с пометками — по одному, после просмотра">Принять все без пометок</button>
     <button class="sec" onclick="checkPlacement()" title="куда встанет каждая правка в загруженных томах (ВЫГРУЗКА)">🔎 Проверить размещение правок</button>
     ${noAi ? `<div class="warn">⚠ Без ответа ИИ: ${noAi} (показаны варианты-заглушки). Проверьте модель во вкладке СЕРВИС и нажмите
          <button class="act" onclick="ansCtl('start')">🔁 Дозаполнить ${noAi} ответов</button></div>` : ""}
+    ${manualAi.length ? '<div class="msg">Ручные правки без ответа ИИ сохранены. Проверьте отдельно '+esc(manualAi.join(", "))+".</div>" : ""}
     <div class="bar"><i id="ansBar"></i></div>
     <div class="msg" id="ansMsg">—</div>
     <div id="placeWarn">${window._placeWarn || ""}</div>
@@ -3365,36 +3382,134 @@ async function checkPlacement() {
   }
   } finally { unlock(); }
 }
-async function upRemarks(f) {
-  if (!f) return;
-  const project=P, request={};
+function reviewWindow(d, fresh) {
+  // Оставляем исходные пробелы, регистр, числа и пунктуацию. Выделяем
+  // отличающийся фрагмент между общими началом и концом без изменения текста.
+  function marked(raw,other,added){
+    if(!other || raw===other) return esc(raw);
+    const a=raw.match(/\s+|\S+/g)||[], b=other.match(/\s+|\S+/g)||[];
+    let start=0, end=0;
+    while(start<a.length && start<b.length && a[start]===b[start]) start++;
+    while(end<a.length-start && end<b.length-start && a[a.length-1-end]===b[b.length-1-end]) end++;
+    const change=a.slice(start,a.length-end).join("");
+    if(!change) return esc(raw);
+    return esc(a.slice(0,start).join(""))+'<mark class="'+(added?'added':'before')+'">'+
+      esc(change)+'</mark>'+esc(a.slice(a.length-end).join(""));
+  }
+  const box=document.createElement("dialog");
+  box.className="remReview";
+  box.setAttribute("aria-labelledby","remTitle");
+  const count=k=>d.counts[k]||0, risks=count("change")+count("remove")+count("replace");
+  const ask=count("new")+count("retry")+count("change")+count("replace");
+  const labels={keep:"Сохранить",change:"В архив и запросить",remove:"В архив",new:"Новое",retry:"Запросить снова",replace:"В архив и запросить снова"};
+  const statuses={accepted:"принято",edited:"изменено",rejected:"отклонено",draft:"черновик",proposed:"предложено"};
+  const info=d.same ? "Текущий файл" : "После сохранения эта ведомость станет текущей. Ранее собранный комплект потребует сверки.";
+  const old=d.previous ? (d.previous.name===d.source.name ? "Имя совпадает с текущим файлом, содержимое отличается." :
+    "Сейчас в объекте «"+d.previous.name+"».") : "В объекте пока нет ведомости.";
+  box.innerHTML=`<div class="remTop"><div class="mut">${esc(d.project)} · ${esc(d.source.name)} · ${esc(d.source.sha256.slice(0,12))}</div>
+    <h2 id="remTitle">Сверка замечаний</h2>
+    <div>${esc(d.same ? info : old+" "+info)}</div>
+    ${d.needs_ai ? '<p class="warn">Разобрать список без ИИ не удалось. Ответов в этом объекте ещё нет. Можно выбрать другую ведомость.</p>' :
+    `<div class="remCounts"><span>В файле <b>${d.total}</b></span><span>Сохранятся <b>${count("keep")}</b></span><span>Для поиска <b>${ask}</b></span><span>В архив <b>${risks}</b></span></div>
+    <div class="row"><input type="search" aria-label="Номер или текст" placeholder="Номер или текст замечания">
+    <select aria-label="Показать замечания"><option value="">Все строки</option><option value="risk">Перейдут в архив</option>
+    <option value="manual">С ручными правками</option><option value="ask">Для поиска</option><option value="keep">Сохранятся</option></select>
+    <span class="mut" aria-live="polite" data-count></span></div>`}</div>
+    <div class="remRows"></div>
+    <div class="remFoot">
+      ${risks ? `<label><input type="checkbox" data-consent> Проверил изменения. При запуске прежние карточки (${risks}) перейдут в архив, их согласование не переносится.</label>` : ""}
+      ${d.needs_ai ? '<label><input type="checkbox" data-consent> Разрешаю разбор текста настроенной моделью. Если она облачная, текст уйдёт поставщику.</label>' : ""}
+      <div class="row"><button class="sec" data-back>Отмена</button>
+      ${fresh && !d.same && !d.needs_ai ? '<button class="sec" data-do="save">Только сохранить файл</button>' : ""}
+      <button class="act" data-do="start">${d.needs_ai ? "Разобрать с ИИ и найти ответы" :
+        ask ? (fresh&&!d.same?"Сохранить и найти ответы":"Найти ответы")+" ("+ask+")" :
+        risks ? "Применить изменения без запроса к ИИ" : "Сверить без запроса к ИИ"}</button></div>
+      <small>Просмотр не меняет объект. Архивирование карточек происходит при обработке списка.</small>
+    </div>`;
+  document.body.append(box);
+  const el=k=>box.querySelector(k);
+  if(!d.needs_ai){
+    const search=el('input[type="search"]'), select=el("select"), area=el(".remRows");
+    const rows=[...d.rows].sort((a,b)=>(a.action==="keep")-(b.action==="keep"));
+    const render=()=>{
+      const q=search.value.toLowerCase().trim().replace(/^№\s*/,"");
+      const key=select.value;
+      const visible=rows.filter(r=>(!key || (key==="risk"?["change","remove","replace"].includes(r.action):
+        key==="manual"?r.manual:key==="ask"?["new","retry","change","replace"].includes(r.action):key===r.action)) &&
+        (!q || r.number===q || (!/^\d+(?:\.\d+)*$/.test(q) &&
+          [r.text,r.before,r.answer].some(x=>x.toLowerCase().includes(q)))));
+      el("[data-count]").textContent="Показано "+visible.length+" из "+d.rows.length;
+      area.innerHTML=visible.map(r=>`<details class="rr-${r.action}" ${q&&visible.length===1?"open":""}>
+        <summary><b>№${esc(r.number)} · ${labels[r.action]}</b> ${r.manual?" · ручная правка":""}
+          <span>${esc((r.text||r.before).slice(0,130))}${(r.text||r.before).length>130?"…":""}</span></summary>
+        ${r.before && r.before!==r.text?`<div><b>Раньше</b><p>${marked(r.before,r.text,false)}</p></div>`:""}
+        ${r.text?`<div><b>В ведомости</b><p>${marked(r.text,r.before,true)}</p></div>`:""}
+        ${r.status?`<div><b>Прежний ответ · сохранённый статус «${esc(statuses[r.status]||r.status)}»</b><p>${esc(r.answer||"Текст отсутствует")}</p></div>`:""}
+        </details>`).join("") || "<p>Нет строк по выбранным условиям.</p>";
+      area.scrollTop=0;
+    };
+    search.oninput=render; select.onchange=render; render();
+  }
+  return new Promise(resolve=>{
+    const approve=el("[data-consent]");
+    for(const button of box.querySelectorAll("[data-do]")){
+      button.disabled=!!approve;
+      button.onclick=()=>{ if(!approve||approve.checked) box.close(button.dataset.do); };
+    }
+    if(approve) approve.onchange=()=>{
+      for(const b of box.querySelectorAll("[data-do]")) b.disabled=!approve.checked;
+    };
+    el("[data-back]").onclick=()=>box.close("");
+    box.onclose=()=>{ const v=box.returnValue; box.remove(); resolve(v); };
+    box.showModal();
+  });
+}
+
+async function upRemarks(f, existing=false) {
+  if ((!f && !existing) || !answerCanLeave()) return;
+  if (upRemarks.busy===P) return toast("Дождитесь окончания сверки.",true);
+  const project=P, request={}, prior=remarksPath;
   upRemarks.latest=request;
-  remarksPath=null;
+  upRemarks.busy=project;
   const active=()=>P===project && upRemarks.latest===request;
   const label=t=>{ if ($("remName")) $("remName").textContent=t; };
-  label("Загружаю файл…");
+  const last=$("remName")?.textContent || "Файл не выбран";
+  const args=f?{project,name:encodeURIComponent(f.name)}:{project,selected:prior||""};
+  const blob=f||new Blob([]);
+  label("Читаю замечания без запроса к ИИ…");
   if ($("remInp")) $("remInp").value="";
+  let saved=false;
   try {
-    const r = await apiRaw("remarks_upload", {project, name: encodeURIComponent(f.name)}, f);
-    if (!active()) return;
-    remarksPath = r.path;
-    label("файл: " + r.name);
-    toast("Файл замечаний загружен.");
-  } catch (e) {
-    if (!active()) return;
-    label("Не удалось загрузить. Выберите файл заново.");
-    err(e);
+    const d=await apiRaw("remarks_review",args,blob);
+    if (!active() || !answerCanLeave()) return;
+    const how=await reviewWindow(d,!!f);
+    if (!active() || !["save","start"].includes(how) || !answerCanLeave()) return;
+    label("Проверяю редакцию…");
+    const r=await apiRaw("remarks_review",{...args,step:"commit",stamp:d.stamp,
+      archive:d.archive?"1":"0",extract:d.needs_ai?"1":"0"},blob);
+    if(!active()) return;
+    remarksPath=r.path;
+    saved=true;
+    label("Файл: "+r.name);
+    if(how==="save") return toast("Ведомость сохранена. Поиск не запускался.");
+    if (!answerCanLeave()) return;
+    const result=await api("answers_ctl",{project,action:"start",remarks_path:r.path,launch:r.launch});
+    if(!active()) return;
+    toast(result.pid?"Обработка ведомости запущена.":"Обработка уже идёт.");
+    pollStates();
+  } catch(e) {
+    if(active()) err(e);
+  } finally {
+    if(upRemarks.latest===request) upRemarks.busy="";
+    if(active() && !saved) label(last);
   }
 }
 async function ansCtl(action, hard) {
-  if (action==="start" && remarksPath===null)
-    return toast("Дождитесь загрузки или выберите файл замечаний заново.",true);
-  if (action==="start" && !answerCanLeave()) return;
+  if(action==="start") return upRemarks(null,true);
   if (hard && !confirm("Прервать немедленно? Текущий пакет ответов не сохранится.")) return;
   try {
-    const r = await api("answers_ctl", {project: P, action, hard: !!hard, remarks_path: remarksPath});
-    toast(action === "start" ? (r.pid ? "Поиск ответов запущен." : "Уже идёт.")
-                             : (hard ? "Прервано." : "Остановлюсь после текущего пакета…"));
+    await api("answers_ctl", {project:P, action, hard:!!hard});
+    toast(hard ? "Прервано." : "Остановлюсь после текущего пакета…");
     pollStates();
   } catch (e) { err(e); }
 }

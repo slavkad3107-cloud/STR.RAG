@@ -1622,7 +1622,7 @@ def _provenance(cfg: Config, object_type: str) -> dict:
 def run_block1(project: str, cfg: Config | None = None, *,
                remarks_path: str | Path | None = None,
                object_type: str | None = None,
-               progress=None) -> dict[str, Any]:
+               progress=None, reviewed: str | None = None) -> dict[str, Any]:
     if not _ANS_BG:
         clear_answers_stop(project)
     cfg = cfg or load_config()
@@ -1670,7 +1670,15 @@ def run_block1(project: str, cfg: Config | None = None, *,
     remarks_file = None
     if rp.parent.resolve() == paths["remarks_dir"].resolve():
         remarks_file = {"name": rp.name, "sha256": _file_key(rp)}
-    remarks: list[Remark] = load_remarks(rp, cfg)
+    from .remark_review import check_source, launch_id, manual, reuse, validate_launch
+    if reviewed:
+        data = load_answers(project) or {}
+        extract = not data.get("answers") and reviewed == launch_id(project, remarks_file, data, None)
+        if extract:
+            validate_launch(project, reviewed, remarks_file, data, [])
+        remarks = load_remarks(rp, cfg, allow_ai=extract)
+    else:
+        remarks = load_remarks(rp, cfg)
     if remarks_file and _file_key(rp) != remarks_file["sha256"]:
         raise ValueError("Файл замечаний изменился во время чтения. Загрузите его заново.")
     if not remarks:
@@ -1696,24 +1704,18 @@ def run_block1(project: str, cfg: Config | None = None, *,
     def _norm_txt(s: str) -> str:
         return _re.sub(r"\s+", " ", (s or "")).strip()
 
-    prev_by_num = {str(a.get("number")): a
-                   for a in (load_answers(project) or {}).get("answers", [])}
+    previous = load_answers(project) or {}
+    validate_launch(project, reviewed, remarks_file, previous, remarks)
+    prev_by_num = {str(a.get("number")): a for a in previous.get("answers", [])}
     # Снимок до первого запроса ИИ. Сами рабочие словари меняются по ходу поиска.
     from copy import deepcopy
     initial_answers = deepcopy(prev_by_num)
     rem_by_num = {str(r.number): r for r in remarks}
-    # Готовым считаем ответ, только если ТЕКСТ замечания не изменился (ревью:
-    # замена файла замечаний с теми же номерами иначе молча выдавала старые
-    # ответы на новые вопросы) и он принят/правлен ЛИБО непустой и не отклонён.
+    # Те же правила, что показаны специалисту на экране сверки.
     done_prev = {}
     for n, a in prev_by_num.items():
         r = rem_by_num.get(n)
-        if r is None or _norm_txt(a.get("remark")) != _norm_txt(r.text):
-            continue  # текст замечания сменился → переспросить
-        if a.get("status") in ("accepted", "edited") or (
-                a.get("status") != "rejected"           # ✗ отклонён → переспросить
-                and not a.get("needs_ai")               # заглушка «ИИ не ответил» → переспросить
-                and (a.get("user_answer") or a.get("answer") or "").strip()):
+        if r is not None and reuse(a, r.text):
             done_prev[n] = a
     pending = [r for r in remarks if str(r.number) not in done_prev]
     by_num: dict[str, dict] = {n: a for n, a in done_prev.items()}
@@ -1741,6 +1743,8 @@ def run_block1(project: str, cfg: Config | None = None, *,
         _ans_progress(project, total, len(by_num),
                       f"Пакет {p0 // pack_size + 1}: замечания "
                       f"{pack[0].number}–{pack[-1].number}…")
+        if reviewed:
+            check_source(project, remarks_file)
         pack_ans = _answer_pack(project, cfg, object_type, pack, src_codes, progress)
         for a in pack_ans:
             # НЕ ТЕРЯТЬ ПОДТВЕРЖДЁННОЕ «БЫЛО» (тестировщик №4, рек. 14): при переспросе ИИ
@@ -1803,11 +1807,14 @@ def run_block1(project: str, cfg: Config | None = None, *,
     except Exception as e:  # noqa: BLE001
         print(f"[block1] повторная проверка «было»: {e}", flush=True)
     # v0.63, D-16: «Готово: 75 ответов» при части ответов без ИИ (заглушки) выглядело как полный успех
-    _no_ai = sum(1 for _a in by_num.values() if _a.get("needs_ai"))
+    _no_ai = sum(1 for _a in by_num.values() if _a.get("needs_ai") and not manual(_a))
+    _manual = sum(1 for _a in by_num.values() if _a.get("needs_ai") and manual(_a))
     _ans_progress(project, total, len(by_num),
                   f"Готово: {len(by_num)} ответов." + (
                       f" Из них без ответа ИИ: {_no_ai} — проверьте модель во вкладке СЕРВИС и нажмите "
-                      f"«🔁 Дозаполнить» на вкладке ОТВЕТЫ." if _no_ai else ""), status="done")
+                      f"«🔁 Дозаполнить» на вкладке ОТВЕТЫ." if _no_ai else "") + (
+                      f" Сохранены ручные правки без ответа ИИ ({_manual}). "
+                      "Проверьте эти карточки отдельно." if _manual else ""), status="done")
     return out
 
 
@@ -2833,6 +2840,9 @@ def _save_merged(project: str, remarks: list, by_num: dict[str, dict],
                  initial: dict[str, dict] | None = None) -> dict:
     # Проверка свежих решений и замена файла образуют одну операцию.
     with _ANSWERS_LOCK:
+        if remarks_file:
+            from .remark_review import check_source
+            check_source(project, remarks_file)
         return _merge_batch(project, remarks, by_num, cfg, object_type,
                             partial=partial, remarks_file=remarks_file, initial=initial)
 
@@ -3918,7 +3928,8 @@ def answers_log_path(project: str) -> Path:
 
 
 def start_answers_background(project: str, *, object_type: str | None = None,
-                             remarks_path: str | None = None, reask: str | None = None) -> int:
+                             remarks_path: str | None = None, reask: str | None = None,
+                             reviewed: str | None = None) -> int:
     """Запустить генерацию ответов ОТДЕЛЬНЫМ процессом (переживает перерисовки
     интерфейса и закрытие вкладки). Возвращает pid (0 = не удалось/уже идёт)."""
     import os
@@ -3949,6 +3960,8 @@ def start_answers_background(project: str, *, object_type: str | None = None,
         args += ["--object-type", object_type]
     if remarks_path:
         args += ["--remarks", str(remarks_path)]
+    if reviewed:
+        args += ["--reviewed", reviewed]
     if reask:
         args += ["--reask", reask]
     kwargs: dict[str, Any] = {"env": env, "cwd": str(APP_ROOT),
@@ -4008,6 +4021,7 @@ def _main() -> None:
     ap.add_argument("--project", required=True)
     ap.add_argument("--object-type", default=None)
     ap.add_argument("--remarks", default=None)
+    ap.add_argument("--reviewed", help=argparse.SUPPRESS)
     ap.add_argument("--reask", help=argparse.SUPPRESS)
     ap.add_argument("--prepared", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
@@ -4037,7 +4051,7 @@ def _main() -> None:
             from .reask import run
             run(a.project, a.reask, engine=sys.modules[__name__])
         else:
-            run_block1(a.project, object_type=a.object_type, remarks_path=a.remarks)
+            run_block1(a.project, object_type=a.object_type, remarks_path=a.remarks, reviewed=a.reviewed)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         st = read_answers_state(a.project)

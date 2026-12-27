@@ -628,9 +628,25 @@ def test_empty_answer_replaced_by_stub_and_reasked(tmp_path, monkeypatch):
         {"number": "3", "remark": "В", "answer": s, "needs_ai": True, "status": "accepted"},
     ]}, ensure_ascii=False), encoding="utf-8")
     from pmoos.pipeline import block1_answers as B
-    src = open(B.__file__, encoding="utf-8").read()
-    assert 'not a.get("needs_ai")' in src, "резюм должен переспрашивать заглушки"
-    assert 'all(a.get("needs_ai") for a in pack_ans)' in src, "мёртвый ИИ должен останавливать прогон"
+    # Проверяем сам путь продолжения, в том числе остановку до второго пакета.
+    rp = tmp_path / "вопросы.txt"
+    rp.write_text("А Б В Г", encoding="utf-8")
+    rows = [B.Remark(str(i), text) for i, text in enumerate("АБВГ", 1)]
+    monkeypatch.setattr(B, "load_remarks", lambda *args: rows)
+    calls = []
+
+    def offline(project, cfg, target, pack, *args):
+        calls.append([r.number for r in pack])
+        return [dict(number=r.number, remark=r.text, answer=s, needs_ai=True,
+                     status="proposed") for r in pack]
+
+    monkeypatch.setattr(B, "_answer_pack", offline)
+    result = B.run_block1("Заг", {"answers.batch_size": 1}, remarks_path=rp)
+    assert calls == [["1"]], "Сначала повторить заглушку, после недоступного пакета остановиться"
+    assert B.read_answers_state("Заг")["status"] == "error"
+    assert result["partial"] and [a["number"] for a in result["answers"]] == ["1", "2", "3"]
+    assert result["answers"][0]["needs_ai"] and result["answers"][1]["answer"] == "готовый ответ"
+    assert result["answers"][2]["status"] == "accepted"
 
 
 def test_pdf_patch_quote_search_and_annotations(tmp_path):

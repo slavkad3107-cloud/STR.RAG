@@ -122,7 +122,11 @@ def _convert_doc_with_word(path: Path, out: Path) -> Path:
     return out
 
 
-def load_remarks(path: Path, cfg: Config) -> list[Remark]:
+class NeedsExtraction(ValueError):
+    """Локальный разбор не нашёл списка. Запрашивать модель можно только отдельно."""
+
+
+def load_remarks(path: Path, cfg: Config, *, allow_ai: bool = True) -> list[Remark]:
     """Главная функция: пытается таблицей, при неудаче — через ИИ."""
     ext = path.suffix.lower()
     # старый бинарный .doc (или .doc, переименованный в .docx) → конвертация через Word
@@ -130,11 +134,11 @@ def load_remarks(path: Path, cfg: Config) -> list[Remark]:
         from tempfile import TemporaryDirectory
         with TemporaryDirectory() as temp:
             converted = _convert_doc_with_word(path, Path(temp) / "remarks.docx")
-            return _read_remarks(converted, cfg)
-    return _read_remarks(path, cfg)
+            return _read_remarks(converted, cfg, allow_ai)
+    return _read_remarks(path, cfg, allow_ai)
 
 
-def _read_remarks(path: Path, cfg: Config) -> list[Remark]:
+def _read_remarks(path: Path, cfg: Config, allow_ai: bool) -> list[Remark]:
     remarks = table_remarks(path)
     if remarks:
         return remarks
@@ -151,6 +155,8 @@ def _read_remarks(path: Path, cfg: Config) -> list[Remark]:
     simple = _split_numbered(full)
     if len(simple) >= 3:
         return simple
+    if not allow_ai:
+        raise NeedsExtraction("Список не распознан локально. Для разбора нужен отдельный запрос к ИИ.")
     return _ai_extract(full, cfg)
 
 

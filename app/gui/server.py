@@ -472,6 +472,19 @@ def api_remarks_upload(q, body_bytes):
     return {"path": str(dest), "name": dest.name}
 
 
+def api_remarks_review(q, body_bytes):
+    from pmoos.pipeline.remark_review import review
+    name = urllib.parse.unquote(q.get("name", ""))
+    stamp = q.get("stamp", "")
+    if q.get("step") == "commit" and not stamp:
+        raise ValueError("Сначала откройте сверку ведомости.")
+    if q.get("step") != "commit":
+        stamp = ""
+    return review(q["project"], name, body_bytes, selected=q.get("selected", ""),
+                  stamp=stamp, allow_archive=q.get("archive") == "1",
+                  allow_extract=q.get("extract") == "1")
+
+
 def api_answers_ctl(q, body):
     from pmoos.pipeline import block1_answers as B
     p, action = body["project"], body.get("action")
@@ -482,7 +495,10 @@ def api_answers_ctl(q, body):
         from pmoos.ingest.remark_files import current_file
         selected = current_file(project_paths(p)["remarks_dir"], body.get("remarks_path"))
         rp = str(selected) if selected else None
-        pid = B.start_answers_background(p, object_type=_ot(p), remarks_path=rp)
+        launch = body.get("launch")
+        if not rp or not launch:
+            raise ValueError("Перед поиском откройте сверку ведомости в «Ответах».")
+        pid = B.start_answers_background(p, object_type=_ot(p), remarks_path=rp, reviewed=launch)
         if not pid:   # D-08: процесс не запустился — причина, а не «Уже идёт.»
             st0 = B.read_answers_state(p)
             if st0.get("status") == "error":
@@ -731,6 +747,7 @@ def _verify_card(body, data, number):
 
 
 def api_answers(q, body):
+    from pmoos.pipeline.remark_review import manual
     from pmoos.output.staff_review import requested as staff_request
     from pmoos.pipeline.legacy_destination import effective, label, inferred
     from pmoos.pipeline.destination_review import summary as destination_summary
@@ -775,6 +792,7 @@ def api_answers(q, body):
                "source_warning": source_warning(a),
                "was_verified": bool(a.get("was_verified")),
                "staff_request": staff_request(a),
+               "manual_input": manual(raw),
                "edit_was_unverified": a.get("edit_was_unverified") or "",
                "oos_volume": label(a),
                "target_volumes": effective(a),
@@ -2776,6 +2794,7 @@ ROUTES_JSON = {
     "gen": api_gen, "gen_state": api_gen_state, "object_type": api_object_type,
 }
 ROUTES_RAW = {"upload": api_upload, "remarks_upload": api_remarks_upload,
+              "remarks_review": api_remarks_review,
               "corr_compare": api_corr_compare,
               "corr_attachment": api_corr_attachment,
               "uprza_import": api_uprza_import, "corr_upload": api_corr_upload,
@@ -2887,7 +2906,7 @@ class Handler(BaseHTTPRequestHandler):
             # а не молчаливый «фантомный» проект (найдено ревью)
             if name in ("info", "index_state", "registry", "answers",
                         "answers_state", "uprza", "scan", "upload",
-                        "remarks_upload", "uprza_import", "corr_upload",
+                        "remarks_upload", "remarks_review", "uprza_import", "corr_upload",
                         "corr_list", "versions", "gen_state", "page_scan",
                         "missing_docs"):
                 if not q.get("project", "").strip():
