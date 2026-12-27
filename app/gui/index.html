@@ -199,6 +199,13 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .pdfPageMark{position:absolute;background:rgba(255,215,19,.32);outline:2px solid #b9500b;outline-offset:1px;pointer-events:none}
 #pdfTrialSheet .reviewBtns{margin:8px 0}
 #pdfTrialStatus{scroll-margin-top:95px}
+.staffSource{padding:10px 14px;background:#eef5f7;overflow-wrap:anywhere;border-radius:8px;margin:12px 0}
+.staffSource .reviewBtns{margin:8px 0}
+.staffSource .pdfPageCanvas img{border:0}
+.staffSource .pdfPageScroll{max-height:61vh}
+.staffSource h3{margin-top:0}
+.staffCount{font-size:17px;font-weight:600;line-height:1.55}
+.staffCount span{display:inline-block;padding-right:15px}
 .reviewImageBox.zoom img{width:auto;max-width:none}
 .sourceCanvas{position:relative;width:100%}
 .sourceCanvas img{display:block;border:0}
@@ -2088,6 +2095,114 @@ async function lookupSources(mode) {
   } catch(e) {if(current())status.textContent=e.message;}
   finally {controls.forEach(b=>b.disabled=false);delete host.dataset.busy;}
 }
+function staffValid(a,report){
+  const q=a.staff_request;
+  if(!q||!report||report.number!==String(a.number)||report.volume!==q.volume||
+     report.title?.token!==q.volume||!report.title.code||![1,2].includes(report.title.count)||
+     typeof report.title.pk!=="string"||!/^\d{0,3}$/.test(report.title.pk)||
+     report.pos!==q.pos||JSON.stringify(report.pos_points)!==JSON.stringify(q.pos_points)||
+     typeof report.file!=="string"||!report.file.toLowerCase().endsWith(".pdf")||
+     !/^[a-f0-9]{64}$/.test(report.sha256)||!Number.isInteger(report.pages)||report.pages<1||
+     !Array.isArray(report.hits)||report.hits.length!==2||
+     !Array.isArray(report.notes)||!report.notes.every(item=>typeof item==="string"))return false;
+  const [first,second]=report.hits;
+  return first?.page<second?.page&&first.sheet<second.sheet&&first.code===second.code&&first.code===report.title.code&&
+    report.hits.every((h,i)=>{
+      if(h.point!==q.points[i]||!h.header||!h.code||
+        ![h.page,h.sheet,h.heading_page].every(n=>Number.isInteger(n)&&n>0)||
+        h.page>report.pages||![0,1].includes(h.page-h.heading_page)||
+        ![h.shift,h.workers].every(n=>Number.isInteger(n)&&n>=0)||
+        !Array.isArray(h.size)||h.size.length!==2||!h.size.every(n=>Number.isFinite(n)&&n>0&&n<=2000)||
+        !Array.isArray(h.lines)||!h.lines.length||!h.lines.every(s=>typeof s==="string"&&s.trim())||
+        !Array.isArray(h.boxes)||h.boxes.length!==h.lines.length||
+        typeof h.image!=="string"||!h.image.startsWith("data:image/png;base64,"))return false;
+      return h.boxes.every(b=>Array.isArray(b)&&b.length===4&&b.every(Number.isFinite)&&
+        b[0]>=0&&b[0]<b[2]&&b[2]<=h.size[0]&&b[1]>=0&&b[1]<b[3]&&b[3]<=h.size[1]);
+    });
+}
+async function inspectStaff(a){
+  if(!answerCurrent(a)||!answerCanLeave()||!a.staff_request)return;
+  const dlg=document.createElement("dialog"),project=P;
+  dlg.className="reviewSheet";dlg.setAttribute("aria-label","Численность в ООС");
+  dlg.innerHTML=`<div class="actions"><b>№ ${esc(a.number)} · Численность в ООС · том ${esc(a.staff_request.volume)}</b>
+    <button class="sec" id="staffClose">К ответу</button></div>
+    <p class="msg" role="status" id="staffStatus">Ищу строки в двух пунктах и сверяю листы с оригиналом…</p>
+    <div id="staffContent" hidden></div>`;
+  document.body.appendChild(dlg);
+  const el=id=>dlg.querySelector("#"+id),status=el("staffStatus"),body=el("staffContent");
+  let closed=false;
+  const active=()=>!closed&&project===P&&answerCurrent(a);
+  const close=()=>{closed=true;dlg.close();dlg.remove();};
+  el("staffClose").onclick=close;
+  dlg.oncancel=e=>{e.preventDefault();close();};
+  dlg.showModal();
+  try{
+    const data=await api("source_review",{action:"staff",project,number:String(a.number),revision:a.revision});
+    if(!active()){if(!closed)close();return;}
+    if(!staffValid(a,data))throw new Error("Не удалось подтвердить оба места. Проверьте разделы по оригиналу.");
+    const pk=data.title.pk?` · пусковой комплекс ${data.title.pk}`:"";
+    status.textContent=`${data.file} · ${data.hits[0].code}${pk} · ${data.origin}`;
+    body.innerHTML=`<div class="reviewContent staffSource">
+      <article>
+        <div class="reviewBtns" role="group" aria-label="Место в томе">
+        ${data.hits.map((h,i)=>`<button id="staffTab${i}">П. ${esc(h.point)} · лист ${h.sheet}</button>`).join("")}
+        <button id="staffZoom" class="sec">Весь лист</button>
+        <button id="staffFit" class="sec">Увеличить</button>
+        <button id="staffToggle" class="sec">Скрыть рамку</button></div>
+        <div class="pdfPageScroll" tabindex="0" role="region" aria-label="Исходный лист ООС" id="staffScroll">
+          <div class="pdfPageCanvas" id="staffCanvas"><img id="staffImage" alt="">
+          <span class="pdfPageMark" id="staffMark" aria-hidden="true"></span></div>
+        </div><div class="msg" id="staffPage" role="status"></div>
+      </article>
+      <aside class="reviewAside">
+        <h3 id="staffHeading"></h3>
+        <div id="staffCount" class="staffCount"></div>
+        <p class="reviewText" id="staffQuote"></p>
+        ${data.notes.map(s=>`<p class="nextAction">${esc(s)}</p>`).join("")}
+        <b>Что сверить по ПОС</b>
+        <p>${data.pos?`Том ${esc(data.pos)}, п. ${data.pos_points.map(esc).join(" и п. ")}. `:""}Сравните максимум работающих на площадке, общую численность в смену и рабочих в смену. Это разные показатели.</p>
+        <p class="msg">Показано, что написано в ООС. Данные ПОС и правильность расчёта не подтверждены. Ответ и том не изменены.</p>
+      </aside></div>`;
+    body.hidden=false;
+    const img=el("staffImage"),canvas=el("staffCanvas"),frame=el("staffMark"),scroll=el("staffScroll");
+    frame.hidden=false;
+    let at=0,large=true,zoomed=false;
+    function size(){
+      const {size:[w,h],boxes}=data.hits[at];
+      const min=i=>Math.min(...boxes.map(b=>b[i])),max=i=>Math.max(...boxes.map(b=>b[i]));
+      const x=min(0),y=min(1),r=max(2),b=max(3);
+      canvas.style.aspectRatio=w+" / "+h;
+      canvas.style.width=large&&zoomed?`max(100%, ${Math.round(w*1.55)}px)`:"100%";
+      canvas.style.maxWidth=large?"none":`${60*w/h}vh`;
+      Object.assign(frame.style,{left:100*x/w+"%",top:100*y/h+"%",width:100*(r-x)/w+"%",height:100*(b-y)/h+"%"});
+      scroll.scrollLeft=large?Math.max(0,(x+r)*canvas.offsetWidth/(2*w)-scroll.clientWidth/2):0;
+      scroll.scrollTop=large?Math.max(0,(y+b)*canvas.offsetHeight/(2*h)-scroll.clientHeight/2):0;
+      el("staffZoom").textContent=large?"Весь лист":"По ширине";
+      el("staffFit").textContent=zoomed?"По ширине":"Увеличить";
+    }
+    function show(i){
+      if(!active())return;
+      at=i;
+      const h=data.hits[i];
+      for(const j of [0,1]){
+        el("staffTab"+j).className=j===i?"act":"sec";
+        el("staffTab"+j).setAttribute("aria-pressed",String(j===i));
+      }
+      el("staffHeading").textContent=h.header;
+      el("staffCount").innerHTML=`<span>В смену по ООС · ${h.shift} чел.</span><span>Из них рабочих · ${h.workers}</span>`;
+      el("staffQuote").textContent=h.lines.join("\n").replaceAll("œ","–");
+      img.alt=`Пункт ${h.point} · лист ${h.sheet} · страница PDF ${h.page} из ${data.pages}`;
+      el("staffPage").textContent=img.alt+(h.heading_page===h.page?".":`. Заголовок пункта на странице PDF ${h.heading_page}.`);
+      img.src=h.image;size();
+    }
+    img.onerror=()=>{if(active()){body.hidden=true;status.className="warn";status.textContent="Не удалось показать нужный лист. Откройте оригинал ООС.";}};
+    for(const i of [0,1])el("staffTab"+i).onclick=()=>show(i);
+    el("staffZoom").onclick=()=>{large=!large;zoomed=false;size();};
+    el("staffFit").onclick=()=>{large=true;zoomed=!zoomed;size();};
+    el("staffToggle").onclick=()=>{frame.hidden=!frame.hidden;el("staffToggle").textContent=frame.hidden?"Показать рамку":"Скрыть рамку";};
+    show(0);
+  }catch(e){if(!closed){status.className="warn";status.textContent=e.message;body.hidden=true;}}
+}
 async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1) {
   if(!answerCurrent(a)||!answerCanLeave()) return;
   const args={project:P,number:String(a.number),revision:a.revision,ordinal};
@@ -2640,6 +2755,8 @@ function showAns(i) {
       ${["accepted","edited"].includes(a.status)?"В истории есть прежнее решение. Текущий текст нельзя включить в сверенный комплект.":""}</div>` :
       flagged(a) ? `<div class="nextAction"><b>${a.status==="accepted" ? "Текст принят. Остались вопросы к выпуску." : "Перед согласованием"}</b> Сверьте «${esc(a.review_flags[0])}» с источником. После исправления проверьте размещение правки.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>
+    ${a.staff_request?`<div class="staffSource"><button class="act" id="staffOpen">Найти численность в ООС</button>
+      Пункты ${a.staff_request.points.map(esc).join(" и ")} · по оригиналу тома ${esc(a.staff_request.volume)}</div>`:""}
     ${a.needs_ai && a.error ? `<div class="warn">ПРИЧИНА ОТКАЗА ИИ: ${esc(a.error)}</div>` : ""}
     ${a.ai_fallback ? `<div class="warn">Ответ дал запасной ИИ: ${esc(a.ai_model)} — ${esc(a.ai_fallback)}</div>` : (a.ai_model ? `<div class="mut">Ответ ИИ: ${esc(a.ai_model)}</div>` : "")}
     ${(a.context_gaps || []).length ? `<div class="warn">⚠ Поиск источников выполнен не полностью: ${a.context_gaps.map(esc).join("; ")} — переспросите замечание.</div>` : ""}
@@ -2683,7 +2800,9 @@ function showAns(i) {
     ${a.page_refs_text ? `<div class="warn">⚠ ${esc(a.page_refs_text)}. В документах у ссылки стоит пометка «${esc(a.page_refs_marks || "[⚠ значение … на стр. N тома X не найдено — сверить]")}»; сверьте страницу по тому.</div>` : ""}
     ${(a.foreign_volume_soft||[]).length ? `<div class="mut">ℹ Ответ ссылается на ${esc(a.foreign_volume_soft.map(t => "том " + t).join(", "))}, а замечание — к ${esc((a.target_volumes||[]).length > 1 ? "томам " : "тому ")}${esc((a.target_volumes||[]).join(", "))}; пусковой комплекс томов по титулам не определён — проверьте, что ссылка верна (правка вносится обычным порядком).</div>` : ""}
     ${(a.foreign_volume_refs||[]).length ? `<div class="warn">⚠ Ответ ссылается на другой том ООС (${esc(a.foreign_volume_refs.map(t => "том " + t).join(", "))}), а замечание — к ${esc((a.target_volumes||[]).length > 1 ? "томам " : "тому ")}${esc((a.target_volumes||[]).join(", "))}. Если ссылка в «стало», правка в том автоматически не вносится; ссылка бывает законной — решение за вами («Проверено — внести»).</div>` : ""}
-    <h3>КАК БЫЛО ${a.was_verified ? '<span class="badge g">цитата подтверждена в томе</span>' : (a.edit_was ? '<span class="badge w">не проверено</span>' : "")}</h3>${ta("edWas", a.edit_was, 3)}
+    <h3>КАК БЫЛО ${a.was_verified ? (a.staff_request||a.location_mismatch||a.location_item_mismatch ?
+      '<span class="badge w">текст найден · сверьте место и смысл</span>' :
+      '<span class="badge g">цитата подтверждена в томе</span>') : (a.edit_was ? '<span class="badge w">не проверено</span>' : "")}</h3>${ta("edWas", a.edit_was, 3)}
     ${a.edit_was_unverified ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${longText(a.edit_was_unverified, 300)}» — впишите дословную цитату из тома или оставьте пустым.</div>` : ""}
     ${((window._placeCands||{})[String(a.number)]||[]).length ? `<div class="warn">Программа предлагает место для этой правки — проверьте и подтвердите кнопкой. «Принять место»: найденный абзац тома станет «было» и при записи заменится текстом правки. «Вставить после заголовка»: текст правки встанет сразу после заголовка пункта, прежний текст пункта останется — проверьте, нет ли противоречия.</div>` +
       candAnswerWarn(a) +
@@ -2720,6 +2839,7 @@ function showAns(i) {
     <div id="scanBox2"></div>`;
   window._ansBase = readAnswerFields(a);
   if($("routeOpen"))$("routeOpen").onclick=()=>chooseVolumes(a);
+  if(a.staff_request&&$("staffOpen"))$("staffOpen").onclick=()=>inspectStaff(a);
   // правят верхнее «стало» у ответа с правками по томам — заметное предупреждение сразу (Т9, п. 1)
   $("edShall").addEventListener("input", () => { $("veTopWarn").innerHTML = veTopWarn(a, $("edShall").value); });
   $("ansDetail").querySelectorAll("[data-wascand]").forEach(b => b.onclick = () => {

@@ -214,16 +214,17 @@ def _corpus(path: Path, sha: str):
     return dict(groups)
 
 
-def _editions(folder, excluded, indexed=()):
+def _editions(folder, excluded, indexed=(), *, exact=False):
     disabled = {_relative(name).casefold() for name in excluded}
     # Не полагаемся на молчаливый возврат пустого множества, если версии повреждены.
     version_data = _read_json(folder / "versions.json")
     groups = version_data.get("groups", {})
     _check(isinstance(groups, dict), _BAD_EDITION)
-    if not groups and (len(indexed) > 1 or (folder / "versions.json").exists()):
+    if not groups and (exact or len(indexed) > 1 or (folder / "versions.json").exists()):
         raise _Unconfirmed("Реестр редакций отсутствует или пуст. Восстановите versions.json "
                            "из копии этой редакции проекта и проверьте выбор документов.")
     registered = set()
+    full_names = set()
     for group in groups.values():
         versions = group.get("versions", [])
         _check(isinstance(versions, list), _BAD_EDITION)
@@ -236,10 +237,19 @@ def _editions(folder, excluded, indexed=()):
         for v in versions:
             name = _relative(v["file"]).casefold()
             registered.add(name.split("/")[-1])
+            if exact:
+                # Для перехода к конкретному оригиналу совпадения имени
+                # в двух разных подкаталогах недостаточно.
+                if name in full_names or not (current == name or choices == [name]):
+                    disabled.add(name)
+                full_names.add(name)
             if ((current and name != current) or v.get("is_current") is False
                     or len(versions) > 1 and choices != [name]):
                 disabled.add(name)
-    if groups:
+    if exact:
+        _check(all(_relative(f).casefold() in full_names for f in indexed),
+               "В реестре не найден этот путь к оригиналу. Проверьте папку и редакцию.")
+    elif groups:
         _check(all(_relative(f).split("/")[-1].casefold() in registered for f in indexed),
                "Индекс и список редакций различаются. Сверьте состав и актуальные версии документов.")
     return disabled

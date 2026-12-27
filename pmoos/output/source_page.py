@@ -74,7 +74,7 @@ def _unique(pairs):
     return result
 
 
-def _indexed(project, name, digest):
+def _index_entry(project, name, *, registered=False):
     try:
         # _root проверяет владельца по реестру либо описи. До их открытия
         # исключаем перенаправление метаданных за пределы профиля.
@@ -99,14 +99,19 @@ def _indexed(project, name, digest):
         info = matches[0][1]
         if info.get("status") != "done" or info.get("error"):
             raise ValueError(_BAD_INDEX)
-        disabled = _editions(root, ())
+        disabled = _editions(root, (), [name], exact=True) if registered else _editions(root, ())
     except Exception as exc:
         raise ValueError(_BAD_INDEX) from exc
     if name.casefold() in disabled or name.rsplit("/", 1)[-1].casefold() in disabled:
         raise ValueError("Эта редакция отключена. Проверьте текущий источник.")
-    if not digest or digest != _sha(info.get("raw_sha")):
+    return root, state.get("index_generation"), _sha(info.get("raw_sha"))
+
+
+def _indexed(project, name, digest):
+    root, generation, actual = _index_entry(project, name)
+    if not digest or digest != actual:
         raise ValueError(_BAD_SHA)
-    return root, state.get("index_generation")
+    return root, generation
 
 
 def _render(data, number):
@@ -133,9 +138,9 @@ def _render(data, number):
 
 
 def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None = None,
-              *, noise: bool = False, waste: bool = False) -> dict:
+              *, noise: bool = False, waste: bool = False, staff: bool = False) -> dict:
     """Номер физической страницы начинается с 1. Копия из браузера остаётся в памяти."""
-    if noise and waste:
+    if sum(map(bool, (noise, waste, staff))) > 1:
         raise ValueError("Выберите один вид проверки страницы.")
     name = _relative(name)
     if not name.lower().endswith(".pdf"):
@@ -169,8 +174,10 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
             raise ValueError(_BAD_SHA)
         if not raw.startswith(b"%PDF-"):
             raise ValueError("В выбранном файле не найден заголовок PDF.")
-        if noise or waste:
-            if waste:
+        if noise or waste or staff:
+            if staff:
+                from .staff_review import analyze
+            elif waste:
                 from .waste_review import analyze
             else:
                 from .noise_review import analyze

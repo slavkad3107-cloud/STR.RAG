@@ -737,6 +737,7 @@ def _verify_card(body, data, number):
 
 
 def api_answers(q, body):
+    from pmoos.output.staff_review import requested as staff_request
     from pmoos.pipeline.legacy_destination import effective, label, inferred
     from pmoos.pipeline.destination_review import summary as destination_summary
     from pmoos.output.answer_pending import response_reason
@@ -779,6 +780,7 @@ def api_answers(q, body):
                "sources_unverified": unverified,
                "source_warning": source_warning(a),
                "was_verified": bool(a.get("was_verified")),
+               "staff_request": staff_request(a),
                "edit_was_unverified": a.get("edit_was_unverified") or "",
                "oos_volume": label(a),
                "target_volumes": effective(a),
@@ -1418,7 +1420,7 @@ def api_source_review(q, body):
     from pmoos.index.indexer import is_running
     action = body.get("action")
     if action not in ("inspect", "apply", "inspect_found", "add_found", "lookup",
-                      "check_set", "exclude", "restore"):
+                      "check_set", "exclude", "restore", "staff"):
         raise ValueError("Неизвестное действие с источником.")
     if "lookup" in body and action not in ("inspect_found", "add_found"):
         raise ValueError(source_review.STALE)
@@ -1426,6 +1428,14 @@ def api_source_review(q, body):
         _, answer = _citation_card(body)
     project = body["project"]
     ordinal = body.get("ordinal")
+    if action == "staff":
+        from pmoos.output import staff_review
+        if answers_running(project) or is_running(project):
+            raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
+        result = staff_review.inspect(project, answer)
+        with _ANSWERS_LOCK:
+            _citation_card(body)
+        return result
     if action == "check_set":
         if answers_running(project) or is_running(project):
             raise ValueError("Дождитесь завершения индексации и подготовки ответов.")

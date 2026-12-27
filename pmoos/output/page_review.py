@@ -25,7 +25,7 @@ def run(raw: bytes, page: int, kind: str, message: str) -> dict:
     """Работаем с теми же байтами, что в окне просмотра, после проверки индекса и SHA."""
     if type(page) is not int or page < 1:
         raise ValueError("Для сверки откройте нужную страницу PDF.")
-    if kind not in ("noise", "waste"):
+    if kind not in ("noise", "waste", "staff"):
         raise ValueError("Неизвестный вид проверки страницы.")
     # Отдельный процесс изолирует состояние PyMuPDF от других потоков сервера.
     # Контролируем время даже при остановке внутри нативной функции.
@@ -42,6 +42,10 @@ def run(raw: bytes, page: int, kind: str, message: str) -> dict:
         if not marker or len(payload) > _MAX_RESULT:
             raise ValueError(message)
         result = json.loads(payload.decode("utf-8"))
+        if kind == "staff":
+            from .staff_review import validate
+            return validate(result, raw)
+
         def starts_here(t):
             if not isinstance(t, dict) or type(t.get("start")) is not int:
                 return False
@@ -69,6 +73,8 @@ def run(raw: bytes, page: int, kind: str, message: str) -> dict:
                     table["individual_error"] = "Данные индивидуальных расчётов противоречивы. Сверьте строки вручную."
         return result
     except subprocess.TimeoutExpired as exc:
+        if kind == "staff":
+            raise ValueError("Поиск численности занял слишком много времени. Проверьте разделы ООС вручную.") from exc
         raise ValueError("Превышено время разбора таблицы. Сверьте страницу вручную.") from exc
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise ValueError(message) from exc
