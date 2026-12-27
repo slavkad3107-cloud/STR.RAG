@@ -209,6 +209,13 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .noiseData td:first-child:not([colspan]){width:1%}
 .noiseData button.sec{padding:3px 8px;font-variant-numeric:tabular-nums}
 .noiseData table{margin:8px 0;width:100%}
+.noiseCompare{margin-top:16px;border-top:2px solid #9bb9c0;padding-top:10px}
+.noiseCompare h4{margin:0 0 6px}
+.noiseCompare .basis{display:block;color:#546371;font-size:12px;line-height:1.35;margin-top:3px}
+.noiseCompare .compareSum{padding:9px 10px;background:#eff5f7;border-radius:6px;line-height:1.5}
+.noiseCompare .compareNote{color:#884300;font-weight:600}
+.noiseCompare td{overflow-wrap:anywhere}
+.noiseCompare td:last-child{vertical-align:middle}
 #noiseText{display:block;width:100%;margin-top:8px;font:inherit}
 .wasteList{max-height:clamp(225px,92vh - 292px,58vh);overflow:auto;padding-right:6px;margin:10px 0}
 @media(min-width:851px){.reviewSheet #sourceImage{max-height:clamp(255px,92vh - 298px,72vh)}}
@@ -1907,28 +1914,91 @@ function noiseDataValid(data){
   const number=x=>text(x)&&/^[+−-]?\d+(?:[,.]\d+)?$/.test(x);
   return Array.isArray(data.tables)&&data.tables.every(t=>{
     if(!t||!text(t.number)||!Object.hasOwn(noiseStates,t.status)||!Array.isArray(t.rows)||
-      !list(t.warnings)||!list(t.issues)||t.start!==data.page||!Number.isInteger(t.end)||
+      !list(t.warnings)||!list(t.issues)||!Number.isInteger(t.start)||t.start<1||!Number.isInteger(t.end)||
       t.end<t.start||t.end>Math.min(data.pages,t.start+1)||!text(t.total))return false;
+    if(t.start!==data.page && !(t.start===data.page-1&&t.end===data.page&&!t.issues.length&&
+       (t.total_page===data.page||t.rows.concat(t.after_total??[]).some(r=>r?.page===data.page))))return false;
     const here=n=>Number.isInteger(n)&&n>=t.start&&n<=t.end;
     if(t.total&&!here(t.total_page))return false;
     if(!Array.isArray(t.after_total??[])||!t.rows.concat(t.after_total??[]).every(
       r=>r&&here(r.page)&&text(r.name)&&text(r.ordinal)&&text(r.value)))return false;
-    if(t.status==="unavailable")return !t.calculated&&!t.interval;
+    if(t.status==="unavailable")return !t.calculated&&!t.interval&&!t.individual;
     const named=t.rows.filter(r=>r.ordinal);
+    if(t.individual!=null){
+      const v=t.individual;
+      if(!Array.isArray(v.rows)||v.rows.length!==named.length||!text(v.point)||!text(v.calculated)||
+        (!!v.point!==!!v.calculated)||(v.with_extra!=null&&(!v.calculated||!number(v.with_extra)||!number(v.extra)||
+          !t.rows.some(r=>!r.ordinal&&r.value===v.extra)))||
+        !v.rows.every((r,i)=>{
+          if(!r||r.name!==named[i].name||r.ordinal!==named[i].ordinal||r.printed!==named[i].value)return false;
+          if(["missing","ambiguous"].includes(r.relation))return !r.source&&!r.inventory&&!v.calculated;
+          const s=r.source;
+          if(r.inventory && (r.relation!=="possible"||!text(r.inventory.table)||!text(r.inventory.equipment)||
+            !Number.isInteger(r.inventory.page)||r.inventory.page<1||r.inventory.page>t.start))return false;
+          return ["name","listed","possible"].includes(r.relation)&&s&&text(s.table)&&text(s.equipment)&&
+            number(s.value)&&Number.isInteger(s.page)&&s.page>=1&&s.page<=t.start&&
+            Number.isInteger(s.title_page)&&s.title_page>0&&s.page>=s.title_page&&s.page<=s.title_page+1&&
+            text(s.point)&&/^РТ\d+$/.test(s.point)&&(!v.calculated||(number(v.calculated)&&s.point===v.point));
+        }))return false;
+      if(v.calculated&&v.rows.some(r=>noiseValue(r.source.value)>noiseValue(v.calculated)+0.00051))return false;
+    }
     return !t.issues.length&&!!t.number&&number(t.total)&&number(t.calculated)&&text(t.interval)&&!!t.interval&&
       named.length>0&&named.every((r,i)=>r.ordinal===String(i+1)&&number(r.value)&&r.name.trim());
   });
 }
+const noiseMachine=name=>name.replace(/^(?:одновременная\s+)?работа\s+на\s+строительной\s+площадке\s+/iu,"Работа ")
+  .replace(/,?\s*(?:[lл][aа]\s*,?\s*)?дб[аa]\s*\.?$/iu,"").trim()||name;
+const noiseValue=value=>Number(value.replace(",",".").replace("−","-"));
 function noiseText(file,tables) {
   const parts=[file,"Сверка уровней звука, дБА. Прошу проверить исходные данные."];
   for(const t of tables){
     parts.push(noiseTableLabel(t)+". "+(noiseStates[t.status]||"Нужна сверка")+".");
     if(t.calculated)parts.push("По пронумерованным строкам "+t.calculated+" дБА. Напечатано "+t.total+" дБА.");
     else if(t.total)parts.push("Напечатано "+t.total+" дБА.");
-    parts.push(...new Set([...t.issues,...t.warnings]));
+    parts.push(...new Set([...t.issues,...t.warnings.filter(w=>!t.individual?.with_extra||
+      !w.startsWith("Только гипотеза. Если добавить число у подзаголовка"))]));
+    if(t.individual_error)parts.push(t.individual_error);
+    if(t.individual&&t.status!=="unavailable"){
+      for(const row of t.individual.rows){
+        const s=row.source;
+        const label=`Строка ${row.ordinal} «${noiseMachine(row.name)}»`;
+        if(!s){
+          parts.push(label+(row.relation==="ambiguous"?" — несколько подходящих расчётов.":" — индивидуальный расчёт не установлен.")+" Укажите таблицу и расчётную точку.");
+        }else if(!t.individual.calculated||row.relation==="possible"||noiseValue(row.printed)!==noiseValue(s.value)){
+          parts.push(`${label} — в сводке ${row.printed} дБА. Сверьте с табл. ${s.table}, стр. ${s.page}, строка 10 (${s.equipment}, ${s.point}, ${s.value} дБА).`);
+          if(row.inventory)parts.push(`В перечне техники, табл. ${row.inventory.table}, стр. ${row.inventory.page}, указано «${row.inventory.equipment}».`);
+        }
+      }
+      const v=t.individual;
+      if(v.calculated)parts.push(`По напечатанным значениям строки 10, по одному на каждое название, получается ${v.calculated} дБА (${v.point}). Это вариант для проверки.`);
+      else if(v.rows.every(r=>r.source))parts.push("Расчётные точки различаются. Складывать эти уровни нельзя.");
+      if(v.with_extra)parts.push(`По всем напечатанным значениям сводки, включая ${v.extra} дБА у подзаголовка, получилось бы ${v.with_extra} дБА. Совпадение после округления не определяет состав группы. Уточните привязку чисел к технике.`);
+    }
   }
-  parts.push("Прошу предоставить исходный расчёт без округления, перечень одновременно работающих машин с интервалами их работы и соответствие строк исходным расчётам по каждой машине. Подтвердите расчётную точку и режим работы.");
+  parts.push("Подтвердите для каждого вида работ состав одновременно учитываемой группы машин, расчётную точку и соответствие строк индивидуальным расчётам. Если режимы отличаются от указанных в томе, уточните принятые значения и время работы. При расхождении сумм приложите пояснение или расчёт до округления.");
   return parts.join("\n");
+}
+function noiseCompare(t,i){
+  const v=t.individual;
+  if(!v)return t.individual_error?`<p class="nextAction">${esc(t.individual_error)}</p>`:"";
+  const rows=v.rows.map((r,j)=>{
+    const s=r.source, different=s&&noiseValue(s.value)!==noiseValue(r.printed);
+    const note={listed:"В общей таблице",possible:"Другое название. Сверьте машину",missing:"Нет однозначной строки",ambiguous:"Несколько источников"}[r.relation];
+    return `<tr><td>${esc(r.ordinal)}</td><td>${esc(noiseMachine(r.name))}
+      ${s?`<span class="basis">Табл. ${esc(s.table)} · ${esc(s.equipment)} · ${esc(s.point)}
+        ${s.title_page!==s.page?`<button type="button" class="sec" id="noiseRowTitle${i}_${j}">Название на стр. ${s.title_page}</button>`:""}</span>`:""}
+      ${r.inventory?`<span class="basis">Перечень ${esc(r.inventory.table)} · ${esc(r.inventory.equipment)} <button class="sec" type="button" id="noiseRowBasis${i}_${j}">стр. ${r.inventory.page}</button></span>`:""}
+      ${note?`<span class="basis ${r.relation==="listed"?"":"compareNote"}">${esc(note)}</span>`:""}</td>
+      <td class="${different?"compareNote":""}">${esc(r.printed)} / ${s?esc(s.value):"—"}</td>
+      <td>${s?`<button type="button" class="sec" id="noiseRowSource${i}_${j}">${s.page}</button>`:"—"}</td></tr>`;
+  }).join("");
+  return `<section class="noiseCompare"><h4>По индивидуальным расчётам</h4>
+    <p class="msg">Слева уровень из сводки, справа — строка 10 из этого же PDF. Нажмите страницу для сверки.</p>
+    <table><thead><tr><th>№</th><th>Техника</th><th>дБА</th><th>PDF</th></tr></thead><tbody>${rows}</tbody></table>
+    <div class="compareSum">${v.calculated?`По одной строке на машину · ${esc(v.point)}<br><b>${esc(v.calculated)} дБА</b>`:
+      "Сумма по названиям не определена. Сверьте все машины и расчётную точку."}
+    ${v.with_extra?`<br>Все значения сводки с числом ${esc(v.extra)} у подзаголовка · <b>${esc(v.with_extra)} дБА</b>`:""}</div>
+    <p class="msg">Варианты рассчитаны по напечатанным значениям. Дополнительные знаки нужны для сравнения сумм. Совпадение итога не подтверждает состав группы или режим работы.</p></section>`;
 }
 function noiseReport(tables) {
   if(!tables.length)return `<p class="nextAction">На открытой странице не распознано начало сводной таблицы уровней звука в дБА. Если это продолжение, откройте начало. Скан или таблицу другой формы сверьте вручную.</p>`;
@@ -1941,7 +2011,7 @@ function noiseReport(tables) {
       const rows=t.rows.map(renderRow).join("");
       const tail=t.after_total?.length?`<tr><td class="noiseDivider" colspan="4">После итога · только для сверки с PDF, в сумму не входят</td></tr>`+
         t.after_total.map((r,j)=>renderRow(r,j+t.rows.length)).join(""):"";
-      return `<details ${i===0?"open":""}><summary>${esc(noiseTableLabel(t))} · ${esc(noiseStates[t.status]||"Нужна сверка")}${warnings.length?" · есть вопросы":""}</summary>
+      return `<details ${i===0||t.individual?"open":""}><summary>${esc(noiseTableLabel(t))} · ${esc(noiseStates[t.status]||"Нужна сверка")}${warnings.length?" · есть вопросы":""}</summary>
         <div class="noiseData">
           <p>Напечатано <b>${esc(t.total||"—")}</b> · По строкам <b>${esc(t.calculated||"—")}</b> дБА</p>
           ${t.interval?`<div class="msg">С учётом округления исходных чисел · ${esc(t.interval)} дБА</div>`:""}
@@ -1949,6 +2019,7 @@ function noiseReport(tables) {
           <table><thead><tr><th>№</th><th>Строка оригинала</th><th>дБА</th><th>PDF</th></tr></thead>
             <tbody>${rows}${t.total?`<tr><td colspan="2"><b>Итог из PDF</b></td><td>${esc(t.total)}</td><td><button class="sec" type="button" id="noiseTotal${i}">${esc(t.total_page)}</button></td></tr>`:""}${tail}</tbody>
           </table>
+          ${noiseCompare(t,i)}
         </div></details>`;
     }).join("")+`</div>
     <details><summary>Как проверить результат</summary><p>Для сопоставимых независимых источников в одной точке сумма равна 10 × log₁₀(Σ 10<sup>Lᵢ/10</sup>). Интервал учитывает половину единицы последнего напечатанного разряда. Сверьте строки, режим работы и расчётную точку. Вывод о соблюдении норм требует отдельной проверки.</p></details>
@@ -2131,6 +2202,13 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       }
       t.rows.concat(t.after_total??[]).forEach((r,j)=>link(el("noiseRow"+i+"_"+j),t,r.page,r.cell_boxes));
       if(t.total)link(el("noiseTotal"+i),t,t.total_page,t.total_boxes);
+      t.individual?.rows.forEach((r,j)=>{
+        const s=r.source;
+        if(s)link(el("noiseRowSource"+i+"_"+j),{number:s.table,page_sizes:{[s.page]:s.page_size}},s.page,s.cell_boxes,1);
+        if(s&&s.title_page!==s.page)link(el("noiseRowTitle"+i+"_"+j),{number:s.table,page_sizes:{[s.title_page]:s.title_size}},s.title_page,s.title_boxes,1);
+        const a=r.inventory;
+        if(a)link(el("noiseRowBasis"+i+"_"+j),{number:a.table,page_sizes:{[a.page]:a.page_size}},a.page,a.cell_boxes,1);
+      });
     });
     const copy=el("noiseCopy");
     if(!copy)return;

@@ -65,9 +65,24 @@ def _obscured(page, t):
     # Они не подтверждают печатные числа. Иллюстрация в стороне не мешает.
     import fitz
     bounds = fitz.Rect(t["bbox"])
-    return (any(bounds.intersects(im["bbox"]) for im in page.get_image_info())
-            or any(bounds.intersects(span["bbox"]) and (span["type"] == 3 or span["opacity"] == 0)
-                   for span in page.get_texttrace()))
+    if any(bounds.intersects(im["bbox"]) for im in page.get_image_info()):
+        return True
+    # Текст под плашкой остаётся в get_text. Учитываем порядок рисования,
+    # не принимаем за плашки фон под буквами и тонкие линии сетки.
+    masks = [(seq, fitz.Rect(b)) for seq, (kind, b) in enumerate(page.get_bboxlog())
+             if kind in {"fill-path", "fill-shade"} and bounds.intersects(b)
+             and min(b[2]-b[0], b[3]-b[1]) > 1]
+    for span in page.get_texttrace():
+        if not bounds.intersects(span["bbox"]):
+            continue
+        if span["type"] == 3 or span["opacity"] == 0:
+            return True
+        for seq, mask in masks:
+            if seq > span["seqno"] and mask.intersects(span["bbox"]):
+                overlap = mask & bounds & fitz.Rect(span["bbox"])
+                if min(overlap.width, overlap.height) > 1:
+                    return True
+    return False
 
 
 def _unclear_digits(page, boxes):

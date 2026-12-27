@@ -42,12 +42,31 @@ def run(raw: bytes, page: int, kind: str, message: str) -> dict:
         if not marker or len(payload) > _MAX_RESULT:
             raise ValueError(message)
         result = json.loads(payload.decode("utf-8"))
+        def starts_here(t):
+            if not isinstance(t, dict) or type(t.get("start")) is not int:
+                return False
+            if t["start"] == page:
+                return True
+            if kind != "noise" or page <= 1 or t["start"] != page - 1 or t.get("end") != page:
+                return False
+            sizes = t.get("page_sizes")
+            return (isinstance(sizes, dict) and str(page - 1) in sizes and str(page) in sizes
+                    and t.get("issues") == [] and isinstance(t.get("rows"), list) and bool(t["rows"])
+                    and (t.get("total_page") == page or any(
+                        isinstance(r, dict) and r.get("page") == page for key in ("rows", "after_total")
+                        for r in (t.get(key) if isinstance(t.get(key), list) else []))))
+
         if (not isinstance(result, dict) or set(result) != {"pages", "tables"}
                 or type(result["pages"]) is not int or result["pages"] < page
                 or not isinstance(result["tables"], list)
-                or not all(isinstance(t, dict) and type(t.get("start")) is int
-                           and t["start"] == page for t in result["tables"])):
+                or not all(starts_here(t) for t in result["tables"])):
             raise ValueError(message)
+        if kind == "noise":
+            from .noise_individual import consistent
+            for table in result["tables"]:
+                if "individual" in table and not consistent(table):
+                    del table["individual"]
+                    table["individual_error"] = "Данные индивидуальных расчётов противоречивы. Сверьте строки вручную."
         return result
     except subprocess.TimeoutExpired as exc:
         raise ValueError("Превышено время разбора таблицы. Сверьте страницу вручную.") from exc
