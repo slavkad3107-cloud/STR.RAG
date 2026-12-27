@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..paths import project_paths, APP_ROOT
+from .source_purpose import purpose_warning, value_subject
 from .value_units import SCALED_LABELS, SCALED_UNITS
 
 _SYS = (
@@ -3245,7 +3246,7 @@ def _plot_note(src: "_Src", f: str, pages: list[int], c: str, fam: str | None) -
 
 def _value_checks(raw: str, c: str, fam: str | None, refs: list[tuple[str, list[int]]], pk: str | None,
                   col: str | None, row_label: str, src: _Src, *, derived: bool, table: bool, tper: str = "",
-                  sent: str = "") -> str:
+                  sent: str = "", subject: str | None = None) -> str:
     """Пометка значения (без «◈») или «» — значение подтверждено. Порядок: G4 (расчёт ИИ) → G1 (страница ссылки) →
     G2 (свой ПК) → Т9: строка одного участка, период → G3 (единица и роль). tper — период таблицы («строительства» /
     «эксплуатации», если назван в подписи, заголовке или названии подраздела); sent — предложение (подпись строки)
@@ -3338,19 +3339,27 @@ def _value_checks(raw: str, c: str, fam: str | None, refs: list[tuple[str, list[
                 corp = {src.pk(ff) for ff, _ in _corpus_num_index(src.pages).get(c, ())} if src.pages else set()
                 if len(src.valid or ()) >= 2 and elsewhere <= pks and corp <= pks and _sig_digits(c) >= 3:
                     return f"значение только ПК {src.pk(f)} ({at(f, p)}) — в тексте ПК не назван, укажите ПК"
+    purpose = ""
+    if conf and fam in ("m2", "t_year"):
+        pages = ((src.label(f), p, src.page_text(f, p)) for f, p in known
+                 if not pk or not src.pk_on or src.pk(f) in (None, pk))
+        purpose = purpose_warning(words if subject is None else subject, fam, tper, _exact_rx(c), pages, pk)
     if area and conf:
         for f, p in conf:
             note = _plot_note(src, f, [p, p - 1, p + 1], c, fam or col)
             if note:
-                return note[2:]
+                return (purpose + ". " if purpose else "") + note[2:]
     # Т9 (Б-Т9-1а): таблица своего периода (подпись, заголовок или подраздел «…периода строительства») — значение
     # должно стоять в источнике в блоке того же периода («Всего за период реконструкции», «2045 год»)
     if table and tper in ("строительства", "эксплуатации") and _sig_digits(c) >= 3:
         occ = (src.occ_periods(c, pk) if pk and src.pk_on else []) or src.occ_periods(c)
         if occ and not any(per == tper for per, *_ in occ):
             per, yr, f, p = occ[0]
-            return (f"значение другого периода — в источнике период {per}{', ' + yr + ' г.' if yr else ''} "
+            return ((purpose + ". " if purpose else "") +
+                    f"значение другого периода — в источнике период {per}{', ' + yr + ' г.' if yr else ''} "
                     f"({src.label(f)}, стр. {p})")
+    if purpose:
+        return purpose
     if table and _sig_digits(c) >= 3:
         return src.role(c, col, row_label)
     return ""
@@ -3385,25 +3394,44 @@ def _vs_numbers(seg: str, *, table: bool, col: str | None = None, loose: bool = 
 
 def _vs_row(line: str, header: list[str], cap_refs: list, scope: str | None, src: _Src, tper: str = "") -> str:
     cells = line.split("|")
+    # Римские номера нормализуем только для проверки. Исходная подпись остаётся в таблице.
+    scopes = re.sub(r"\b(?:ПК|пусков\w*\s+комплекс\w*)\s*(?:№\s*)?([IІ]{1,3})\b"
+                    r"|\b([IІ]{1,3})\s+пусков\w*\s+комплекс\w*\b",
+                    lambda m: f"ПК {len(m[1] or m[2])}", _REF_RX.sub(" ", line), flags=re.I)
     col_pk = _header_pks(header)
     col_fam = {ci: _col_family(h) for ci, h in enumerate(header)}
     refs = _line_refs(line) or cap_refs
     row_pk, label = None, ""
-    for c in cells:
-        cs = _REF_RX.sub(" ", c).strip()
+    for c in scopes.split("|"):
+        cs = c.strip()
         mm = re.fullmatch(r"(?:ПК|пусков\w*\s+комплекс\w*)\s*(?:№\s*)?(\d)", cs, re.I)
         if mm and _pk_ok(mm.group(1), src.valid):
             row_pk = row_pk or mm.group(1)
         elif not label and len(re.findall(r"[А-Яа-яЁё]", cs)) >= 3:
             label = cs
     if row_pk is None:
-        first = next((_REF_RX.sub(" ", c).strip() for c in cells if c.strip()), "")
+        first = next((c.strip() for c in scopes.split("|") if c.strip()), "")
         mm = re.match(r"(?:ПК|пусков\w*\s+комплекс\w*)\s*(?:№\s*)?(\d)(?!\d|[.,]\d)", first, re.I)
         if mm and _pk_ok(mm.group(1), src.valid):
             row_pk = mm.group(1)
+    # Ссылка на чужой ПК важна и при наличии в той же строке ссылок на свой ПК.
+    # Не угадываем комплекс из номера книги и не помечаем сравнительные строки.
+    single_pk = (row_pk and src.pk_on and not col_pk
+                 and {value for _, value in _pk_mentions(scopes, src.valid)} == {row_pk})
     for ci, cell in enumerate(cells):
         if not cell.strip() or "◈" in cell:
             continue
+        if single_pk and ci < len(header) and re.search(r"\b(?:источник|ссылк|основани)", header[ci], re.I):
+            mismatches = []
+            for name, _ in _line_refs(cell):
+                f = src.resolve(name)
+                other = src.pk(f) if f else None
+                if other and other != row_pk:
+                    mismatches.append(f"{src.label(f)} относится к ПК {other}")
+            if mismatches:
+                details = ", ".join(dict.fromkeys(mismatches))
+                cells[ci] = f" {cell.strip()} ◈ в строке ПК {row_pk} {details} — сверьте ссылку "
+                continue
         if ci < len(header) and _NUMCOL_SKIP_RX.search(header[ci] or ""):
             continue
         pk = col_pk.get(ci) or row_pk or scope
@@ -3609,8 +3637,16 @@ def _vs_phrase_pk(core: str, a: int, b: int, raw: str, c: str, refs: list, src: 
 
 def _vs_sentence(sent: str, scope: str | None, para_refs: list, src: _Src) -> str:
     core = _norm_chars(sent.split("◈")[0])
-    groups = [(m.start(), m.end(), _parse_refs(m.group(1))) for m in _REF_RX.finditer(core)]
-    groups = [g for g in groups if g[2]]
+    groups = []
+    for m in _REF_RX.finditer(core):
+        parsed = _parse_refs(m.group(1))
+        if not parsed:
+            continue
+        if groups and not core[groups[-1][1]:m.start()].strip(" ,;\t"):
+            groups[-1][2].extend(parsed)
+            groups[-1] = (groups[-1][0], m.end(), groups[-1][2])
+        else:
+            groups.append((m.start(), m.end(), parsed))
     found: list[tuple[int, str]] = []
     mentions = _pk_mentions(core, src.valid)
     bare = None
@@ -3621,8 +3657,10 @@ def _vs_sentence(sent: str, scope: str | None, para_refs: list, src: _Src) -> st
         refs = after or before or para_refs
         pk = _pk_near(core, a, b, src.valid, mentions) or scope
         if bare is None:
-            bare = _REF_RX.sub(" ", core)
-        msg = _value_checks(raw, c, fam, refs, pk, None, "", src, derived=derived, table=False, sent=bare)
+            bare = _REF_RX.sub(lambda m: " " * len(m[0]), core)
+        subject = value_subject(bare, a, b) if fam in ("m2", "t_year") else None
+        msg = _value_checks(raw, c, fam, refs, pk, None, "", src, derived=derived, table=False,
+                            sent=bare, subject=subject)
         if msg:
             um = _GUNIT_RX.match(core[b:b + 16])           # core уже нормализован
             found.append((a, f"{raw.strip()}{' ' + um.group(0).strip() if um else ''} — {msg}"))
@@ -9068,7 +9106,57 @@ def _md_rows(lines: list[str]) -> list[list[str]]:
     return rows
 
 
+def _comparison_view(rows: list[list[str]]) -> tuple[list[list[str]], list[tuple[str, str, str]]]:
+    """Широкая сводка с одной строкой на комплекс в новом черновике Word.
+
+    Исходные данные генерации и ведомость проверок сохраняют полный текст.
+    Меняем оси только у прямоугольной сводки с однозначными заголовками.
+    """
+    if not 3 <= len(rows) <= 4 or len(rows[0]) < 7 or not all(rows[0]):
+        return rows, []
+    head = rows[0]
+    if not re.fullmatch(r"(?:пусковой комплекс|ПК)", head[0], re.I):
+        return rows, []
+    if len(set(head)) != len(head) or any("◈" in h for h in head):
+        return rows, []
+    seen = set()
+    for row in rows[1:]:
+        if len(row) != len(head):
+            return rows, []
+        number = re.fullmatch(r"(?:ПК|пусковой комплекс)\s*№?\s*(\d+|I{1,3})(?:\s*\(том\s*[\d.]+\))?",
+                              row[0], re.I)
+        if not number or "◈" in row[0]:
+            return rows, []
+        pk = number[1].lstrip("0") if number[1].isdigit() else str(len(number[1]))
+        if not pk or pk in seen:
+            return rows, []
+        seen.add(pk)
+    if not any(len(c) > 60 and "◈" in c for row in rows[1:] for c in row):
+        return rows, []
+    notes = []
+    view = [list(col) for col in zip(*rows)]
+    for i, row in enumerate(rows[1:], 1):
+        for j, text in enumerate(row[1:], 1):
+            is_source = re.fullmatch(r"(?:источник\w*|ссылк\w*|основание)(?: данных)?", head[j], re.I)
+            if is_source and len(text) > 40:
+                # В источниках пометка бывает внутри скобок, между ссылками на книги.
+                value = ""
+            elif "◈" in text:
+                value, _, tail = text.partition("◈")
+                if "[" in value or "]" in tail:
+                    value = ""
+            else:
+                continue
+            notes.append((row[0], head[j], text))
+            mark = "◈" if "◈" in text else "см."
+            view[j][i] = f"{value.strip()} {mark} {len(notes)}".strip()
+    return view, notes
+
+
 def _add_table(doc, rows: list[list[str]]) -> None:
+    from docx.oxml import OxmlElement
+
+    rows, notes = _comparison_view(rows)
     ncols = max(len(r) for r in rows)
     tbl = doc.add_table(rows=len(rows), cols=ncols)
     try:
@@ -9090,10 +9178,28 @@ def _add_table(doc, rows: list[list[str]]) -> None:
                     r._r.getparent().remove(r._r)
         tbl.cell(0, h_n - 1).merge(tbl.cell(0, ncols - 1))
     for row_ in tbl.rows[:2 if sub else 1]:
+        row_._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
         for c in row_.cells:
             for p in c.paragraphs:
                 for r in p.runs:
                     r.bold = True
+    if notes:
+        from docx.enum.text import WD_COLOR_INDEX
+        from docx.shared import Pt
+        title = doc.add_paragraph()
+        title.paragraph_format.keep_with_next = True
+        title.add_run("Источники и пояснения к таблице").bold = True
+        for number, (pk, label, detail) in enumerate(notes, 1):
+            p = doc.add_paragraph()
+            p.paragraph_format.space_after = Pt(5)
+            p.paragraph_format.keep_together = len(detail) < 500
+            p.add_run(f"{number}. {pk} · {label.rstrip('.')}. ").bold = True
+            value, mark, tail = detail.partition("◈")
+            p.add_run(value)
+            if mark:
+                p.add_run(mark + tail).font.highlight_color = WD_COLOR_INDEX.YELLOW
+            for run in p.runs:
+                run.font.size = Pt(10)
     doc.add_paragraph()
 
 
