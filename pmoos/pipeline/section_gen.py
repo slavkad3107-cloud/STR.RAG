@@ -753,7 +753,7 @@ def _single_pk(files: list[str], valid: set[str] | None = None) -> tuple[str | N
 def _generation_indicators(project: str) -> dict:
     """Отбор до группировки, чтобы старый вариант не вытеснил действующий в паспорте ПК."""
     from ..data import registry as R
-    records = R.load_registry(project).get("indicators") or {}
+    records = R.duration.for_documents(R.load_registry(project).get("indicators") or {})
     files = _base_files(project)
     if files is None:
         return records

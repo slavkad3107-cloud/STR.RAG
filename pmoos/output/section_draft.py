@@ -91,7 +91,7 @@ def build_section_draft(project: str, target: str = "OOS",
     from ..pipeline.block1_answers import load_answers
 
     reg = R.load_registry(project)
-    inds = reg.get("indicators") or {}
+    inds = R.duration.for_documents(reg.get("indicators") or {})
     uprza = load_uprza_results(project)
     answers = (load_answers(project) or {}).get("answers", [])
     accepted = [a for a in answers if a.get("status") in ("accepted", "edited")]

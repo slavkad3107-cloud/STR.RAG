@@ -371,19 +371,25 @@ def api_registry(q, body):
     for m in R.INDICATORS:
         rec = inds.get(m["key"], {})
         prov = rec.get("provenance") or {}
+        reason = R.duration.review(rec) if m["key"] == "duration" else ""
         rows.append({
             "key": m["key"], "label": m["label"],
+            "stamp": R.row_stamp(rec), "review": reason,
+            "legacy": m["key"] == "duration" and R.duration.needs_collection(rec),
+            "manual": rec.get("source") == "manual",
+            "quote": prov.get("quote", ""),
             "value": rec.get("value", ""), "unit": rec.get("unit", m["unit"]),
             "source": f"{prov.get('file', '')} {prov.get('loc', '')}".strip(),
             "how": {"manual": "вручную", "chosen": "выбрано",
                     "auto": "из документа"}.get(rec.get("source", ""), ""),
-            "conflict": bool(rec.get("conflict")),
+            "conflict": bool(rec.get("conflict") or reason),
             "has_scan": bool(rec.get("scan")),
             "variants": [{"value": v["value"], "unit": v.get("unit", ""),
                           "count": v.get("count", 0),
+                          "quote": ((v.get("sources") or [{}])[0]).get("quote", ""),
                           "src": "; ".join(f"{s.get('file','')} {s.get('loc','')}"
                                            for s in v.get("sources", [])[:2])}
-                         for v in (rec.get("variants") or [])[:8]],
+                         for v in (rec.get("variants") or [])],
         })
     with _JOBS_LOCK:
         job = dict(_JOBS.get(p) or {})
@@ -422,13 +428,13 @@ def api_collect(q, body):
 
 def api_reg_set(q, body):
     from pmoos.data.registry import set_value
-    set_value(body["project"], body["key"], str(body["value"]))
+    set_value(body["project"], body["key"], str(body["value"]), stamp=body.get("stamp"))
     return {"ok": True}
 
 
 def api_reg_choose(q, body):
     from pmoos.data.registry import choose_variant
-    choose_variant(body["project"], body["key"], str(body["value"]))
+    choose_variant(body["project"], body["key"], str(body["value"]), stamp=body.get("stamp"))
     return {"ok": True}
 
 
@@ -436,28 +442,25 @@ def api_scan(q, body):
     """PNG листа-источника: сохранённый снимок или живой рендер. С параметром
     vi=N — лист N-го ВАРИАНТА значения (чтобы подтвердить/выбрать, видя источник)."""
     from pmoos.data import registry as R
-    from pmoos.paths import project_paths
     p, key = q["project"], q["key"]
     rec = (R.load_registry(p).get("indicators") or {}).get(key, {})
+    if "stamp" in q and q["stamp"] != R.row_stamp(rec):
+        raise ValueError("Показатель изменился. Обновите данные.")
     vi = q.get("vi")
     if vi is not None and vi != "":
-        v = (rec.get("variants") or [])[int(vi)] if (rec.get("variants") or [])[int(vi):] else {}
-        if v.get("scan"):
-            sp = project_paths(p)["root"] / v["scan"]
-            if sp.exists():
-                return ("image/png", sp.read_bytes())
+        if not 0 <= int(vi) < len(rec.get("variants") or []):
+            raise ValueError("Вариант изменился. Обновите данные.")
+        v = rec["variants"][int(vi)]
         s0 = (v.get("sources") or [{}])[0]
-        png = R.render_source_page(p, s0.get("file", ""), s0.get("loc", ""))
+        png = R.source_page(p, v.get("scan"), s0)
         if not png:
             raise FileNotFoundError("скан варианта недоступен: исходник удалён после "
                                     "индексации — загрузите том и соберите показатели заново")
         return ("image/png", png)
-    if rec.get("scan"):
-        sp = project_paths(p)["root"] / rec["scan"]
-        if sp.exists():
-            return ("image/png", sp.read_bytes())
+    if rec.get("source") == "manual":
+        raise FileNotFoundError("У введённого вручную значения нет листа-источника.")
     prov = rec.get("provenance") or {}
-    png = R.render_source_page(p, prov.get("file", ""), prov.get("loc", ""))
+    png = R.source_page(p, rec.get("scan"), prov)
     if not png:
         raise FileNotFoundError("скан недоступен: исходник удалён после индексации")
     return ("image/png", png)

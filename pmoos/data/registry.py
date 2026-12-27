@@ -12,13 +12,15 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..paths import project_paths
+from ..paths import check_directory, is_link_like, project_paths, valid_component
+from . import duration
 
 # ── КАТАЛОГ ПОКАЗАТЕЛЕЙ ─────────────────────────────────────────────────────
 # key: (человеческое имя, единица, синонимы для поиска в тексте)
@@ -43,9 +45,8 @@ INDICATORS: list[dict] = [
      "range": (0.5, 120), "prefer": ["POS"],
      "syn": [r"продолжительност\w* строительства", r"срок строительства",
              r"общая продолжительност\w* (?:производства )?работ"],
-     # «продолжительность строительства ОДНОГО локального очистного сооружения
-     # 1,5 месяца» — срок части объекта, а не стройки
-     "skip": r"одного|одной|локальн|очистн|лос|подготовительн|норм\w* продолжительн|снип"},
+     # Прямые записи срока и заголовки таблицы обрабатывает duration.entries.
+    },
     {"key": "workers", "label": "Численность работающих", "unit": "чел.",
      "range": (1, 5_000), "prefer": ["POS"],
      "syn": [r"численност\w* работающих", r"количество (?:рабочих|строителей|работающих)",
@@ -169,6 +170,8 @@ def save_registry(project: str, reg: dict) -> None:
 
 def _scan_text(text: str, ind: dict) -> list[str]:
     """Значения показателя в тексте чанка: синоним рядом с числом+единицей."""
+    if ind.get("key") == "duration":
+        return [_norm_num(v) for v, _ in duration.entries(text)]
     low = (text or "").lower()
     rx_val = _value_rx(ind["unit"])
     out: list[str] = []
@@ -262,12 +265,16 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
                 if not text:
                     continue
                 for ind in INDICATORS:
-                    for val in _scan_text(text, ind):
+                    if ind["key"] == "duration":
+                        hits = ((_norm_num(v), quote) for v, quote in duration.entries(text))
+                    else:
+                        hits = ((v, "") for v in _scan_text(text, ind))
+                    for val, quote in hits:
                         inds[ind["key"]]["candidates"].append({
                             "value": val, "unit": ind["unit"],
                             "file": pl.get("file", ""), "section": pl.get("section", ""),
                             "loc": pl.get("loc", ""), "chunk_id": str(p.id),
-                            "snippet": text[:400],
+                            "quote": quote,
                         })
                 seen += 1
                 if progress and seen % 500 == 0:
@@ -284,8 +291,17 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
             a = agg.setdefault(c["value"], {"value": c["value"], "unit": c["unit"],
                                             "count": 0, "sources": []})
             a["count"] += 1
+            evidence = {k: c[k] for k in ("file", "section", "loc")}
+            if c["quote"]:
+                evidence["quote"] = c["quote"]
+                if evidence in a["sources"]:
+                    continue
             if len(a["sources"]) < 8:
-                a["sources"].append({k: c[k] for k in ("file", "section", "loc")})
+                a["sources"].append(evidence)
+        if key == "duration":
+            rec["direct_duration"] = True
+            for candidate in agg.values():
+                candidate["sources"].sort(key=lambda s: s.get("section") != "POS")
         # порядок вариантов: сначала из «профильного» раздела (ПОС владеет
         # сроками, ООС — выбросами и т.д.), затем по частоте встречаемости
         prefer = (_BY_KEY.get(key, {}).get("prefer") or [])
@@ -323,38 +339,85 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
     # удаления исходников, а без этого кнопка «Показать лист-источник» была
     # мертва в дефолтной конфигурации (ревью). ~13 PNG на проект — копейки.
     scans_dir = project_paths(project)["root"] / "scans"
+    def save_page(png, evidence):
+        # Выбор варианта или параллельный сбор не должен подменять
+        # уже показанный лист другим из-за одинакового номера варианта.
+        name = _page_identity(png, evidence) + ".png"
+        check_directory(scans_dir)
+        scans_dir.mkdir(parents=True, exist_ok=True)
+        path = scans_dir / name
+        if not path.exists():
+            with path.open("xb") as f:
+                f.write(png)
+        return "scans/" + name
+
     for key, rec in inds.items():
         prov = rec.get("provenance") or {}
-        if not str(rec.get("value", "")).strip() or not prov.get("file"):
-            continue
         try:
-            png = render_source_page(project, prov.get("file", ""), prov.get("loc", ""))
+            png = (render_source_page(project, prov["file"], prov.get("loc", ""))
+                   if prov.get("file") and rec.get("source") != "manual" else None)
             if png:
-                scans_dir.mkdir(parents=True, exist_ok=True)
-                (scans_dir / f"{key}.png").write_bytes(png)
-                rec["scan"] = f"scans/{key}.png"
+                rec["scan"] = save_page(png, prov)
+            elif rec.get("source") not in ("manual", "chosen"):
+                rec.pop("scan", None)
         except Exception:  # noqa: BLE001 — снимок вторичен, сбор важнее
             pass
         # СНИМКИ ДЛЯ КАЖДОГО ВАРИАНТА (ТЗ 05.09: «нужно видеть, откуда эти
         # данные, чтобы подтвердить/выбрать значение — лист/скан/документ»)
-        for vi, v in enumerate((rec.get("variants") or [])[:6]):
+        for v in (rec.get("variants") or [])[:6]:
             s0 = (v.get("sources") or [{}])[0]
             if not s0.get("file"):
                 continue
             try:
                 png_v = render_source_page(project, s0.get("file", ""), s0.get("loc", ""))
                 if png_v:
-                    scans_dir.mkdir(parents=True, exist_ok=True)
-                    (scans_dir / f"{key}_v{vi}.png").write_bytes(png_v)
-                    v["scan"] = f"scans/{key}_v{vi}.png"
+                    v["scan"] = save_page(png_v, s0)
             except Exception:  # noqa: BLE001
                 continue
 
     reg["scanned_chunks"] = seen
     with registry_lock(project):                # v0.62/v0.63, D-09: ввод эксперта за время сбора — поверх собранного;
         _keep_expert_values(project, inds)      # замок общий для всех процессов (сервер и фоновая индексация)
+        if duration.review(inds["duration"]):
+            inds["duration"]["conflict"] = True
         save_registry(project, reg)
     return reg
+
+
+def _exact_file(folder: Path, file: str) -> Path | None:
+    parts = str(file).replace("\\", "/").split("/")
+    if not all(valid_component(part) for part in parts):
+        return None
+    try:
+        for part in parts:
+            check_directory(folder)
+            folder = folder / part
+        if not is_link_like(folder.lstat()) and folder.is_file():
+            return folder
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _page_identity(png: bytes, prov: dict) -> str:
+    address = json.dumps([prov.get("file"), prov.get("loc")], ensure_ascii=False).encode()
+    digest = hashlib.sha256(address + b"\0")
+    digest.update(png)
+    return digest.hexdigest()
+
+
+def source_page(project: str, scan: str | None, prov: dict) -> bytes | None:
+    """Старые имена сканов переиспользовались. При наличии документа сверяться с ним."""
+    saved = None
+    if scan and re.fullmatch(r"scans/[\w-]+\.png", str(scan)):
+        path = _exact_file(project_paths(project)["root"], scan)
+        if path:
+            saved = path.read_bytes()
+            if re.fullmatch(r"[a-f0-9]{64}", path.stem):
+                if _page_identity(saved, prov) == path.stem:
+                    return saved
+                saved = None
+    return render_source_page(project, prov.get("file", ""), prov.get("loc", "")) or saved
 
 
 def render_source_page(project: str, file: str, loc: str) -> bytes | None:
@@ -365,15 +428,16 @@ def render_source_page(project: str, file: str, loc: str) -> bytes | None:
     import re as _re
     if not file:
         return None
-    # provenance.file приходит из данных — берём только базовое имя (без ../)
-    src = project_paths(project)["uploads"] / Path(str(file).replace("\\", "/")).name
-    if not src.exists() or src.suffix.lower() != ".pdf":
-        if src.exists() and src.suffix.lower() in (".jpg", ".jpeg", ".png"):
+    src = _exact_file(project_paths(project)["uploads"], file)
+    if not src:
+        return None
+    if src.suffix.lower() != ".pdf":
+        if src.suffix.lower() in (".jpg", ".jpeg", ".png"):
             try:
                 return src.read_bytes()
             except OSError:
                 return None
-        if src.exists() and src.suffix.lower() in (".tif", ".tiff", ".bmp"):
+        if src.suffix.lower() in (".tif", ".tiff", ".bmp"):
             # браузер не показывает tiff/bmp — конвертируем в PNG (ревью)
             try:
                 import io
@@ -403,16 +467,19 @@ def render_source_page(project: str, file: str, loc: str) -> bytes | None:
 
 
 def set_value(project: str, key: str, value: str, *, unit: str = "",
-              note: str = "") -> dict:
+              note: str = "", stamp: str | None = None) -> dict:
     """Ручной ввод/правка значения (ТЗ: «возможность внесения вручную»)."""
     with registry_lock(project):                # v0.62/v0.63, D-09: чтение-изменение-запись — под общим замком
         reg = load_registry(project, strict=True)
         rec = reg.setdefault("indicators", {}).setdefault(key, {})
+        if stamp is not None and row_stamp(rec) != stamp:
+            raise ValueError("Показатель изменился. Обновите данные перед ручным вводом.")
         meta = _BY_KEY.get(key, {})
         rec.setdefault("label", meta.get("label", key))
         rec["unit"] = unit or rec.get("unit") or meta.get("unit", "")
         rec["value"] = _norm_num(value)
         rec["source"] = "manual"
+        rec.pop("scan", None)
         rec["note"] = note
         rec["provenance"] = {"file": "введено вручную", "section": "", "loc": ""}
         rec["conflict"] = False
@@ -420,18 +487,34 @@ def set_value(project: str, key: str, value: str, *, unit: str = "",
     return reg
 
 
-def choose_variant(project: str, key: str, value: str) -> dict:
+def row_stamp(rec: dict) -> str:
+    """Версия строки, которую видел специалист перед открытием листа и выбором."""
+    return hashlib.sha256(json.dumps(rec, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def choose_variant(project: str, key: str, value: str, *, stamp: str | None = None) -> dict:
     """Выбрать, какое из расходящихся значений считать верным."""
     with registry_lock(project):                # v0.62/v0.63, D-09
         reg = load_registry(project, strict=True)
         rec = reg.setdefault("indicators", {}).setdefault(key, {})
+        if stamp is not None and row_stamp(rec) != stamp:
+            raise ValueError("Показатель изменился. Обновите данные и ещё раз проверьте лист.")
+        if key == "duration" and duration.needs_collection(rec):
+            raise ValueError("Сначала соберите показатели из базы заново и проверьте лист со сроком.")
         for v in rec.get("variants", []):
             if v["value"] == value:
                 rec["value"] = value
                 rec["source"] = "chosen"
+                rec["unit"] = v.get("unit") or rec.get("unit", "")
+                rec.pop("note", None)
+                rec.pop("scan", None)
+                if v.get("scan"):
+                    rec["scan"] = v["scan"]
                 rec["provenance"] = (v.get("sources") or [{}])[0]
                 rec["conflict"] = False
                 break
+        else:
+            raise ValueError("Такого варианта больше нет. Обновите показатели и проверьте источник.")
         save_registry(project, reg)
     return reg
 
@@ -487,7 +570,13 @@ def _keep_expert_values(project: str, inds: dict) -> None:
         if not isinstance(frec, dict) or frec.get("source") not in ("manual", "chosen"):
             continue
         rec = inds.setdefault(key, {})
+        if frec.get("source") == "manual" or rec.get("provenance") != frec.get("provenance"):
+            rec.pop("scan", None)
+            if frec.get("source") == "chosen" and frec.get("scan"):
+                rec["scan"] = frec["scan"]
         for k in ("value", "source", "provenance", "note", "unit"):
             if k in frec:
                 rec[k] = frec[k]
+            else:
+                rec.pop(k, None)
         rec["conflict"] = False

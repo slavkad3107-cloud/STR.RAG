@@ -1299,7 +1299,7 @@ async function renderData() {
   $("tab2").innerHTML = `
   <div class="card"><h3>Показатели проекта (из документов, с источником)</h3>
     <button class="act" id="collBtn" onclick="collect()">🔍 Собрать показатели из базы</button>
-    ${conf ? `<span class="warn">⚠ Расхождения между разделами: ${conf} — выберите верное значение (кнопка «варианты»)</span>` : ""}
+    ${conf ? `<span class="warn">⚠ Показателей для сверки — ${conf}. Проверьте варианты и листы документов.</span>` : ""}
     <div class="msg" id="collMsg">${d.job && d.job.running ? "Идёт сбор…" :
       (d.scanned_chunks ? `Просмотрено фрагментов: ${d.scanned_chunks}` : "")}</div>
     ${d.job && !d.job.running && d.job.error ? `<div class="warn">✗ Последний сбор показателей не удался: ${esc(d.job.error)} — значения ниже остались прежними. Причина подробно — «Журнал».</div>` : ""}
@@ -1311,11 +1311,15 @@ async function renderData() {
       <tr${r.conflict ? ' style="background:#fff7f2"' : ""}>
         <td>${esc(r.label)}${r.conflict ? ' <span class="badge w">⚠ расхождение</span>' : ""}</td>
         <td><b>${esc(r.value) || "—"}</b></td><td>${esc(r.unit)}</td>
-        <td class="msg">${esc(r.source) || "—"}</td><td>${esc(r.how) || "—"}</td>
+        <td class="msg">${esc(r.source) || "—"}
+          ${r.quote ? `<div>«${esc(r.quote)}»</div>` : ""}
+          ${r.review ? `<div class="warn">${esc(r.review)} Спорный срок не передаётся из реестра в новый документ.</div>` : ""}
+          ${r.key==="duration" && r.manual ? `<div>Ручной срок виден в каркасе. Для ссылки на документ выберите вариант по листу.</div>` : ""}
+        </td><td>${esc(r.how) || "—"}</td>
         <td>
           <button class="sec" onclick="editVal('${r.key}')">✏️</button>
-          ${r.variants.length > 1 ? `<button class="sec" onclick="showVars('${r.key}')">варианты (${r.variants.length})</button>` : ""}
-          ${(r.source || r.has_scan) ? `<button class="sec" onclick="showScan('${r.key}')">🖼 лист</button>` : ""}
+          ${r.variants.length ? `<button class="sec" onclick="showVars('${r.key}')">варианты (${r.variants.length})</button>` : ""}
+          ${!r.manual && (r.source || r.has_scan) ? `<button class="sec" onclick="showScan('${r.key}')">🖼 лист</button>` : ""}
         </td></tr>`).join("")}</tbody></table>
     <div id="varsBox"></div><div id="scanBox"></div>
   </div>`;
@@ -1330,21 +1334,23 @@ async function collect() {
   } catch (e) { err(e); }
 }
 async function editVal(key) {
+  const project = P;
   const row = (window._reg.rows || []).find(r => r.key === key);
   const v = await askEntry(`${row.label} (${row.unit})`, row.value ?? "");
   if (v === null) return;
-  try { await api("reg_set", {project: P, key, value: v.trim()}); renderData(); }
+  if (project !== P) { toast("Открыт другой объект. Ввод не сохранён."); return; }
+  try { await api("reg_set", {project, key, value: v.trim(), stamp:row.stamp}); renderData(); }
   catch (e) { err(e); }
 }
 function showVars(key) {
   const row = (window._reg.rows || []).find(r => r.key === key);
   $("varsBox").innerHTML = `<h3>Варианты — ${esc(row.label)}</h3>` +
-    `<div class="msg">Нажмите «🖼 лист» у варианта — откроется лист-источник (скан/страница
-       документа), чтобы подтвердить значение, затем выберите его кнопкой.</div>` +
+    (row.legacy ? `<div class="warn">Это прежние варианты. Чтобы проверить общий срок, нажмите «Собрать показатели из базы».</div>` :
+     `<div class="msg">Сначала откройте лист и проверьте, к чему относится значение. Затем нажмите кнопку с нужным значением.</div>`) +
     row.variants.map((v,i) =>
-      `<button class="act" data-vkey="${esc(key)}" data-vi="${i}">✔ ${esc(v.value)} ${esc(v.unit)}</button>
+      `<button class="act" data-vkey="${esc(key)}" data-vi="${i}" ${row.legacy?"disabled":""}>✔ ${esc(v.value)} ${esc(v.unit)}</button>
        <button class="sec" data-skey="${esc(key)}" data-svi="${i}">🖼 лист</button>
-       <span class="msg">${v.count}× · ${esc(v.src)}</span><br>`).join("");
+       <span class="msg">${v.quote?`«${esc(v.quote)}» · `:""}${esc(v.src)} · найдено в тексте ${v.count} раз</span><br>`).join("");
   $("varsBox").querySelectorAll("[data-vkey]").forEach(b =>
     b.onclick = () => chooseVar(b.dataset.vkey,
       (window._reg.rows.find(r => r.key === b.dataset.vkey).variants[+b.dataset.vi]||{}).value));
@@ -1352,7 +1358,8 @@ function showVars(key) {
     b.onclick = () => showScan(b.dataset.skey, b.dataset.svi));
 }
 async function chooseVar(key, value) {
-  try { await api("reg_choose", {project: P, key, value}); renderData(); }
+  const row = window._reg.rows.find(r => r.key === key);
+  try { await api("reg_choose", {project: P, key, value, stamp:row.stamp}); renderData(); }
   catch (e) { err(e); }
 }
 function showScan(key, vi) {
@@ -1362,8 +1369,8 @@ function showScan(key, vi) {
                   : `Лист-источник — ${esc(row.source || "")}`;
   const viq = v ? `&vi=${encodeURIComponent(vi)}` : "";
   $("scanBox").innerHTML =
-    `<h3>${title}</h3><img class="scan" src="/api/scan?project=${encodeURIComponent(P)}&key=${key}${viq}&t=${Date.now()}"
-     onerror="this.outerHTML='<div class=warn>Скан недоступен: исходник удалён после индексации. Загрузите том и соберите показатели заново.</div>'">`;
+    `<h3>${title}</h3><img class="scan" src="/api/scan?project=${encodeURIComponent(P)}&key=${key}${viq}&stamp=${encodeURIComponent(row.stamp)}&t=${Date.now()}"
+     onerror="this.outerHTML='<div class=warn>Лист недоступен. Обновите данные и проверьте, загружен ли нужный том.</div>'">`;
 }
 
 /* ── ОТВЕТЫ ── */

@@ -4822,15 +4822,20 @@ def passport(project: str, *, indicators: dict | None = None) -> dict[str, dict]
     расходящиеся значения из других разделов (в ответ выносится расхождение)."""
     from ..data import registry as R
     inds = indicators if indicators is not None else (R.load_registry(project).get("indicators") or {})
+    inds = R.duration.for_documents(inds)
     out: dict[str, dict] = {}
     for key in _PASSPORT_KEYS:
         rec = inds.get(key) or {}
+        # При спорном общем сроке ПК не подставлять вместо него частный
+        # срок из соседнего тома (например, только на строительство моста).
+        excluded = {pk_of(volume_token(file), project)
+                    for file in rec.get("excluded_duration_files", [])} if key == "duration" else set()
         prefer = _PASSPORT_PREFER.get(key, ("POS", "TKR", "PPO", "PZU"))
         cands: dict[str, list[tuple[tuple, dict]]] = {}
         for v in rec.get("variants") or []:
             for s in v.get("sources") or []:
                 pk = pk_of(volume_token(s.get("file", "")), project)
-                if not pk:
+                if not pk or pk in excluded:
                     continue
                 pri = prefer.index(s.get("section")) if s.get("section") in prefer else 9
                 cands.setdefault(pk, []).append(((pri, -int(v.get("count", 0))),
