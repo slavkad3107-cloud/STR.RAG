@@ -306,6 +306,12 @@ def _parse_status(text: str) -> tuple[bool, str, str]:
         if items:
             need = (need + "; " if need else "") + "; ".join(items)
     rest = (text[:m.start()] + text[end:]).strip()
+    if m.group(1).upper() == "ЧАСТИЧНО":
+        extra = re.search(r"нужно\s*:\s*(.+)", line, re.I)
+        if extra:
+            need = _tidy(extra.group(1).strip(" *_"))
+            if need and rest and need not in rest:
+                rest += f"\n◈ ВНЕСТИ: {need}."
     return ok, need, rest
 
 
@@ -415,7 +421,7 @@ def failure_placeholder(unit: dict, kind: str, error: str, *, hits: int = 0, sou
     """D-15: заглушка подраздела, НЕ сформированного из-за сбоя ИИ или поиска (а не из-за нехватки данных):
     честная причина и что делать — повторить генерацию (повтор сделает только такие подразделы)."""
     what = ("сбой поиска по базе проекта" if kind == "search" else "сбой ИИ — модель недоступна или не ответила")
-    lines = [f"◈ ПОДРАЗДЕЛ НЕ СФОРМИРОВАН: {what} ({_clip(error, 160)}). Это не нехватка данных — повторите "
+    lines = [f"◈ ПОДРАЗДЕЛ НЕ СФОРМИРОВАН: {what} ({_clip(error, 160)}). Это не нехватка данных. Повторите "
              "генерацию: повторный запуск сделает только такие подразделы."]
     found = _pages_by_file(sources)
     if hits and found:
@@ -492,6 +498,8 @@ def stop_generation(project: str) -> bool:
 def _progress(project: str, total: int, done: int, message: str, status: str = "running",
               **extra) -> None:
     st = read_state(project)
+    for key in ("report", "output", "document_sha256", "failed"):
+        st.pop(key, None)
     st.update({"status": status, "total": total, "done": done, "message": message,
                "pid": os.getpid() if status == "running" else st.get("pid", 0)})
     st.update(extra)
@@ -8783,7 +8791,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                 results.append(res)
                 cached[str(n)] = res
                 _save_partial(project, sig, cached)
-                _progress(project, total, k, f"Подраздел {n}: данных нет — оставлен пустым.")
+                _progress(project, total, k, f"Подраздел {n}: поиск не нашёл фрагментов — оставлен пустым.")
                 print(f"[gen] подраздел {n}: данных в базе не найдено — пустой, ИИ не вызывался", flush=True)
                 continue
             _progress(project, total, k - 1,
@@ -8924,6 +8932,12 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                 res["alt_model"] = alt_used
             incoh = ""
             if ok and text.strip() and not ai_failed:
+                body = [s.strip(" *#_") for s in text.splitlines() if s.strip()]
+                if body and (all(re.match(r"^◈\s*ВНЕСТИ\b", ln, re.I) for ln in body)
+                             or re.match(r"^(?:◈\s*)?ПОДРАЗДЕЛ\s+НЕ\s+СФОРМИРОВАН\b", body[0], re.I)):
+                    ok = False
+                    need = need or " ".join(re.sub(r"^◈\s*ВНЕСТИ\s*:?\s*", "", s, flags=re.I) for s in body)
+            if ok and text.strip() and not ai_failed:
                 # D-15: страница ошибки, «null», отказ, «Надеюсь, это поможет», повторы — заглушка, а не текст
                 incoh = _incoherent(text, strict=no_status and mode == "main")
                 if incoh:
@@ -8992,7 +9006,8 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                     text = ("◈ ПРОВЕРИТЬ: подраздел сформирован по СУЩЕСТВУЮЩЕМУ тому раздела (данных в других "
                             "разделах проекта не хватило) — сверьте расчёты и показатели с актуальными решениями.\n"
                             + text)
-                elif mode == "partial":
+                model_status = _status_search(last["raw"] or "")
+                if mode == "partial" or (model_status and model_status.group(1).upper() == "ЧАСТИЧНО"):
                     res["partial"] = True
                     text = ("◈ ПРОВЕРИТЬ: подраздел сформирован ЧАСТИЧНО — только то, что подтверждено найденными "
                             "фрагментами" + (" (в том числе существующего тома раздела)" if hits2 else "")
@@ -9028,8 +9043,9 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             if not net_failed and not res.get("failed"):   # отказ/сбой ИИ (в т. ч. во 2-м заходе и повторе) не запоминаем —
                 cached[str(n)] = res          # подраздел сформируется заново при перезапуске (ревью)
                 _save_partial(project, sig, cached)
-            _progress(project, total, k, f"Подраздел {n} ({k}/{total}) готов"
-                      + (" (пустой — данных не хватает)." if res["placeholder"] else "."))
+            outcome = ("сбой ИИ" if res.get("failed") else "текст не получен" if res["placeholder"]
+                       else "часть запросов нужно повторить" if res.get("redo") else "текст получен")
+            _progress(project, total, k, f"Подраздел {n} — {outcome}.")
     finally:
         if own_retr:
             try:
@@ -9074,34 +9090,37 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
         print(f"[gen] ссылки на таблицы источника не проверены ({str(e)[:160]})", flush=True)
     # D-15: остановленный или со сбойными подразделами документ — в отдельный файл «…_НЕПОЛНЫЙ_<N>-из-<всего>.docx»;
     # прежний полный документ не затирается огрызком
-    # ОДИН СЧЁТ (доработка по проверке): «сформировано N» = обработано без сбоя (текст или «данных нет»); заглушки
-    # из-за сбоя ИИ/поиска — «не сформированы»; текст есть, но один заход сорвался — сформирован, «повторить»
+    # Обработка без ошибки ещё не означает, что написан текст.
     failed_n = [str(r.get("n")) for r in results if r.get("failed")]
     redo_n = [str(r.get("n")) for r in results if r.get("redo")]
-    formed = sum(1 for r in results if not r.get("placeholder"))
-    n_ok = len(results) - len(failed_n)
+    formed = sum(1 for r in results if not r.get("placeholder") and not r.get("failed"))
+    empty = len(results) - len(failed_n) - formed
     stopped = len(results) < total
     redo_txt = (f"Сформированы, но часть запросов сорвалась (пометка «◈ ПРОВЕРИТЬ» в подразделе): {', '.join(redo_n)} — "
                 f"повторный запуск переспросит и их. " if redo_n else "")
     inc_path, inc_note = None, ""
-    if stopped or failed_n:
+    if stopped or failed_n or empty or redo_n or any(r.get("partial") or _gaps_of(r) for r in results):
+        suffix = "НЕПОЛНЫЙ" if stopped or failed_n else "ЧЕРНОВИК"
         inc_path = (project_paths(project)["out"]
-                    / f"ГЕНЕРАЦИЯ_{target}_{project}_НЕПОЛНЫЙ_{n_ok}-из-{total}.docx".replace("/", "_"))
+                    / f"ГЕНЕРАЦИЯ_{target}_{project}_{suffix}_{formed}-из-{total}.docx".replace("/", "_"))
         inc_note = ("◈ ДОКУМЕНТ НЕПОЛНЫЙ: " + ("генерация остановлена — " if stopped else "")
-                    + f"сформировано {n_ok} из {total} подразделов. "
+                    + f"сформировано {formed} из {total} подразделов с текстом. "
+                    + (f"Без текста по результатам поиска или оценки ИИ — {empty}. " if empty else "")
                     + (f"Не сформированы из-за сбоя ИИ или поиска: {', '.join(failed_n)} — повторный запуск генерации "
                        f"сделает их. " if failed_n else "")
                     + redo_txt + "Полный документ прошлого запуска (если был) не изменён.")
+    details = {}
     out = _write_docx(project, target, tname, results, indicators, appendix=appendix, lit_hint=lit_hint,
-                      out_path=inc_path, incomplete_note=inc_note, source_sig=source_sig)
+                      out_path=inc_path, incomplete_note=inc_note, source_sig=source_sig,
+                      details=details, preserve_existing=True)
     _save_context(project, results, indicators, indicators_t, document=out, source_sig=source_sig)
     done_all = len(results) == total
     tot_m: dict[str, int] = {}
     for r in results:
         for a, b in _mark_stats(r.get("text", "")).items():
             tot_m[a] = tot_m.get(a, 0) + b
-    print(f"[gen] {'завершено' if done_all else 'остановлено'}: {n_ok} из {total} подразделов сформировано"
-          + f" (с текстом {formed}, пустых по данным {n_ok - formed}"
+    print(f"[gen] {'завершено' if done_all else 'остановлено'}: {len(results)} из {total} подразделов обработано"
+          + f" (с текстом {formed}, пустых по данным {empty}"
           + (f"; сбой ИИ/поиска {len(failed_n)}: {', '.join(failed_n)}" if failed_n else "")
           + (f"; повторить {len(redo_n)}: {', '.join(redo_n)}" if redo_n else "") + ")"
           + f" → {out.name}; ◈ "
@@ -9121,15 +9140,12 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                 + ("; повторный запуск сделает только их" if failed_n or redo_n else ""))
     review = tot_m.get("источник", 0)
     _progress(project, total, len(results),
-              (f"Черновик. Проверьте ссылки на файлы ({review}) в пометках «◈ ПРОВЕРИТЬ» → {out.name}"
-               if review and done_all and not failed_n and not redo_n
-               else f"Готово: {len(results)} глав → {out.name}" if done_all and not failed_n and not redo_n
-               else f"Готово: {len(results)} глав{fail_msg} → {out.name}" if done_all and not failed_n
-               else f"Сформировано {n_ok} из {total}{fail_msg} → {out.name}" if done_all
-               else f"Остановлено: сформировано {n_ok} из {total}{fail_msg} → {out.name} "
-                    f"(прежний полный документ не изменён)"),
+              (("Остановлено. " if stopped else "")
+               + (f"Сформировано {formed} из {total}" if failed_n else f"Черновик. С текстом {formed} из {total}")
+               + fail_msg + (f". Без текста по результатам поиска или оценки ИИ — {empty}" if empty else "")
+               + (f". Проверьте ссылки на файлы ({review})" if review else "") + f" → {out.name}"),
               status="done" if done_all and not failed_n else "partial" if done_all else "paused",
-              output=str(out), failed=len(failed_n))
+              output=str(out), target=target, failed=len(failed_n), **details)
     return out
 
 
@@ -9456,7 +9472,7 @@ def _write_body(doc, text: str, n: str, level: int) -> None:
         i += 1
 
 
-def _gaps_of(r: dict) -> list[str]:
+def _gaps_of(r: dict, *, keep_positions: bool = False) -> list[str]:
     """Строки ведомости «◈ ВНЕСТИ»: у таблицы — «таблица: «первая ячейка строки» — ◈ ВНЕСТИ: …», а не сырая
     строка markdown с «|»."""
     out = []
@@ -9482,7 +9498,7 @@ def _gaps_of(r: dict) -> list[str]:
         st = dot + 2 if dot >= 0 else 0               # с начала предложения («Глубина промерзания составляет ◈ ВНЕСТИ»)
         if "◈" in line[st:at]:
             st = at                                   # перед пометкой — другая пометка: только сама «◈ ВНЕСТИ …»
-        nxt = re.search(r"◈\s*(?!ВНЕСТИ)", line[at + 1:])            # до следующей пометки другого вида
+        nxt = re.search(r"◈(?!\s*ВНЕСТИ)", line[at + 1:])            # до следующей пометки другого вида
         seg = line[st:(at + 1 + nxt.start()) if nxt else len(line)].strip()
         if seg.rstrip().endswith(":"):
             items = []
@@ -9496,8 +9512,15 @@ def _gaps_of(r: dict) -> list[str]:
                 items.append(re.sub(r"^\s*(?:[—–\-•*]|\d{1,2}[.)])\s*", "", x).strip().rstrip(".;"))
             if items:
                 seg = seg + " " + "; ".join(items) + "."
+        scope = re.match(r"^\s*((?:Пусковой комплекс|ПК)\s*№?\s*(?:\d+|[IVX]+)\b(?:\s*\(том [^)]+\))?)",
+                         line[:st], re.I)
+        if keep_positions and not scope and li and re.fullmatch(r"[\s—–\-•*]*", line[:at]):
+            scope = re.match(r"^\s*((?:Для пускового комплекса|Пусковой комплекс|ПК)\s*№?\s*(?:\d+|[IVX]+))"
+                             r"(?:\s*\([^()]*\))?\s*:\s*$", lines[li-1], re.I)
+        if scope:
+            seg = scope.group(1) + " — " + seg.lstrip(" —–-•*")
         out.append(f"Подраздел {r['n']}: {_clip(seg, 400)}")
-    return list(dict.fromkeys(out))
+    return out if keep_positions else list(dict.fromkeys(out))
 
 
 def _checks_of(r: dict) -> list[str]:
@@ -9505,7 +9528,7 @@ def _checks_of(r: dict) -> list[str]:
     for line in (r.get("text") or "").splitlines():
         if line.count("|") >= 2:
             for c in line.strip().strip("|").split("|"):
-                mm = _CELL_MARK_RX.search(c)
+                mm = re.search(r'(?<![«"])◈(?!\s*ВНЕСТИ)|\((?:только ПК|показатель ПК|в томе \d)', c)
                 if mm:
                     out.append(f"Подраздел {r['n']}, таблица: «{_clip(c[:mm.start()], 80)}» {_clip(c[mm.start():], 300)}")
             continue
@@ -9517,7 +9540,8 @@ def _checks_of(r: dict) -> list[str]:
 
 def _write_docx(project: str, target: str, tname: str, results: list[dict],
                 indicators: str, *, out_path=None, appendix: list[str] | None = None, lit_hint: str = "",
-                incomplete_note: str = "", source_sig: str | None = None) -> Path:
+                incomplete_note: str = "", source_sig: str | None = None, details: dict | None = None,
+                preserve_existing: bool = False) -> Path:
     from docx import Document
     from docx.enum.text import WD_COLOR_INDEX
     from docx.shared import Pt, RGBColor
@@ -9528,8 +9552,9 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
     add_title(doc, f"{tname} — проект раздела, сформированный ИИ ({project})")
     p = doc.add_paragraph(
         "Текст сформирован системой STR.RAG по данным других разделов проектной "
-        "документации и показателям из базы проекта. Каждое утверждение снабжено "
-        "ссылкой на источник; места, где данных нет, помечены «◈ ВНЕСТИ», места, требующие сверки "
+        "документации и показателям из базы проекта. Черновик. Сверьте утверждения и ссылки с оригиналами. "
+        "В программе на вкладке «Выгрузка» показано, что добавить, чтобы сформировать пустые подразделы. "
+        "Пропуски помечены «◈ ВНЕСТИ», места, требующие сверки "
         "(число не найдено в источниках, показатель одного пускового комплекса, подраздел по существующему "
         "тому), — «◈ ПРОВЕРИТЬ». Документ требует проверки инженером и нормоконтроля. "
         # v0.62 (A-06): страница в ссылке — страница PDF-файла, а не номер листа в штампе
@@ -9542,11 +9567,9 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
         rn.font.highlight_color = WD_COLOR_INDEX.YELLOW
         rn.font.color.rgb = RGBColor(0xB0, 0x30, 0x00)
     _add_toc(doc)
-    gaps: list[str] = []
     checks: list[str] = []
-    empty: list[dict] = []
     # остатки markdown (**жирный**, `код`) убираем ВЕЗДЕ — в тексте, заглушках, ячейках
-    # таблиц и в ведомости «что добавить» (18.09: оставались в заглушках и таблицах)
+    # таблиц и в списке пробелов (18.09: оставались в заглушках и таблицах)
     results = [dict(r, text=_demd(r.get("text") or ""), ai_need=_demd(r.get("ai_need") or ""))
                for r in results]
     for r in results:
@@ -9563,15 +9586,17 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
                 rr = pp.add_run(line.strip())
                 rr.font.highlight_color = WD_COLOR_INDEX.YELLOW
                 rr.font.color.rgb = RGBColor(0xB0, 0x30, 0x00)
-            empty.append(r)
             continue
+        first_table = len(doc.tables)
         _write_body(doc, r["text"] or "", str(r["n"]), lvl)
-        gaps += _gaps_of(r)
+        if details is not None:
+            r["_tables"] = doc.tables[first_table:]
         checks += _checks_of(r)
         if r.get("sources"):
             ps = doc.add_paragraph("Источники: " + "; ".join(r["sources"]))
             ps.runs[0].font.size = Pt(8)
             ps.runs[0].font.color.rgb = RGBColor(0x55, 0x55, 0x55)
+    tail_start = len(doc.paragraphs)
     _heading(doc, "Список литературы", 1)
     pl = doc.add_paragraph()
     if lit_hint:
@@ -9594,33 +9619,13 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
             pa = doc.add_paragraph()
             ra = pa.add_run(f"Приложение {i}. {name} — ЗАРЕЗЕРВИРОВАНО: вложить чертёж.")
             ra.font.highlight_color = WD_COLOR_INDEX.YELLOW
+    if details is not None:
+        from .section_status import report
+        details["report"] = report(results, len(form_units(target)), [p.text for p in doc.paragraphs[tail_start:]])
     _heading(doc, "Показатели проекта, использованные при генерации", 1)
     lines = appendix if appendix is not None else _humanize_indicators(indicators)
     for line in lines or ["(показатели не собраны — соберите во вкладке ДАННЫЕ)"]:
         doc.add_paragraph(line)
-    if empty:
-        _heading(doc, "Ведомость: что добавить, чтобы сформировать пустые подразделы", 1)
-        tbl = doc.add_table(rows=1, cols=2)
-        try:
-            tbl.style = "Table Grid"
-        except Exception:  # noqa: BLE001
-            pass
-        tbl.rows[0].cells[0].text = "Подраздел"
-        tbl.rows[0].cells[1].text = "Что добавить в базу проекта"
-        for r in empty:
-            c = tbl.add_row().cells
-            c[0].text = f"{r['n']}. {r['chapter']}"
-            if r.get("failed"):               # D-15: сбой ИИ/поиска — не «чего не хватает в базе»
-                c[1].text = (f"Повторите генерацию: {_tidy(r.get('fail_reason') or 'сбой ИИ или поиска')}."
-                             + (f" {_join_need(r.get('ai_need') or '')}" if r.get("ai_need") else ""))
-            else:
-                c[1].text = _join_need(r.get("ai_need") or "",
-                                       ("По форме раздела: " + _tidy(r.get("needs", ""))) if r.get("needs") else "")
-    if gaps:
-        _heading(doc, "Ведомость недостающих данных внутри текста (◈ ВНЕСТИ)", 1)
-        for g in dict.fromkeys(gaps):         # v0.58: одинаковые строки — один раз
-            pg = doc.add_paragraph(g)
-            pg.runs[0].font.color.rgb = RGBColor(0xB0, 0x30, 0x00)
     if checks:
         _heading(doc, "Ведомость мест для проверки (◈ ПРОВЕРИТЬ)", 1)
         for c in dict.fromkeys(checks):
@@ -9630,20 +9635,42 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
         out = Path(out_path)
     else:
         out = project_paths(project)["out"] / f"ГЕНЕРАЦИЯ_{target}_{project}.docx".replace("/", "_")
+    from ..paths import check_directory
+    check_directory(out.parent)
     out.parent.mkdir(parents=True, exist_ok=True)
-    # D-15: запись через временный файл + os.replace — сбой посреди записи не портит прежний документ
+    # D-15: запись через временный файл — сбой посреди записи не портит прежний документ
     # (сборка пакета — в памяти: python-docx при сбое не закрывает свой zip, и файл-заготовка оставался бы занят)
     import io as _io
     buf = _io.BytesIO()
     doc.save(buf)
-    tmp = out.with_name(out.stem + f".{os.getpid()}.tmp.docx")
+    from uuid import uuid4
+    tmp = out.with_name(f".{uuid4().hex}.tmp.docx")
     try:
-        with open(tmp, "wb") as fh:
+        with open(tmp, "xb") as fh:
             fh.write(buf.getvalue())
         if source_sig is not None and source_sig != _source_signature(project):
             raise RuntimeError("За время генерации изменились документы, индекс или редакции. "
                                "Прежний документ сохранён. Проверьте состав и повторите генерацию.")
-        os.replace(str(tmp), str(out))
+        # Имя может занять другой запуск или файл с ручными правками. Публикация
+        # без замены, в том числе при повторе с тем же числом пустых мест.
+        original = out
+        for i in range(1, 10001):
+            try:
+                if out_path and not preserve_existing:
+                    # Отдельный вызов сборщика с явно заданным путём управляет своим файлом.
+                    os.replace(tmp, out)
+                elif os.name == "nt":
+                    os.rename(tmp, out)
+                else:
+                    os.link(tmp, out)
+                break
+            except FileExistsError:
+                out = original.with_stem(f"{original.stem}_{i+1}")
+        else:
+            raise FileExistsError("Слишком много одноимённых копий раздела.")
+        if details is not None:
+            import hashlib
+            details["document_sha256"] = hashlib.sha256(buf.getvalue()).hexdigest()
     except PermissionError as e:
         raise PermissionError(e.errno, f"файл «{out.name}» открыт в другой программе (Word?) — закройте его и "
                                        f"запустите генерацию снова: готовые подразделы сохранены, повтор возьмёт их",
@@ -9669,6 +9696,8 @@ def start_background(project: str, target: str = "OOS",
     except ImportError:
         pass
     st = read_state(project)
+    for key in ("report", "document_sha256", "failed"):
+        st.pop(key, None)
     st.update({"status": "starting", "pid": 0, "total": 0, "done": 0,
                "message": "Запуск фонового процесса…", "target": target, "output": ""})
     write_state(project, st)

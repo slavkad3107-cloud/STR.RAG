@@ -2508,6 +2508,9 @@ def api_open(q, body):
     """Открыть файл/папку в проводнике — локальное приложение, как в ЭКО.DOC."""
     import os
     from pmoos.paths import data_root
+    if "expected_gen" in body:
+        from pmoos.pipeline.section_status import check_open
+        check_open(body["project"], body["target"], Path(body["path"]), body["expected_gen"])
     p = Path(body["path"]).resolve()
     root = data_root().resolve()
     if root not in p.parents and p != root:      # только внутри данных приложения
@@ -2846,10 +2849,11 @@ def api_gen(q, body):
 
 def api_gen_state(q, body):
     from pmoos.pipeline.section_gen import read_state, write_state
+    from pmoos.pipeline.section_status import public_state
     p = q["project"]
     from pmoos.pipeline.section_gen import log_path as _lp
     st = _stale_fix(read_state(p), lambda s: write_state(p, s), "Генерация раздела", log=_lp(p))
-    return {k: st.get(k) for k in ("status", "message", "total", "done", "target", "output")}
+    return public_state(p, st)
 
 
 def api_health(q, body):

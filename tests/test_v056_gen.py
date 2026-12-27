@@ -182,7 +182,10 @@ def test_retry_partial_text_and_honest_placeholder(G, tmp_path, monkeypatch):
     txt = "\n".join(p.text for p in d.paragraphs)
     assert "сформирован ЧАСТИЧНО" in txt and "A = 160 [116-25С-ИЭИ.pdf, стр. 38]" in txt
     assert "в источниках подраздела" not in txt                  # 160, 7 м/с, 5 % — из фрагмента
-    assert "Подраздел 2.2: ◈ ВНЕСТИ: средние температуры" in txt
+    assert "◈ ВНЕСТИ: средние температуры" in txt
+    assert "Ведомость недостающих данных" not in txt
+    rows = G.read_state("Повтор")["report"]["rows"]
+    assert any("Подраздел 2.2: ◈ ВНЕСТИ: средние температуры" in row["details"] for row in rows)
     # 2.1: повтор тоже «недостаточно» → честная заглушка: все просмотренные страницы, что не так
     assert "повторный запрос «напишите только подтверждённое» тоже не дал текста" in txt
     assert "ИИ счёл найденные фрагменты (7) недостаточными" in txt and "ИИ не нашёл" not in txt
@@ -238,8 +241,11 @@ def test_needs_for_linear_object_and_vedomost(G, tmp_path, monkeypatch):
                             object_type="линейный")
     from docx import Document
     d = Document(str(out))
-    ved = "\n".join(c.text for r in d.tables[-1].rows for c in r.cells)
-    assert "Что добавить в базу проекта" in ved and not bad.search(ved) and ".." not in ved
+    # Уточнение ТЗ от 28.09. Ведомость теперь в программе, в Word остаются локальные пометки.
+    assert not any("Что добавить в базу проекта" in c.text for t in d.tables for r in t.rows for c in r.cells)
+    rows = [r for r in G.read_state("Линия")["report"]["rows"] if r["kind"] == "search"]
+    ved = "\n".join(r["details"] for r in rows)
+    assert len(rows) == 31 and not bad.search(ved) and ".." not in ved
     assert "поверхностный сток с проезжей части" in ved           # 6.2 у дороги — водоотвод, а не ВК
 
 

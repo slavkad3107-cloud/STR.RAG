@@ -577,6 +577,7 @@ async function newProject() {
   } catch(e) { err(e); }
 }
 async function setTarget() {
+  pollGen();
   try { await api("target", {code: $("tgt").value}); toast("Раздел переключён."); }
   catch (e) { err(e); }
 }
@@ -4120,15 +4121,16 @@ async function renderExport() {
     <div class="msg">Раздел (ООС / ИЭИ / ОЦЕНКА — выбран в шапке) пишется главами по
       структуре ПП № 87: ИИ берёт исходные данные из остальных разделов проекта в базе
       (ПЗ, ПЗУ, АР, ИОС, ПОС, инженерные изыскания…), собранные показатели и указывает
-      источники [файл, место]. Чего не хватает — пометки «◈ ВНЕСТИ» и список пробелов
-      в конце документа. Нужна проиндексированная база (вкладка БАЗА).</div>
-    <button class="act" id="genStart" onclick="genStart()">🏗 Сформировать раздел ИИ</button>
+      источники [файл, место]. Список пробелов и страницы для проверки появятся здесь.
+      В Word останутся пометки по месту. Нужна проиндексированная база (вкладка БАЗА).</div>
+    <button class="act" id="genStart" onclick="genStart()" disabled>🏗 Сформировать раздел ИИ</button>
     <button class="sec" id="genStop" onclick="genStop()" disabled>⏹ Остановить</button>
     <div class="msg" id="genBox"></div>
     <button class="sec" onclick="showLog('gen', 'genLog')" title="журнал генерации: ход и причина сбоя">📄 Журнал</button>
     <div id="genLog"></div>
   </div>`;
   view.issue={screen:view,project,epoch:0,data:null,mode:"all",query:""};
+  pollGen();
   $("issueInspect").onclick=()=>requestIssue(view.issue,"inspect");
   if (reportError) $("corrReport").textContent = "⚠ Не удалось прочитать отчёт. " + reportError;
   else if (lastRep && ((lastRep.volumes || []).length || lastRep.broken)) renderCorrReport(lastRep);
@@ -5467,34 +5469,96 @@ async function openPath(p, folder=false, onError=err, expectedPdf=null) {
 }
 async function genStart() {
   if (!P) return toast("Объект не выбран.", true);
-  if ($("genStart")) $("genStart").disabled = true;   // D-17: до ответа сервера (дальше — по состоянию в pollGen)
+  const box = $("genBox"), project = P, target = $("tgt").value;
+  if (!box || box.starting || $("genStart").disabled) return;
+  box.starting = true;
+  box.genRequest = null;
+  box.genStamp = null;
+  box.textContent = "Запуск…";
+  $("genStart").disabled = true;
   try {
-    const r = await api("gen", {project: P, action: "start", target: $("tgt").value});
-    toast(`Генерация раздела ${r.target} запущена (минуты — по главе за запрос к ИИ).`);
-  } catch (e) { err(e); }
-  finally { pollGen(); }
+    const r = await api("gen", {project, action: "start", target});
+    if (P === project && box === $("genBox")) toast(r.pid ? "Генерация запущена." : "Генерация уже выполняется.");
+  } catch (e) { if (P === project && box === $("genBox")) err(e); }
+  finally { box.starting = false; pollGen(); }
 }
 async function genStop() {
   try { await api("gen", {project: P, action: "stop"}); toast("Остановка после текущей главы…"); }
   catch (e) { err(e); }
 }
+
+function genSummary(r, legacy) {
+  const groups = [
+    ["failure", "Сбой поиска или ИИ"], ["retry", "С текстом, часть запросов нужно повторить"],
+    ["search", "Поиск не нашёл фрагментов"], ["insufficient", "Фрагменты были, текст не получен"],
+    ["gap", "Что дополнить в тексте и списке литературы"], ["check", "Что проверить по источникам"],
+    ["attachment", "Места для приложений"]
+  ];
+  const stats = `Обработано ${r.processed} из ${r.total} · С текстом ${r.formed} · Без текста по данным ${r.empty} · Сбой ${r.failed}`
+    + (r.pending ? ` · Не обработано ${r.pending}` : "");
+  return `<p><b>${esc(stats)}</b></p>`
+    + (legacy ? "<p>Архивный Word. Оценка по заголовкам и пометкам в документе. Проверьте также таблицы и ссылки вручную.</p>" : "")
+    + (r.empty ? "<p>Сначала сверьте указанные страницы. Нужные данные могут уже быть в проекте. Проверьте индекс и добавьте только недостающее.</p>" : "")
+    + (r.failed || r.retry || r.pending ? "<p>Повторный запуск с теми же данными позволит продолжить работу. Пустые подразделы без сбоя могут сохраниться.</p>" : "")
+    + groups.map(([kind, name]) => {
+        const items = r.rows.filter(row => row.kind === kind);
+        if (!items.length) return "";
+        const count = ["gap", "check"].includes(kind) ? "групп " + items.length : items.length;
+        return `<details style="margin:.55em 0"><summary style="cursor:pointer"><b>${name} (${count})</b></summary>`
+          + items.map(row => `<div style="padding:.65em 1em;white-space:pre-wrap;overflow-wrap:anywhere"><b>${esc(row.label)}</b><br>${esc(row.details)}</div>`).join("") + "</details>";
+      }).join("");
+}
 async function pollGen() {
-  const box = $("genBox");
-  if (!box || !P) return;
+  const box = $("genBox"), project = P, target = $("tgt")?.value;
+  if (!box || !project || box.starting) return;
+  const current = () => box === $("genBox") && project === P && target === $("tgt")?.value;
+  const request = box.genRequest = {};
+  if (box.genProject !== project || box.genTarget !== target) {
+    box.genProject = project;
+    box.genTarget = target;
+    box.genStamp = null;
+    box.textContent = "Проверка результата…";
+    if ($("genStart")) $("genStart").disabled = true;
+    if ($("genStop")) $("genStop").disabled = true;
+  }
   let s;
-  try { s = await api("gen_state"); } catch (e) { return; }
-  const running = s.status === "running";
+  try { s = await api("gen_state"); }
+  catch (e) {
+    if (current() && request === box.genRequest) {
+      box.genStamp = null;
+      box.textContent = "Не удалось проверить результат. Повторяем запрос…";
+      if ($("genStart")) $("genStart").disabled = true;
+      if ($("genStop")) $("genStop").disabled = true;
+    }
+    return;
+  }
+  if (!current() || request !== box.genRequest) return;
+  const running = ["starting", "running"].includes(s.status);
+  const other = target && s.target && s.target !== target;
   if ($("genStart")) $("genStart").disabled = running;
-  if ($("genStop")) $("genStop").disabled = !running;
+  if ($("genStop")) $("genStop").disabled = other || s.status !== "running";
+  const stamp = JSON.stringify(s);
+  if (box.genStamp === stamp) return;  // Не сворачивать раскрытые пояснения при опросе.
+  box.genStamp = stamp;
   if (!s.status || s.status === "idle") { box.textContent = ""; return; }
-  const prog = s.total && s.status === "running" ? ` ${s.done || 0}/${s.total} глав` : "";   // итог — в сообщении (один счёт)
-  // D-15: «partial» — часть подразделов не сформирована из-за сбоя ИИ/поиска; «paused» — остановлено «Стоп»
-  const ru = {running: "⏳ идёт", done: "✅ готово", stopped: "⏹ остановлено", error: "⚠ ошибка",
-              partial: "⚠ сформировано не полностью", paused: "⏹ остановлено"}[s.status] || s.status;
-  box.innerHTML = `${ru}${prog}: ${esc(s.message || "")}` +
-    (s.output && ["done", "partial", "paused"].includes(s.status)
-      ? ` <button class="sec" id="genOpen">Открыть документ</button>` : "");
-  if ($("genOpen")) $("genOpen").onclick = () => openPath(s.output);
+  const section = ({OOS:"ООС", IEI:"ИЭИ", OCENKA:"ОЦЕНКА"})[s.target] || s.target || "";
+  if (other) {
+    box.textContent = (running ? "Идёт генерация другого раздела. " : "Последний запуск относится к другому разделу. ")
+      + "Для просмотра выберите " + section + ".";
+    return;
+  }
+  const prog = s.total && s.status === "running" ? ` ${s.done || 0}/${s.total} глав` : "";
+  const ru = {starting:"Запуск", running:"Идёт генерация", done:"Черновик для проверки", stopped:"Остановлено",
+              error:"Ошибка", partial:"Часть подразделов не сформирована", paused:"Остановлено"}[s.status] || s.status;
+  const canOpen = s.output && s.report && s.document_sha256 && !s.warning && ["done", "partial", "paused"].includes(s.status);
+  box.innerHTML = `<b>${esc(ru + prog + " " + section)}</b> ` + esc(s.warning || s.message || "")
+    + (canOpen ? ` <button class="sec" id="genOpen">Открыть черновик Word</button>`
+      + genSummary(s.report, s.legacy) + `<small>${esc(s.output.split(/[\\/]/).pop())} · Перед выдачей сверьте текст, ссылки и приложения.</small>` : "");
+  if (canOpen && $("genOpen")) $("genOpen").onclick = async () => {
+    if (!current() || box.genStamp !== stamp || box.starting) return;
+    try { await api("open", {project, target:s.target, path:s.output, expected_gen:s.document_sha256}); }
+    catch (e) { if (current()) { err(e); pollGen(); } }
+  };
 }
 
 /* ── УПРЗА ── */
