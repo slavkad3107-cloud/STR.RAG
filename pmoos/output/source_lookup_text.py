@@ -5,7 +5,7 @@ import re
 from typing import Iterable, Iterator
 
 from . import issue_sources as corpus
-from . import source_review
+from . import source_review, source_quantities
 
 
 _HEADER = re.compile(r"(?im)(?:^|(?<=[.!?]))[ \t]*таблица\s*№?\s*\d")
@@ -21,7 +21,7 @@ def _query(query: str) -> tuple[str, tuple[str, ...]]:
     if phrase[0] + phrase[-1] in ('""', '«»', '“”'):
         return phrase[1:-1].strip(), ()
     # Группы цифр, включая разряды и коды, нельзя разносить по фрагменту.
-    if "…" in phrase or "..." in phrase or re.search(r"[+−-] \d", phrase):
+    if "…" in phrase or "..." in phrase or re.search(r"[+−-] \d|\d +/ +\d", phrase):
         return phrase, ()
     grouped = _NUMBER_GROUP.sub(lambda m: m[0].replace(" ", "\n"), phrase)
     words = tuple(dict.fromkeys(t.replace("\n", " ") for t in grouped.split(" ") if any(c.isalnum() for c in t)))
@@ -118,7 +118,7 @@ def _broken_edge(text: str, quote: str, pl: dict, neighbors: dict) -> bool:
     return False
 
 
-def _search(rows, phrase: str, words: tuple[str, ...]):
+def _search(rows, phrase: str, words: tuple[str, ...], pair=None):
     tokens = phrase.split()
     neighbors = {pl["chunk_index"]: (text, pl.get("loc")) for _, text, pl in rows
                  if type(pl.get("chunk_index")) is int and isinstance(text, str)}
@@ -126,16 +126,20 @@ def _search(rows, phrase: str, words: tuple[str, ...]):
         if not isinstance(text, str) or not isinstance(cid, str):
             continue
         folded = text.lower()
-        if not all(token in folded for token in tokens):
+        if pair:
+            if "/" not in text or pair.prefix not in text:
+                continue
+        elif not all(token in folded for token in tokens):
             continue
         # Отдельные заголовки таблиц разделяют области поиска даже внутри одного чанка.
         cuts = [0, *(m.start() for m in _HEADER.finditer(text) if m.start()), len(text)]
         full = corpus._plain(text)
         for left, right in zip(cuts, cuts[1:]):
             part = text[left:right]
-            candidates = _spans(part.lower(), phrase, words)
-            for mode, a, b in candidates:
-                quote = _window(part, a, b)
+            candidates = (pair.matches(part) if pair else
+                          ((mode, a, b, None) for mode, a, b in _spans(part.lower(), phrase, words)))
+            for mode, a, b, row in candidates:
+                quote = row or _window(part, a, b)
                 if (not quote or len(quote) > 1000 or quote.startswith("…") or quote.endswith("…")
                         or full.count(corpus._plain(quote)) != 1 or _broken_edge(text, quote, pl, neighbors)):
                     continue
@@ -166,6 +170,7 @@ def _proposal(document, name, cid, quote, pl) -> dict | None:
 def text_lookup(project: str, context: tuple, query: str, target_files: Iterable[str] = ()) -> list[dict]:
     """До 12 самостоятельных проверенных вариантов. Не изменяет карточку или корпус."""
     phrase, words = _query(query)
+    pair = source_quantities.parse(query)
     _, files, groups, inactive, _ = context
     if isinstance(target_files, str):
         target_files = [target_files]
@@ -175,7 +180,7 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
         base = name.rsplit("/", 1)[-1].casefold()
         if name not in files or base in targets or base in inactive or name.casefold() in inactive:
             continue
-        for score, cid, quote, pl in _search(rows, phrase, words):
+        for score, cid, quote, pl in _search(rows, phrase, words, pair):
             ranked.append((score, name, cid, quote, pl))
     verified = {}
     seen = {}

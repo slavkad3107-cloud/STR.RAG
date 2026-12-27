@@ -365,6 +365,12 @@ def _numeric_break(text, i):
     if a.isspace() or b.isspace():
         # OCR часто оставляет соседние десятичные значения без границы ячейки.
         j = i if b.isspace() else i-1
+        # После свёртки переводов строк показатель степени у плотности
+        # соседствует с номером следующей позиции. Исключение только для
+        # начала позиции с текстом, не для разрядов или обрыва самой единицы.
+        if (a.isspace() and re.search(r"(?<![\w/])(?:т|кг)/м3$", text[max(0, j-20):j], re.I)
+                and re.match(r"[1-9]\d{0,3}(?:\.\d{1,4}){1,5} (?:\| *)*[А-ЯЁ]", text[i:i+48])):
+            return False
         if re.search(r"\d[,.]\d+$", text[max(0, j-20):j]) and re.match(r"\d+[.,]\d", text[j+1:j+21]):
             return False
     separators = ".,/ \u00a0\u202f"

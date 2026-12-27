@@ -105,6 +105,10 @@ def search(answer: dict, body: dict) -> dict:
         result.append(dict(key=key, ordinal=position, used=source_review.already_used(answer, source),
                            warning=reason(answer, source, preliminary=True) if mode != "target" else "",
                            file=source["file"], loc=source["loc"], snippet=source["snippet"]))
+        if mode != "letters":
+            from .source_quantities import notice
+            if hint := notice(query, source["snippet"]):
+                result[-1]["quantity_note"] = hint
     return dict(items=result, missing=missing, excluded=len(targets), preview_only=mode == "target")
 
 

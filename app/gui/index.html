@@ -2529,6 +2529,7 @@ function lookupPanel() {
       <button type="button" class="sec" onclick="lookupSources('target')">Показать в исправляемом томе</button>
       <button type="button" class="sec" onclick="lookupSources('letters')">Найти письма из ответа</button>
     </div>
+    <div class="msg">Для длины и массы в ведомости введите оба значения через косую черту. Допустимы точка и запятая, если рядом указаны единицы. В кавычках — только точное написание.</div>
     <div id="lookupStatus" role="status"></div>
     <div id="lookupHits" style="max-height:360px;overflow:auto"></div>
   </section>`;
@@ -2560,6 +2561,7 @@ async function lookupSources(mode) {
       el.className="issueSource";
       el.innerHTML=`<b>${esc(s.file)} · ${esc(s.loc)}</b>
         ${s.warning?`<div class="warn">${esc(s.warning)}</div>`:""}
+        ${s.quantity_note?`<div class="msg">${esc(s.quantity_note)}</div>`:""}
         <p class="reviewText">${esc(s.snippet)}</p>
         <button type="button" class="sec">Сверить с документом · ${i+1}</button>${s.used?" Уже в ответе":""}`;
       el.querySelector("button").onclick=()=>{if(current())inspectSource(a,s.ordinal,true,s,i+1);};
