@@ -4677,6 +4677,10 @@ function chooseReturnTarget(view,x) {
     <div class="reviewContent">
     <article>
       <h3>1. Найдите место в рабочем Word</h3>
+      <div id="targetReference" class="nextAction" hidden>
+        <div id="targetProof"></div>
+        <button type="button" class="sec" id="targetTry">Показать замену в редакторе</button>
+      </div>
       <p class="msg">Ищите короткую фразу из одного абзаца. В копии из PDF отдельные строки таблицы могут стать абзацами. Сравните соседние строки с оригиналом.</p>
       <form class="reviewBtns" id="targetFind">
         <input style="flex:1;min-width:180px" type="search" aria-label="Фраза из абзаца" id="targetQuery" maxlength="500" placeholder="Например, питьевая вода">
@@ -4723,7 +4727,7 @@ function chooseReturnTarget(view,x) {
   const showError=s=>{el("targetMessage").textContent=s;};
   function busy(value) {
     locked=value;
-    for(const id of ["targetGo","targetMore","targetClear","targetClose","targetQuery"]) if(el(id)) el(id).disabled=value;
+    for(const id of ["targetGo","targetMore","targetClear","targetClose","targetQuery","targetTry"]) if(el(id)) el(id).disabled=value;
     text.disabled=el("targetSave").disabled=value||!selected;
   }
   function preview() {
@@ -4753,6 +4757,43 @@ function chooseReturnTarget(view,x) {
     preview();
     busy(false);
     if(init===undefined) text.focus();
+    return true;
+  }
+  function showReference(h) {
+    const box=el("targetReference"), btn=el("targetTry"), proof=el("targetProof");
+    box.hidden=true; btn.onclick=null; proof.textContent="";
+    if(!h||!Number.isInteger(h.index)||h.index<0||typeof h.text!=="string"||!h.phrase||!h.replacement||
+       !h.place||typeof h.after!=="string"||/[\r\n\t]/.test(h.after)||
+       !h.text.replace(/\s*\.?\s*$/u,"").endsWith(h.phrase)||
+       h.after!==h.text.replace(h.phrase,h.replacement)||!h.following||
+       !Array.isArray(h.captions)||h.captions.length<2)return;
+    const all=[...h.captions,h.following], first=all[0]?.number;
+    if(typeof first!=="string"||!/^\d+(?:\.\d+)+$/.test(first))return;
+    const split=first.lastIndexOf(".")+1, group=first.slice(0,split), start=Number(first.slice(split));
+    const old=/^в\s+таблиц(?:е|ах)\s+([\d.]+)\s*[-‐‑‒–—−]\s*([\d.]+)$/iu.exec(h.phrase);
+    if(!old||old[1]!==first||old[2].slice(0,old[2].lastIndexOf(".")+1)!==group||
+       !(Number(old[2].slice(split))<start)||h.replacement!=="в таблицах "+first+"–"+h.captions.at(-1)?.number||
+       !all.every((c,k)=>c?.number===group+(start+k)&&typeof c.title==="string"&&c.title.trim()&&c.place))return;
+    const prior=saved.find(t=>t.index===h.index);
+    const address=c=>esc(c.place)+(c.point?" · п. "+esc(c.point):"")+(c.sheet?" · лист "+esc(c.sheet):"")+
+      (c.page?" · метка «стр. "+esc(c.page)+"»":"");
+    proof.innerHTML=`<b>Ссылка на таблицы идёт в обратном порядке</b>
+      <div class="msg">${address(h)}</div>
+      <p class="reviewText">Было · <del>${esc(h.phrase)}</del><br>Предложение · <b>${esc(h.replacement)}</b></p>
+      ${h.page?`<p class="msg">Метка страницы перенесена из исходника. В Word разбиение на страницы может отличаться. Найдите «${esc(h.phrase)}» через Ctrl+F.</p>`:""}
+      <details><summary>Чем подтверждается диапазон</summary>
+      <p>В замечании перечислены те же номера, что в подписях после абзаца.</p>
+      ${h.captions.map(c=>`<p><b>${esc(c.number)}</b> · ${esc(c.title)}<br><span class="msg">${address(c)}</span></p>`).join("")}
+      <p>Следом идёт отдельная ссылка на ${esc(h.following.number)} «${esc(h.following.title)}». Она остаётся без изменений.</p></details>
+      <p>Меняется только ссылка в тексте. Состав техники и расчёты требуют отдельной проверки.</p>
+      ${prior?"<p>Для этого абзаца уже есть задание. Проверьте сохранённый текст.</p>":""}`;
+    box.hidden=false;
+    btn.hidden=!!prior;
+    if(!prior)btn.onclick=()=>{
+      if(box.hidden||locked||!active()||!choose(h))return;
+      text.value=h.after;
+      preview();text.focus();
+    };
   }
   saved.forEach((t,i)=>{el("savedPlace"+i).onclick=()=>choose({...t,text:t.before},t.after);});
   if(el("placeAdd"))el("placeAdd").onclick=()=>{
@@ -4768,12 +4809,13 @@ function chooseReturnTarget(view,x) {
     if(!active()||locked) return;
     const q=query.value.trim(),start=more&&last===q?cursor:0;
     const list=el("targetMatches"), label=el("targetHits");
-    if(!start) list.innerHTML="";
+    if(!start){list.innerHTML="";showReference(null);}
     el("targetMore").hidden=true;
     busy(true);showError("");label.textContent="Ищу в рабочем Word…";
     try {
       const result=await api("corr_return",{...args,action:"search",query:q,start});
       if(!active()) return;
+      if(!start&&result.reference)showReference(result.reference);
       last=q;cursor=result.next;
       for(const hit of result.hits) {
         const b=document.createElement("button");
@@ -4784,6 +4826,7 @@ function chooseReturnTarget(view,x) {
       }
       el("targetMore").hidden=!cursor;
       label.textContent=list.children.length?"Показано абзацев · "+list.children.length+(cursor?" · есть ещё":""):
+        !el("targetReference").hidden?"Предложение по нумерации показано выше. Для другого места измените запрос.":
         "Точного совпадения нет. Попробуйте несколько слов из одной строки.";
     } catch(e) {label.textContent="";showError(returnError(e));}
     finally{if(!closed)busy(false);}
@@ -4820,7 +4863,7 @@ function chooseReturnTarget(view,x) {
   query.value=(saved[0]?.before||r.was||"").split(/[\r\n]/)[0].trim().slice(0,55);
   dlg.showModal();
   query.focus();query.select();
-  if(query.value) search();
+  if(query.value||/нумерац[а-яё]*\s+таблиц/iu.test(r.remark||"")) search();
 }
 
 boot();

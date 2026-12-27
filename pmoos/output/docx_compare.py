@@ -92,7 +92,8 @@ def _hidden_styles(package: ZipFile) -> tuple[set[str], bool]:
     return hidden, bool(defaults & hidden) or (props is not None and any(_enabled(n) for n in props.iter(*_HIDDEN)))
 
 
-def _read(path: Path, *, reference_count: int | None = None) -> tuple[list[_Block], bytearray]:
+def _read(path: Path, *, reference_count: int | None = None,
+          for_reference: bool = False) -> tuple[list[_Block], bytearray]:
     try:
         with ZipFile(path) as package:
             if len(package.namelist()) != len(set(package.namelist())):
@@ -131,7 +132,8 @@ def _read(path: Path, *, reference_count: int | None = None) -> tuple[list[_Bloc
     tables = []
     boxes = []
     table_no = box_no = body_no = unsafe_depth = field_depth = move_depth = 0
-    for event, node in etree.iterwalk(body, events=("start", "end"), tag=_TAGS):
+    tags = _TAGS + (_W + "color",) if for_reference else _TAGS
+    for event, node in etree.iterwalk(body, events=("start", "end"), tag=tags):
         tag = node.tag
         start = event == "start"
         if tag in _SHAPE:
@@ -203,6 +205,8 @@ def _read(path: Path, *, reference_count: int | None = None) -> tuple[list[_Bloc
             continue
         elif tag == _T and paragraphs:
             paragraphs[-1][1].append(node.text or "")
+        elif tag == _W + "color" and paragraphs and node.get(_VAL, "").upper() == "FFFFFF":
+            paragraphs[-1][0].unsafe = True
         elif tag in _SPECIAL and paragraphs and node.getparent().tag == _W + "r":
             paragraphs[-1][1].append(_SPECIAL[tag])
         elif tag == _W + "altChunk":

@@ -324,6 +324,20 @@ def _choose(project, body, vol, state, folder, src):
     action = body["action"]
     target = None
     if action != "clear":
+        if action == "search" and not body.get("start"):
+            from .table_reference import requested, suggest
+            numbers = requested(vol["rows"][ri].get("remark"), vol["volume"])
+            if numbers:
+                from .docx_compare import _read
+                paragraphs, _ = _read(src, for_reference=True)
+                blocks = [(b.place, b.text) for b in paragraphs]
+                result = _search(blocks, body)
+                hint = suggest(paragraphs, numbers, vol["rows"][ri]["remark"])
+                if hint and _reference_editable(src, hint):
+                    hint.update(_surroundings(blocks, hint["index"]))
+                else:
+                    hint = None
+                return dict(result, reference=hint)
         blocks = text_blocks(src)
         if action == "search":
             return _search(blocks, body)
@@ -367,6 +381,44 @@ def _edit_children(para):
         yield node
 
 
+def _edit_span(para, before, after):
+    """Вернуть узел и новый текст без изменения документа. Условия общие для подсказки и копии."""
+    w = _W
+    parts = list(para.iter(w+"t"))
+    if (not parts or "".join(t.text or "" for t in parts) != before or "\t" in after
+            or any(elem.tag not in (w+"r", w+"pPr") for elem in _edit_children(para))
+            or any(child.tag not in (w+"t", w+"rPr") for run in para.findall(w+"r") for child in run)):
+        return None
+    # Участок между общими началом и концом должен лежать в одном w:t.
+    left = 0
+    while left < min(len(before), len(after)) and before[left] == after[left]:
+        left += 1
+    right = 0
+    while right < min(len(before), len(after)) - left and before[-right-1] == after[-right-1]:
+        right += 1
+    end = len(before) - right
+    offset = 0
+    for part in parts:
+        s = part.text or ""
+        if offset <= left <= end <= offset + len(s):
+            return part, s[:left-offset] + after[left:len(after)-right] + s[end-offset:]
+        offset += len(s)
+    return None
+
+
+def _reference_editable(src, hint):
+    from .docx_compare import _xml
+    from .word_numbering import Labels
+    try:
+        with zipfile.ZipFile(src) as book:
+            body = _xml(book, "word/document.xml", 256 << 20).find(_W+"body")
+            para = next(p for i, p in enumerate(body.iter(_W+"p")) if i == hint["index"])
+            Labels(book).check(para, hint["text"], hint["after"])
+            return _edit_span(para, hint["text"], hint["after"]) is not None
+    except (ValueError, StopIteration, KeyError, zipfile.BadZipFile):
+        return False
+
+
 def _draft(src, dst, plan, *, marked=False):
     """Только простой абзац. Внутренние файлы и форматирование Word не пересобираем."""
     from lxml import etree
@@ -388,34 +440,16 @@ def _draft(src, dst, plan, *, marked=False):
             bookmark = next(str(i) for i in range(len(ids)+1) if str(i) not in ids)
         for row in targets:
             para = paragraphs[row["_target_index"]]
-            parts = list(para.iter(w+"t"))
             before, after = row["was"], row["shall"]
             labels.check(para, before, after)
-            failure = (f"№{row['number']}. В абзаце есть сложное оформление. "
-                       "Создайте обычную рабочую копию и внесите изменения в Word вручную.")
-            if (not parts or "".join(t.text or "" for t in parts) != before or "\t" in after
-                    or any(elem.tag not in (w+"r", w+"pPr") for elem in _edit_children(para))
-                    or any(child.tag not in (w+"t", w+"rPr") for run in para.findall(w+"r") for child in run)):
-                raise ValueError(failure)
-            # Участок между общими началом и концом должен лежать в одном w:t.
-            left = 0
-            while left < min(len(before), len(after)) and before[left] == after[left]:
-                left += 1
-            right = 0
-            while right < min(len(before), len(after)) - left and before[-right-1] == after[-right-1]:
-                right += 1
-            end = len(before) - right
-            offset = 0
-            for part in parts:
-                s = part.text or ""
-                if offset <= left <= end <= offset + len(s):
-                    part.text = s[:left-offset] + after[left:len(after)-right] + s[end-offset:]
-                    if part.text != part.text.strip():
-                        part.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-                    break
-                offset += len(s)
-            else:
-                raise ValueError(failure)
+            edit = _edit_span(para, before, after)
+            if not edit:
+                raise ValueError(f"№{row['number']}. В абзаце есть сложное оформление. "
+                                 "Создайте обычную рабочую копию и внесите изменения в Word вручную.")
+            part, replacement = edit
+            part.text = replacement
+            if part.text != part.text.strip():
+                part.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
             if marked:
                 # Отдельная визуальная копия. Не меняем оформление чистовой версии.
                 if row is targets[0]:
