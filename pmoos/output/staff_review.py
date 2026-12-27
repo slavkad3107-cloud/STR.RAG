@@ -61,16 +61,23 @@ def _records(page):
             text = text.replace("\u00ad", "-").replace("\xa0", " ")
             if text:
                 records.append((text, list(line["bbox"]), line["dir"] == (1, 0)
-                                and all(s.get("alpha", 255) == 255 and s.get("color", 0) != 0xffffff for s in line["spans"])))
+                                and all(s.get("alpha", 255) == 255 and
+                                        min(s.get("color", 0).to_bytes(3, "big")) < 220
+                                        for s in line["spans"])))
     return records
 
 
-def _visible(page, rows):
+def _visible(page, rows, *, framed=False):
     import fitz
     from .noise_tables import _obscured
     from .pdf_reference import _clear_band
     _require(not page.rotation and not page.first_annot and not page.first_widget)
     strokes = [g for g in page.get_drawings() if g["type"] != "f"]
+    if framed:
+        # У листов ПОС рамка с белым фоном рисуется первым объектом.
+        # Заливка уже проверяется в _obscured. Края контура проверяем отдельно.
+        strokes = [dict(g, type="s") if g["type"] == "fs" and g["seqno"] == 0
+                   and g["fill"] == (1., 1., 1.) else g for g in strokes]
     for text, box, visible in rows:
         rect = fitz.Rect(box)
         inset = rect.height*.20
@@ -79,7 +86,18 @@ def _visible(page, rows):
         _clear_band(strokes, band)
 
 
-def _title(doc):
+def _standalone(page, rows, selected):
+    """Проверяем свободное место перед реквизитом и после него."""
+    for row in selected:
+        _, y, _, bottom = row[1]
+        mid = (y+bottom)/2
+        _require(not any(r is not row and r[1][1] < mid < r[1][3] and r[1][2] > page.rect.width*.08
+                         for r in rows))
+        _require(not any(im["bbox"][1] < mid < im["bbox"][3] and im["bbox"][2] > page.rect.width*.08
+                         for im in page.get_image_info()))
+
+
+def _title(doc, suffix="ООС"):
     from ..pipeline.volnum import volume_numbers
     from ..pipeline.volumes import _title_pk_of
     titles = []
@@ -91,13 +109,14 @@ def _title(doc):
         if i and not nums:
             break
         _require(len(nums) == 1)
-        codes = [r for r in rows if re.fullmatch(r"[\w./–—-]{2,100}/ООС\d*", r[0], re.I)]
+        codes = [r for r in rows if re.fullmatch(r"[\w./–—-]{2,100}/"+re.escape(suffix)+r"\d*", r[0], re.I)]
         labels = [r for r in rows if re.fullmatch(r"том\s*№?\s*"+re.escape(nums[0]), r[0], re.I)]
         parts = [r for r in rows if re.search(r"\bпусковой\s+комплекс\b", r[0], re.I)]
         _require(len(codes) == len(labels) == 1 and len(parts) <= 1)
         pk, _ = _title_pk_of({i+1: text})
         _require(not parts or pk)
         _visible(page, codes+labels+parts)
+        _standalone(page, rows, codes+labels+parts)
         titles.append(dict(token=nums[0], code=codes[0][0], pk=pk or ""))
     _require(titles and all(t == titles[0] for t in titles))
     return dict(titles[0], count=len(titles))

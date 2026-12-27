@@ -1420,7 +1420,7 @@ def api_source_review(q, body):
     from pmoos.index.indexer import is_running
     action = body.get("action")
     if action not in ("inspect", "apply", "inspect_found", "add_found", "lookup",
-                      "check_set", "exclude", "restore", "staff"):
+                      "check_set", "exclude", "restore", "staff", "staff_pos"):
         raise ValueError("Неизвестное действие с источником.")
     if "lookup" in body and action not in ("inspect_found", "add_found"):
         raise ValueError(source_review.STALE)
@@ -1428,11 +1428,15 @@ def api_source_review(q, body):
         _, answer = _citation_card(body)
     project = body["project"]
     ordinal = body.get("ordinal")
-    if action == "staff":
+    if action in ("staff", "staff_pos"):
         from pmoos.output import staff_review
         if answers_running(project) or is_running(project):
             raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
-        result = staff_review.inspect(project, answer)
+        if action == "staff_pos":
+            from pmoos.output import staff_pos_review
+            result = staff_pos_review.inspect(project, answer, body.get("shown_sha"))
+        else:
+            result = staff_review.inspect(project, answer)
         with _ANSWERS_LOCK:
             _citation_card(body)
         return result

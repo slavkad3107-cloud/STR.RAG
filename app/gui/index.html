@@ -206,6 +206,9 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .staffSource h3{margin-top:0}
 .staffCount{font-size:17px;font-weight:600;line-height:1.55}
 .staffCount span{display:inline-block;padding-right:15px}
+.staffCompare{margin:10px 0 16px;padding:12px;background:white;border-left:3px solid #148271;line-height:1.55}
+.staffCompare p{margin:6px 0}
+.staffCompare ul{padding-left:18px;margin:6px 0}
 .reviewImageBox.zoom img{width:auto;max-width:none}
 .sourceCanvas{position:relative;width:100%}
 .sourceCanvas img{display:block;border:0}
@@ -2107,18 +2110,33 @@ function staffValid(a,report){
      !Array.isArray(report.notes)||!report.notes.every(item=>typeof item==="string"))return false;
   const [first,second]=report.hits;
   return first?.page<second?.page&&first.sheet<second.sheet&&first.code===second.code&&first.code===report.title.code&&
-    report.hits.every((h,i)=>{
-      if(h.point!==q.points[i]||!h.header||!h.code||
+    report.hits.every((h,i)=>staffSheetValid(h,report,q.points[i])&&
+      [h.shift,h.workers].every(n=>Number.isInteger(n)&&n>=0));
+}
+function staffSheetValid(h,report,point){
+      if(h.point!==point||!h.header||
         ![h.page,h.sheet,h.heading_page].every(n=>Number.isInteger(n)&&n>0)||
         h.page>report.pages||![0,1].includes(h.page-h.heading_page)||
-        ![h.shift,h.workers].every(n=>Number.isInteger(n)&&n>=0)||
         !Array.isArray(h.size)||h.size.length!==2||!h.size.every(n=>Number.isFinite(n)&&n>0&&n<=2000)||
         !Array.isArray(h.lines)||!h.lines.length||!h.lines.every(s=>typeof s==="string"&&s.trim())||
         !Array.isArray(h.boxes)||h.boxes.length!==h.lines.length||
         typeof h.image!=="string"||!h.image.startsWith("data:image/png;base64,"))return false;
       return h.boxes.every(b=>Array.isArray(b)&&b.length===4&&b.every(Number.isFinite)&&
         b[0]>=0&&b[0]<b[2]&&b[2]<=h.size[0]&&b[1]>=0&&b[1]<b[3]&&b[3]<=h.size[1]);
-    });
+}
+function staffPosValid(src,p){
+  if(!p||p.number!==src.number||p.oos_sha!==src.sha256||!/^[a-f0-9]{64}$/.test(p.sha256)||
+     p.title?.token!==src.pos||!src.title.pk||p.title.pk!==src.title.pk||
+     ![1,2].includes(p.title.count)||typeof p.title.code!=="string"||!(/\/ПОС\d*$/i.test(p.title.code))||
+     p.title.code.replace(/\/ПОС\d*$/i,"")!==src.title.code.replace(/\/ООС\d*$/i,"")||
+     !Number.isInteger(p.pages)||p.pages<1||typeof p.file!=="string"||!p.file.toLowerCase().endsWith(".pdf")||
+     !Array.isArray(p.notes)||!p.notes.every(s=>typeof s==="string")||!Array.isArray(p.hits)||p.hits.length!==2)return false;
+  const [a,b]=p.hits;
+  return a?.page<b?.heading_page&&a.sheet<b.sheet&&p.hits.every((h,i)=>{
+    if(!staffSheetValid(h,p,src.pos_points[i])||h.lines.length!==(i?3:19)||
+       !Array.isArray(h.values)||h.values.length!==(i?1:6))return false;
+    return h.values.every((v,k)=>Number.isInteger(v)&&v>=0&&String(v)===h.lines[k===5?17:3*k+1]);
+  })&&p.subtotal===a.values.slice(1,5).reduce((s,v)=>s+v,0);
 }
 async function inspectStaff(a){
   if(!answerCurrent(a)||!answerCanLeave()||!a.staff_request)return;
@@ -2145,7 +2163,8 @@ async function inspectStaff(a){
     body.innerHTML=`<div class="reviewContent staffSource">
       <article>
         <div class="reviewBtns" role="group" aria-label="Место в томе">
-        ${data.hits.map((h,i)=>`<button id="staffTab${i}">П. ${esc(h.point)} · лист ${h.sheet}</button>`).join("")}
+        ${data.hits.map((h,i)=>`<button id="staffTab${i}">ООС · п. ${esc(h.point)} · л. ${h.sheet}</button>`).join("")}
+        <button id="staffTab2" hidden></button><button id="staffTab3" hidden></button>
         <button id="staffZoom" class="sec">Весь лист</button>
         <button id="staffFit" class="sec">Увеличить</button>
         <button id="staffToggle" class="sec">Скрыть рамку</button></div>
@@ -2155,20 +2174,25 @@ async function inspectStaff(a){
         </div><div class="msg" id="staffPage" role="status"></div>
       </article>
       <aside class="reviewAside">
+        ${data.pos?`<button class="act" id="staffPos">Сверить с ПОС · том ${esc(data.pos)}</button>
+          <div id="staffPosStatus" role="status" class="msg"></div>
+          <section id="staffCompare" class="staffCompare" hidden></section>`:""}
         <h3 id="staffHeading"></h3>
         <div id="staffCount" class="staffCount"></div>
         <p class="reviewText" id="staffQuote"></p>
         ${data.notes.map(s=>`<p class="nextAction">${esc(s)}</p>`).join("")}
-        <b>Что сверить по ПОС</b>
+        <div id="staffHint"><b>Что сверить по ПОС</b>
         <p>${data.pos?`Том ${esc(data.pos)}, п. ${data.pos_points.map(esc).join(" и п. ")}. `:""}Сравните максимум работающих на площадке, общую численность в смену и рабочих в смену. Это разные показатели.</p>
-        <p class="msg">Показано, что написано в ООС. Данные ПОС и правильность расчёта не подтверждены. Ответ и том не изменены.</p>
+        <p class="msg">Показано, что написано в ООС. Данные ПОС и правильность расчёта не подтверждены. Ответ и том не изменены.</p></div>
       </aside></div>`;
     body.hidden=false;
     const img=el("staffImage"),canvas=el("staffCanvas"),frame=el("staffMark"),scroll=el("staffScroll");
     frame.hidden=false;
     let at=0,large=true,zoomed=false;
+    const hits=data.hits.slice(),label=status.textContent;
+    let pos=null;
     function size(){
-      const {size:[w,h],boxes}=data.hits[at];
+      const {size:[w,h],boxes}=hits[at];
       const min=i=>Math.min(...boxes.map(b=>b[i])),max=i=>Math.max(...boxes.map(b=>b[i]));
       const x=min(0),y=min(1),r=max(2),b=max(3);
       canvas.style.aspectRatio=w+" / "+h;
@@ -2183,20 +2207,50 @@ async function inspectStaff(a){
     function show(i){
       if(!active())return;
       at=i;
-      const h=data.hits[i];
-      for(const j of [0,1]){
+      const h=hits[i],doc=i<2?data:pos;
+      for(let j=0;j<hits.length;j++){
         el("staffTab"+j).className=j===i?"act":"sec";
         el("staffTab"+j).setAttribute("aria-pressed",String(j===i));
       }
+      status.textContent=i<2?label:`${doc.file} · ${doc.title.code}${pk} · ${doc.origin}`;
+      scroll.setAttribute("aria-label",i<2?"Исходный лист ООС":"Исходный лист ПОС");
       el("staffHeading").textContent=h.header;
-      el("staffCount").innerHTML=`<span>В смену по ООС · ${h.shift} чел.</span><span>Из них рабочих · ${h.workers}</span>`;
-      el("staffQuote").textContent=h.lines.join("\n").replaceAll("œ","–");
-      img.alt=`Пункт ${h.point} · лист ${h.sheet} · страница PDF ${h.page} из ${data.pages}`;
+      el("staffCount").innerHTML=i<2?`<span>В смену по ООС · ${h.shift} чел.</span><span>Из них рабочих · ${h.workers}</span>`:
+        `<span>${i===2?"Максимум по ПОС":"Повторный итог"} · ${h.values[0]} чел.</span>`;
+      el("staffQuote").textContent=i<2?h.lines.join("\n").replaceAll("œ","–"):
+        h.values.map((v,k)=>`${h.lines[k*3]}${k===5?" "+h.lines[16]:""} — ${v} чел.`).join("\n");
+      img.alt=`Пункт ${h.point} · лист ${h.sheet} · страница PDF ${h.page} из ${doc.pages}`;
       el("staffPage").textContent=img.alt+(h.heading_page===h.page?".":`. Заголовок пункта на странице PDF ${h.heading_page}.`);
       img.src=h.image;size();
     }
-    img.onerror=()=>{if(active()){body.hidden=true;status.className="warn";status.textContent="Не удалось показать нужный лист. Откройте оригинал ООС.";}};
+    img.onerror=()=>{if(active()){body.hidden=true;status.className="warn";status.textContent="Не удалось показать нужный лист. Откройте оригинал тома.";}};
     for(const i of [0,1])el("staffTab"+i).onclick=()=>show(i);
+    if(data.pos)el("staffPos").onclick=async()=>{
+      const btn=el("staffPos"),state=el("staffPosStatus"),box=el("staffCompare");
+      if(!active()||btn.disabled||pos)return;
+      btn.disabled=true;state.className="msg";state.textContent="Сверяю редакции, шифры и численность в двух пунктах ПОС…";
+      try{
+        const p=await api("source_review",{action:"staff_pos",project,number:String(a.number),revision:a.revision,shown_sha:data.sha256});
+        if(!active()){if(!closed)close();return;}
+        if(!staffPosValid(data,p))throw new Error("Не удалось подтвердить строки ПОС. Проверьте оригинал.");
+        const [main,control]=p.hits,[total,w,e,s,m,shift]=main.values;
+        const rows=data.hits.map(h=>`<li>ООС, п. ${esc(h.point)} · в смену ${h.shift} чел., из них рабочих ${h.workers}</li>`);
+        box.innerHTML=`<b>ПОС · максимум на площадке — ${total} чел.</b>
+          <p>Рабочие ${w}, ИТР ${e}, служащие ${s}, МОП ${m}. Всего по категориям ${p.subtotal}. В п. ${esc(control.point)} указано ${control.values[0]}.</p>
+          <b>Рабочие в наиболее многочисленную смену — ${shift} чел.</b>
+          <ul>${rows.join("")}</ul>${p.notes.map(s=>`<p class="nextAction">${esc(s)}</p>`).join("")}
+          <p>Для общей численности в смену уточните состав остальных работников. В расчёте отходов проверьте категории и количество дней.</p>
+          <p class="msg">Значения взяты из строк ПОС. Основание процентов и округление требуют проверки. Ответ и документы без изменений.</p>`;
+        pos=p;hits.push(main,control);
+        for(const i of [2,3]){
+          const tab=el("staffTab"+i);
+          tab.textContent=`ПОС · п. ${hits[i].point} · л. ${hits[i].sheet}`;
+          tab.hidden=false;tab.onclick=()=>show(i);
+        }
+        box.hidden=false;btn.hidden=true;state.textContent="";el("staffHint").hidden=true;
+        show(2);el("staffTab2").focus();
+      }catch(e){if(active()){btn.disabled=false;state.className="warn";state.textContent=e.message;}}
+    };
     el("staffZoom").onclick=()=>{large=!large;zoomed=false;size();};
     el("staffFit").onclick=()=>{large=true;zoomed=!zoomed;size();};
     el("staffToggle").onclick=()=>{frame.hidden=!frame.hidden;el("staffToggle").textContent=frame.hidden?"Показать рамку":"Скрыть рамку";};
