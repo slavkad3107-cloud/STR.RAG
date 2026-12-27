@@ -1872,6 +1872,24 @@ function wasteRowsMatch(t) {
   }
   return j===t.checks.length;
 }
+function wasteSummaryValid(t){
+  if(t.findings!==undefined&&(!Array.isArray(t.findings)||!t.findings.every(x=>typeof x==="string"&&x.trim())))return false;
+  const s=t.summary;
+  if(s===undefined)return true;
+  const roman=/^(?:I{1,3}|IV|VI{0,3}|IX|X)$/;
+  if(!s||!Number.isInteger(s.sheet)||s.sheet<=0||typeof s.quote!=="string"||
+    !s.quote.startsWith("Количество отхода ")||!roman.test(s.target)||!(s.stated===""||roman.test(s.stated))||
+    !/^\d+\.\d+$/.test(s.token)||typeof s.code!=="string"||!s.code.endsWith("/ООС")&&!/\/ООС\d+$/i.test(s.code)||
+    !Array.isArray(s.notes)||!s.notes.every(v=>typeof v==="string"&&v.trim())||
+    !Array.isArray(s.box)||s.box.length!==4||!s.box.every(Number.isFinite))return false;
+  const pk=[...s.quote.matchAll(/([IVX]+)\s+пускового комплекса/gi)];
+  if(pk.length!==(s.stated?1:0)||s.stated&&pk[0][1].toUpperCase()!==s.stated)return false;
+  const pair=/составит\s*[-–—]\s*(\d+(?:[.,]\d+)?)\s*т\s*\/\s*период\s*\((\d+(?:[.,]\d+)?)\s*м[3³]\s*\/\s*период\)\.$/i.exec(s.quote);
+  if(!pair||s.M!==pair[1]||s.V!==pair[2])return false;
+  const [x,y,r,b]=s.box,base=t.total.cell_boxes?.[0]?.[3];
+  return x>=0&&x<r&&r<=t.page_size[0]&&y>base&&y-base<30&&y<b&&b<=t.page_size[1]&&
+    (s.target===s.stated||s.notes.length>0);
+}
 function wasteDataValid(data) {
   const text=v=>typeof v==="string"&&!!v.trim();
   const num=v=>typeof v==="string"&&/^\d+(?:[.,]\d+)?$/.test(v);
@@ -1887,7 +1905,7 @@ function wasteDataValid(data) {
     Array.isArray(t.notes)&&t.notes.length>0&&t.notes.every(text)&&
     Array.isArray(t.checks)&&t.checks.length>=t.rows.length*4+2&&t.checks.every(c=>c&&
       text(c.label)&&text(c.basis)&&num(c.printed)&&num(c.calculated)&&typeof c.unit==="string"&&
-      c.ok===(normalize(c.printed)===normalize(c.calculated)))&&wasteRowsMatch(t));
+      c.ok===(normalize(c.printed)===normalize(c.calculated)))&&wasteRowsMatch(t)&&wasteSummaryValid(t));
 }
 function wasteText(file,tables) {
   const out=[file,"Сверка бытовых отходов по печатным данным."];
@@ -1895,8 +1913,13 @@ function wasteText(file,tables) {
     out.push(`Таблица ${t.number}, страница PDF ${t.start}.`);
     for(const r of t.rows)out.push(`${r.role}, ${r.people} чел., ${r.days} дн., норма ${r.N} м³/год, K = ${r.K_raw}, плотность ${r.rho} т/м³.`);
     out.push(`Итого в PDF за период ${t.total.V} м³ и ${t.total.M} т.`);
+    if(t.summary){
+      const s=t.summary;
+      out.push(`Том ${s.token}, ${s.code}, лист ${s.sheet}. Пояснение под таблицей. «${s.quote}»`,...s.notes);
+    }
+    if(t.findings?.length)out.push("Что проверить в исходной ведомости",...t.findings);
     const diff=t.checks.filter(c=>!c.ok);
-    if(!diff.length)out.push("Выполненные сравнения совпали.");
+    if(!diff.length)out.push("Выполненные арифметические сравнения совпали.");
     for(const c of diff){
       const u=c.unit?" "+c.unit:"";
       out.push(`${c.label}. В PDF ${c.printed}${u}, при подстановке ${c.basis} получаем ${c.calculated}${u}.`);
@@ -1922,8 +1945,17 @@ function wasteReport(tables) {
           <td><button class="sec" type="button" id="noiseRow${i}_${j}">${t.start}</button></td></tr>`).join("")}
         <tr><td><b>Всего за период</b> ${sum.V_per_day?`<span class="basis">В день ${esc(sum.V_per_day)} м³ и ${esc(sum.M_per_day)} т</span>`:""}</td>
           <td class="figures">${esc(sum.V)}</td><td class="figures">${esc(sum.M)}</td>
-          <td><button class="sec" type="button" id="noiseTotal${i}">${t.start}</button></td></tr></tbody></table></div>
+          <td><button class="sec" type="button" id="noiseTotal${i}">${t.start}</button></td></tr>
+        ${t.summary?`<tr><td colspan="3"><b>Под таблицей · лист ${t.summary.sheet}</b>
+          <span class="basis">На титуле тома ${esc(t.summary.token)} · ${esc(t.summary.target)} ПК</span>
+          <span class="basis">В абзаце · ${t.summary.stated?esc(t.summary.stated)+" ПК":"номер ПК не указан"} · ${esc(t.summary.V)} м³ · ${esc(t.summary.M)} т</span></td>
+          <td><button class="sec" type="button" id="wasteParagraph${i}">${t.start}</button></td></tr>`:""}
+        </tbody></table></div>
         <div class="msg">Нажмите номер страницы, чтобы выделить строку в оригинале.</div>
+        ${t.summary?`<details><summary>Прочитать пояснение под таблицей</summary><p>${esc(t.summary.quote)}</p></details>
+          ${t.summary.notes.map(n=>`<p class="nextAction">${esc(n)}</p>`).join("")}`:""}
+        ${t.findings?.length?`<h4>Что проверить в исходной ведомости</h4>
+          ${t.findings.map(n=>`<p class="nextAction">${esc(n)}</p>`).join("")}`:""}
         ${diff.length?`<h4>Различаются · ${diff.length} из ${t.checks.length} сравнений</h4>${checks(diff)}`:"<h4>Все выполненные сравнения совпали</h4>"}
         ${same.length?`<details><summary>Совпали · ${same.length}</summary>${checks(same)}</details>`:""}
         <ul>${t.notes.map(n=>`<li>${esc(n)}</li>`).join("")}</ul></div>`;
@@ -2428,6 +2460,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       if(isWaste){
         t.rows.forEach((r,j)=>link(el("noiseRow"+i+"_"+j),t,t.start,r.cell_boxes,7));
         link(el("noiseTotal"+i),t,t.start,t.total.cell_boxes);
+        if(t.summary)link(el("wasteParagraph"+i),t,t.start,[t.summary.box],1);
         return;
       }
       t.rows.concat(t.after_total??[]).forEach((r,j)=>link(el("noiseRow"+i+"_"+j),t,r.page,r.cell_boxes));

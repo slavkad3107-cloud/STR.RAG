@@ -61,11 +61,14 @@ def _report(table: dict, page: int) -> dict:
 
 
 def analyze(raw: bytes, page: int) -> dict:
+    from . import waste_summary
     data = page_review.run(raw, page, "waste", _UNREADABLE)
     try:
         tables = [_report(t, page) for t in data["tables"]]
         if len({t["number"] for t in tables}) != len(tables):
             raise ValueError(_UNREADABLE)
+        for item, report in zip(data["tables"], tables):
+            waste_summary.attach(raw, item.get("explanation"), report)
         return dict(pages=data["pages"], tables=tables)
     except (KeyError, ArithmeticError, IndexError, TypeError, ValueError, AttributeError) as exc:
         raise ValueError(_UNREADABLE) from exc
@@ -74,7 +77,10 @@ def analyze(raw: bytes, page: int) -> dict:
 if __name__ == "__main__":
     import fitz
     from .waste_tables import extract
+    from . import waste_summary
     page = int(sys.argv[1])
     with fitz.open(stream=sys.stdin.buffer.read(), filetype="pdf") as doc:
         tables = [dict(start=page, **table) for table in extract(doc, page)]
+        for table in tables:
+            table["explanation"] = waste_summary.read(doc, table)
         page_review.emit(dict(pages=len(doc), tables=tables))

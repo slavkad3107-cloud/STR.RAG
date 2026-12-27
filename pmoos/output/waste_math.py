@@ -91,6 +91,52 @@ def _rounding_example(rows: list[dict], factors: list[dict], total: dict, k: Fra
     return ""
 
 
+def _density_match(row, rows):
+    """Гипотеза для проверки формулы, только внутри одной сопоставимой таблицы."""
+    v, m, rho = (_number(row, k) for k in ("V", "M", "rho"))
+    places = _places(row["M"])
+    # Учитываем последние разряды обоих печатных результатов. Если интервалы
+    # соприкасаются, оставляем возможность округления со своей плотностью.
+    margin = (Fraction(1, 10**places) + rho/Fraction(10**_places(row["V"]))) / 2
+    if not v or not m or abs(v*rho-m) <= margin:
+        return ""
+    matches = {}
+    for candidate in rows:
+        other = _number(candidate, "rho")
+        if other > 0 and other != rho and _round(v*other, places) == m:
+            matches.setdefault(other, []).append(candidate)
+    if len(matches) != 1:
+        return ""
+    value, sources = next(iter(matches.items()))
+    source = sources[0]
+    where = f"строки «{source['role']}»" if len(sources) == 1 else "других строк"
+    return (f"{row['role']}. По напечатанному объёму {row['V']} м³ и своей плотности "
+            f"{row['rho']} т/м³ получается {_show(v*rho, places)} т. Масса из PDF воспроизводится "
+            f"с плотностью из {where} при округлении до разрядов таблицы "
+            f"({row['V']} × {source['rho']} ≈ {_show(v*value, places)} т). "
+            "Проверьте ссылку на ячейку плотности и исходный объём. Совпадение не доказывает причину.")
+
+
+def _volume_match(rows, total, exact):
+    """Когда напечатанный итог согласуется с пересчитанной строкой объёма."""
+    changed = []
+    terms = []
+    for row, values in zip(rows, exact):
+        rounded = _round(values["V"], _places(row["V"]))
+        if rounded != _number(row, "V"):
+            changed.append(row)
+        terms.append(rounded)
+    value, places = _number(total, "V"), _places(total["V"])
+    actual = sum(_number(r, "V") for r in rows)
+    if len(changed) != 1 or _round(actual, places) == value or _round(sum(terms), places) != value:
+        return ""
+    expr = " + ".join(_show(n, _places(row["V"])) for n, row in zip(terms, rows))
+    return (f"Итог объёма. Напечатанные строки дают {_show(actual, places)} м³. "
+            f"Если для строки «{changed[0]['role']}» взять объём по дроби K с округлением "
+            f"до точности ячейки, получается итог из PDF ({expr} ≈ {total['V']} м³). "
+            "Сверьте исходную формулу и перенос значения в строку.")
+
+
 def calculate(table: dict) -> dict:
     """Получить проверки и оговорки. Вход — одна таблица waste_tables.extract без issues."""
     if not isinstance(table, dict) or table.get("issues", []) != []:
@@ -185,4 +231,12 @@ def calculate(table: dict) -> dict:
                  "Объём и массу по формуле считали за период без промежуточных округлений.")
     notes.append("Сверены только печатные числа. Проверьте состав работников, дни, нормы, плотности "
                  "и порядок округления по исходной ведомости.")
-    return dict(checks=checks, notes=notes)
+    findings = []
+    if (len(rows) > 1 and days_match and len(set(ratios)) == 1
+            and len({_number(r, "K_printed") if r.get("K_printed") else None for r in rows}) == 1
+            and all(_number(r, "N") and _number(r, "people") for r in rows)):
+        findings = [s for r in rows if (s := _density_match(r, rows))]
+        reconciliation = _volume_match(rows, total, exact)
+        if reconciliation:
+            findings.append(reconciliation)
+    return dict(checks=checks, notes=notes, findings=findings)

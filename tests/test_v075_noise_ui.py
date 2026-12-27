@@ -24,7 +24,7 @@ class Element {
     for(const [all,tag,id] of html.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"[^>]*>/g)){
       const el=els[id]=new Element(tag);
       el.hidden=/\bhidden\b/.test(all);el.disabled=/\bdisabled\b/.test(all);
-      if(id.startsWith("noiseRow")||id.startsWith("noiseTotal")){
+      if(id.startsWith("noiseRow")||id.startsWith("noiseTotal")||id.startsWith("wasteParagraph")){
         el.row=new Element("tr");el.row.cells=[{textContent:id}];
       }
       this.appendChild(el);

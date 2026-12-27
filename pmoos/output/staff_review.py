@@ -158,6 +158,9 @@ def _locate(doc, page, index, records):
         heading_page -= 1
     if not heading:
         return
+    _standalone(page, records[3:], records[:3])
+    if heading_page != number:
+        _standalone(doc[heading_page-1], heading_rows[3:], heading_rows[:3])
     _visible(doc[heading_page-1], heading_rows[:3]+[row for row in heading_rows if row[0] == heading])
     # В копиях из PDF фраза может начинаться посередине строки. Отдельно
     # сохраняем контекст об этапе, не захватывая соседний заголовок отхода.
