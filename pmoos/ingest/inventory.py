@@ -41,6 +41,74 @@ def _iter_files(upload_dir: Path) -> list[Path]:
     return out
 
 
+def prepare_registered(project):
+    """Между регистрацией пустого объекта и первой записью каталога ещё нет."""
+    from ..projects import _projects_lock, _read
+    with _projects_lock():
+        if project in _read(strict=True).values():
+            project_paths(project)
+
+
+def checked_inventory(project):
+    """Не путать повреждённую карточку с отсутствующей при записи."""
+    import hashlib
+    import stat
+    from ..paths import is_link_like
+    from ..pipeline.input_recovery import scope
+    path = project_paths(project)["inventory"]
+    stamp = hashlib.sha256(scope(project).encode())
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return {}, stamp.hexdigest()
+    if is_link_like(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Проверьте расположение inventory.json.")
+    raw = path.read_bytes()
+    stamp.update(raw)
+    try:
+        inv = json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(inv, dict) or inv.get("project") not in (project, None, ""):
+            raise ValueError
+    except (ValueError, RecursionError) as e:
+        raise ValueError("Проверьте название объекта и содержимое inventory.json. Файл оставлен без изменений.") from e
+    return inv, stamp.hexdigest()
+
+
+def _commit(project, inv, revision):
+    import os
+    from uuid import uuid4
+    from ..paths import existing_project_only
+    from ..projects import _projects_lock
+    with _projects_lock(), existing_project_only():
+        path = project_paths(project)["inventory"]
+        tmp = path.with_name(f".inventory-{uuid4().hex}.tmp")
+        try:
+            with tmp.open("x", encoding="utf-8") as f:
+                json.dump(inv, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            if checked_inventory(project)[1] != revision:
+                raise ValueError("Данные объекта изменились. Обновите карточку и проверьте значения.")
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def set_header(project, field, value, body):
+    from ..paths import existing_project_only
+    from ..projects import _projects_lock
+    if "header_revision" not in body:
+        prepare_registered(project)
+    with _projects_lock(), existing_project_only():
+        inv, revision = checked_inventory(project)
+        if body.get("header_revision", revision) != revision:
+            raise ValueError("Данные объекта изменились. Обновите карточку и проверьте значения.")
+        if inv.get(field) != value:
+            inv[field] = value
+            _commit(project, inv, revision)
+        return checked_inventory(project)[1]
+
+
 def build_inventory(project: str, *, uploads_dir: str | Path | None = None,
                     object_type: str | None = None) -> dict[str, Any]:
     paths = project_paths(project)
@@ -49,7 +117,7 @@ def build_inventory(project: str, *, uploads_dir: str | Path | None = None,
     names = [f.name for f in files]
 
     # ранее заданные пользователем переопределения раздела/версии сохраняем
-    prev = load_inventory(project) or {}
+    prev, revision = checked_inventory(project)
     from ..index.indexer import read_state
     state = read_state(project)
     if not object_type:
@@ -107,7 +175,7 @@ def build_inventory(project: str, *, uploads_dir: str | Path | None = None,
         "sections_missing": missing,
     }
     paths["inventory"].parent.mkdir(parents=True, exist_ok=True)
-    paths["inventory"].write_text(json.dumps(inv, ensure_ascii=False, indent=2), encoding="utf-8")
+    _commit(project, inv, revision)
     return inv
 
 
@@ -123,7 +191,7 @@ def load_inventory(project: str) -> dict[str, Any] | None:
 
 def set_file_section(project: str, file_rel: str, section_code: str) -> dict[str, Any]:
     """Переопределить раздел для файла (пользователь подтверждает/исправляет догадку)."""
-    inv = load_inventory(project) or {"overrides": {}}
+    inv, revision = checked_inventory(project)
     scheme = section_scheme(inv)
     object_type = inv.get("object_type", "площадной")
     ov = inv.setdefault("overrides", {})
@@ -144,8 +212,7 @@ def set_file_section(project: str, file_rel: str, section_code: str) -> dict[str
     catalog = required_sections(object_type, scheme=scheme)
     absent = {s["code"] for s in missing_sections(catalog, set(present))}
     inv["sections_missing"] = [c for c in inv.get("sections_required", []) if c in absent]
-    project_paths(project)["inventory"].write_text(
-        json.dumps(inv, ensure_ascii=False, indent=2), encoding="utf-8")
+    _commit(project, inv, revision)
     return inv
 
 
@@ -155,15 +222,14 @@ def set_file_version(project: str, file_rel: str, version_label: str) -> dict[st
     Реализует требование М1: после анализа показывать версию раздела и дать
     возможность пользователю её изменить. Хранится как version_override в файле
     инвентаря (исходная авто-подсказка version_hint сохраняется отдельно)."""
-    inv = load_inventory(project)
+    inv, revision = checked_inventory(project)
     if not inv:
         return {}
     inv.setdefault("version_overrides", {})[file_rel] = version_label
     for it in inv.get("files", []):
         if it["rel"] == file_rel:
             it["version_override"] = version_label
-    project_paths(project)["inventory"].write_text(
-        json.dumps(inv, ensure_ascii=False, indent=2), encoding="utf-8")
+    _commit(project, inv, revision)
     return inv
 
 

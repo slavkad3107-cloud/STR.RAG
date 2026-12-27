@@ -199,14 +199,10 @@ def api_info(q, body):
     from pmoos.ingest.uploads import list_uploads
     from pmoos.paths import project_paths
     p = q["project"]
-    org, ot = "", _ot(p)
-    try:
-        from pmoos.ingest.inventory import load_inventory
-        inv = load_inventory(p) or {}
-        org = inv.get("organization", "")
-        ot = inv.get("object_type") or ot
-    except Exception:  # noqa: BLE001
-        pass
+    from pmoos.ingest.inventory import checked_inventory
+    inv, header_revision = checked_inventory(p)
+    org = inv.get("organization", "")
+    ot = inv.get("object_type") or _ot(p)
     rd = project_paths(p)["remarks_dir"]
     from pmoos.ingest.remark_files import versions
     remarks = [f.name for f in versions(rd)]
@@ -214,21 +210,15 @@ def api_info(q, body):
     # автоматически переключить провайдера при исчерпанном лимите)
     cfg = _cfg()
     prov = cfg.default_provider()
-    return {"organization": org, "object_type": ot,
+    return {"organization": org, "object_type": ot, "header_revision": header_revision,
             "uploads": list_uploads(p), "remarks": remarks,
             "model": f"{prov} · {cfg.model_for(prov, 'answer') or '—'}"}
 
 
 def api_org(q, body):
-    from pmoos.ingest.inventory import load_inventory
-    from pmoos.paths import project_paths
-    p = body["project"]
-    inv = load_inventory(p) or {}
-    inv["organization"] = str(body.get("organization", "")).strip()
-    pp = project_paths(p)["inventory"]
-    pp.parent.mkdir(parents=True, exist_ok=True)
-    pp.write_text(json.dumps(inv, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"ok": True}
+    from pmoos.ingest.inventory import set_header
+    rev = set_header(body["project"], "organization", str(body.get("organization", "")).strip(), body)
+    return {"ok": True, "header_revision": rev}
 
 
 def api_target(q, body):
@@ -2150,17 +2140,18 @@ def api_object_type(q, body):
     ПД. Меняется свободно до индексации; для проиндексированной базы новый
     тип применится при «♻ Переиндексировать заново» (замечание 06.09.2026:
     «опять не поменять тип объекта»)."""
-    from pmoos.ingest.inventory import load_inventory
-    from pmoos.paths import project_paths
+    from pmoos.projects import _projects_lock
+    from pmoos.ingest.inventory import set_header
     p = body["project"]
     value = str(body.get("value", "")).strip()
     if value not in ("площадной", "линейный"):
         raise ValueError("тип объекта: «площадной» или «линейный»")
-    inv = load_inventory(p) or {}
-    inv["object_type"] = value
-    pp = project_paths(p)["inventory"]
-    pp.parent.mkdir(parents=True, exist_ok=True)
-    pp.write_text(json.dumps(inv, ensure_ascii=False, indent=2), encoding="utf-8")
+    with _projects_lock():
+        rev = set_header(p, "object_type", value, body)
+        return _apply_object_type(p, value) | {"header_revision": rev}
+
+
+def _apply_object_type(p, value):
     applied = "к базе"
     try:
         from pmoos.index.indexer import read_state, write_state
@@ -2508,6 +2499,9 @@ def api_open(q, body):
     """Открыть файл/папку в проводнике — локальное приложение, как в ЭКО.DOC."""
     import os
     from pmoos.paths import data_root
+    if "expected_cover" in body:
+        from pmoos.output.section_cover import check_preview
+        check_preview(body["project"], body["target"], body["revision"], Path(body["path"]), body["expected_cover"])
     if "expected_gen" in body:
         from pmoos.pipeline.section_status import check_open
         check_open(body["project"], body["target"], Path(body["path"]), body["expected_gen"])
@@ -2833,6 +2827,27 @@ def api_ai_select(q, body):
 
 
 # ───────────── ГЕНЕРАЦИЯ РАЗДЕЛА ИИ (фоном) ─────────────
+def api_gen_cover(q, body):
+    from pmoos.output import section_cover
+    from pmoos.paths import existing_project_only
+    from pmoos.projects import require_no_leftover
+    from pmoos.ingest.inventory import prepare_registered
+    p, action, target = body["project"], body.get("action"), body.get("target")
+    if target != "OOS":
+        raise ValueError("Оформление доступно для ООС.")
+    if action == "load":
+        prepare_registered(p)
+    with existing_project_only():
+        require_no_leftover(p)
+        if action == "load":
+            return section_cover.load(p)
+        if action == "save":
+            return section_cover.save(p, body.get("revision"), body.get("form"))
+        if action == "preview":
+            return section_cover.preview(p, target, body.get("revision"))
+        raise ValueError("Неизвестная операция с оформлением.")
+
+
 def api_gen(q, body):
     from pmoos.pipeline import section_gen as G
     p, action = body["project"], body.get("action", "start")
@@ -2840,7 +2855,12 @@ def api_gen(q, body):
         from pmoos.projects import require_no_leftover
         require_no_leftover(p)                  # v0.63, D-14: не писать раздел по документам удалённого объекта
         target = str(body.get("target") or _cfg().get("target_section", "OOS") or "OOS")
-        pid = G.start_background(p, target, object_type=_ot(p), paginate=body.get("word_pages") is True)
+        options = {}
+        if "cover_revision" in body:
+            from pmoos.output.section_cover import confirmed
+            confirmed(p, target, body["cover_revision"])
+            options["cover_revision"] = body["cover_revision"]
+        pid = G.start_background(p, target, object_type=_ot(p), paginate=body.get("word_pages") is True, **options)
         return {"pid": pid, "target": target}
     if action == "stop":
         G.stop_generation(p)
@@ -2887,7 +2907,7 @@ ROUTES_JSON = {
     "versions": api_versions, "version_set": api_version_set,
     "version_recovery": api_version_recovery,
     "ai_options": api_ai_options, "ai_probe": api_ai_probe, "ai_select": api_ai_select,
-    "gen": api_gen, "gen_state": api_gen_state, "object_type": api_object_type,
+    "gen": api_gen, "gen_state": api_gen_state, "gen_cover": api_gen_cover, "object_type": api_object_type,
 }
 ROUTES_RAW = {"upload": api_upload, "remarks_upload": api_remarks_upload,
               "remarks_review": api_remarks_review,

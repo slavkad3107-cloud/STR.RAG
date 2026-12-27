@@ -59,7 +59,7 @@ def _entry_style(doc, level):
     f.keep_together = True
     f.keep_with_next = False
     f.line_spacing = 1.05
-    sec = doc.sections[0]
+    sec = doc.sections[-1]
     width = sec.page_width - sec.left_margin - sec.right_margin
     f.right_indent = Mm(9)
     f.tab_stops.add_tab_stop(width, WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
@@ -144,6 +144,15 @@ try {
     if ($doc.TablesOfContents.Count -ne 1) { throw 'TOC' }
     $doc.Repaginate()
     $pages = @($doc.ComputeStatistics(2))
+    for ($i=1; $i -le 4; $i++) {
+        if (!$doc.Bookmarks.Exists("SRFrontStart$i")) { break }
+        $begin = $doc.Bookmarks.Item("SRFrontStart$i").Range
+        $end = $doc.Bookmarks.Item("SRFrontEnd$i").Range
+        if ($begin.Information(3) -ne $i -or $end.Information(3) -ne $i) {
+            Write-Output "overflow $i"
+            return
+        }
+    }
     for ($i=1; $i -le [int]$env:STRRAG_LAYOUT_COUNT; $i++) {
         $range = $doc.Bookmarks.Item("SRHeading$i").Range
         $range.Collapse(1)
@@ -174,6 +183,10 @@ def _measure(data, count):
             stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=100,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
+        if proc.stdout.strip().startswith(b"overflow "):
+            number = int(proc.stdout.strip().split()[-1])
+            raise RuntimeError(f"Реквизиты не поместились на титульном листе {number}. "
+                               "Уберите лишние переносы строк и повторите формирование.")
         return tuple(int(x) for x in proc.stdout.strip().split(b","))
 
 

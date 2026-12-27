@@ -346,6 +346,17 @@ dialog.oldAnswers{width:min(1140px,96vw);height:90vh}
 .oldAnswers [data-note]{color:var(--warn)}.oldAnswers .remFoot:has([data-restore]:empty):has([data-note]:empty){display:none}
 @media(max-width:720px){.oldPane{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(65px,24%) minmax(0,1fr)}.oldCompare{grid-template-columns:1fr}}
 @media(max-height:610px){.oldPane{min-height:350px}.oldAnswers .remFoot{position:sticky;bottom:0}}
+#genCover{margin:16px 0;border:1px solid var(--line);border-radius:8px;background:#f8fbfc}
+#genCover summary{padding:13px 15px;cursor:pointer;color:var(--b);font-weight:650}
+#genCoverBody{padding:0 15px 15px}
+#genCover .coverFields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:10px 16px}
+#genCover .coverFields label{display:block;color:#26475a;font-size:14px;font-weight:600;min-width:0}
+#genCover textarea{box-sizing:border-box;display:block;margin:4px 0 0;width:100%;min-height:38px;resize:vertical;font:inherit;font-weight:400;font-size:15px;line-height:1.35;background:white;color:#182d39}
+#genCover fieldset{margin:12px 0;padding:12px 14px;border:1px solid var(--line);border-radius:6px;min-width:0}
+#genCover legend{font-weight:650;color:var(--b)}
+#genCover .coverActions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+#genCover .coverStatus{white-space:pre-line;overflow-wrap:anywhere;margin:8px 0}
+#genCover .coverUse{display:block;background:#e6f4f4;color:#124752;border-radius:6px;padding:12px}
 </style>
 </head>
 <body>
@@ -532,6 +543,13 @@ async function boot() {
   setInterval(pollGen, 3000);
 }
 async function refreshHeader() {
+  const project = P, request = window._headerRequest = {};
+  if (window._infoProject !== project) {
+    window._info = null;
+    window._infoProject = null;
+    $("hdrInfo").textContent = "Загрузка данных объекта…";
+    if (typeof resetCover === "function" && window._cover?.project !== project) resetCover();
+  }
   $("modeTag").textContent = modeName(META.mode);
   $("modeTag").classList.toggle("cloud", !META.mode?.local_only);
   $("prj").disabled=!P;
@@ -540,20 +558,29 @@ async function refreshHeader() {
   if (!P) { $("hdrInfo").textContent = "создайте объект («+ Новый»)"; return; }
   try {
     const i = await api("info");
+    if (P !== project || window._headerRequest !== request) return;
     $("hdrInfo").innerHTML =
       `<a href="#" onclick="editOrg();return false" title="изменить организацию">🏢 ${esc(i.organization || "организация не указана")}</a> · ` +
       `<a href="#" onclick="showTab(1);return false" title="тип меняется во вкладке БАЗА">📐 тип: <b>${esc(i.object_type)}</b></a> · ` +
       `🤖 единая модель: ${esc(i.model || META.model)} · ${esc(META.version)}`;
     window._info = i;
-  } catch (e) { err(e); }
+    window._infoProject = project;
+  } catch (e) {
+    if (P !== project || window._headerRequest !== request) return;
+    window._info = null;
+    window._infoProject = null;
+    $("hdrInfo").innerHTML = '<button class="sec" onclick="refreshHeader().then(()=>{if(answerCanLeave())showTab(0)})">Загрузить данные объекта заново</button>';
+    err(e);
+  }
 }
 async function switchProject() {
-  const next = $("prj").value;
+  const next = $("prj").value, old = P;
   if (next === P) return;
   if (!answerCanLeave()) { $("prj").value = P; return; }
   if (await askEntry(`Перейти к объекту «${next}»?`,null,"Данные во всех вкладках сменятся.","Перейти") === null) {
     $("prj").value = P; return;
   }
+  if (old !== P || $("prj").value !== next || !answerCanLeave()) { $("prj").value=P; return; }
   P = next; localStorage.setItem("strrag_prj", P);
   resetAnswerView();
   remarksPath = "";
@@ -561,7 +588,7 @@ async function switchProject() {
   window._placeWarn = ""; window._placeMissing = {};                    // проверка R_D, R-D-06: предупреждения размещения — от прежнего объекта
   window._reidx = null;                                                  // v0.63: отказ переиндексации — тоже от прежнего объекта
   await refreshHeader();
-  showTab(0);
+  if (P === next) showTab(0);
 }
 async function newProject() {
   if (!answerCanLeave()) return;
@@ -577,27 +604,56 @@ async function newProject() {
   } catch(e) { err(e); }
 }
 async function setTarget() {
+  if (window._cover?.dirty || window._cover?.busy) {
+    $("tgt").value = "OOS";
+    return toast("Закончите работу с карточкой титула на вкладке «Выгрузка».", true);
+  }
+  resetCover();
   pollGen();
   try { await api("target", {code: $("tgt").value}); toast("Раздел переключён."); }
   catch (e) { err(e); }
 }
 async function editOrg() {
-  if (!P) return;
-  const v = await askEntry("Организация заказчика или проектировщика", (window._info||{}).organization || "");
+  const project = P, info = window._info;
+  if (!project || !info || window._infoProject !== project) return;
+  const v = await askEntry("Организация в шапке объекта", info.organization || "");
   if (v === null) return;
-  try { await api("org", {project: P, organization: v.trim()}); toast("Организация сохранена."); await refreshHeader(); }
+  if (P !== project || info !== window._info) return toast("Данные изменились. Откройте поле ещё раз.",true);
+  try {
+    const r = await api("org", {project, organization: v.trim(), header_revision:info.header_revision});
+    if (P !== project) return;
+    const field = $("orgInp");
+    if (field && field.dataset?.revision === info.header_revision && field.value === (info.organization||"")) {
+      field.value = v.trim(); field.dataset.revision = r.header_revision;
+    }
+    toast("Организация сохранена."); await refreshHeader();
+  }
   catch (e) { err(e); }
 }
 async function setObjectType(v) {
+  const project = P, field = $("otSel"), info = window._info;
+  if (!info || window._infoProject !== project || field?.dataset.project !== project ||
+      field.dataset.revision !== info.header_revision) return toast("Откройте вкладку «База» заново.",true);
+  field.disabled = true;
   try {
-    const r = await api("object_type", {project: P, value: v});
+    const r = await api("object_type", {project, value:v, header_revision:info.header_revision});
+    if (P !== project) return;
+    field.dataset.revision = r.header_revision;
     toast(`Тип объекта «${r.object_type}» — применится ${r.applied}.`);
     await refreshHeader();
-  } catch (e) { err(e); }
+  } catch (e) { field.value = info.object_type; err(e); }
+  finally { field.disabled = false; }
 }
-async function reloadProjects(selectName) {
-  META = await api("meta");
+async function reloadProjects(selectName, origin=P) {
+  const request = window._projectRequest = {};
+  const meta = await api("meta");
+  if (request !== window._projectRequest) return;
+  META = meta;
   $("prj").innerHTML = META.projects.map(p => `<option>${esc(p)}</option>`).join("");
+  if (P !== origin || !answerCanLeave()) {
+    $("prj").value = P;
+    return;
+  }
   P = META.projects.includes(selectName) ? selectName : (META.projects[0] || "");
   resetAnswerView();
   $("prj").value = P; localStorage.setItem("strrag_prj", P);
@@ -617,11 +673,12 @@ async function delProject() {
   // опрос вкладок (каждые 2,5 с) пересоздавал папку удаляемого объекта —
   // на время удаления текущий объект снимаем
   P = ""; localStorage.removeItem("strrag_prj");
+  resetCover();
   try {
     const r = await api("project_delete", {name: victim, confirm: victim});
     toast("Объект удалён" + (r.trashed ? " (папка — в _trash" + (r.warning ? ")" : ", данные поиска удалены насовсем)") : "") + (r.warning ? ". ⚠ " + r.warning : ""), !!r.warning);   // v0.62, D-14
   } catch (e) { err(e); }
-  await reloadProjects("");
+  await reloadProjects("", "");
 }
 async function exportProject() {
   if (!P) return toast("Объект не выбран.", true);
@@ -634,13 +691,14 @@ async function exportProject() {
 async function importProject(f) {
   if (!answerCanLeave()) return;
   if (!f) return;
+  const origin=P;
   try {
     const qs = new URLSearchParams({name: encodeURIComponent(f.name)}).toString();
     const resp = await fetch(`/api/project_import?${qs}`, {method: "POST", body: f});
     const d = await resp.json();
     if (d && d.error) throw new Error(d.error);
     toast("Объект загружен: " + d.project + (d.warning ? ". ⚠ " + d.warning : ""), !!d.warning);   // v0.63: базы поиска в zip нет
-    await reloadProjects(d.project);
+    await reloadProjects(d.project,origin);
   } catch (e) { err(e); }
   $("impInp").value = "";
 }
@@ -671,7 +729,8 @@ function renderUpload() {
       "<tr><td colspan=2>файлов пока нет</td></tr>"}</tbody></table>
   </div>
   <div class="card"><h3>Организация (видна в шапке)</h3>
-    <input type="text" id="orgInp" value="${esc((window._info||{}).organization||"")}"
+    <input type="text" id="orgInp" data-project="${esc(P)}" data-revision="${esc(i.header_revision)}"
+           ${i.header_revision?"":"disabled"} value="${esc(i.organization||"")}"
            placeholder="ООО «…» — заказчик / проектировщик" style="width:70%">
     <button class="act" onclick="saveOrg()">💾 Сохранить</button>
   </div>
@@ -1194,8 +1253,13 @@ async function upDirCopy() {
   } catch (e) { err(e); }
 }
 async function saveOrg() {
+  const field = $("orgInp"), project = P;
+  if (!window._info || !project || window._infoProject !== project || field?.dataset.project !== project ||
+      field.dataset.revision !== window._info.header_revision) return toast("Сверьте объект и заново откройте «Загрузка».",true);
   try {
-    await api("org", {project: P, organization: $("orgInp").value});
+    const r = await api("org", {project, organization: field.value, header_revision:field.dataset.revision});
+    if (project !== P) return;
+    field.dataset.revision = r.header_revision;
     toast("Сохранено."); await refreshHeader();
   } catch (e) { err(e); }
 }
@@ -1206,7 +1270,8 @@ function renderIndex() {
   $("tab1").innerHTML = `
   <div class="card"><h3>RAG-база: индексация документов</h3>
     <div style="margin-bottom:6px">
-      <label>Тип объекта: <select id="otSel" onchange="setObjectType(this.value)">
+      <label>Тип объекта: <select id="otSel" data-project="${esc(P)}" data-revision="${esc(window._info?.header_revision)}"
+        ${window._info?.header_revision?"":"disabled"} onchange="setObjectType(this.value)">
         <option ${ot==="площадной"?"selected":""}>площадной</option>
         <option ${ot==="линейный"?"selected":""}>линейный</option></select></label>
       <span class="msg">влияет на распознавание разделов (ППО/ТКР у линейных);
@@ -1600,11 +1665,17 @@ function answerDirty() {
   return Object.keys(answerChanges((window._ans || [])[window._ansSel])).length > 0;
 }
 function answerCanLeave() {
+  if (window._cover?.dirty || window._cover?.busy) {
+    if ($("genCover")) $("genCover").open=true;
+    toast("В карточке титула остались изменения. Сохраните их или отмените ввод.", true);
+    return false;
+  }
   if (!answerDirty()) return true;
   toast("Есть несохранённый текст. Нажмите «Сохранить правку» или «Отменить ввод».", true);
   return false;
 }
 window.addEventListener?.("beforeunload", e => {
+  if (window._cover?.dirty || window._cover?.busy) { e.preventDefault(); e.returnValue = ""; }
   if (answerDirty()) { e.preventDefault(); e.returnValue = ""; captureInput(window._inputSession,true); }
 });
 function answerCurrent(a) {
@@ -4052,6 +4123,10 @@ function corrPending(view, pending) {
   }
 }
 async function renderExport() {
+  if (window._cover?.dirty || window._cover?.busy) {
+    toast("Сначала сохраните карточку титула или отмените ввод.",true);
+    return;
+  }
   if (corrView?.pending && corrView.project === P) {
     toast("Идёт обработка томов. Обновите список после её завершения.");
     return;
@@ -4123,6 +4198,8 @@ async function renderExport() {
       (ПЗ, ПЗУ, АР, ИОС, ПОС, инженерные изыскания…), собранные показатели и указывает
       источники [файл, место]. Список пробелов и страницы для проверки появятся здесь.
       В Word останутся пометки по месту. Нужна проиндексированная база (вкладка БАЗА).</div>
+    <details id="genCover" hidden><summary>Обложка и титульный лист ООС <span id="coverFlag"></span></summary>
+      <div id="genCoverBody"></div></details>
     <p><label><input id="genWordPages" type="checkbox" checked> Рассчитать страницы оглавления в Microsoft Word на этом компьютере</label><br>
       <small>Без Word сохранятся названия и переходы по заголовкам. Номера страниц PDF исходных томов не изменятся.</small></p>
     <button class="act" id="genStart" onclick="genStart()" disabled>🏗 Сформировать раздел ИИ</button>
@@ -4132,6 +4209,7 @@ async function renderExport() {
     <div id="genLog"></div>
   </div>`;
   view.issue={screen:view,project,epoch:0,data:null,mode:"all",query:""};
+  if (typeof resetCover === "function") resetCover();
   pollGen();
   $("issueInspect").onclick=()=>requestIssue(view.issue,"inspect");
   if (reportError) $("corrReport").textContent = "⚠ Не удалось прочитать отчёт. " + reportError;
@@ -5469,17 +5547,160 @@ async function openPath(p, folder=false, onError=err, expectedPdf=null) {
   if(expectedPdf)body.expected_pdf=expectedPdf;
   try { await api("open", body); } catch (e) { onError(e); }
 }
+function resetCover() {
+  window._cover = null;
+  const panel = $("genCover"), host = $("genCoverBody");
+  if (!panel || !host) return;
+  panel.open = false;
+  panel.hidden = !P || $("tgt")?.value !== "OOS";
+  $("coverFlag").textContent = "";
+  host.textContent = "";
+  panel.ontoggle = () => {
+    if (panel.open && !panel.hidden && panel === $("genCover") && !window._cover) loadCover();
+  };
+}
+function coverLive(c) {
+  return c === window._cover && c.project === P && c.host === $("genCoverBody") && $("tgt")?.value === "OOS";
+}
+async function loadCover() {
+  const c = window._cover = {project:P, host:$("genCoverBody")};
+  c.host.textContent = "Загружаю карточку объекта…";
+  $("coverFlag").textContent = "";
+  try {
+    const record = await api("gen_cover", {project:c.project,target:"OOS",action:"load"});
+    if (!coverLive(c)) return;
+    if (record.project !== c.project) throw new Error("Сменился объект. Откройте карточку заново.");
+    c.record = record;
+    drawCover(c, record.form);
+  } catch(e) {
+    if (!coverLive(c)) return;
+    c.host.innerHTML = `<p>${esc(e.message)}</p><button class="sec" id="coverRetry">Загрузить ещё раз</button>`;
+    $("coverRetry").onclick = loadCover;
+    $("coverFlag").textContent = "· данные не загружены";
+  }
+}
+function drawCover(c, form, notice="") {
+  const fields = (item, prefix, defs) => defs.map(([key,label,rows,limit]) => {
+    const value = key === "roles" ? item[key].join("\n") : item[key];
+    return `<label>${esc(label)}<textarea id="cv_${prefix}${key}" rows="${rows}" maxlength="${limit}">${esc(value)}</textarea></label>`;
+  }).join("");
+  const names = [["name","Наименование объекта *",4,450],["customer","Заказчик",4,280],
+    ["kind","Вид документации",2,100],["section","Номер и название раздела *",2,200],
+    ["part","Часть и пусковой комплекс",2,150],["code","Обозначение по проекту",2,90],["volume","Номер тома",1,72]];
+  const sheet = [["designer","Организация на титуле",3,250],["roles","Должности по одной на строку, до шести",3,545],
+    ["city","Город",1,80],["year","Год",1,32],["source","Основание для сверки, например файл и страница",2,350]];
+  const read = (prefix,defs) => Object.fromEntries(defs.map(([k])=>{
+    const v=$("cv_"+prefix+k).value;
+    return [k,k==="roles" ? v.split("\n").map(t=>t.trim()).filter(Boolean) : v];
+  }));
+  const collect = () => ({...read("",names),pairs:form.pairs.map((_,i)=>read(i+"_",sheet))});
+  c.host.innerHTML = `<p>Объект <b>${esc(c.project)}</b>. Сверьте сведения с исходным томом. Для образца и добавления в раздел нужны поля со звёздочкой. Можно сохранить незаполненную карточку.</p>
+    <div class="coverFields">${fields(form,"",names)}</div>
+    ${form.pairs.map((pair,i)=>`<fieldset><legend>Комплект ${i+1} · обложка и титул</legend>
+     <div class="coverFields">${fields(pair,i+"_",sheet)}</div></fieldset>`).join("")}
+    <button class="sec" id="coverPairs">${form.pairs.length===1?"Добавить второй комплект":"Убрать второй комплект"}</button>
+    <p class="mut">Общие поля повторятся на обоих комплектах. В должностях не указывайте фамилии. Места для подписей останутся пустыми. Основание хранится в карточке и не печатается. Данные карточки не отправляются ИИ.</p>
+    <div class="coverActions">
+      <button class="act" id="coverSave">Сохранить карточку</button>
+      <button class="sec" id="coverRevert">Загрузить сохранённое</button>
+      <button class="sec" id="coverSample">Создать образец Word без ИИ</button>
+    </div>
+    <div id="coverStatus" class="coverStatus" role="status"></div>
+    <label class="coverUse"><input type="checkbox" id="coverUse"> Сверил данные. Добавить ${2*form.pairs.length} листа к следующему черновику ООС</label>`;
+  const message=(text,warn=false)=>{
+    $("coverStatus").textContent=text;
+    $("coverStatus").style.color=warn?"var(--warn)":"var(--b)";
+  };
+  const update = () => {
+    const invalid = c.dirty || !!c.record.warning || !form.name.trim() || !form.section.trim();
+    $("coverSample").disabled = !!(c.busy || invalid);
+    $("coverUse").disabled = !!(c.busy || invalid);
+    $("coverUse").checked = false;
+    $("coverFlag").textContent = c.dirty ? "· есть несохранённый ввод" : "· без добавления";
+    if (c.dirty) message("Сохраните изменения для проверки образца.",true);
+    else if (c.record.warning) message(c.record.warning,true);
+    else message([notice,invalid ? "Для образца заполните название объекта и раздел." :
+      "Проверьте образец в Word. Для добавления к разделу поставьте отметку ниже."].filter(Boolean).join(" "));
+  };
+  const lock=busy=>{
+    c.busy=busy;
+    c.host.querySelectorAll("textarea,button").forEach(el=>el.disabled=busy);
+    update();
+  };
+  update();
+  $("coverUse").onchange=()=>{
+    $("coverFlag").textContent=$("coverUse").checked ? "· добавятся листы — "+2*form.pairs.length : "· без добавления";
+  };
+  c.host.oninput=e=>{
+    if (e.target.tagName !== "TEXTAREA") return;
+    c.dirty=true;
+    update();
+  };
+  $("coverPairs").onclick=async()=>{
+    const draft=collect();
+    if (draft.pairs.length===2) {
+      if (await askEntry("Убрать второй комплект?",null,"После сохранения его данные будут удалены из карточки.","Убрать")===null || !coverLive(c)) return;
+      draft.pairs.pop();
+    } else draft.pairs.push({designer:"",roles:[],city:"",year:"",source:""});
+    c.dirty=true;
+    drawCover(c,draft);
+  };
+  $("coverRevert").onclick=async()=>{
+    if (c.dirty && await askEntry("Отменить ввод в карточке?",null,"Вернутся последние сохранённые реквизиты.","Отменить ввод")===null) return;
+    if (coverLive(c)) loadCover();
+  };
+  const request = action=>({project:c.project,target:"OOS",action,revision:c.record.revision});
+  $("coverSave").onclick=async()=>{
+    if (c.busy || !coverLive(c)) return;
+    lock(true);
+    try {
+      const record=await api("gen_cover",{...request("save"),form:collect()});
+      if (!coverLive(c)) return;
+      if (record.project!==c.project) throw new Error("Проверьте выбранный объект.");
+      c.record=record;
+      c.busy=c.dirty=false;
+      drawCover(c,record.form,"Данные сохранены.");
+    } catch(e) { if (coverLive(c)) { lock(false); message(e.message,true); } }
+  };
+  $("coverSample").onclick=async()=>{
+    if (!coverLive(c) || c.dirty || c.busy) return;
+    lock(true);
+    let sample;
+    try {
+      sample=await api("gen_cover",request("preview"));
+      if (!coverLive(c)) return;
+      await api("open",{...request("open"),path:sample.path,expected_cover:sample.expected_cover});
+      if (!coverLive(c)) return;
+      lock(false);
+      message("Образец сохранён. Проверьте разрывы страниц и реквизиты в Word.\n"+sample.path+
+        (sample.missing.length ? "\nНе заполнено — "+sample.missing.join(", ") : ""),!!sample.missing.length);
+    } catch(e) { if (coverLive(c)) { lock(false); message((sample ? "Образец сохранён в "+sample.path+"\n" : "")+e.message,true); } }
+  };
+}
+
 async function genStart() {
   if (!P) return toast("Объект не выбран.", true);
   const box = $("genBox"), project = P, target = $("tgt").value;
   if (!box || box.starting || $("genStart").disabled) return;
+  const card = globalThis.window?._cover;
+  if (card?.dirty || card?.busy) return toast("Закончите работу с карточкой титула.",true);
+  const extra = {};
+  if ($("coverUse")?.checked) {
+    if (!card || card.project !== project || target !== "OOS" || card.host !== $("genCoverBody") ||
+        !card.record?.revision || card.record.warning) return toast("Сверьте реквизиты титула заново.",true);
+    extra.cover_revision = card.record.revision;
+  }
   box.starting = true;
   box.genRequest = null;
   box.genStamp = null;
   box.textContent = "Запуск…";
   $("genStart").disabled = true;
   try {
-    const r = await api("gen", {project, action: "start", target, word_pages: !!$("genWordPages")?.checked});
+    const r = await api("gen", {project, action: "start", target, word_pages: !!$("genWordPages")?.checked, ...extra});
+    if (r.pid && extra.cover_revision && card === window._cover) {
+      $("coverUse").checked = false;
+      $("coverFlag").textContent = "· для нового запуска подтвердите ещё раз";
+    }
     if (P === project && box === $("genBox")) toast(r.pid ? "Генерация запущена." : "Генерация уже выполняется.");
   } catch (e) { if (P === project && box === $("genBox")) err(e); }
   finally { box.starting = false; pollGen(); }
@@ -5499,6 +5720,9 @@ function genSummary(r, legacy) {
   const stats = `Обработано ${r.processed} из ${r.total} · С текстом ${r.formed} · Без текста по данным ${r.empty} · Сбой ${r.failed}`
     + (r.pending ? ` · Не обработано ${r.pending}` : "");
   return `<p><b>${esc(stats)}</b></p>`
+    + (r.cover ? "<p>Листов оформления по макету " + esc(r.cover.pages) + ". " +
+      (r.cover.missing?.length ? "Не указано — " + esc(r.cover.missing.join(", ")) + ". " : "") +
+      "Проверьте реквизиты и размещение на листах. Подписи не проставлены.</p>" : "")
     + (r.contents ? "<p>В оглавлении переходов " + esc(String(r.contents.entries)) + ". " +
        (r.contents.status === "word" ? "В Word проверено страниц " + esc(String(r.contents.pages)) + ". После правок обновите оглавление."
         : (r.contents.status === "links" ? "Расчёт страниц выключен." : "Word не подтвердил номера страниц.")
