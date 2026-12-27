@@ -2843,8 +2843,9 @@ def _stub_answer(category: str, srcs: list[dict], error: str | None) -> str:
 def _save_merged(project: str, remarks: list, by_num: dict[str, dict],
                  cfg: Config, object_type: str, *, partial: bool, remarks_file=None,
                  initial: dict[str, dict] | None = None) -> dict:
-    # Проверка свежих решений и замена файла образуют одну операцию.
-    with _ANSWERS_LOCK:
+    # Фоновый поиск читает свежие решения под тем же межпроцессным замком,
+    # что и редактор. Долгий запрос к модели в эту секцию не входит.
+    with _ANSWERS_LOCK, answer_write_lock(project):
         if remarks_file:
             from .remark_review import check_source
             check_source(project, remarks_file)
@@ -2932,8 +2933,18 @@ import threading as _threading
 _ANSWERS_LOCK = _threading.RLock()
 
 
+def answer_write_lock(project):
+    from hashlib import sha256
+    from ..core.filelock import file_lock
+    from ..paths import check_directory, data_root, project_slug
+    folder = data_root() / "_answer_locks"
+    check_directory(folder)
+    key = sha256(project_slug(project).casefold().encode()).hexdigest()
+    return file_lock(folder / (key + ".lock"), what="ответы на замечания")
+
+
 def _save(project: str, data: dict) -> Path:
-    with _ANSWERS_LOCK:
+    with _ANSWERS_LOCK, answer_write_lock(project):
         return _save_locked(project, data)
 
 
@@ -3372,7 +3383,7 @@ def _accept_placement(project: str, number: str, volume: str, text: str, mode: s
 
 
 def edit_answer(project: str, number: str, fields: dict, *, renew_approval: bool = False,
-                force_changes: dict | None = None) -> dict:
+                force_changes: dict | None = None, before_write=None) -> dict:
     """РУЧНАЯ ПРАВКА ответа (ТЗ 08.09: таблица с возможностью редактирования):
     ответ / где / было / стало / приложить / не хватает. Статус → edited,
     user_answer = ответ; заглушка «без ИИ» снимается. След — в decisions.jsonl.
@@ -3387,11 +3398,12 @@ def edit_answer(project: str, number: str, fields: dict, *, renew_approval: bool
         force_changes = dict.fromkeys(fields["revoke_force"], False)
         renew_approval = True
     with _ANSWERS_LOCK:
-        return _edit_answer(project, number, fields, renew_approval=renew_approval, force_changes=force_changes)
+        return _edit_answer(project, number, fields, renew_approval=renew_approval,
+                            force_changes=force_changes, before_write=before_write)
 
 
 def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: bool = False,
-                 force_changes: dict | None = None, archive_return=None) -> dict:
+                 force_changes: dict | None = None, archive_return=None, before_write=None) -> dict:
     import re as _re
     data = load_answers(project)
     a = answer_by_number(data, number)
@@ -3619,7 +3631,7 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     unfinished = pending_reason(a, working=not renew_approval)
     if unfinished:
         a["status"] = "draft"
-        warnings.append("До согласования нужно " + unfinished + ".")
+        warnings.append("До согласования нужно " + unfinished.rstrip(".") + ".")
     if renew_approval and (a.get("flags_stale") or a.get("checks_failed")):
         a["status"] = "draft"
     if a["status"] == "draft" and not pending:
@@ -3628,6 +3640,8 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
         if load_answers(project) != expected or answers_running(project):
             raise ValueError("Во время возврата данные изменились. Откройте архив заново.")
         a["status"] = "draft"
+    if before_write is not None:
+        before_write()
     _save(project, data)
     dec = project_paths(project)["decisions"]
     with dec.open("a", encoding="utf-8") as f:

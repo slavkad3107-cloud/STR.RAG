@@ -1293,12 +1293,172 @@ async function answersRestore() {
   } catch (e) { err(e); }
   finally { done(); }
 }
+// Снимки несохранённого ввода лежат отдельно от ответов. Один редактор — одна очередь.
+function inputNote(s,text,failed=false){
+  if(window._inputSession!==s || s.project!==P) return;
+  const el=$("inputState");
+  if(el){el.textContent=text;el.className=failed?"warn":"msg";}
+}
+function inputSlot(){
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
+}
+function inputFields(a) {
+  const x=answerChanges(a,false), v=veChanges(window._ansBase?.volume_edits||{},veRead(a));
+  if(Object.keys(v).length)x.volume_edits=v;
+  return x;
+}
+function beginInput(a) {
+  const meta=window._inputMeta;
+  window._inputSession=null;
+  if(!meta?.scope || !a.revision) return;
+  const s=window._inputSession={a,project:P,scope:meta.scope,sheet:meta.sheet,tail:Promise.resolve(),etag:"",key:"",v:0};
+  const el=$("ansDetail");
+  el.oninput=e=>{
+    if(window._inputSession===s && e.target?.matches?.("textarea,input")) captureInput(s);
+  };
+  inputNote(s,"Ввод сохраняется отдельно для восстановления. Для записи в карточку нажмите «Сохранить правку».");
+}
+async function removeInput(s){
+  if(!s.etag) return;
+  await api("answer_input",{project:s.project,scope:s.scope,key:s.key,etag:s.etag,action:"discard"});
+  s.etag="";
+}
+function captureInput(s,immediate=false) {
+  if(!s||s!==window._inputSession||s.project!==P||window._ans?.[window._ansSel]!==s.a||!window._ansBase) return;
+  const fields=inputFields(s.a);
+  const item={number:String(s.a.number),remark:s.a.remark,revision:s.a.revision,sheet:s.sheet,fields};
+  const v=++s.v;
+  if(s.timer)clearTimeout(s.timer);
+  const send=()=>{
+    s.timer=0;
+    s.tail=s.tail.then(async()=>{
+      if(s.closed)return;
+      if(!Object.keys(fields).length) {
+        await removeInput(s);
+        if(s.v===v)inputNote(s,"Изменений нет.");
+        return;
+      }
+      if(!s.key)s.key=inputSlot();
+      const saved=await api("answer_input",{project:s.project,scope:s.scope,key:s.key,etag:s.etag,action:"save",item});
+      s.etag=saved.etag;
+      if(s.v===v)inputNote(s,"Копия ввода сохранена в "+saved.date.slice(11,19)+". Изменения ещё не записаны в карточку.");
+    }).catch(e=>inputNote(s,"Копия ввода не записана. Сохраните правку кнопкой. "+e.message,true));
+  };
+  inputNote(s,"Сохраняю ввод для восстановления…");
+  const now=Date.now();
+  if(immediate||!s.last||now-s.last>=1200){s.last=now;send();}
+  else s.timer=setTimeout(()=>{s.last=Date.now();send();},300);
+}
+async function finishInput(s){
+  if(!s)return;
+  s.closed=true;
+  if(s.timer)clearTimeout(s.timer);
+  if(window._inputSession===s) window._inputSession=null;
+  await s.tail;
+  try {await removeInput(s);}
+  catch(e){toast("Сохранена отдельная копия ввода. Проверьте её перед удалением. "+e.message,true);}
+}
+function recoveryPanel(d){
+  const m=d.recovery;
+  if(!m)return "";
+  if(m.warning)return '<div class="warn">'+esc(m.warning)+'</div>';
+  const items=m.items||[];
+  const bad=m.damaged?'<p class="warn">Не удалось прочитать копий ввода: '+m.damaged+'. Сохранённые ответы доступны.</p>':"";
+  if(!items.length)return bad;
+  return bad+'<div class="nextAction"><b>Остался незавершённый ввод ('+items.length+')</b>'+
+    '<p>Эти записи не входят в ответы. Откройте копию и сравните её с карточкой.</p>'+
+    items.map((i,n)=>`<button class="sec" onclick="viewInput(${n})">№${esc(i.number)} · ${esc(i.date.slice(0,10).split("-").reverse().join("."))} ${esc(i.date.slice(11,19))}</button>`).join(" ")+'</div>';
+}
+function inputPairs(fields) {
+  const names={answer:"Ответ",attachments:"Приложения",missing_data:"Недостающие данные",
+               edit_location:"Где изменить",edit_was:"Было",edit_shall:"Стало"};
+  const pairs=[];
+  for(const [k,v] of Object.entries(fields)){
+    if(k==="volume_edits"){
+      for(const [t,row] of Object.entries(v))for(const [f,x] of Object.entries(row))
+        pairs.push({field:f,t,value:x,label:"Том "+t+" · "+names[f]});
+    } else pairs.push({field:k,value:v,label:names[k]});
+  }
+  return pairs;
+}
+function inputElement(a,p){
+  if(p.t){
+    const i=veList(a).findIndex(([t])=>t===p.t);
+    return i<0?null:$(({edit_was:"veWas",edit_location:"veLoc",edit_shall:"veShall"})[p.field]+i);
+  }
+  return $(({answer:"edAnswer",attachments:"edAtt",missing_data:"edMiss",edit_was:"edWas",
+             edit_shall:"edShall",edit_location:"edLoc"})[p.field]);
+}
+async function viewInput(n) {
+  if(!answerCanLeave())return;
+  const meta=window._inputMeta, record=meta.items[n], project=P;
+  const active=()=>project===P && meta===window._inputMeta;
+  const call=(action,args={})=>api("answer_input",{project,scope:meta.scope,key:record.key,etag:record.etag,action,...args});
+  let previous;
+  try{previous=await call("view");}catch(e){if(active())err(e);return;}
+  if(!active()||!answerCanLeave())return;
+  const item=previous.item, pairs=inputPairs(item.fields);
+  const idx=window._ans.findIndex(a=>String(a.number)===item.number),a=window._ans[idx];
+  const ok=previous.current && a?.revision===item.revision;
+  const dlg=document.createElement("dialog");
+  dlg.className="remReview";dlg.setAttribute("aria-label","Незавершённый ввод");
+  const value=(p)=>p.t ? a?.volume_edits?.[p.t]?.[p.field] : a?.[p.field];
+  const display=v=>esc(Array.isArray(v)?v.join("\n"):v||"Пусто");
+  dlg.innerHTML=`<div class="remTop"><div class="mut">${esc(project)} · ${esc(record.date.slice(0,19).replace("T"," "))}</div>
+    <h2>Несохранённый ввод · №${esc(item.number)}</h2>
+    <div>${esc(item.remark)}</div></div>
+    <div class="remRows">${!ok?'<p class="warn">'+esc(previous.note||"Обновите список. Доступен только просмотр.")+'</p>':""}
+    ${pairs.map((p,i)=>`<div class="card"><b>${esc(p.label)}</b>
+    ${a?`<div class="mut">Сейчас в карточке</div><p style="white-space:pre-wrap">${display(value(p))}</p>`:""}
+    <div class="mut">В аварийной копии</div><p style="white-space:pre-wrap">${display(p.value)}</p></div>`).join("")}</div>
+    <div class="remFoot"><div data-note role="status">При подстановке изменятся только поля окна. Для записи в карточку нажмите «Сохранить правку».</div>
+    <div class="row"><button class="sec" data-back>Закрыть</button><button class="sec" data-discard>Удалить эту копию</button>
+    ${ok?'<button class="act" data-apply>Вернуть в редактор</button>':""}</div></div>`;
+  document.body.append(dlg);
+  const el=k=>dlg.querySelector(k);
+  let busy=false;
+  dlg.onclose=()=>dlg.remove();
+  el("[data-back]").onclick=()=>dlg.close();
+  el("[data-discard]").onclick=async()=>{
+    if(!active()||busy||!confirm("Удалить только эту копию несохранённого ввода? Текст карточки останется прежним."))return;
+    busy=true;
+    try{await call("discard");dlg.close();if(active())await renderAnswers(a?.number);}
+    catch(e){el("[data-note]").textContent=e.message;}finally{busy=false;}
+  };
+  if(ok) el("[data-apply]").onclick=async()=>{
+    if(!active()||busy||!answerCanLeave())return;
+    busy=true;
+    try{
+      const latest=await call("restore",{number:item.number,revision:a.revision});
+      if(!active()||!dlg.open||!answerCanLeave())return;
+      if(!latest.current||latest.item.revision!==a.revision)throw Error("Откройте список заново.");
+      const row=$("ansRow"+idx);
+      if(!row)throw Error("Откройте карточку заново.");
+      if($("ansFilter"))$("ansFilter").value="all";
+      if($("ansQuery"))$("ansQuery").value="";
+      filterAnswers();row.hidden=false;
+      showAns(idx);
+      if(!answerCurrent(a))return;
+      const fields=pairs.map(p=>inputElement(a,p));
+      if(fields.some(f=>!f))throw Error("В этой карточке есть другие поля. Скопируйте нужный текст вручную.");
+      pairs.forEach((p,i)=>{fields[i].value=p.value;});
+      // При конфликте двух окон проверка etag не даст второму затереть свежую копию.
+      const s=window._inputSession;
+      s.key=record.key;s.etag=record.etag;
+      inputNote(s,"Восстановлен ввод. Сверьте его и нажмите «Сохранить правку».");
+      dlg.close();row.scrollIntoView({block:"center"});fields[0].focus();
+    }catch(e){el("[data-note]").textContent=e.message;}finally{busy=false;}
+  };
+  dlg.showModal();
+}
+
 function clearAnswerPreview() {
   window._previewChecks = {}; window._previewId = ""; window._checkTokens = {};
   window._placement = {}; window._placeCands = {}; window._previewCh = {};
   window._placeMissing = {}; window._placeWarn = "";
 }
 function resetAnswerView() {
+  window._inputMeta=null;window._inputSession=null;
   ++missingSeq;
   window._missView=null;
   window._ansEpoch = (window._ansEpoch || 0) + 1;
@@ -1334,7 +1494,7 @@ function answerCanLeave() {
   return false;
 }
 window.addEventListener?.("beforeunload", e => {
-  if (answerDirty()) { e.preventDefault(); e.returnValue = ""; }
+  if (answerDirty()) { e.preventDefault(); e.returnValue = ""; captureInput(window._inputSession,true); }
 });
 function answerCurrent(a) {
   if (!a || a !== (window._ans||[])[window._ansSel] || window._ansFor !== P || !a.revision) {
@@ -1346,7 +1506,19 @@ function answerCurrent(a) {
 async function resetAnsEdit() {
   const a = (window._ans||[])[window._ansSel];
   if (!a || (answerDirty() && !confirm("Отменить несохранённый ввод и открыть последнюю редакцию?"))) return;
-  window._ansBase = null;
+  const before=JSON.stringify(readAnswerFields(a));
+  if(window._inputSession){
+    const cleanup=finishInput(window._inputSession);
+    beginInput(a);
+    await cleanup;
+  }
+  if(!answerCurrent(a))return;
+  if(before!==JSON.stringify(readAnswerFields(a))){
+    captureInput(window._inputSession,true);
+    return toast("Пока отменяли прежний ввод, появились изменения. Новый текст оставлен в редакторе.",true);
+  }
+  // Пока обновляется список, последующий ввод должен остановить перерисовку.
+  window._ansBase = readAnswerFields(a);
   await renderAnswers(a.number);
 }
 async function renderAnswers(number, preview) {
@@ -1405,6 +1577,7 @@ async function renderAnswers(number, preview) {
     <div class="msg" id="ansMsg" data-manual="${d.manual_review?1:0}">—</div>
     <div id="placeWarn">${window._placeWarn || ""}</div>
     <div id="ansRestore"></div>
+    ${recoveryPanel(d)}
     <button class="sec" onclick="showLog('answers', 'ansLog')" title="журнал поиска ответов: ход и причина сбоя">📄 Журнал</button>
     <div id="ansLog"></div>
     <details style="margin-top:6px"><summary>📝 Доп. задание ИИ (необязательно)</summary>
@@ -1442,6 +1615,7 @@ async function renderAnswers(number, preview) {
       <div id="ansDetail">выберите замечание слева</div>
     </div>
   </div>`;
+  window._inputMeta=d.recovery;window._inputSession=null;
   window._ans = d.answers; window._ansSel = -1; window._ansBase = null; window._ansFor = project;
   if (number != null) window._requestedAnswer = String(number);
   d.answers.forEach((a,i) => {
@@ -3002,7 +3176,7 @@ function showAns(i) {
   const ta = (id, v, rows) => `<textarea id="${id}" rows="${rows}" style="width:100%">${esc(v||"")}</textarea>`;
   $("ansDetail").innerHTML = `
     ${previewNotes(check)}
-    <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${(a.target_volumes||[]).length > 1 ? ` <span class="mut">· тома: ${esc(a.target_volumes.join(", "))}</span>` : (a.oos_volume ? ` <span class="mut">· том: ${esc(a.oos_volume)}</span>` : "")}
+    <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${(a.target_volumes||[]).length > 1 ? ` <span class="mut">· тома ${esc(a.target_volumes.join(", "))}</span>` : (a.oos_volume ? ` <span class="mut">· ${esc(/^том\s/i.test(a.oos_volume)?a.oos_volume:"том "+a.oos_volume)}</span>` : "")}
       <span class="badge ${flagCls(a)}">${a.pending_reason&&a.status!=="rejected"?"Ответ не готов":esc(answerStatusName(a.status))}${flagged(a) ? " · ⚠ " + esc(a.review_flags.map(v=>v.replace(/^⚠\s*/,"")).join(" · ")) : ""}</span></h3>
     ${a.flags_stale && window._checkTokens?.[String(a.number)] ? `<div class="nextAction"><b>Сверьте результат выше.</b>
       <button class="act" onclick="savePreviewCheck()">Сохранить проверку этой карточки</button>
@@ -3012,11 +3186,12 @@ function showAns(i) {
     ${flagged(a) ? `<div class="warn">⚠ Пометки проверки (так же помечено в сдаточных документах; «Принять все» такой ответ не принимает): ${esc(a.review_flags.join("; "))}.</div>` : ""}
     ${a.change_issues?.length&&a.status!=="rejected"?`<div class="nextAction"><b>Сверьте ответ с правкой</b>
       <ul>${a.change_issues.map(x=>`<li>${esc(x)}</li>`).join("")}</ul>
-      ${a.response_reason?`<p>Также нужно ${esc(a.response_reason)}.</p>`:""}
+      ${a.response_reason?`<p>Также нужно ${esc(a.response_reason.replace(/\.+$/,""))}.</p>`:""}
       <p>Проверьте границы «Было» и текст «Стало» для каждого назначенного тома. Сохраните изменения и заново проверьте размещение.</p>
       ${["accepted","edited"].includes(a.status)?"Чтобы снять прежнее согласование, выберите фильтр «Сверить ответ с правкой», найдите номер и верните его в черновики.":""}</div>` :
-      a.pending_reason&&a.status!=="rejected"?`<div class="nextAction"><b>Замечание открыто.</b> Нужно ${esc(a.pending_reason)}.
+      a.pending_reason&&a.status!=="rejected"?`<div class="nextAction"><b>Замечание открыто.</b> Нужно ${esc(a.pending_reason.replace(/\.+$/,""))}.
       ${["accepted","edited"].includes(a.status)?"В истории есть прежнее решение. Текущий текст нельзя включить в сверенный комплект.":""}</div>` :
+      a.manual_start && !(a.answer||"").trim() ? "" :
       flagged(a) ? `<div class="nextAction"><b>${a.status==="accepted" ? "Текст принят. Остались вопросы к выпуску." : "Перед согласованием"}</b> Сверьте «${esc(a.review_flags[0])}» с источником. После исправления проверьте размещение правки.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>
     ${a.staff_request?`<div class="staffSource"><button class="act" id="staffOpen">Найти численность в ООС</button>
@@ -3030,6 +3205,7 @@ function showAns(i) {
         a.low_support ? `<div class="warn">⚠ Источники ответа не подтверждены. Проверьте документ и адрес вручную.</div>` : ""}
     ${a.correction_warning ? `<div class="warn">${esc(a.correction_warning)}</div>` : ""}
     <h3>ОТВЕТ</h3>
+    <div id="inputState" class="msg" role="status"></div>
     ${a.manual_start && !(a.answer||"").trim()?'<div class="msg">Ответ не написан. Поиск не выполнялся. Можно сохранить место или текст правки отдельно.</div>':""}
     ${ta("edAnswer", a.answer, 6)}
     <div class="mut">ИСТОЧНИКИ · сверьте фрагмент с индексом и страницей PDF</div>
@@ -3040,7 +3216,7 @@ function showAns(i) {
       <div class="msg">Сверьте текст и страницу с оригиналом. Можно добавить несколько ссылок по одной, без запроса к ИИ. Сначала сохраните изменения ответа.</div>
       <div style="max-height:364px;overflow:auto">${a.found_sources.map((s,i)=>srcLine(s,false,i,true)).join("")}</div></details>`:""}
     ${routeCard(a)}
-    ${a.destination_from_remark?'<div class="msg">Адресат восстановлен по тексту замечания. Сверьте поле «Где править» и пункт в подлиннике. Прежняя карточка сохранена.</div>':""}
+    ${a.destination_from_remark?'<div class="msg">Том определён по тексту замечания. Сверьте поле «Где править» и пункт в подлиннике.</div>':""}
     ${filledBox(a)}${forceBox(a)}
     ${(a.unsupported_requisites||[]).length ? `<div class="warn">⚠ Реквизиты, которых нет в источниках (проверить/заменить плейсхолдером): ${esc(a.unsupported_requisites.join("; "))}</div>` : ""}
     ${(a.unsupported_numbers||[]).length ? `<div class="warn">⚠ Числа в «стало», которых нет в источниках рядом с местом правки: ${esc(a.unsupported_numbers.join("; "))}${a.shall_unverified ? " — правка в том автоматически НЕ вносится" : ""}. В сдаточных документах такие числа помечены «[⚠ число не подтверждено]», расчётные — «[⚠ расчётное — до расчёта]».</div>` : ""}
@@ -3092,7 +3268,7 @@ function showAns(i) {
     ${veEditor(a)}
     <label>ПРИЛОЖИТЬ (документы через «;»): <input type="text" id="edAtt" value="${esc((a.attachments||[]).join("; "))}" style="width:100%"></label>
     <label>НЕ ХВАТАЕТ ДАННЫХ: <input type="text" id="edMiss" value="${esc(a.missing_data)}" style="width:100%"></label>
-    ${a.pending_reason?`<div class="nextAction" role="status"><b>До согласования нужно ${esc(a.pending_reason)}.</b>
+    ${a.pending_reason?`<div class="nextAction" role="status"><b>До согласования нужно ${esc(a.pending_reason.replace(/\.+$/,""))}.</b>
       Сохраните изменения. Если нужны документы, добавьте их к этому номеру на вкладке «Загрузка» и повторите поиск.
       После сверки с источником обновите ответ и перечень недостающих данных.</div>`:""}
     <div style="margin-top:8px">
@@ -3104,12 +3280,14 @@ function showAns(i) {
     <div id="ansSaveWarn">${saveWarnHtml((window._saveWarn||{})[String(a.number)])}</div>
     <div id="scanBox2"></div>`;
   window._ansBase = readAnswerFields(a);
+  beginInput(a);
   if($("routeOpen"))$("routeOpen").onclick=()=>chooseVolumes(a);
   if(a.staff_request&&$("staffOpen"))$("staffOpen").onclick=()=>inspectStaff(a);
   // правят верхнее «стало» у ответа с правками по томам — заметное предупреждение сразу (Т9, п. 1)
   $("edShall").addEventListener("input", () => { $("veTopWarn").innerHTML = veTopWarn(a, $("edShall").value); });
   $("ansDetail").querySelectorAll("[data-wascand]").forEach(b => b.onclick = () => {
     $("edWas").value = (quotes[+b.dataset.wascand] || {}).quote || "";
+    captureInput(window._inputSession,true);
     toast("Цитата подставлена в «КАК БЫЛО» — нажмите «💾 Сохранить правку».");
   });
   $("ansDetail").querySelectorAll("[data-returnplace]").forEach(b => b.onclick = () => returnPlacement(a,b.dataset.returnplace));
@@ -3231,7 +3409,8 @@ async function saveAnsEdit() {
   const a = window._ans[window._ansSel];
   if (!answerCurrent(a)) return;
   const fields = answerChanges(a, false);
-  const ve = veChanges(veOrig(a), veRead(a));
+  const ve = window._ansBase?.volume_edits ? veChanges(window._ansBase.volume_edits,veRead(a))
+    : veChanges(veOrig(a), veRead(a));
   if (Object.keys(ve).length) fields.volume_edits = ve;
   if (!Object.keys(fields).length) return toast("Поля не изменились. Решение по ответу осталось прежним.");
   if (!$("edAnswer").value.trim()) {
@@ -3243,11 +3422,31 @@ async function saveAnsEdit() {
   const unlock = busyStart("saveAnsEdit", "saveAnsEdit(");
   if (!unlock) return;
   try {
-    const r = await api("answer_edit", {project: P, number: a.number, revision: a.revision, fields});
+    const s=window._inputSession;
+    const tracked=s?{track_input:true,scope:s.scope,sheet:s.sheet}:{};
+    const r = await api("answer_edit", {project: P, number: a.number, revision: a.revision, fields,...tracked});
     if (!answerCurrent(a)) return;
-    if (JSON.stringify(readAnswerFields(a)) !== JSON.stringify(submitted))
+    if (JSON.stringify(readAnswerFields(a)) !== JSON.stringify(submitted)) {
+      if(s && s===window._inputSession && r.saved_revision){
+        a.revision=r.saved_revision;
+        window._ansBase=submitted;
+        beginInput(a);
+        const next=window._inputSession;
+        captureInput(next,true);
+        await next.tail;
+        if(next.etag)await finishInput(s);
+        return toast("Предыдущая правка записана. Новый ввод остался в редакторе. Сохраните его отдельно.",true);
+      }
       return toast("Сохранилась предыдущая правка. Скопируйте новый ввод и откройте последнюю редакцию.", true);
+    }
     window._ansBase = submitted;
+    if(s){
+      if(r.saved_revision)a.revision=r.saved_revision;
+      const cleanup=finishInput(s);
+      beginInput(a);
+      await cleanup;
+      if(!answerCurrent(a)||answerDirty())return;
+    }
     const w = (r && r.warnings) || [];
     window._saveWarn = window._saveWarn || {};
     window._saveWarn[String(a.number)] = w;            // предупреждения — в карточке до следующего сохранения
@@ -3330,7 +3529,7 @@ function veTopWarn(a, val) {
 }
 /* предупреждения сервера после сохранения (правка по тому не сохранилась, верхнее «стало» не идёт в том и т. п.) */
 function saveWarnHtml(w) {
-  return (w || []).length ? `<div class="warn">⚠ После сохранения: ${(w || []).map(esc).join("; ")}.</div>` : "";
+  return (w || []).length ? `<div class="warn">⚠ После сохранения<ul>${w.map(x=>"<li>"+esc(x)+"</li>").join("")}</ul></div>` : "";
 }
 /* «правка не завершена» — ПРИЧИНА с сервера (Т9, п. 2: одно правило с сдаточными — block1_answers.ready_state);
    было: «ИИ написал «внесено»…» только при answer_overclaims, без причины */
@@ -3685,7 +3884,7 @@ async function decideSel(status) {
   if (status==="accepted" && (a.needs_ai || !(a.answer||"").trim()))
     return toast("Сначала напишите и сохраните ответ.", true);
   if (status==="accepted" && a.pending_reason)
-    return toast("До согласования нужно "+a.pending_reason+".",true);
+    return toast("До согласования нужно "+a.pending_reason.replace(/\.+$/,"")+".",true);
   if (status==="accepted" && a.source_issues?.length)
     return toast(a.source_issues[0],true);
   if (status==="accepted" && (a.flags_stale || a.checks_failed_note))

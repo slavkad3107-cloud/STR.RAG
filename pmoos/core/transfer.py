@@ -327,10 +327,21 @@ def sync_in(dest: str, force: bool = False) -> tuple[bool, str]:
         return False, (f"Не удалось сделать страховочную копию ({err}) — перенос отменён, локальная база "
                        f"не тронута.")
     _prune_backups(keep_dir=bdir)
+    from ..pipeline.input_recovery import generation, new_generation
+    try:
+        previous_generation = generation(data_root())
+        new_generation(data_root())
+    except (OSError, ValueError):
+        return False, "Не удалось отделить незавершённый ввод от новой базы. Перенос отменён."
     ok, err = _robocopy(dpath, data_root())
     if not ok:
         r_ok, r_err = _robocopy(bdir, data_root())
         if r_ok:
+            try:
+                new_generation(data_root(), previous_generation)
+            except (OSError, ValueError):
+                return False, ("Прежняя база восстановлена. Ввод до нажатия «Сохранить правку» "
+                               "сохранён отдельно, но привязку восстановить не удалось.")
             return False, (f"Копирование из облака сорвалось ({err}) — локальная "
                            f"база АВТОМАТИЧЕСКИ ВОССТАНОВЛЕНА из страховочной "
                            f"копии. Проверьте OneDrive и повторите.")
@@ -468,10 +479,20 @@ def sync_in_preview(dest: str) -> dict:
         lines.append("ПРОПАДУТ (их нет в облаке): " + "; ".join(own_lost) + ".")
     if own_repl:
         lines.append("Будут заменены облачными: " + "; ".join(own_repl) + ".")
+    from ..pipeline.input_recovery import has_input
+    try:
+        pending = has_input(data_root())
+    except (OSError, ValueError):
+        pending = True
+    if pending:
+        lines.append("Проверьте незавершённый ввод в «Ответах». Аварийные копии останутся "
+                     "на этом компьютере отдельно от новой базы и не появятся в её карточках. "
+                     "До замены откройте нужную копию и нажмите «Сохранить правку».")
     if lost or changes or own_lost:
         lines.append("Прежняя база сохранится в страховочной копии (папка с датой рядом с каталогом данных).")
     return {"text": "\n".join(lines), "lost": lost, "new": new, "changes": changes,
-            "own_lost": own_lost, "own_replaced": own_repl, "needs_confirm": bool(lost or changes or own_lost)}
+            "own_lost": own_lost, "own_replaced": own_repl,
+            "needs_confirm": bool(lost or changes or own_lost or pending)}
 
 
 def _new_backup_dir() -> Path:

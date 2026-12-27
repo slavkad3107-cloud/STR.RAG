@@ -719,14 +719,26 @@ def _answer_card(raw, context):
     for src in [*refs, raw.get("edit_was_src")]:
         if not isinstance(src, dict) or not src.get("file"):
             continue
-        filename = Path(str(src["file"]).replace("\\", "/")).name
-        if filename not in stats:
+        from pmoos.paths import valid_component, is_link_like
+        rel = Path(str(src["file"]).replace("\\", "/"))
+        candidates = [rel.name] if valid_component(rel.name) else []
+        if (len(rel.parts) > 1 and not rel.anchor and all(valid_component(p) for p in rel.parts)):
+            candidates.append(rel.as_posix())
+        for filename in candidates:
+            if filename in stats:
+                stamps[filename] = stats[filename]
+                continue
             try:
-                info = (uploads / filename).stat()
-                stats[filename] = (info.st_ino, info.st_size, info.st_mtime_ns)
-            except OSError:
+                file = uploads
+                for part in Path(filename).parts:
+                    file = file / part
+                    if is_link_like(file.lstat()):
+                        raise ValueError("Недоступный источник")
+                info = file.stat()
+                stats[filename] = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            except (OSError, ValueError):
                 stats[filename] = None
-        stamps[filename] = stats[filename]
+            stamps[filename] = stats[filename]
     value = json.dumps([project, a, volumes.get(number), sources, stamps], ensure_ascii=False,
                        sort_keys=True, separators=(",", ":"))
     revision = hashlib.sha256(value.encode("utf-8")).hexdigest()
@@ -748,7 +760,26 @@ def _verify_card(body, data, number):
     return raw
 
 
+def api_answer_input(q, body):
+    """Запись и чтение аварийного ввода не изменяют карточку ответа."""
+    from pmoos.paths import existing_project_only
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, answer_by_number, load_answers
+    from pmoos.pipeline.input_recovery import handle
+
+    def current(project, number):
+        data = load_answers(project)
+        raw = answer_by_number(data, number)
+        card, revision = _answer_card(raw, _answer_context(project, data["answers"]))
+        return data, card, revision
+
+    if not isinstance(body, dict) or not isinstance(body.get("project"), str) or not body["project"].strip():
+        raise ValueError("Откройте объект.")
+    with _ANSWERS_LOCK, existing_project_only():
+        return handle(body, current)
+
+
 def api_answers(q, body):
+    from pmoos.pipeline.input_recovery import overview
     from pmoos.pipeline.remark_review import manual
     from pmoos.output.staff_review import requested as staff_request
     from pmoos.pipeline.legacy_destination import effective, label, inferred
@@ -763,6 +794,10 @@ def api_answers(q, body):
         stored = load_answers(q["project"]) or {}
         answers = stored.get("answers", [])
         context = _answer_context(q["project"], answers)
+        try:
+            recovery = overview(q["project"], stored)
+        except (OSError, ValueError):
+            recovery = {"warning": "Аварийная копия недоступна. Сохраняйте правки кнопкой."}
     # v0.59c (ревизия R, apply): тексты томов для заглушек карточки — один раз на запрос и только если есть ответы без
     # списка перепроверки (у перепроверенных сущности берутся из unsupported_entities_shall)
     texts = _card_texts(q["project"]) if any("unsupported_entities_shall" not in a for a in answers) else None
@@ -891,6 +926,7 @@ def api_answers(q, body):
                            for s in srcs]})
     meta = context[3]
     return {"answers": out, "project": q["project"],
+            "recovery": recovery,
             "manual_review": bool(stored.get("manual_review")),
             "correction_warning": (meta.get("note") or "Перечень корректировки не прочитан.") if meta.get("broken") else ""}
 
@@ -1569,10 +1605,36 @@ def api_answer_archive(q, body):
 
 
 def api_answer_edit(q, body):
-    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers
-    with _ANSWERS_LOCK:
-        before = _verify_card(body, load_answers(body["project"]), str(body.get("number", "")))
-        return _answer_edit_locked(body, before)
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers, answer_write_lock
+    with _ANSWERS_LOCK, answer_write_lock(body["project"]):
+        data = load_answers(body["project"])
+        before = _verify_card(body, data, str(body.get("number", "")))
+        guard = None
+        if body.get("track_input") is True:
+            from pmoos.pipeline.input_recovery import verify_editor
+            verify_editor(body["project"], data, body)
+
+            def guard():
+                fresh = load_answers(body["project"])
+                if fresh != data:
+                    raise ValueError("При сохранении изменились ответы. Ввод оставлен в редакторе. "
+                                     "Сверьте изменения и откройте список заново.")
+                verify_editor(body["project"], fresh, body)
+                _verify_card(body, fresh, str(body["number"]))
+
+        result = _answer_edit_locked(body, before, guard)
+        if body.get("track_input") is True:
+            # Пока шла запись, специалист мог набрать следующую фразу. Возвращаем
+            # редакцию именно своей записи под тем же замком, не чужой из следующего запроса.
+            try:
+                from pmoos.pipeline.block1_answers import answer_by_number
+                saved = load_answers(body["project"])
+                raw = answer_by_number(saved, str(body["number"]))
+                context = _answer_context(body["project"], saved["answers"])
+                result = dict(result, saved_revision=_answer_card(raw, context)[1])
+            except (OSError, KeyError, ValueError):
+                pass  # Предыдущая правка уже записана. Оставить новый ввод для просмотра.
+        return result
 
 
 def _edit_marks(project, number, changes):
@@ -1596,7 +1658,7 @@ def _edit_marks(project, number, changes):
     return a
 
 
-def _answer_edit_locked(body, before):
+def _answer_edit_locked(body, before, guard=None):
     """Ручная правка ответа: ответ / где / было / стало / приложить / не хватает.
     Т9, п. 1: и правки по томам (volume_edits) — раньше в карточке только для чтения, а в том по ним шло их
     «стало», а не исправленное экспертом верхнее (Т9-А: у 15 из 75 ответов правка эксперта молча не доходила до
@@ -1651,7 +1713,8 @@ def _answer_edit_locked(body, before):
         # Список снятий не даёт разрешения поставить новую отметку.
         res = edit_answer(p, num, dict(fields, revoke_force=list(fa_req)))
     elif renew or before.get("confirmed_requisites") or before.get("placements") or before.get("force_apply"):
-        res = edit_answer(p, num, fields, renew_approval=True, force_changes=fa_req)
+        res = edit_answer(p, num, fields, renew_approval=True, force_changes=fa_req,
+                          **({"before_write": guard} if guard else {}))
     else:
         res = edit_answer(p, num, fields)
     # Снятие прежней отметки можно прислать и с неизменёнными полями.
@@ -2801,7 +2864,7 @@ ROUTES_JSON = {
     "registry": api_registry, "collect": api_collect,
     "reg_set": api_reg_set, "reg_choose": api_reg_choose,
     "answers_ctl": api_answers_ctl, "answers_state": api_answers_state,
-    "answers": api_answers, "decide": api_decide, "export": api_export,
+    "answers": api_answers, "answer_input": api_answer_input, "decide": api_decide, "export": api_export,
     "uprza": api_uprza, "open": api_open, "health": api_health,
     "corr_list": api_corr_list, "corr_preview": api_corr_preview, "save_check": api_save_check,
     "corr_write": api_corr_write, "corr_delete": api_corr_delete,
