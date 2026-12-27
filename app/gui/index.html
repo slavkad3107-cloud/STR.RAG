@@ -3634,6 +3634,11 @@ function inspectChange(vi,ri) {
   const canEdit=view.writable && !x.proof && !v.error;
   const c=r.mode==="manual"?r.comparison:null, target=r.target, ret=v.returned||{};
   const canTarget=r.mode==="manual" && returnAvailable(view,v);
+  const pdfName=String(v.volume||"").replace(/\.docx$/i,".pdf");
+  const pdfKey=rep.source_keys?.[pdfName];
+  const savedLink=canTarget&&wordPlaces(target).length===1&&wordPlaces(target)[0];
+  const canPdf=!!(savedLink&&pdfKey&&/нумерац[а-яё]*\s+таблиц/iu.test(r.remark||"")&&
+    /в таблицах \d+(?:\.\d+)+–\d+(?:\.\d+)+/.test(savedLink.after));
   const canDecide=c?.match===true && returnAvailable(view,v) && !!(ret.revision && ret.name) && !ret.warning;
   const dlg=document.createElement("dialog");
   dlg.className="reviewSheet";
@@ -3664,6 +3669,18 @@ function inspectChange(vi,ri) {
       <p class="reviewText">${esc(t.before)}</p><p class="reviewText next">${esc(t.after)}</p>`).join("")}`:""}
     ${canTarget?`<button class="sec" id="returnTarget">${target?"Уточнить или добавить место":"Уточнить абзац и текст"}</button>
       ${ret.name?'<div class="msg">Изменение задания сбросит сверку и решения по этому тому. Копия останется в истории.</div>':""}`:""}
+    ${canPdf?`<section class="nextAction">
+      <h3>Ссылка в исходной вёрстке</h3>
+      <p>Проверочная копия всего PDF с одной заменой. Другие правки, ответы и решения в неё не переносятся.</p>
+      <button type="button" class="act" id="pdfTrial">Создать копию PDF с этой ссылкой</button>
+      <p class="msg" id="pdfTrialStatus" role="status"></p>
+      <div id="pdfTrialView" hidden>
+        <b>Было</b><img id="pdfTrialOld" alt="Строка исходного PDF" style="display:block;width:100%;margin:5px 0 12px">
+        <b>Стало</b><img id="pdfTrialNew" alt="Строка проверочной копии PDF" style="display:block;width:100%;margin:5px 0 12px">
+        <button type="button" class="sec" id="pdfTrialOpen">Открыть проверочный PDF</button>
+        <button type="button" class="sec" id="pdfTrialFolder">Показать папку</button>
+        <p>Проверьте соседние строки и таблицу. Расчёт и состав техники ещё требуют сверки.</p>
+      </div></section>`:""}
     <h3>Источники</h3><p>${esc((r.sources||[]).join("\n")||"Нет привязанных источников")}</p>
     ${r.attachments?.length?`<p><b>Приложить</b> · ${esc(r.attachments.join("; "))}</p>`:""}
     ${r.calc_task?`<p><b>Расчёты</b> · ${esc(r.calc_task)}</p>`:""}
@@ -3738,6 +3755,30 @@ function inspectChange(vi,ri) {
     reviewFields.forEach(b=>b.disabled=saving || decisionDirty());
     decisionFields.forEach(b=>b.disabled=saving || reviewDirty());
     if(canTarget) el("returnTarget").disabled=saving;
+    if(canPdf)el("pdfTrial").disabled=saving;
+  };
+  if(canPdf) el("pdfTrial").onclick=async()=>{
+    if(!current()||saving||view.returning||view.screen?.pending)return;
+    const status=el("pdfTrialStatus"), panel=el("pdfTrialView");
+    saving=view.returning=true;syncFields();panel.hidden=true;
+    el("pdfTrialOpen").onclick=el("pdfTrialFolder").onclick=null;
+    status.className="msg";status.textContent="Сверяю исходную строку, подписи и вёрстку…";
+    try{
+      const data=await api("corr_return",{...returnParams(view,vi),row_index:ri,number:n,action:"reference_pdf"});
+      if(!current())return;
+      if(!data?.path||data.source_sha256!==pdfKey||!data.sha256||data.sha256===pdfKey||
+        !Number.isInteger(data.page)||data.page<1||!Number.isInteger(data.pages)||data.page>data.pages||
+        !data.sheet||!data.phrase||!data.replacement||!savedLink.before.includes(data.phrase)||
+        savedLink.before.replace(data.phrase,data.replacement)!==savedLink.after||
+        ![data.before_image,data.after_image].every(s=>typeof s==="string"&&s.startsWith("data:image/png;base64,")))
+        throw new Error("Не удалось подтвердить соответствие копии заданию. Обновите список.");
+      el("pdfTrialOld").src=data.before_image;el("pdfTrialNew").src=data.after_image;
+      el("pdfTrialOpen").onclick=()=>current()&&openPath(data.path);
+      el("pdfTrialFolder").onclick=()=>current()&&openPath(data.path,true);
+      status.textContent=`Пункт ${data.point} · лист ${data.sheet} · страница PDF ${data.page} из ${data.pages}. Изменена только ссылка.`;
+      panel.hidden=false;
+    }catch(e){if(current()){status.className="warn";status.textContent=returnError(e);}}
+    finally{saving=view.returning=false;if(current())syncFields();}
   };
   if(canEdit && canDecide) {
     el("reviewState").onchange=el("reviewNote").oninput=el("returnComment").oninput=()=>{
@@ -4770,14 +4811,15 @@ function chooseReturnTarget(view,x) {
     const all=[...h.captions,h.following], first=all[0]?.number;
     if(typeof first!=="string"||!/^\d+(?:\.\d+)+$/.test(first))return;
     const split=first.lastIndexOf(".")+1, group=first.slice(0,split), start=Number(first.slice(split));
-    const old=/^в\s+таблиц(?:е|ах)\s+([\d.]+)\s*[-‐‑‒–—−]\s*([\d.]+)$/iu.exec(h.phrase);
+    const old=/^в\s+таблиц(?:е|ах)\s+([\d.]+)\s*[-‐‑‒–—−\u00ad]\s*([\d.]+)$/iu.exec(h.phrase);
+    const singular=old&&old[2]===h.captions.at(-1)?.number&&/^в\s+таблице\s/iu.test(h.phrase);
     if(!old||old[1]!==first||old[2].slice(0,old[2].lastIndexOf(".")+1)!==group||
-       !(Number(old[2].slice(split))<start)||h.replacement!=="в таблицах "+first+"–"+h.captions.at(-1)?.number||
+       !(Number(old[2].slice(split))<start||singular)||h.replacement!=="в таблицах "+first+"–"+h.captions.at(-1)?.number||
        !all.every((c,k)=>c?.number===group+(start+k)&&typeof c.title==="string"&&c.title.trim()&&c.place))return;
     const prior=saved.find(t=>t.index===h.index);
     const address=c=>esc(c.place)+(c.point?" · п. "+esc(c.point):"")+(c.sheet?" · лист "+esc(c.sheet):"")+
       (c.page?" · метка «стр. "+esc(c.page)+"»":"");
-    proof.innerHTML=`<b>Ссылка на таблицы идёт в обратном порядке</b>
+    proof.innerHTML=`<b>${singular?"Указано несколько таблиц. Проверьте форму слова":"Ссылка на таблицы идёт в обратном порядке"}</b>
       <div class="msg">${address(h)}</div>
       <p class="reviewText">Было · <del>${esc(h.phrase)}</del><br>Предложение · <b>${esc(h.replacement)}</b></p>
       ${h.page?`<p class="msg">Метка страницы перенесена из исходника. В Word разбиение на страницы может отличаться. Найдите «${esc(h.phrase)}» через Ctrl+F.</p>`:""}

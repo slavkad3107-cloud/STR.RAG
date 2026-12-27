@@ -10,7 +10,7 @@ import re
 from ..pipeline.volnum import file_volume_token, standalone_numbers, volume_numbers
 
 _NUM = r"[1-9]\d{0,3}(?:\.[1-9]\d{0,3}){1,4}"
-_SEP = r"[-‐‑‒–—−]"
+_SEP = r"[-‐‑‒–—−\u00ad]"
 _REF = re.compile(rf"(?<!\w)в\s+таблиц(?:е|ах)\s+({_NUM})\s*{_SEP}\s*({_NUM})(?=\s*\.?\s*$)", re.I)
 _TAG = re.compile(rf"\b(?:табл\.|таблиц(?:а|ы|ах|е)?)\s*№?\s*({_NUM})(?!\w|\.\d)", re.I)
 _CAP = re.compile(rf"^таблица\s+№?\s*({_NUM})(?!\w|\.\d)\.?(?:\s+(.+))?$", re.I)
@@ -148,7 +148,10 @@ def suggest(blocks, numbers: list[str], remark="") -> dict | None:
     if location is None:
         return None
     chapter, _, last = ref[2].rpartition(".")
-    if prefix != chapter or int(last) >= int(first):
+    # В прежних ручных правках меняли только цифры. Если диапазон уже
+    # правильный, проверяем число существительного и не трогаем верную форму.
+    singular = ref[2] == numbers[-1] and re.match(r"в\s+таблице\s", ref[0], re.I)
+    if prefix != chapter or (int(last) >= int(first) and not singular):
         return None
     before = blocks[i].text
     line = before[:ref.start()]

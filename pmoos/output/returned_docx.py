@@ -602,6 +602,43 @@ def _upload(project, body, raw, rep, vol, folder, state, src):
         return _save(project, body, folder, state, event, upload=incoming)
 
 
+def _reference_pdf(project, body, rep, vol, src):
+    """Новая копия одной правки, без записи решения или изменения выпуска."""
+    from . import pdf_reference
+    ri = _row(vol, body)
+    row = vol["rows"][ri]
+    sites = word_targets.items(row.get("target"))
+    if len(sites) != 1:
+        raise ValueError("Выберите одно сохранённое задание на исправление ссылки.")
+    pdf = _pdf_path(project, vol)
+    keys = rep.get("source_keys") or {}
+    if not pdf or not keys.get(pdf.name):
+        raise ValueError("Не найден исходный PDF этой редакции. Сверьте комплект загруженных томов.")
+    digest, doc_key = keys[pdf.name], _file_key(src)
+    hint = _choose(project, dict(body, action="search", query="", start=0),
+                   vol, None, None, src).get("reference")
+    site = sites[0]
+    if (not hint or not hint.get("sheet") or not hint.get("page") or not hint.get("point")
+            or (site["index"], site["before"], site["after"], site["place"]) !=
+            (hint["index"], hint["text"], hint["after"], hint["place"])):
+        raise ValueError("Задание отличается от проверенной ссылки. Проверьте абзац и текст в Word.")
+    work = project_paths(project)["root"] / "Проверка PDF"
+    check_directory(work)
+    work.mkdir(exist_ok=True)
+    name = pdf.stem[:42].rstrip(". ")
+    target = work / f"Только ссылка · {name} · стр. {hint['page']} · {uuid4().hex[:12]}.pdf"
+    with TemporaryDirectory(dir=work, prefix=".pdf-") as tmp:
+        staged = Path(tmp) / "copy.pdf"
+        proof = pdf_reference.create(pdf, digest, hint, staged)
+        current, current_vol, _ = _context(project, body)
+        if (current.get("source_keys") != keys or current_vol["rows"][ri].get("target") != row.get("target")
+                or _file_key(src) != doc_key or _file_key(pdf) != digest or _file_key(staged) != proof["sha256"]
+                or target.exists() or target.is_symlink()):
+            raise ValueError(CHANGED)
+        staged.rename(target)
+    return dict(proof, path=str(target))
+
+
 def process(project, body, raw=None):
     """Сервер сериализует изменения внутри объекта межпроцессным замком томов."""
     rep, vol, folder = _context(project, body)
@@ -610,6 +647,8 @@ def process(project, body, raw=None):
     if raw is not None:
         return _upload(project, body, raw, rep, vol, folder, state, src)
     action = body.get("action")
+    if action == "reference_pdf":
+        return _reference_pdf(project, body, rep, vol, src)
     if action in ("copy", "open", "draft", "marked", "history", "history_open"):
         return _copy(project, body, folder, state, vol, src)
     if action in ("search", "target", "append", "clear"):
