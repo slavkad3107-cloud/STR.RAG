@@ -2501,7 +2501,8 @@ def api_open(q, body):
     from pmoos.paths import data_root
     if "expected_cover" in body:
         from pmoos.output.section_cover import check_preview
-        check_preview(body["project"], body["target"], body["revision"], Path(body["path"]), body["expected_cover"])
+        check_preview(body["project"], body["target"], body["revision"], Path(body["path"]), body["expected_cover"],
+                      volume=body.get("sheet") == "volume")
     if "expected_gen" in body:
         from pmoos.pipeline.section_status import check_open
         check_open(body["project"], body["target"], Path(body["path"]), body["expected_gen"])
@@ -2833,6 +2834,9 @@ def api_gen_cover(q, body):
     from pmoos.projects import require_no_leftover
     from pmoos.ingest.inventory import prepare_registered
     p, action, target = body["project"], body.get("action"), body.get("target")
+    if body.get("sheet", "cover") not in ("cover", "volume"):
+        raise ValueError("Выберите лист оформления ООС.")
+    volume = body.get("sheet") == "volume"
     if target != "OOS":
         raise ValueError("Оформление доступно для ООС.")
     if action == "load":
@@ -2840,11 +2844,11 @@ def api_gen_cover(q, body):
     with existing_project_only():
         require_no_leftover(p)
         if action == "load":
-            return section_cover.load(p)
+            return section_cover.load(p, volume=volume)
         if action == "save":
-            return section_cover.save(p, body.get("revision"), body.get("form"))
+            return section_cover.save(p, body.get("revision"), body.get("form"), volume=volume)
         if action == "preview":
-            return section_cover.preview(p, target, body.get("revision"))
+            return section_cover.preview(p, target, body.get("revision"), volume=volume)
         raise ValueError("Неизвестная операция с оформлением.")
 
 
@@ -2860,6 +2864,10 @@ def api_gen(q, body):
             from pmoos.output.section_cover import confirmed
             confirmed(p, target, body["cover_revision"])
             options["cover_revision"] = body["cover_revision"]
+        if "volume_revision" in body:
+            from pmoos.output.section_cover import confirmed
+            confirmed(p, target, body["volume_revision"], volume=True)
+            options["volume_revision"] = body["volume_revision"]
         pid = G.start_background(p, target, object_type=_ot(p), paginate=body.get("word_pages") is True, **options)
         return {"pid": pid, "target": target}
     if action == "stop":

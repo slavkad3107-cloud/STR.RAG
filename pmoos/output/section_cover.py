@@ -58,12 +58,15 @@ def normalized(data):
     return result
 
 
-def _snapshot(project):
+def _snapshot(project, *, volume=False):
     from ..pipeline.input_recovery import scope
+    from . import section_volume
     root = project_paths(project)["root"]
-    path = root / "section_cover.json"
+    path = root / ("section_volume.json" if volume else "section_cover.json")
     location = scope(project)
     stamp = hashlib.sha256(location.encode())
+    if volume:
+        stamp.update(b":volume")
     for name in ("inventory.json", "index_state.json", "content_sigs.json", "versions.json"):
         f = root / name
         try:
@@ -93,34 +96,35 @@ def _snapshot(project):
     stamp.update(json.dumps([opts.get("mode") or "auto", opts.get("manual") or {}], sort_keys=True).encode())
     origin = stamp.hexdigest()
     warning = ""
-    form = empty()
+    form = section_volume.empty() if volume else empty()
+    damaged = section_volume.DAMAGED if volume else DAMAGED
     try:
         info = path.lstat()
     except FileNotFoundError:
         pass
     else:
-        if (is_link_like(info) or not stat.S_ISREG(info.st_mode) or info.st_size > 65536
+        if (is_link_like(info) or not stat.S_ISREG(info.st_mode) or info.st_size > (262144 if volume else 65536)
                 or info.st_nlink != 1):
-            raise ValueError(DAMAGED)
+            raise ValueError(damaged)
         raw = path.read_bytes()
         stamp.update(raw)
         try:
             saved = json.loads(raw.decode("utf-8"))
             if not isinstance(saved, dict) or saved.get("version") != 1:
-                raise ValueError(DAMAGED)
-            form = normalized(saved["form"])
+                raise ValueError(damaged)
+            form = (section_volume.normalized if volume else normalized)(saved["form"])
             if saved["project"] != project:
                 warning = "Карточка перенесена из другого объекта. Сверьте каждое поле и сохраните заново."
             elif saved["origin"] != origin:
                 warning = "После сохранения поменялись база или документы. Сверьте реквизиты и сохраните заново."
         except (KeyError, ValueError, TypeError, RecursionError) as e:
-            raise ValueError(DAMAGED) from e
+            raise ValueError(damaged) from e
     return path, origin, {"project": project, "revision": stamp.hexdigest(), "form": form, "warning": warning}
 
 
-def load(project):
+def load(project, *, volume=False):
     with existing_project_only():
-        return _snapshot(project)[2]
+        return _snapshot(project, volume=volume)[2]
 
 
 def _match(record, revision):
@@ -128,10 +132,11 @@ def _match(record, revision):
         raise ValueError(STALE)
 
 
-def save(project, revision, form):
-    form = normalized(form)
+def save(project, revision, form, *, volume=False):
+    from . import section_volume
+    form = (section_volume.normalized if volume else normalized)(form)
     with _projects_lock(), existing_project_only():
-        path, origin, old = _snapshot(project)
+        path, origin, old = _snapshot(project, volume=volume)
         _match(old, revision)
         data = {"version": 1, "project": project, "origin": origin, "id": uuid4().hex, "form": form}
         temp = path.with_name(f".cover-{uuid4().hex}.tmp")
@@ -140,21 +145,25 @@ def save(project, revision, form):
                 json.dump(data, f, ensure_ascii=False, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
-            _match(_snapshot(project)[2], revision)
+            _match(_snapshot(project, volume=volume)[2], revision)
             os.replace(temp, path)
         finally:
             temp.unlink(missing_ok=True)
-        return _snapshot(project)[2]
+        return _snapshot(project, volume=volume)[2]
 
 
-def confirmed(project, target, revision):
+def confirmed(project, target, revision, *, volume=False):
     if target != "OOS":
         raise ValueError("Эта карточка предназначена для ООС.")
-    result = load(project)
+    result = load(project, volume=volume)
     _match(result, revision)
     if result["warning"]:
         raise ValueError(STALE)
     form = result["form"]
+    if volume:
+        from .section_volume import validate_rows
+        validate_rows(form)
+        return form
     if not form["name"] or not form["section"]:
         raise ValueError("Укажите подтверждённое название объекта и раздел для оформления ООС.")
     return form
@@ -318,7 +327,7 @@ def insert(doc, form, *, standalone=False):
 
 
 
-def preview(project, target, revision):
+def preview(project, target, revision, *, volume=False):
     """Явная выгрузка только первых листов. К модели и к базе поиска не обращаемся."""
     from io import BytesIO
     from docx import Document
@@ -326,16 +335,19 @@ def preview(project, target, revision):
     from ..paths import check_directory
     doc = Document()
     set_default_font(doc)
-    report = insert(doc, confirmed(project, target, revision), standalone=True)
+    from . import section_volume
+    form = confirmed(project, target, revision, volume=volume)
+    report = (section_volume.insert if volume else insert)(doc, form, standalone=True)
     buffer = BytesIO()
     doc.save(buffer)
     binary = buffer.getvalue()
     with _projects_lock(), existing_project_only():
-        confirmed(project, target, revision)
+        confirmed(project, target, revision, volume=volume)
         folder = project_paths(project)["out"]
         check_directory(folder)
         folder.mkdir(exist_ok=True)
-        path = folder / f"Образец_ООС_{revision[:12]}_{uuid4().hex[:8]}.docx"
+        prefix = "Содержание_тома" if volume else "Образец_ООС"
+        path = folder / f"{prefix}_{revision[:12]}_{uuid4().hex[:8]}.docx"
         with path.open("xb") as f:
             try:
                 f.write(binary)
@@ -348,13 +360,14 @@ def preview(project, target, revision):
     return dict(report, path=str(path), expected_cover=hashlib.sha256(binary).hexdigest())
 
 
-def check_preview(project, target, revision, path, digest):
+def check_preview(project, target, revision, path, digest, *, volume=False):
     from ..paths import check_directory
     with existing_project_only():
-        confirmed(project, target, revision)
+        confirmed(project, target, revision, volume=volume)
         folder = project_paths(project)["out"]
         check_directory(folder)
-        if (path.parent == folder and re.fullmatch(rf"Образец_ООС_{revision[:12]}_[0-9a-f]{{8}}\.docx", path.name)):
+        prefix = "Содержание_тома" if volume else "Образец_ООС"
+        if (path.parent == folder and re.fullmatch(rf"{prefix}_{revision[:12]}_[0-9a-f]{{8}}\.docx", path.name)):
             info = path.lstat()
             if (not is_link_like(info) and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
                     and info.st_size < 2000000 and hashlib.sha256(path.read_bytes()).hexdigest() == digest):

@@ -153,6 +153,16 @@ try {
             return
         }
     }
+    $front = $i - 1
+    for ($j=1; $j -le 60; $j++) {
+        if (!$doc.Bookmarks.Exists("SRVolumeStart$j")) { break }
+        $begin = $doc.Bookmarks.Item("SRVolumeStart$j").Range
+        $end = $doc.Bookmarks.Item("SRVolumeEnd$j").Range
+        if ($begin.Information(3) -ne ($front+$j) -or $end.Information(3) -ne ($front+$j)) {
+            Write-Output "volume $j"
+            return
+        }
+    }
     for ($i=1; $i -le [int]$env:STRRAG_LAYOUT_COUNT; $i++) {
         $range = $doc.Bookmarks.Item("SRHeading$i").Range
         $range.Collapse(1)
@@ -183,6 +193,10 @@ def _measure(data, count):
             stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=100,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
+        if proc.stdout.strip().startswith(b"volume "):
+            number = int(proc.stdout.strip().split()[-1])
+            raise RuntimeError(f"Данные на листе {number} содержания тома вышли за границы. "
+                               "Проверьте длину строк и реквизиты листа.")
         if proc.stdout.strip().startswith(b"overflow "):
             number = int(proc.stdout.strip().split()[-1])
             raise RuntimeError(f"Реквизиты не поместились на титульном листе {number}. "

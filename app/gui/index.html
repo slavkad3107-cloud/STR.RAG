@@ -357,6 +357,28 @@ dialog.oldAnswers{width:min(1140px,96vw);height:90vh}
 #genCover .coverActions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
 #genCover .coverStatus{white-space:pre-line;overflow-wrap:anywhere;margin:8px 0}
 #genCover .coverUse{display:block;background:#e6f4f4;color:#124752;border-radius:6px;padding:12px}
+#genVolume{margin:12px 0;border:1px solid var(--line);border-radius:8px;background:#f8fbfc}
+#genVolume summary{padding:13px 15px;cursor:pointer;color:var(--b);font-weight:650}
+#genVolumeBody{padding:0 15px 15px}
+#genVolume fieldset{margin:8px 0 14px;padding:0;border:0;min-width:0}
+.volFields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:12px}
+.volFields label{font-size:14px;font-weight:600;color:#254457;min-width:0}
+#genVolume textarea{box-sizing:border-box;display:block;width:100%;margin:4px 0 0;min-height:44px;background:white;resize:vertical;font:inherit;font-weight:400;font-size:15px;line-height:1.35;color:#182d39}
+#genVolume .volRow{display:grid;grid-template-columns:2em 1.45fr 2fr 1fr 112px;align-items:center;gap:7px;padding:6px;border-bottom:1px solid var(--line)}
+.volRow button.sec{min-width:32px;padding:6px;margin:0}
+.volRow div{display:flex;gap:4px}
+.volRow strong{font-size:14px;font-weight:600;color:#23455b}
+.volRow label span{display:none}
+.volHead{position:sticky;top:46px;z-index:1;background:#edf3f6}
+.volRow textarea{scroll-margin-top:94px}
+.volActions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+#volumeStatus{white-space:pre-line;overflow-wrap:anywhere;margin:8px 0}
+#genVolume .volUse{display:block;background:#e6f4f4;color:#124752;border-radius:6px;padding:12px}
+@media(max-width:760px){
+ #genVolume .volRow{grid-template-columns:1fr;padding:12px 0}
+ #genVolume .volHead{display:none}
+ .volRow label span{display:block;font-size:14px;color:#254457;font-weight:600}
+}
 </style>
 </head>
 <body>
@@ -549,6 +571,7 @@ async function refreshHeader() {
     window._infoProject = null;
     $("hdrInfo").textContent = "Загрузка данных объекта…";
     if (typeof resetCover === "function" && window._cover?.project !== project) resetCover();
+    if (typeof resetVolume === "function" && window._volume?.project !== project) resetVolume();
   }
   $("modeTag").textContent = modeName(META.mode);
   $("modeTag").classList.toggle("cloud", !META.mode?.local_only);
@@ -604,11 +627,16 @@ async function newProject() {
   } catch(e) { err(e); }
 }
 async function setTarget() {
+  if (window._volume?.dirty || window._volume?.busy) {
+    $("tgt").value = "OOS";
+    return toast("Закончите работу с содержанием тома во вкладке «Выгрузка».", true);
+  }
   if (window._cover?.dirty || window._cover?.busy) {
     $("tgt").value = "OOS";
     return toast("Закончите работу с карточкой титула на вкладке «Выгрузка».", true);
   }
   resetCover();
+  if (typeof resetVolume === "function") resetVolume();
   pollGen();
   try { await api("target", {code: $("tgt").value}); toast("Раздел переключён."); }
   catch (e) { err(e); }
@@ -674,6 +702,7 @@ async function delProject() {
   // на время удаления текущий объект снимаем
   P = ""; localStorage.removeItem("strrag_prj");
   resetCover();
+  resetVolume();
   try {
     const r = await api("project_delete", {name: victim, confirm: victim});
     toast("Объект удалён" + (r.trashed ? " (папка — в _trash" + (r.warning ? ")" : ", данные поиска удалены насовсем)") : "") + (r.warning ? ". ⚠ " + r.warning : ""), !!r.warning);   // v0.62, D-14
@@ -1665,6 +1694,11 @@ function answerDirty() {
   return Object.keys(answerChanges((window._ans || [])[window._ansSel])).length > 0;
 }
 function answerCanLeave() {
+  if (window._volume?.dirty || window._volume?.busy) {
+    if ($("genVolume")) $("genVolume").open=true;
+    toast("Сохраните содержание тома или отмените ввод.", true);
+    return false;
+  }
   if (window._cover?.dirty || window._cover?.busy) {
     if ($("genCover")) $("genCover").open=true;
     toast("В карточке титула остались изменения. Сохраните их или отмените ввод.", true);
@@ -1675,6 +1709,7 @@ function answerCanLeave() {
   return false;
 }
 window.addEventListener?.("beforeunload", e => {
+  if (window._volume?.dirty || window._volume?.busy) { e.preventDefault(); e.returnValue = ""; }
   if (window._cover?.dirty || window._cover?.busy) { e.preventDefault(); e.returnValue = ""; }
   if (answerDirty()) { e.preventDefault(); e.returnValue = ""; captureInput(window._inputSession,true); }
 });
@@ -4123,6 +4158,10 @@ function corrPending(view, pending) {
   }
 }
 async function renderExport() {
+  if (window._volume?.dirty || window._volume?.busy) {
+    toast("Сначала сохраните содержание тома или отмените ввод.",true);
+    return;
+  }
   if (window._cover?.dirty || window._cover?.busy) {
     toast("Сначала сохраните карточку титула или отмените ввод.",true);
     return;
@@ -4200,6 +4239,8 @@ async function renderExport() {
       В Word останутся пометки по месту. Нужна проиндексированная база (вкладка БАЗА).</div>
     <details id="genCover" hidden><summary>Обложка и титульный лист ООС <span id="coverFlag"></span></summary>
       <div id="genCoverBody"></div></details>
+    <details id="genVolume" hidden><summary>Содержание тома ООС · перечень документов <span id="volumeFlag"></span></summary>
+      <div id="genVolumeBody"></div></details>
     <p><label><input id="genWordPages" type="checkbox" checked> Рассчитать страницы оглавления в Microsoft Word на этом компьютере</label><br>
       <small>Без Word сохранятся названия и переходы по заголовкам. Номера страниц PDF исходных томов не изменятся.</small></p>
     <button class="act" id="genStart" onclick="genStart()" disabled>🏗 Сформировать раздел ИИ</button>
@@ -4210,6 +4251,7 @@ async function renderExport() {
   </div>`;
   view.issue={screen:view,project,epoch:0,data:null,mode:"all",query:""};
   if (typeof resetCover === "function") resetCover();
+  if (typeof resetVolume === "function") resetVolume();
   pollGen();
   $("issueInspect").onclick=()=>requestIssue(view.issue,"inspect");
   if (reportError) $("corrReport").textContent = "⚠ Не удалось прочитать отчёт. " + reportError;
@@ -5678,13 +5720,215 @@ function drawCover(c, form, notice="") {
   };
 }
 
+function parseVolumeRows(text) {
+  const lines=text.replaceAll("\r\n","\n").replaceAll("\r","\n").split("\n");
+  const values=[];
+  for (const [i,line] of lines.entries()) {
+    if (!line.trim()) continue;
+    const cols=line.split("\t").map(v=>v.trim());
+    if (!values.length && cols[0]==="Обозначение" && cols[1]==="Наименование" &&
+        (cols.length===2 || (cols.length===3 && cols[2]==="Примечание"))) continue;
+    if (cols.length<2 || cols.length>3)
+      throw new Error("Строка "+(i+1)+". Скопируйте две или три графы с разделителями табуляции. Проверьте переносы внутри ячеек.");
+    if (!cols[1]) throw new Error("Заполните наименование в строке "+(i+1)+".");
+    if (cols.some((v,j)=>v.length>[100,350,140][j]))
+      throw new Error("Слишком длинное значение в строке "+(i+1)+". Введите строки по отдельности.");
+    values.push([cols[0],cols[1],cols[2]||""]);
+  }
+  if (!values.length) throw new Error("Вставьте строки перечня документов.");
+  return values;
+}
+function resetVolume() {
+  window._volume = null;
+  const panel=$("genVolume"),host=$("genVolumeBody");
+  if (!panel || !host) return;
+  panel.open=false;
+  panel.hidden=!P || $("tgt")?.value!=="OOS";
+  host.textContent="";
+  $("volumeFlag").textContent="";
+  panel.ontoggle=()=>{
+    if (panel.open && !panel.hidden && panel===$("genVolume") && !window._volume) loadVolume();
+  };
+}
+function volumeCurrent(v) {
+  return v===window._volume && v.project===P && v.host===$("genVolumeBody") && $("tgt")?.value==="OOS";
+}
+async function loadVolume() {
+  const v=window._volume={project:P,host:$("genVolumeBody")};
+  v.host.textContent="Загружаю содержание тома…";
+  $("volumeFlag").textContent="";
+  try {
+    const record=await api("gen_cover",{project:P,target:"OOS",sheet:"volume",action:"load"});
+    if (!volumeCurrent(v)) return;
+    if (record.project!==P) throw new Error("Сменился объект. Откройте карточку заново.");
+    v.record=record;
+    drawVolume(v,record.form);
+  } catch(e) {
+    if (!volumeCurrent(v)) return;
+    v.host.innerHTML=`<p>${esc(e.message)}</p><button class="sec" id="volumeRetry">Загрузить ещё раз</button>`;
+    $("volumeRetry").onclick=loadVolume;
+    $("volumeFlag").textContent="· данные не загружены";
+  }
+}
+function drawVolume(v,form,notice="") {
+  const fields=[["code","Обозначение листа содержания",90],["stage","Стадия",16],
+    ["designer","Организация на листе",140],["source","Основание для сверки, не печатается",350]];
+  const cols=["Обозначение","Наименование","Примечание"];
+  const count=form.rows.length;
+  const row=(cells,i)=>`<div class="volRow">
+    <strong>${i+1}</strong>${cells.map((c,j)=>`<label><span>${cols[j]}</span>
+      <textarea rows="2" id="vr_${i}_${j}" aria-label="${cols[j]}, строка ${i+1}"
+        maxlength="${[100,350,140][j]}">${esc(c)}</textarea></label>`).join("")}
+    <div>${[["up","↑","Выше"],["down","↓","Ниже"],["remove","×","Убрать"]].map(([key,icon,label])=>
+      `<button type="button" class="sec" data-move="${key}" data-index="${i}" aria-label="${label}, строка ${i+1}" title="${label}"
+      ${(key==="up" && !i)||(key==="down" && i===count-1)?"disabled":""}>${icon}</button>`).join("")}</div></div>`;
+  v.host.innerHTML=`<p>Объект <b>${esc(v.project)}</b>. Перечислите документы внутри одного тома. Оглавление с номерами страниц формируется отдельно. Для состава всей проектной документации нужна другая форма.</p>
+    <fieldset id="volEditor">
+      <div class="volFields">${fields.map(([key,label,limit])=>`<label>${label}
+        <textarea id="vol_${key}" rows="2" maxlength="${limit}">${esc(form[key])}</textarea></label>`).join("")}</div>
+      <p class="mut">Перенесите шифры из оригинала. Обозначение листа может отличаться от титула и строк таблицы.</p>
+      <div>
+        <div class="volRow volHead"><strong>№</strong>${cols.map(label=>`<strong>${label}</strong>`).join("")}<strong>Порядок</strong></div>
+        ${form.rows.map(row).join("")}
+      </div>
+      <div class="volActions"><button class="sec" id="volAdd">Добавить строку</button>
+        <button class="sec" id="volCopy">Повторить последнее обозначение</button></div>
+      <details id="volPaste"><summary>Вставить сразу несколько строк из таблицы</summary>
+        <label>Скопируйте из таблицы две или три колонки в указанном порядке. В каждой ячейке должна быть одна строка.
+        <textarea id="volInput" rows="4" placeholder="Обозначение, наименование, примечание"></textarea></label>
+        <button class="sec" id="volInsert">Добавить к перечню</button> <button class="sec" id="volClear">Очистить поле вставки</button>
+        <div id="volHelp" role="status" class="warn"></div>
+      </details>
+      <p class="mut">До 60 строк. Для вывода заполните наименования. Документы из списка, в том числе лист регистрации изменений, не создаются автоматически. Проверьте, что каждый есть в комплекте.</p>
+      <div class="volActions"><button class="act" id="volSave">Сохранить перечень</button>
+        <button class="sec" id="volReload">Загрузить сохранённое</button>
+        <button class="sec" id="volPreview">Создать содержание тома в Word без ИИ</button></div>
+    </fieldset>
+    <div id="volumeStatus" role="status"></div>
+    <label class="volUse"><input type="checkbox" id="volumeUse"> Сверил перечень. Включить содержание тома в следующий черновик ООС</label>`;
+  const collect=()=>({...Object.fromEntries(fields.map(([k])=>[k,$("vol_"+k).value])),
+    rows:form.rows.map((r,i)=>r.map((_,j)=>$("vr_"+i+"_"+j).value))});
+  const flag=$("volumeFlag"),use=$("volumeUse"),status=$("volumeStatus");
+  const message=(text,warn=false)=>{status.textContent=text;status.style.color=warn?"var(--warn)":"var(--b)";};
+  const update=()=>{
+    const missing=form.rows.findIndex(r=>!r[1].trim());
+    const invalid=v.dirty || !!v.record.warning || missing>=0;
+    $("volPreview").disabled=!!invalid;
+    $("volEditor").disabled=!!v.busy;
+    use.disabled=!!(v.busy||invalid);
+    use.checked=false;
+    flag.textContent=v.dirty?"· есть несохранённый ввод":"· без добавления";
+    if (v.dirty) message("Сохраните изменения для проверки образца.",true);
+    else if (v.record.warning) message(v.record.warning,true);
+    else message([notice,missing<0?"Проверьте образец и отметьте добавление при необходимости.":
+      "Для образца заполните наименование в строке "+(missing+1)+"."].filter(Boolean).join(" "));
+  };
+  update();
+  use.onchange=()=>{flag.textContent=use.checked?"· добавится в черновик":"· без добавления";};
+  v.host.oninput=e=>{
+    if (e.target.tagName !== "TEXTAREA") return;
+    v.dirty=true;
+    update();
+  };
+  const pendingInput=()=>{
+    if (!$("volInput").value.trim()) return false;
+    $("volPaste").open=true;
+    $("volHelp").textContent="Добавьте скопированные строки к перечню или очистите поле вставки.";
+    $("volInput").focus();
+    return true;
+  };
+  const refresh=(d,i)=>{
+    v.dirty=true;
+    drawVolume(v,d);
+    $("vr_"+i+"_1")?.focus();
+  };
+  const add=copy=>{
+    if (pendingInput()) return;
+    if (count>=60) return message("В перечне уже 60 строк.",true);
+    const d=collect();
+    d.rows.push([copy?d.rows[count-1][0]:"","",""]);
+    refresh(d,count);
+  };
+  $("volAdd").onclick=()=>add(false);
+  $("volCopy").onclick=()=>add(true);
+  $("volInsert").onclick=()=>{
+    try {
+      const d=collect(), rows=parseVolumeRows($("volInput").value);
+      if (count===1 && d.rows[0].every(t=>!t.trim())) d.rows=[];
+      if (d.rows.length+rows.length>60) throw new Error("Перечень не должен превышать 60 строк.");
+      const index=d.rows.length;
+      d.rows.push(...rows);
+      refresh(d,index);
+    } catch(e) { $("volHelp").textContent=e.message; }
+  };
+  $("volClear").onclick=()=>{$("volInput").value="";$("volHelp").textContent="";};
+  v.host.querySelectorAll("[data-move]").forEach(b=>b.onclick=async()=>{
+    if (pendingInput()) return;
+    const d=collect(), i=Number(b.dataset.index), op=b.dataset.move;
+    if (op==="remove") {
+      if (d.rows[i].some(x=>x.trim()) &&
+          await askEntry("Убрать строку "+(i+1)+"?",null,"Перечень изменится после сохранения.","Убрать")===null) return;
+      if (!volumeCurrent(v)) return;
+      d.rows.splice(i,1);
+      if (!d.rows.length) d.rows.push(["","",""]);
+      refresh(d,Math.min(i,d.rows.length-1));
+    } else {
+      const j=i+(op==="up"?-1:1);
+      if (j<0||j>=count) return;
+      [d.rows[i],d.rows[j]]=[d.rows[j],d.rows[i]];
+      refresh(d,j);
+    }
+  });
+  const request=action=>({project:v.project,target:"OOS",sheet:"volume",action,revision:v.record.revision});
+  $("volReload").onclick=async()=>{
+    if (v.dirty && await askEntry("Отменить ввод в перечне?",null,"Вернутся сохранённые строки.","Отменить ввод")===null) return;
+    if (volumeCurrent(v)) loadVolume();
+  };
+  $("volSave").onclick=async()=>{
+    if (!volumeCurrent(v) || v.busy || pendingInput()) return;
+    v.busy=true;
+    update();
+    try {
+      const record=await api("gen_cover",{...request("save"),form:collect()});
+      if (!volumeCurrent(v)) return;
+      if (record.project!==v.project) throw new Error("Сменился объект.");
+      v.record=record;
+      v.busy=v.dirty=false;
+      drawVolume(v,record.form,"Перечень сохранён.");
+    } catch(e) { if (volumeCurrent(v)) {v.busy=false;update();message(e.message,true);} }
+  };
+  $("volPreview").onclick=async()=>{
+    if (!volumeCurrent(v) || v.dirty || v.busy) return;
+    v.busy=true;
+    update();
+    let sample;
+    try {
+      sample=await api("gen_cover",request("preview"));
+      if (!volumeCurrent(v)) return;
+      await api("open",{...request("open"),path:sample.path,expected_cover:sample.expected_cover});
+      if (!volumeCurrent(v)) return;
+      v.busy=false;
+      update();
+      message("Проверьте в Word. Строк "+sample.entries+", листов по макету "+sample.pages+".\n"+sample.path+
+        (sample.missing.length?"\nНе заполнено — "+sample.missing.join(", "):""),!!sample.missing.length);
+    } catch(e) { if (volumeCurrent(v)) {v.busy=false;update();message((sample?sample.path+"\n":"")+e.message,true);} }
+  };
+}
+
 async function genStart() {
   if (!P) return toast("Объект не выбран.", true);
   const box = $("genBox"), project = P, target = $("tgt").value;
   if (!box || box.starting || $("genStart").disabled) return;
   const card = globalThis.window?._cover;
+  const volume = globalThis.window?._volume;
+  if (volume?.dirty || volume?.busy) return toast("Закончите работу с содержанием тома.",true);
   if (card?.dirty || card?.busy) return toast("Закончите работу с карточкой титула.",true);
   const extra = {};
+  if ($("volumeUse")?.checked) {
+    if (!volume || volume.project !== project || target !== "OOS" || volume.host !== $("genVolumeBody") ||
+        !volume.record?.revision || volume.record.warning) return toast("Сверьте содержание тома заново.",true);
+    extra.volume_revision = volume.record.revision;
+  }
   if ($("coverUse")?.checked) {
     if (!card || card.project !== project || target !== "OOS" || card.host !== $("genCoverBody") ||
         !card.record?.revision || card.record.warning) return toast("Сверьте реквизиты титула заново.",true);
@@ -5697,6 +5941,10 @@ async function genStart() {
   $("genStart").disabled = true;
   try {
     const r = await api("gen", {project, action: "start", target, word_pages: !!$("genWordPages")?.checked, ...extra});
+    if (r.pid && extra.volume_revision && volume === window._volume) {
+      $("volumeUse").checked = false;
+      $("volumeFlag").textContent = "· для нового запуска подтвердите ещё раз";
+    }
     if (r.pid && extra.cover_revision && card === window._cover) {
       $("coverUse").checked = false;
       $("coverFlag").textContent = "· для нового запуска подтвердите ещё раз";
@@ -5720,6 +5968,10 @@ function genSummary(r, legacy) {
   const stats = `Обработано ${r.processed} из ${r.total} · С текстом ${r.formed} · Без текста по данным ${r.empty} · Сбой ${r.failed}`
     + (r.pending ? ` · Не обработано ${r.pending}` : "");
   return `<p><b>${esc(stats)}</b></p>`
+    + (r.volume_contents ? "<p>Содержание тома. Позиций " + esc(r.volume_contents.entries) +
+       ", листов по макету " + esc(r.volume_contents.pages) + ". " +
+       (r.volume_contents.missing?.length ? "Не указано — " + esc(r.volume_contents.missing.join(", ")) + ". " : "") +
+       "Наличие документов в комплекте проверьте отдельно.</p>" : "")
     + (r.cover ? "<p>Листов оформления по макету " + esc(r.cover.pages) + ". " +
       (r.cover.missing?.length ? "Не указано — " + esc(r.cover.missing.join(", ")) + ". " : "") +
       "Проверьте реквизиты и размещение на листах. Подписи не проставлены.</p>" : "")

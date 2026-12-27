@@ -8392,7 +8392,11 @@ def _partial_sig(target: str, indicators: str, units: list[dict], *, project: st
                  indicators_t: str, object_type: str, source_sig: str | None = None) -> str:
     import hashlib
     from .. import __version__
-    raw = "|".join([__version__, _GEN_REV, target, indicators, _SYS, _USER, _USER_PARTIAL]
+    # 0.115 меняет только оформление уже готовых глав. Разрешаем продолжать
+    # паузу 0.114, сохраняя проверку источников, структуры, показателей и подсказок.
+    # Новые версии по умолчанию получают другой ключ.
+    data_version = "0.114.0" if __version__ == "0.115.0" else __version__
+    raw = "|".join([data_version, _GEN_REV, target, indicators, _SYS, _USER, _USER_PARTIAL]
                    + [f"{u['n']}:{u['title']}" for u in units])
     digest = hashlib.sha256(raw.encode("utf-8"))
     digest.update(json.dumps([indicators_t, object_type]).encode())
@@ -8530,7 +8534,7 @@ def _mark_stats(text: str) -> dict[str, int]:
 
 def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                     object_type: str | None = None, paginate: bool = False,
-                    cover_revision: str = "",
+                    cover_revision: str = "", volume_revision: str = "",
                     retrieve: Callable[[str], list[dict]] | None = None,
                     chat: Callable[..., str] | None = None) -> Path:
     from ..config import load_config
@@ -8538,6 +8542,9 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
     if cover_revision:
         from ..output.section_cover import confirmed
         confirmed(project, target, cover_revision)
+    if volume_revision:
+        from ..output.section_cover import confirmed
+        confirmed(project, target, volume_revision, volume=True)
     cfg = cfg or load_config()
     try:
         from .volumes import use_project as _use_project
@@ -9118,7 +9125,8 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
         _progress(project, total, len(results), "Проверка оглавления и номеров страниц в Word…")
     out = _write_docx(project, target, tname, results, indicators, appendix=appendix, lit_hint=lit_hint,
                       out_path=inc_path, incomplete_note=inc_note, source_sig=source_sig,
-                      details=details, preserve_existing=True, paginate=paginate, cover_revision=cover_revision)
+                      details=details, preserve_existing=True, paginate=paginate,
+                      cover_revision=cover_revision, volume_revision=volume_revision)
     _save_context(project, results, indicators, indicators_t, document=out, source_sig=source_sig)
     done_all = len(results) == total
     tot_m: dict[str, int] = {}
@@ -9554,7 +9562,8 @@ def _checks_of(r: dict) -> list[str]:
 def _write_docx(project: str, target: str, tname: str, results: list[dict],
                 indicators: str, *, out_path=None, appendix: list[str] | None = None, lit_hint: str = "",
                 incomplete_note: str = "", source_sig: str | None = None, details: dict | None = None,
-                preserve_existing: bool = False, paginate: bool = False, cover_revision: str = "") -> Path:
+                preserve_existing: bool = False, paginate: bool = False,
+                cover_revision: str = "", volume_revision: str = "") -> Path:
     from docx import Document
     from ..output import section_contents
     from docx.enum.text import WD_COLOR_INDEX
@@ -9654,6 +9663,12 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
     out.parent.mkdir(parents=True, exist_ok=True)
     # D-15: запись через временный файл — сбой посреди записи не портит прежний документ
     # (сборка пакета — в памяти: python-docx при сбое не закрывает свой zip, и файл-заготовка оставался бы занят)
+    if volume_revision:
+        from ..output import section_volume
+        from ..output.section_cover import confirmed
+        items = section_volume.insert(doc, confirmed(project, target, volume_revision, volume=True))
+        if details is not None:
+            details["report"]["volume_contents"] = items
     if cover_revision:
         from ..output.section_cover import confirmed, insert
         cover = insert(doc, confirmed(project, target, cover_revision))
@@ -9672,9 +9687,11 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
                                "Прежний документ сохранён. Проверьте состав и повторите генерацию.")
         from contextlib import nullcontext
         from ..projects import _projects_lock
-        with _projects_lock() if cover_revision else nullcontext():
+        with _projects_lock() if cover_revision or volume_revision else nullcontext():
             if cover_revision:
                 confirmed(project, target, cover_revision)
+            if volume_revision:
+                confirmed(project, target, volume_revision, volume=True)
             # Имя может занять другой запуск или файл с ручными правками. Публикация
             # без замены, в том числе при повторе с тем же числом пустых мест.
             original = out
@@ -9709,11 +9726,15 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
 
 # ───────────────────── фоновый запуск ─────────────────────
 def start_background(project: str, target: str = "OOS",
-                     object_type: str | None = None, *, paginate: bool = False, cover_revision: str = "") -> int:
+                     object_type: str | None = None, *, paginate: bool = False,
+                     cover_revision: str = "", volume_revision: str = "") -> int:
     import subprocess
     if cover_revision:
         from ..output.section_cover import confirmed
         confirmed(project, target, cover_revision)
+    if volume_revision:
+        from ..output.section_cover import confirmed
+        confirmed(project, target, volume_revision, volume=True)
     if is_running(project):
         return 0
     try:
@@ -9743,6 +9764,8 @@ def start_background(project: str, target: str = "OOS",
         args.append("--word-pages")
     if cover_revision:
         args += ["--cover-revision", cover_revision]
+    if volume_revision:
+        args += ["--volume-revision", volume_revision]
     kwargs: dict[str, Any] = {"env": env, "cwd": str(APP_ROOT), "stdout": logf, "stderr": logf}
     if os.name == "nt":
         kwargs["creationflags"] = 0x00000200 | 0x00000008
@@ -9790,6 +9813,7 @@ def _main() -> None:
     ap.add_argument("--object-type", default=None)
     ap.add_argument("--word-pages", action="store_true")
     ap.add_argument("--cover-revision", default="")
+    ap.add_argument("--volume-revision", default="")
     a = ap.parse_args()
     print(f"[gen] старт: {a.project} / {a.target}, pid={os.getpid()}", flush=True)
     st = read_state(a.project)
@@ -9798,7 +9822,7 @@ def _main() -> None:
     _heartbeat(a.project)
     try:
         run_section_gen(a.project, a.target, object_type=a.object_type, paginate=a.word_pages,
-                        cover_revision=a.cover_revision)
+                        cover_revision=a.cover_revision, volume_revision=a.volume_revision)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         st = read_state(a.project)
