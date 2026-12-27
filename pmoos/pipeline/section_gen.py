@@ -48,6 +48,7 @@ from typing import Any, Callable
 
 from ..paths import project_paths, APP_ROOT
 from . import claim_conditions
+from . import construction_claims as _construction
 from .source_purpose import purpose_warning, value_subject
 from .value_units import SCALED_LABELS, SCALED_UNITS
 
@@ -1331,7 +1332,7 @@ def _fmt_val(v) -> str:
     return v
 
 
-_ABBR = ("стр", "п", "пп", "т", "г", "тыс", "руб", "ул", "д", "обл", "рис", "табл", "ст", "см", "гл", "разд", "прил", "им",
+_ABBR = ("стр", "п", "пп", "т", "г", "тыс", "руб", "ул", "р", "д", "обл", "рис", "табл", "ст", "см", "гл", "разд", "прил", "им",
          "кв", "м", "км", "дер", "пос", "мес", "чел", "шт", "ед", "сут", "ч", "мин", "сек", "тел", "уч", "корп", "зд", "ок", "напр")
 
 
@@ -1436,6 +1437,7 @@ def _pk_marks(sent: str, compiled, default_scope: str | None = None) -> list[str
     if scope is not None and len(scope) != 1:
         return []                         # «каждый пусковой комплекс», «ПК 1‑3» — не судим
     core = _REF_STRIP_RX.sub(" ", sent)
+    alternatives = re.search(r"\bрасхождение в источниках:", sent, re.I)
     marks = []
     for rx, v, u, pk, tok, bare, need in compiled:
         if not rx.search(core) or not _pk_need_ok(need, core):
@@ -1445,6 +1447,15 @@ def _pk_marks(sent: str, compiled, default_scope: str | None = None) -> list[str
             marks.append(val + f" — показатель только пускового комплекса {pk}" + (f" (том {tok})" if tok else "")
                          + ", не всего объекта — укажите ПК")
         elif pk not in scope:
+            if alternatives and not rx.search(_REF_STRIP_RX.sub(" ", sent[:alternatives.start()])):
+                from .volumes import volume_token
+                # У варианта своя ссылка с тем же номером тома. Сверка его
+                # страницы прошла до определения области основного значения.
+                listed = [s for s in sent[alternatives.end():].split(";")
+                          if rx.search(_REF_STRIP_RX.sub(" ", s))]
+                if listed and all(any(_pk_from_token(volume_token(f)) == pk
+                                      for f, _ in _line_refs(s)) for s in listed):
+                    continue
             marks.append(val + f" — показатель пускового комплекса {pk}, а в предложении речь о ПК {next(iter(scope))}")
     return marks
 
@@ -2365,6 +2376,8 @@ def _cited_ok(src: "_Src | None", refs: list, lbl: str) -> bool:
     for f0, pgs in refs:
         f = src.resolve(f0)
         for p in pgs if f else []:
+            if _construction.labelled_value(src, f, p, c, fam):
+                return True
             ctx = src.near_ctx(f, p)
             if ctx is not None and (ctx.ok(c, fam, table=False)
                                     or (c in ctx.nums and c not in ctx.bases and _sig_digits(c) >= 3)):
@@ -2461,7 +2474,7 @@ _REF_RX = re.compile(r"\[([^\[\]\n]{3,})\]")
 _PAGE_MARK_RX = re.compile(r"(?<![А-Яа-яЁё])(?:стр|с|л|лист\w*)\.?\s*(\d[\d\s,–—-]*)", re.I)
 # «ПК 1‑3» — диапазон (не один ПК), а «ПК 1 – 7,3 км» — ПК 1 и его значение
 _PK_AT_RX = re.compile(r"(?:(?<![А-Яа-яЁёA-Za-z])ПК|пусков\w*\s+комплекс\w*)\s*(?:№\s*)?(\d)(?!\d|[.,+]\d)"
-                       r"(?!\s*[-–—]\s*\d(?![\d.,]))"
+                       r"(?!\s*[-–—]\s*\d(?!\d|[.,]\d|\s*(?:мес|чел)))"
                        # v0.62 (R_B): «\s*-?\s*(…)?\s+» — три соседних квантора по пробелам, перебор на «1» + тысячи
                        # пробелов (510 с); то же множество совпадений линейно (фаззинг 200 тыс. строк, тексты Опочки)
                        r"|(?<![\d.,])(\d)(?:\s*-)?(?:\s*(?:го|й|ой|ом|ому|м)\s+|\s+)пусков\w*|\b(I{1,3})\s+пусков\w*", re.I)
@@ -2753,13 +2766,18 @@ def _pk_near(core: str, start: int, end: int, valid: set[str] | None,
     иначе ближайшее упоминание ПК перед числом. mentions — упоминания ПК предложения, найденные один раз (ревью
     Т9fix: поиск заново для каждого числа — квадратичное время на длинном предложении из повторов)."""
     m = re.match(r"[^\d\[\]]{0,12}?\(\s*(?:ПК|пусков\w*\s+комплекс\w*)\s*(\d)\s*\)", core[end:end + 40], re.I)
-    m = m or re.match(r"[^\d\[\],;]{0,14}?\s(?:для|по|у)\s+(?:ПК|пусков\w*\s+комплекс\w*)\s*(?:№\s*)?(\d)(?![\d.,])",
+    m = m or re.match(r"[^\d\[\],;]{0,14}?\s(?:для|по|у|в)\s+(?:ПК|пусков\w*\s+комплекс\w*)\s*(?:№\s*)?(\d)(?!\d|[.,+]\d)",
                       core[end:end + 50], re.I)
     if m and _pk_ok(m.group(1), valid):
         return m.group(1)
     if mentions is None:
         mentions = _pk_mentions(core, valid)
     prev = [pk for pos, pk in mentions if pos < start]
+    if prev and "расхождение в источниках:" in core[:start].lower():
+        # Отдельный перечень вариантов после пояснения о применимости
+        # основного значения к ПК. Не наследует ПК из пояснения.
+        boundary = core.lower().rfind("расхождение в источниках:", 0, start)
+        prev = [pk for pos, pk in mentions if boundary < pos < start]
     return prev[-1] if prev else None
 
 
@@ -3440,6 +3458,14 @@ def _vs_row(line: str, header: list[str], cap_refs: list, scope: str | None, src
         nums = list(_vs_numbers(cell, table=True, col=col))
         msgs = []
         hdr = header[ci] if ci < len(header) else ""
+        if re.search(r"\d", cell):
+            clean = _REF_RX.sub(" ", _norm_chars(cell))
+            units = [c.strip() for c in cells if re.fullmatch(r"\s*(?:мес|чел)\.?\s*", c, re.I)]
+            hint = hdr + (" "+units[0] if len(units) == 1 else "")
+            for _, _, raw_value, number, role in _construction.claims(clean, label=label, column=hint):
+                why = _construction.problem(src, _line_refs(cell) or refs, number, role, label+" "+clean)
+                if why:
+                    msgs.append(f"{raw_value} — {why}")
         for _a, _b, raw, c, fam, derived in nums:
             msg = _value_checks(raw, c, fam or (col if col != "ratio" else None), refs, pk, col, label, src,
                                 derived=derived, table=True, tper=tper, sent=f"{label} {hdr}")
@@ -3652,6 +3678,22 @@ def _vs_sentence(sent: str, scope: str | None, para_refs: list, src: _Src) -> st
     mentions = _pk_mentions(core, src.valid)
     bare = None
     checked: set[tuple[int, int]] = set()
+    if re.search(r"мес|чел|рабоч|работник|сотрудник", core, re.I):
+        bare = _REF_RX.sub(lambda m: " " * len(m[0]), core)
+        for a, b, label, number, role in _construction.claims(bare):
+            after = next((r for x, _y, r in groups if x >= b), None)
+            earlier = next((g for g in reversed(groups) if g[1] <= a), None)
+            before = earlier[2] if earlier else None
+            # «По данным ПОС [лист 1], общий срок …, для участка … [лист 2]».
+            # Ссылка вводной части действует до следующего показателя.
+            if earlier and re.search(r"(?:по данным|согласно|на основании)\b[^;[\]]{0,80}$",
+                                     core[max(0, earlier[0]-100):earlier[0]], re.I) and not re.search(
+                    r"\d\s*(?:мес|чел)|;", core[earlier[1]:a], re.I):
+                after = None
+            clause = bare[max(0, a-180):b].rsplit(";", 1)[-1] + bare[b:b+28].split(",")[0]
+            why = _construction.problem(src, after or before or para_refs, number, role, clause)
+            if why:
+                found.append((a, f"{label} — {why}"))
     for a, b, raw, c, fam, derived in _vs_numbers(core, table=False):
         after = next((r for x, _y, r in groups if x >= b), None)
         before = next((r for _x, y, r in reversed(groups) if y <= a), None)
@@ -3663,6 +3705,11 @@ def _vs_sentence(sent: str, scope: str | None, para_refs: list, src: _Src) -> st
         msg = _value_checks(raw, c, fam, refs, pk, None, "", src, derived=derived, table=False,
                             sent=bare, subject=subject)
         if msg:
+            if msg.startswith(("нет на указанной странице", "на стр.")):
+                # Если известна более точная страница, оставить одну подсказку
+                # вместо двух об одном и том же числе.
+                found = [(pos, why) for pos, why in found if pos != a or
+                         not ("сверьте ссылку" in why or "не подтверждает срок" in why)]
             um = _GUNIT_RX.match(core[b:b + 16])           # core уже нормализован
             found.append((a, f"{raw.strip()}{' ' + um.group(0).strip() if um else ''} — {msg}"))
             checked.add((a, b))
@@ -3842,6 +3889,12 @@ def fix_ref_pages(text: str, src: "_Src | None", log: list | None = None, *,
                         f = src.resolve(f0)
                         if not f or not pgs or len(pgs) > 4:
                             continue
+                        # Сам показатель в строке ТЭП важнее сходства слов на
+                        # соседней странице. Единица может стоять перед числом.
+                        stated = list(_construction.claims(claim))
+                        if stated and all(any(_construction.on_page(src, f, pg, number, role)
+                                              for pg in pgs) for _, _, _, number, role in stated):
+                            continue
                         # v0.59 (Т13б): номера источников выбросов — часть на стр. N, часть на соседней (5510, 6509 на
                         # стр. 28, 6510 на стр. 29 тома 6.2) → ссылка на обе страницы «стр. 28–29»
                         iza = _iza_numbers(claim)
@@ -3872,6 +3925,9 @@ def fix_ref_pages(text: str, src: "_Src | None", log: list | None = None, *,
                                 continue
                             q = max(nb, key=lambda x: (nb[x], -abs(x - p)))
                             if nb[q] >= _CL_NEAR_MIN and nb[q] - sc[p] >= _CL_GAIN_MIN:
+                                if stated and not all(_construction.on_page(src, f, q, number, role)
+                                                      for _, _, _, number, role in stated):
+                                    continue
                                 new = _ref_replace_page(inner, f0, p, q)
                                 if new != inner:
                                     # Совпадения основ слов мало. До записи проверяем
@@ -4782,7 +4838,18 @@ def mark_value_sources(text: str, context: str, *, pages: dict | None = None,
         if how[i] == "period" and _OBJ_WORDS_RX.search(_REF_STRIP_RX.sub(" ", line)) and \
                 _pk_scope(line) is None:
             scope = None                      # v0.58: «на объекте» под заголовком периода внутри раздела ПК
-        out[i] = " ".join(_vs_sentence(s, scope, para_refs, src) for s in _split_sentences(line))
+        sentences = _split_sentences(line)
+        out[i] = " ".join(_vs_sentence(s, scope, para_refs, src) for s in sentences)
+        # Если ссылка стоит только в конце абзаца, не приписывать её первой
+        # фразе автоматически. Отдельно запросить подтверждение общего срока.
+        if (len(sentences) > 1 and len(src.valid or ()) > 1 and not scope and
+                not _line_refs(sentences[0]) and _line_refs(sentences[-1]) and
+                re.search(r"\bвсего периода строительства\b", sentences[0], re.I) and
+                not _pk_mentions(sentences[0], src.valid)):
+            for _, _, raw, number, role in _construction.claims(sentences[0]):
+                if role == "весь срок":
+                    out[i] += (f" ◈ ПРОВЕРИТЬ: {raw} — подтвердите срок всего объекта по ПОС. "
+                               "Для этого числа нет отдельной ссылки, сверьте сроки пусковых комплексов.")
         i += 1
     try:
         _list_period_marks(lines, out, src, chapter)
