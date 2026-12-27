@@ -227,6 +227,20 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .noiseList button{scroll-margin-block:65px 12px}
 .reviewSheet #sourceImage{max-height:clamp(195px,calc(92vh - 295px),72vh)}
 .reviewSheet #sourceImage .sourceCanvas{line-height:0}
+.reviewSheet #sourceNormal[hidden],.reviewSheet #pairActions[hidden],.reviewSheet #pairActions button[hidden]{display:none}
+.reviewSheet #pinSummary{margin:8px 0 0;color:#26505b;overflow-wrap:anywhere}
+.reviewSheet #pairPanel:not([hidden])+#pinSummary{display:none}
+.reviewSheet #pairImages{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:12px}
+.reviewSheet #pairImages article{min-width:0;background:#f1f5f7;border-radius:10px;padding:12px}
+.reviewSheet #pairImages .warn:not(:empty){font-size:13px;margin:0 0 7px}
+@supports(grid-template-rows:subgrid){
+  @media(min-width:851px){.reviewSheet #pairImages article{display:grid;grid-template-rows:subgrid;grid-row:span 4;row-gap:0;align-items:start}}
+}
+.reviewSheet #pairImages h3{margin:7px 0 10px;overflow-wrap:anywhere;font-size:15px}
+.reviewSheet #pairImages button{margin-left:auto}
+.reviewSheet #pairImages .reviewImageBox{max-height:58vh;background:white}
+.reviewSheet #pairImages img{width:100%;display:block}
+@media(max-width:850px){.reviewSheet #pairImages{grid-template-columns:minmax(0,1fr)}.reviewSheet #pairImages .reviewImageBox{max-height:37vh}}
 .noiseList .noiseData{padding:0 12px 8px}
 .noiseData ul{padding-left:18px;margin:7px 0}
 .noiseData td,.noiseData th{padding:5px;font-size:13px;vertical-align:top}
@@ -2964,6 +2978,149 @@ function tkrReport([t]){
     <span id="noiseNotice" role="status"></span></details></section>`;
 }
 
+// На время просмотра карточки держим только адрес, отпечаток и рамку.
+// Ни выбранный вручную PDF, ни изображение, ни окно здесь не хранятся.
+let pairedPages=new WeakMap();
+function sourcePairUI(a,el,current,active,dialog){
+  const pin=el("sourcePin"),compare=el("sourceCompare"),unpin=el("sourceUnpin");
+  const box=el("pairPanel"),message=el("pairMessage"),result=el("pairImages"),pick=el("pairPick");
+  const main=el("sourceNormal"),summary=el("pinSummary");
+  box.hidden=true;
+  const address=s=>s.file+" · PDF "+s.page;
+  const same=(first,other)=>first&&other&&first.file===other.file&&first.sha256===other.sha256&&first.page===other.page;
+  let attempt=0,previousTop=0;
+  function held(){
+    const saved=pairedPages.get(a);
+    if(saved&&(saved.args.project!==P||saved.args.revision!==a.revision||saved.args.number!==String(a.number))){
+      pairedPages.delete(a);return null;
+    }
+    return saved;
+  }
+  function update(){
+    const first=held(),s=active(),samePage=same(first,s);
+    pin.hidden=!!first;pin.disabled=!s;
+    compare.hidden=!first;compare.disabled=!s||!!samePage;
+    unpin.hidden=summary.hidden=!first;
+    summary.textContent=first?"Закреплено для №"+a.number+" · "+address(first)+
+      (samePage?". Откройте другую страницу или вернитесь к ответу и выберите второй документ.":""):"";
+  }
+  pin.onclick=()=>{
+    if(!current()||held()||pin.disabled||!box.hidden)return;
+    const s=active();
+    if(!s)return;
+    const {upload,...addressOnly}=s;
+    pairedPages.set(a,addressOnly);update();unpin.focus();
+  };
+  unpin.onclick=()=>{
+    if(!current()||!box.hidden)return;
+    pairedPages.delete(a);update();pin.focus();
+  };
+  function hide(){
+    attempt++;box.hidden=true;main.hidden=false;
+    result.textContent="";message.textContent="";pick.hidden=true;el("pairInput").value="";
+    el("pairActions").hidden=false;
+  }
+  function back(){
+    if(box.hidden)return;
+    hide();update();dialog.scrollTop=previousTop;compare.focus({preventScroll:true});
+  }
+  el("pairBack").onclick=back;
+  function draw(s,data,i,valid,onError){
+    const viewport=el("pairView"+i),zoom=el("pairZoom"+i),title=el("pairTitle"+i);
+    const canvas=document.createElement("div"),img=document.createElement("img");
+    title.textContent=address(s);
+    el("pairOrigin"+i).textContent=(s.originPage&&s.page!==s.originPage?
+      "Просмотр другого листа. Исходный адрес — PDF "+s.originPage+". ":
+      s.originPage?"":"У цитаты нет однозначного адреса страницы. ")+
+      (s.verified?"":"Совпадение цитаты с адресом не подтверждено.");
+    canvas.className="sourceCanvas";canvas.style.width="100%";
+    img.alt=(i?"Второй лист · ":"Закреплённый лист · ")+address(s);
+    let mark=null;
+    function center(){
+      if(!valid()||!mark)return;
+      viewport.scrollTop=mark.offsetTop+(mark.offsetHeight-viewport.clientHeight)/2;
+      viewport.scrollLeft=s.frame.alignStart?Math.max(0,mark.offsetLeft-12):
+        Math.max(0,mark.offsetLeft+mark.offsetWidth-viewport.clientWidth+12);
+    }
+    img.onload=center;img.onerror=onError;
+    canvas.appendChild(img);
+    if(s.frame){
+      mark=document.createElement("div");mark.className="sourceMarker";
+      Object.assign(mark.style,s.frame.css);canvas.appendChild(mark);
+    }
+    viewport.appendChild(canvas);
+    img.src=data.image;
+    zoom.onclick=()=>{
+      if(!valid())return;
+      const wide=canvas.style.width!=="100%";
+      canvas.style.width=wide?"100%":"185%";
+      zoom.textContent=wide?"Увеличить":"По ширине";
+      center();
+    };
+  }
+  async function show(upload=null){
+    if(!current())return;
+    const first=held(),second=active();
+    if(!first||!second||same(first,second))return;
+    if(box.hidden){
+      previousTop=dialog.scrollTop;
+      main.hidden=true;box.hidden=false;el("pairActions").hidden=true;
+      dialog.scrollTop=0;el("pairBack").focus({preventScroll:true});
+    }
+    const token=++attempt;
+    const valid=()=>token===attempt&&!box.hidden&&current()&&held()===first&&same(active(),second);
+    function fail(msg){
+      if(!valid())return;
+      attempt++;result.replaceChildren();message.textContent=msg;
+    }
+    async function read(s,f){
+      const data=await apiRaw("source_page",{...s.args,page:s.page},f||new Blob([]));
+      if(data.missing)return null;
+      if(data.page!==s.page||data.file!==s.file||data.sha256!==s.sha256||data.pages!==s.pages||
+          typeof data.image!=="string"||!data.image.startsWith("data:image/png;base64,"))
+        throw new Error("Адрес или редакция изменились. Откройте оба листа заново.");
+      return data;
+    }
+    result.replaceChildren();pick.hidden=true;
+    message.textContent="Повторно сверяю оба листа с индексом…";
+    let side="Закреплённый лист";
+    try{
+      const data1=await read(first,upload||(first.file===second.file&&first.sha256===second.sha256?second.upload:null));
+      if(!valid())return;
+      if(!data1){
+        pick.hidden=false;
+        message.textContent="Нет исходного PDF для сравнения. Выберите тот же файл · "+address(first);
+        return;
+      }
+      side="Второй лист";
+      const data2=await read(second,second.upload);
+      if(!valid())return;
+      if(!data2)throw new Error("Файл недоступен. Вернитесь к просмотру и заново откройте PDF.");
+      result.innerHTML=[0,1].map(i=>`<article>
+        <div class="reviewBtns"><b>${i?"Второй лист":"Закреплённый лист"}</b>
+          <button type="button" class="sec" id="pairZoom${i}">Увеличить</button></div>
+        <h3 id="pairTitle${i}"></h3><div class="warn" id="pairOrigin${i}"></div>
+        <div class="reviewImageBox" tabindex="0" role="region" aria-label="${i?"Второй лист":"Закреплённый лист"}" id="pairView${i}"></div></article>`).join("");
+      const imageFailed=()=>fail("Один из листов не отображается. Откройте документы заново.");
+      draw(first,data1,0,valid,imageFailed);draw(second,data2,1,valid,imageFailed);
+      message.textContent=(first.sha256===second.sha256?"Один PDF. ":"")+
+        "Файлы совпали с индексом. Сверьте шифры, пусковые комплексы и содержание. Источники ответа не менялись.";
+    }catch(e){
+      if(upload&&side==="Закреплённый лист"&&valid())pick.hidden=false;
+      fail(side+" · "+e.message);
+    }
+  }
+  compare.onclick=()=>{if(box.hidden&&!compare.disabled)return show();};
+  el("pairInput").onchange=ev=>{
+    const f=ev.target.files[0];ev.target.value="";
+    if(!f||box.hidden||pick.hidden||!current())return;
+    if(!f.size||f.size>256*1024*1024){message.textContent="Выберите PDF размером до 256 МБ.";return;}
+    return show(f);
+  };
+  update();
+  return {update,back,hide,open:()=>!box.hidden};
+}
+
 async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1,massPage=0) {
   if(!answerCurrent(a)||!answerCanLeave()) return;
   const args={project:P,number:String(a.number),revision:a.revision,ordinal};
@@ -2975,8 +3132,22 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   dlg.className="reviewSheet";
   dlg.setAttribute("aria-label","Проверка источника № "+display);
   dlg.innerHTML=`<div class="actions"><b>Замечание № ${esc(a.number)} · ${found?"результат поиска":"источник"} ${display}</b>
+    <div id="pairActions" class="reviewBtns">
+      <button type="button" class="sec" id="sourcePin" disabled>Закрепить страницу</button>
+      <button type="button" class="act" id="sourceCompare" hidden disabled>Сравнить рядом</button>
+      <button type="button" class="sec" id="sourceUnpin" hidden>Открепить</button>
+    </div>
     <button class="sec" id="sourceClose">К ответу</button></div>
-    <div class="reviewContent">
+    <section id="pairPanel" hidden>
+      <div class="reviewBtns"><h3>Сравнение двух страниц PDF</h3>
+        <button type="button" class="sec" id="pairBack">Вернуться к просмотру</button></div>
+      <div id="pairMessage" class="msg" role="status"></div>
+      <label id="pairPick" hidden>Первый PDF той же редакции
+        <input id="pairInput" type="file" accept=".pdf,application/pdf" style="max-width:100%"></label>
+      <div id="pairImages"></div>
+    </section>
+    <div id="pinSummary" role="status" hidden></div>
+    <div class="reviewContent" id="sourceNormal">
       <article id="sourceEvidence"><b>${esc(source.file)}</b><h3>${found?"Найдено в проекте":"В карточке"} · ${esc(source.loc||"Место не указано")}</h3>
         <p class="reviewText">${esc(source.snippet||"Нет выдержки")}</p>
         <div id="sourceStatus" role="status">Сверяю с индексом…</div>
@@ -3022,9 +3193,9 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   let saving=false,seq=0,file=null,selected=null,at=0,total=0;
   const dirty=()=>!!note.value.trim();
   const unload=e=>{if(saving||dirty()){e.preventDefault();e.returnValue="";}};
-  const close=()=>{seq++;window.removeEventListener("beforeunload",unload);dlg.close();dlg.remove();file=null;};
+  const close=()=>{seq++;pair.hide();window.removeEventListener("beforeunload",unload);dlg.close();dlg.remove();file=null;};
   const leave=()=>{if(!saving&&(!dirty()||confirm("Закрыть без сохранения основания изменения?"))) close();};
-  dlg.oncancel=e=>{e.preventDefault();leave();};
+  dlg.oncancel=e=>{e.preventDefault();if(pair.open())pair.back();else leave();};
   el("sourceClose").onclick=leave;
   window.addEventListener("beforeunload",unload);
   dlg.showModal();
@@ -3035,9 +3206,27 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   const waste=el("wasteCheck"),mass=el("massCheck");
   const tkr=el("tkrCheck");
   tkr.hidden=!/ТКР|бортов(?:ого|ых)\s+кам/i.test([source.file,source.snippet,a.remark].join(" "));
-  const disableChecks=value=>{check.disabled=waste.disabled=mass.disabled=tkr.disabled=value;};
   let returnTo=check;
-  let shown=null,canvas=null,marker=null,marked=null,task=0,alignStart=false;
+  let shown=null,canvas=null,marker=null,marked=null,task=0,alignStart=false,view;
+  const pair=sourcePairUI(a,el,current,()=>{
+    if(!current()||!pdf||!shown||saving||check.disabled||at!==Number(pages.value))return null;
+    const frame=marker?{alignStart,css:{left:marker.style.left,top:marker.style.top,width:marker.style.width,height:marker.style.height}}:null;
+    return {args:{...args},file:shown.file,page:at,pages:total,sha256:shown.sha256,frame,upload:file,
+      originPage:view?.page||null,verified:view?.verified===true};
+  },dlg);
+  el("pairActions").hidden=!pdf;
+  const normalAction=found?"Добавить источник в черновик":"Обновить ссылку и вернуть в черновики";
+  let missingPage=0;
+  const textOnly=()=>pdf&&selected?.page&&missingPage===selected.page&&Number(pages.value)===missingPage&&!shown;
+  const away=()=>pdf&&selected?.page&&(!shown||shown.page!==selected.page||Number(pages.value)!==selected.page);
+  function updateSource(){
+    pair.update();
+    button.disabled=!dirty()||!selected||saving;
+    button.textContent=textOnly()?"Использовать только текст из индекса · PDF "+missingPage:
+      away()?"Вернуться к выбранной странице PDF "+selected.page:normalAction;
+  }
+  pages.oninput=updateSource;
+  const disableChecks=value=>{check.disabled=waste.disabled=mass.disabled=tkr.disabled=value;updateSource();};
   function unmark(){
     marker?.remove();marker=null;alignStart=false;
     marked?.classList.remove("marked");marked=null;
@@ -3157,11 +3346,11 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   async function page(n,hit=null) {
     if(!current()||saving||!pdf) return;
     if(!Number.isInteger(n)||n<1||(total&&n>total)) {
-      pages.value=at||"";message.textContent="Проверьте номер страницы PDF.";return;
+      pages.value=at||"";updateSource();message.textContent="Проверьте номер страницы PDF.";return;
     }
     const request=++seq;
     if(!hit)back();
-    unmark();shown=null;canvas=null;disableChecks(true);
+    unmark();shown=null;canvas=null;missingPage=0;disableChecks(true);
     pages.value=n;
     imageBox.replaceChildren();
     message.textContent="Проверяю редакцию PDF…";
@@ -3169,7 +3358,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     try{
       const data=await apiRaw("source_page",{...args,page:n},file||new Blob([]));
       if(!current()||seq!==request) return;
-      if(data.missing) {back();message.textContent=data.reason;el("sourcePick").hidden=false;return;}
+      if(data.missing) {missingPage=n;back();message.textContent=data.reason;el("sourcePick").hidden=false;return;}
       if(data.page!==n || !data.image?.startsWith("data:image/png;base64,")) throw new Error("Страница не получена.");
       if(!Number.isInteger(data.pages)||n>data.pages||data.file!==source.file.replaceAll("\\","/")||
         !/^[0-9a-f]{64}$/.test(data.sha256))throw new Error("Не удалось подтвердить документ. Откройте источник заново.");
@@ -3184,6 +3373,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       image.onload=()=>{if(current()&&seq===request)centerMark();};
       image.onerror=()=>{
         if(!current()||seq!==request)return;
+        if(pair.open())pair.back();
         shown=null;back();zoom.disabled=true;message.textContent="Не удалось показать PDF. Откройте страницу ещё раз.";
       };
       image.alt=source.file+" · страница PDF "+n;
@@ -3209,7 +3399,6 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     if(!Number.isInteger(n)||n<1||(total&&n>total)){pages.value=at||"";message.textContent="Укажите номер страницы перед выбором PDF.";return;}
     file=f;page(n);
   };
-  let view;
   try {
     view=await api("source_review",{...args,action:found?"inspect_found":"inspect"});
     if(!current())return;
@@ -3248,16 +3437,27 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
         if(el("viewPlace"+i))el("viewPlace"+i).onclick=()=>page(o.page);
         if(o.key)el("place"+i).onchange=()=>{
           selected=o;el("sourceChange").hidden=false;
-          button.disabled=!dirty();el("sourceError").textContent="";
-          if(pdf&&o.page&&at!==o.page)page(o.page);
+          updateSource();el("sourceError").textContent="";
+          if(away()&&!textOnly())page(o.page);
         };
       });
     }
   }catch(e){if(current())el("sourceStatus").textContent=e.message;return;}
-  note.oninput=()=>{button.disabled=!dirty()||!selected||saving;};
+  note.oninput=updateSource;
   button.onclick=async()=>{
-    if(!selected||!dirty()||saving||!current()||!answerCanLeave())return;
-    const change=found?"Добавить в основания ответа «"+source.file+"», "+selected.loc:"Заменить источник № "+(ordinal+1)+" на «"+selected.loc+"»";
+    if(!selected||!dirty()||saving||!current()||pair.open()||!answerCanLeave())return;
+    if(away()&&!textOnly()){
+      const target=selected;
+      await page(target.page);
+      if(current()&&selected===target){
+        el("sourceError").textContent=away()?"Выбранная страница не открыта. Проверьте PDF. Ссылка не менялась.":
+          "Открыта выбранная страница. Проверьте её перед подтверждением.";
+        updateSource();
+      }
+      return;
+    }
+    const change=(textOnly()?"Оригинал PDF не открыт. Выбрана только выдержка из индекса.\n":"")+
+      (found?"Добавить в основания ответа «"+source.file+"», "+selected.loc:"Заменить источник № "+(ordinal+1)+" на «"+selected.loc+"»");
     if(!confirm(change+" и вернуть ответ № "+a.number+" в черновики?"))return;
     saving=true;button.disabled=note.readOnly=true;el("sourceOptions").inert=true;
     try{
@@ -3267,7 +3467,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       close();invalidateIssue();clearAnswerPreview();await renderAnswers(a.number);
       toast((found?"Источник добавлен. ":"Источник обновлён. ")+"Проверьте размещение правок, затем отдельно примите ответ и сформируйте тома заново.");
     }catch(e){if(current())el("sourceError").textContent=e.message;}
-    finally{saving=false;button.disabled=note.readOnly=false;el("sourceOptions").inert=false;}
+    finally{saving=false;note.readOnly=false;el("sourceOptions").inert=false;if(current())updateSource();}
   };
 }
 
@@ -3512,6 +3712,7 @@ async function returnPlacement(a,volume) {
 }
 function showAns(i) {
   if (!answerCanLeave() || (window._ansFor && window._ansFor !== P) || !window._ans[i] || !$("ansRow"+i)) return;
+  if(i!==window._ansSel)pairedPages=new WeakMap();
   const a = window._ans[i];
   window._ansSel = i;
   document.querySelectorAll("[id^=ansRow]").forEach(r => r.classList.remove("sel"));
