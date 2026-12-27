@@ -8529,7 +8529,7 @@ def _mark_stats(text: str) -> dict[str, int]:
 
 
 def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
-                    object_type: str | None = None,
+                    object_type: str | None = None, paginate: bool = False,
                     retrieve: Callable[[str], list[dict]] | None = None,
                     chat: Callable[..., str] | None = None) -> Path:
     from ..config import load_config
@@ -9110,9 +9110,11 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                        f"сделает их. " if failed_n else "")
                     + redo_txt + "Полный документ прошлого запуска (если был) не изменён.")
     details = {}
+    if paginate:
+        _progress(project, total, len(results), "Проверка оглавления и номеров страниц в Word…")
     out = _write_docx(project, target, tname, results, indicators, appendix=appendix, lit_hint=lit_hint,
                       out_path=inc_path, incomplete_note=inc_note, source_sig=source_sig,
-                      details=details, preserve_existing=True)
+                      details=details, preserve_existing=True, paginate=paginate)
     _save_context(project, results, indicators, indicators_t, document=out, source_sig=source_sig)
     done_all = len(results) == total
     tot_m: dict[str, int] = {}
@@ -9212,22 +9214,6 @@ def _heading(doc, text: str, level: int):
         from ..output.common import add_heading
         add_heading(doc, text, level=level)
         return None
-
-
-def _add_toc(doc) -> None:
-    from docx.oxml import OxmlElement
-    from docx.oxml.ns import qn
-    p = doc.add_paragraph()
-    p.add_run("Содержание").bold = True
-    p2 = doc.add_paragraph()
-    fld = OxmlElement("w:fldSimple")
-    fld.set(qn("w:instr"), 'TOC \\o "1-3" \\h \\z \\u')
-    r = OxmlElement("w:r")
-    t = OxmlElement("w:t")
-    t.text = "Оглавление строится по заголовкам: щёлкните здесь правой кнопкой мыши → «Обновить поле» (F9)."
-    r.append(t)
-    fld.append(r)
-    p2._p.append(fld)
 
 
 def _add_marked(par, line: str) -> None:
@@ -9353,6 +9339,10 @@ def _add_table(doc, rows: list[list[str]]) -> None:
                 for r in list(p.runs):
                     r._r.getparent().remove(r._r)
         tbl.cell(0, h_n - 1).merge(tbl.cell(0, ncols - 1))
+    # Код и числовые графы должны следовать за полным названием вещества.
+    # Для строки выше печатного поля Word сам допускает перенос.
+    for row_ in tbl.rows:
+        row_._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
     for row_ in tbl.rows[:2 if sub else 1]:
         row_._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
         for c in row_.cells:
@@ -9409,6 +9399,29 @@ def _heading_of(line: str) -> tuple[str, str] | None:
     return num, title.rstrip(" .:")
 
 
+def _body_heading(lines: list[str], i: int):
+    line = lines[i]
+    h = _heading_of(line)
+    if h is None:
+        return None
+    title = h[1]
+    if ("◈" in title or re.search(r"(?:\.{3,}|…+)\s*\d+\s*$", title)
+            or re.match(r"^(?:Источник\w*|Примечани\w*)\s*(?:[:.—–-]|$)", title, re.I)
+            or re.fullmatch(r"Содержание(?: тома)?|Оглавление|Список литературы|Приложения"
+                            r"(?: \((?:текстовая|графическая) часть\))?", title, re.I)):
+        return None
+    number = re.match(r"^\s*(\d{1,2})[.)]\s", line)
+    if number:
+        for step in (1, -1):
+            j = i + step
+            while 0 <= j < len(lines) and not lines[j].strip():
+                j += step
+            adjacent = re.match(r"^\s*(\d{1,2})[.)]\s", lines[j]) if 0 <= j < len(lines) else None
+            if adjacent and int(adjacent.group(1)) == int(number.group(1)) + step:
+                return None
+    return h
+
+
 def _write_body(doc, text: str, n: str, level: int) -> None:
     """Текст подраздела: таблицы markdown → таблицы Word; внутренние заголовки ИИ → стиль «Заголовок» на
     уровень ниже подраздела с номером n.1, n.2 … по порядку — свой счётчик, номер ИИ отбрасывается (приёмка Т7:
@@ -9442,11 +9455,7 @@ def _write_body(doc, text: str, n: str, level: int) -> None:
             _add_marked(p, re.sub(r"^\s*#+\s*", "", line).strip())
             i += 1
             continue
-        h = _heading_of(line)
-        if h is not None and not line.lstrip().startswith("#") and re.match(r"^\s*\d{1,2}[.)]\s", line):
-            nxt = next((x for x in lines[i + 1:] if x.strip()), "")
-            if re.match(r"^\s*\d{1,2}[.)]\s", nxt):
-                h = None                      # «1. Сбор» + «2. Вывоз» — перечень
+        h = _body_heading(lines, i)
         if h is not None:
             title = h[1]
             is_pk = len({pk for _, pk in _pk_mentions(title, None)}) == 1
@@ -9541,8 +9550,9 @@ def _checks_of(r: dict) -> list[str]:
 def _write_docx(project: str, target: str, tname: str, results: list[dict],
                 indicators: str, *, out_path=None, appendix: list[str] | None = None, lit_hint: str = "",
                 incomplete_note: str = "", source_sig: str | None = None, details: dict | None = None,
-                preserve_existing: bool = False) -> Path:
+                preserve_existing: bool = False, paginate: bool = False) -> Path:
     from docx import Document
+    from ..output import section_contents
     from docx.enum.text import WD_COLOR_INDEX
     from docx.shared import Pt, RGBColor
     from ..output.common import add_title, set_default_font
@@ -9566,7 +9576,7 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
         rn.bold = True
         rn.font.highlight_color = WD_COLOR_INDEX.YELLOW
         rn.font.color.rgb = RGBColor(0xB0, 0x30, 0x00)
-    _add_toc(doc)
+    position = section_contents.placeholder(doc)
     checks: list[str] = []
     # остатки markdown (**жирный**, `код`) убираем ВЕЗДЕ — в тексте, заглушках, ячейках
     # таблиц и в списке пробелов (18.09: оставались в заглушках и таблицах)
@@ -9622,12 +9632,12 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
     if details is not None:
         from .section_status import report
         details["report"] = report(results, len(form_units(target)), [p.text for p in doc.paragraphs[tail_start:]])
-    _heading(doc, "Показатели проекта, использованные при генерации", 1)
+    section_contents.service_heading(doc, "Показатели проекта, использованные при генерации")
     lines = appendix if appendix is not None else _humanize_indicators(indicators)
     for line in lines or ["(показатели не собраны — соберите во вкладке ДАННЫЕ)"]:
         doc.add_paragraph(line)
     if checks:
-        _heading(doc, "Ведомость мест для проверки (◈ ПРОВЕРИТЬ)", 1)
+        section_contents.service_heading(doc, "Ведомость мест для проверки (◈ ПРОВЕРИТЬ)")
         for c in dict.fromkeys(checks):
             pc = doc.add_paragraph(c)
             pc.runs[0].font.color.rgb = RGBColor(0x8A, 0x5A, 0x00)
@@ -9640,14 +9650,14 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
     out.parent.mkdir(parents=True, exist_ok=True)
     # D-15: запись через временный файл — сбой посреди записи не портит прежний документ
     # (сборка пакета — в памяти: python-docx при сбое не закрывает свой zip, и файл-заготовка оставался бы занят)
-    import io as _io
-    buf = _io.BytesIO()
-    doc.save(buf)
+    binary, contents = section_contents.render(doc, position, paginate)
+    if details is not None:
+        details["report"]["contents"] = contents
     from uuid import uuid4
     tmp = out.with_name(f".{uuid4().hex}.tmp.docx")
     try:
         with open(tmp, "xb") as fh:
-            fh.write(buf.getvalue())
+            fh.write(binary)
         if source_sig is not None and source_sig != _source_signature(project):
             raise RuntimeError("За время генерации изменились документы, индекс или редакции. "
                                "Прежний документ сохранён. Проверьте состав и повторите генерацию.")
@@ -9670,7 +9680,7 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
             raise FileExistsError("Слишком много одноимённых копий раздела.")
         if details is not None:
             import hashlib
-            details["document_sha256"] = hashlib.sha256(buf.getvalue()).hexdigest()
+            details["document_sha256"] = hashlib.sha256(binary).hexdigest()
     except PermissionError as e:
         raise PermissionError(e.errno, f"файл «{out.name}» открыт в другой программе (Word?) — закройте его и "
                                        f"запустите генерацию снова: готовые подразделы сохранены, повтор возьмёт их",
@@ -9685,7 +9695,7 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
 
 # ───────────────────── фоновый запуск ─────────────────────
 def start_background(project: str, target: str = "OOS",
-                     object_type: str | None = None) -> int:
+                     object_type: str | None = None, *, paginate: bool = False) -> int:
     import subprocess
     if is_running(project):
         return 0
@@ -9712,6 +9722,8 @@ def start_background(project: str, target: str = "OOS",
             "--project", project, "--target", target]
     if object_type:
         args += ["--object-type", object_type]
+    if paginate:
+        args.append("--word-pages")
     kwargs: dict[str, Any] = {"env": env, "cwd": str(APP_ROOT), "stdout": logf, "stderr": logf}
     if os.name == "nt":
         kwargs["creationflags"] = 0x00000200 | 0x00000008
@@ -9757,6 +9769,7 @@ def _main() -> None:
     ap.add_argument("--project", required=True)
     ap.add_argument("--target", default="OOS")
     ap.add_argument("--object-type", default=None)
+    ap.add_argument("--word-pages", action="store_true")
     a = ap.parse_args()
     print(f"[gen] старт: {a.project} / {a.target}, pid={os.getpid()}", flush=True)
     st = read_state(a.project)
@@ -9764,7 +9777,7 @@ def _main() -> None:
     write_state(a.project, st)
     _heartbeat(a.project)
     try:
-        run_section_gen(a.project, a.target, object_type=a.object_type)
+        run_section_gen(a.project, a.target, object_type=a.object_type, paginate=a.word_pages)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         st = read_state(a.project)
@@ -10046,11 +10059,7 @@ def _body_heading_count(text: str) -> int:
         if _MD_CAPTION_RX.match(line) and _md_table_line(next((x for x in lines[i + 1:i + 4] if x.strip()), "")):
             i += 1
             continue
-        h = _heading_of(line)
-        if h is not None and not line.lstrip().startswith("#") and re.match(r"^\s*\d{1,2}[.)]\s", line):
-            nxt = next((x for x in lines[i + 1:] if x.strip()), "")
-            if re.match(r"^\s*\d{1,2}[.)]\s", nxt):
-                h = None
+        h = _body_heading(lines, i)
         if h is not None:
             title = h[1]
             is_pk = len({pk for _, pk in _pk_mentions(title, None)}) == 1

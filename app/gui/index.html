@@ -4123,6 +4123,8 @@ async function renderExport() {
       (ПЗ, ПЗУ, АР, ИОС, ПОС, инженерные изыскания…), собранные показатели и указывает
       источники [файл, место]. Список пробелов и страницы для проверки появятся здесь.
       В Word останутся пометки по месту. Нужна проиндексированная база (вкладка БАЗА).</div>
+    <p><label><input id="genWordPages" type="checkbox" checked> Рассчитать страницы оглавления в Microsoft Word на этом компьютере</label><br>
+      <small>Без Word сохранятся названия и переходы по заголовкам. Номера страниц PDF исходных томов не изменятся.</small></p>
     <button class="act" id="genStart" onclick="genStart()" disabled>🏗 Сформировать раздел ИИ</button>
     <button class="sec" id="genStop" onclick="genStop()" disabled>⏹ Остановить</button>
     <div class="msg" id="genBox"></div>
@@ -5477,7 +5479,7 @@ async function genStart() {
   box.textContent = "Запуск…";
   $("genStart").disabled = true;
   try {
-    const r = await api("gen", {project, action: "start", target});
+    const r = await api("gen", {project, action: "start", target, word_pages: !!$("genWordPages")?.checked});
     if (P === project && box === $("genBox")) toast(r.pid ? "Генерация запущена." : "Генерация уже выполняется.");
   } catch (e) { if (P === project && box === $("genBox")) err(e); }
   finally { box.starting = false; pollGen(); }
@@ -5497,6 +5499,10 @@ function genSummary(r, legacy) {
   const stats = `Обработано ${r.processed} из ${r.total} · С текстом ${r.formed} · Без текста по данным ${r.empty} · Сбой ${r.failed}`
     + (r.pending ? ` · Не обработано ${r.pending}` : "");
   return `<p><b>${esc(stats)}</b></p>`
+    + (r.contents ? "<p>В оглавлении переходов " + esc(String(r.contents.entries)) + ". " +
+       (r.contents.status === "word" ? "В Word проверено страниц " + esc(String(r.contents.pages)) + ". После правок обновите оглавление."
+        : (r.contents.status === "links" ? "Расчёт страниц выключен." : "Word не подтвердил номера страниц.")
+          + " Вместо номеров показаны стрелки. Для пересчёта обновите оглавление в Word.") + "</p>" : "")
     + (legacy ? "<p>Архивный Word. Оценка по заголовкам и пометкам в документе. Проверьте также таблицы и ссылки вручную.</p>" : "")
     + (r.empty ? "<p>Сначала сверьте указанные страницы. Нужные данные могут уже быть в проекте. Проверьте индекс и добавьте только недостающее.</p>" : "")
     + (r.failed || r.retry || r.pending ? "<p>Повторный запуск с теми же данными позволит продолжить работу. Пустые подразделы без сбоя могут сохраниться.</p>" : "")

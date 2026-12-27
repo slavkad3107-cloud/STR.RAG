@@ -2840,7 +2840,7 @@ def api_gen(q, body):
         from pmoos.projects import require_no_leftover
         require_no_leftover(p)                  # v0.63, D-14: не писать раздел по документам удалённого объекта
         target = str(body.get("target") or _cfg().get("target_section", "OOS") or "OOS")
-        pid = G.start_background(p, target, object_type=_ot(p))
+        pid = G.start_background(p, target, object_type=_ot(p), paginate=body.get("word_pages") is True)
         return {"pid": pid, "target": target}
     if action == "stop":
         G.stop_generation(p)
