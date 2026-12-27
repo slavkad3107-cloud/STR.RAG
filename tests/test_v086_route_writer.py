@@ -30,7 +30,7 @@ def _text(path):
     return "\n".join(p.text for p in Document(path).paragraphs)
 
 
-def _check(answer, names):
+def _check(answer, names, *, confirm=False):
     """Файлы открываем повторно с диска. Данные и исходные тома должны сохраниться побайтно."""
     project = "Проверка 086"
     p = project_paths(project)
@@ -45,6 +45,10 @@ def _check(answer, names):
         doc.add_paragraph(WAS)
         doc.save(path)
         sources.append(path)
+    if confirm:
+        from pmoos.output.placement_source import binding, edition
+        place = answer["placements"]["6.1"]
+        place["edition"] = binding(edition(sources[0]), "6.1", place)
     p["answers"].write_text(json.dumps({"answers": [answer]}, ensure_ascii=False), encoding="utf-8")
     if choice := answer.get("destination_choice"):
         files = {name: dict(section=choice["section"], status="done", chunks=2, raw_sha=sha)
@@ -217,7 +221,7 @@ def test_selected_section_is_checked_even_when_volume_number_matches(section, na
     a = _answer(destination_choice=choice, target_volumes=["6.1"], review_volumes=["6.1"],
                 edit_location="Том 6.1, п. 1", force_apply={"6.1": True}, placements={"6.1": {"was": WAS}})
     assert writer._match_volume(a, Path(name)) is not foreign
-    plan, _, texts = _check(a, [name])
+    plan, _, texts = _check(a, [name], confirm=True)
     if foreign:
         assert plan["total"] == 0 and WAS in texts[name] and FIRST not in texts[name]
         missing, = plan["missing_volumes"]

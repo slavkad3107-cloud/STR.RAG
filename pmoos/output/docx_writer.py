@@ -2482,6 +2482,40 @@ def _check_manual_destination(e: dict, ix: "_Index") -> None:
              hint=reason + " Уточните место и текст в исходном томе. " + (e.get("hint") or ""))
 
 
+def _check_destination_section(e: dict, ix: "_Index") -> None:
+    """Старый выбор мог остаться в «Было» даже после удаления сведений о месте."""
+    from .placement_source import lost_address
+    if e.get("mode") not in ("replace", "insert") or e.get("place_accepted"):
+        return
+    address = e.get("location") or ""
+    if not address:
+        return
+    for i, _ in _plan_windows(e):
+        # _section_of ищет длинный последующий текст. Для короткого раздела
+        # перед таблицей он иногда возвращает предыдущий пункт. Для запрета
+        # нужен ближайший заголовок Word с явным номером и стилем заголовка.
+        actual = ""
+        for j in range(i, max(-1, i - 600), -1):
+            if j in ix.toc or j in ix.noise:
+                continue
+            text = decode_garbled(ix.text[j]).strip()
+            match = _SECTION_HEAD_RX.match(text)
+            if not match:
+                continue
+            style = str(ix.pars[j]._p.style or "")
+            if re.fullmatch(r"(?:heading|заголовок)\s*\d+", style, re.I):
+                actual = "п. " + match.group(1).rstrip(".")
+            break
+        if not actual:
+            continue
+        if lost_address({"location_answer": address, "vol_section": actual}):
+            reason = f"В ответе указан адрес «{address}», найдено другое место — {actual}. Уточните адрес и цитату."
+            e.update(mode="manual", idx=-1, k=0, extra=[], forced=False, force_failed=bool(e.get("force")),
+                     hint=reason, candidate_blocked=reason, vol_section=actual)
+            e.pop("candidate", None)
+            return
+
+
 def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[list[dict], "_Index"]:
     """ПЛАН правок для одного тома: где и что менять. Общий для preview и записи.
     Элемент: {number, mode: replace|insert|manual|skip, idx, k, score,
@@ -2572,6 +2606,13 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         # «заявлению о сделанном» снимал признак, и в «_РУЧНЫЕ_ПРАВКИ» появлялись заготовки приложений №15/№37)
         e["suspect"] = bool(a.get("unsupported_requisites")) or any(
             _entity_in(str(x), shall) and not _entity_in(str(x), was) for x in (a.get("unsupported_entities_shall") or []))
+        if a.get("_placement_problem"):
+            why = a["_placement_problem"]
+            e.update(hint=why, candidate_blocked=why, placement_problem=why, was="", place_accepted=False,
+                     review_place=a.get("_review_place") or "",
+                     force=False, force_failed=bool(e["force"]), attachments=[], suspect=True)
+            plan.append(e)
+            continue
         if a.get("_needs_volume_text"):
             e.update(hint=f"Укажите отдельный текст «Стало» для тома {vol_token} в «Ответах». "
                           "Общий текст в этот том не перенесён.",
@@ -3227,6 +3268,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
     _mark_related(plan, ix)
     _force_rows(plan, ix, own_pk, used)
     for e in plan:
+        _check_destination_section(e, ix)
         _check_manual_destination(e, ix)
         _check_table_room(e, ix)
         if e["mode"] == "replace":
@@ -7837,7 +7879,7 @@ def volume_statuses_meta(project: str, *, answers: list[dict] | None = None) -> 
         if not mismatch:
             mismatch = any(Path(name).name != name or (p.parent / name).is_symlink()
                            or _file_key(p.parent / name) != key for name, key in outputs.items())
-    except OSError:
+    except (OSError, ValueError):
         mismatch = True
     if mismatch:
         return _outdated_meta(rep, "исходные или записанные тома изменены либо недоступны — "
@@ -7851,6 +7893,13 @@ def volume_statuses_meta(project: str, *, answers: list[dict] | None = None) -> 
         cur_all = None
     key = rep.get("answers_key")
     cur = [x for x in cur_all or [] if x.get("status") in ("accepted", "edited")]
+    from .placement_source import report_problem
+    try:
+        reason = report_problem(rep, cur_all or [], managed)
+    except (OSError, ValueError, TypeError, AttributeError):
+        reason = "Не удалось сверить принятое место и исходную редакцию. Повторите проверку томов."
+    if reason:
+        return _outdated_meta(rep, reason)
     key_changed = bool(key) and (cur_all is None or _answers_key(cur)[1] != key)
     stale = stale or key_changed
     at = str(rep.get("at") or "")
@@ -7994,12 +8043,12 @@ def _file_key(path: Path) -> str:
 
 
 def _source_keys(srcs: list[Path]) -> dict[str, str]:
+    from .placement_source import source_files
     result = {}
     for src in srcs:
-        pdf = src.parent / "_orig" / f"{src.stem}.pdf"
-        for path in (src, pdf):
-            if path.exists():
-                result[path.name] = _file_key(path)
+        for path in source_files(src):
+            name = path.name if path == src or path.suffix.casefold() == ".pdf" else "_orig/" + path.name
+            result[name] = _file_key(path)
     return result
 
 
@@ -8114,14 +8163,34 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
     # ПРАВКА ПО ТОМУ (v0.55): если ИИ дал volume_edits для этого тома (свои
     # числа по пусковому комплексу) — подставляем их вместо общих полей
     tok = _src_volume_token(src)
+    from .placement_source import edition, problem as placement_problem, leftover, past_choices, STALE, UNBOUND
+    choices = past_choices(src.parent)
+    files = None
     out = []
     for a in mine:
         if problem := conflict(a):
             # Индивидуальная правка не должна скрывать конфликт общей карточки.
             a = dict(a, _legacy_route_problem=problem)
         # принятое экспертом место (узел 1) действует ТОЛЬКО для того тома, где принято
-        pl = (a.get("placements") or {}).get(tok) if tok else None
-        if isinstance(pl, dict) and (pl.get("was") or "").strip():
+        places = a.get("placements") or {}
+        slot = tok or src.name
+        pl = places.get(slot)
+        prior = [k for k in places if not k.startswith("_")]
+        if pl is not None:
+            if files is None:
+                files = edition(src)
+            reason = placement_problem(files, slot, pl)
+            if sum((_src_volume_token(book) or book.name) == slot for book in srcs) != 1:
+                reason = "Несколько исходных файлов с одним номером тома. Оставьте одну редакцию."
+            if reason:
+                a = dict(a, _placement_problem=reason, _review_place=slot)
+        elif leftover(choices, a, slot):
+            a = dict(a, _placement_problem=UNBOUND, _review_place=slot)
+        elif prior and (not tok or any(k.lower().endswith(".docx") for k in prior)):
+            a = dict(a, _placement_problem=STALE, _review_place=prior[0] if len(prior) == 1 else "")
+        if a.get("_placement_problem"):
+            a = dict(a, edit_was="", was_verified=False)
+        elif isinstance(pl, dict) and (pl.get("was") or "").strip():
             a = dict(a, edit_was=pl["was"], was_verified=True, _place_accepted=True)   # Т8, Б-Т8-3
         elif isinstance(pl, dict) and (pl.get("insert_after") or "").strip():
             a = dict(a, _insert_after=pl["insert_after"])        # вставка после заголовка — решение эксперта
@@ -8313,6 +8382,8 @@ def _preview_plan(project, sources, checked_data):
                                    "shall_full": e["shall"],
                                    "was_full": (e.get("found_text") or e.get("was") or "")[:3000],
                                    "candidate": e.get("candidate"), "candidate_blocked": e.get("candidate_blocked", ""),
+                                   **({"placement_problem": e["placement_problem"], "review_place": e["review_place"]}
+                                      if e.get("placement_problem") else {}),
                                    "places": 1 + len(e.get("extra") or []),
                                    "volume_token": _src_volume_token(src),
                                    # v0.59, п.1–3: отметка эксперта «Проверено — внести» для этого тома, внесено ли по
@@ -8583,6 +8654,7 @@ def write_corrected_volumes(project: str, sources: list, *,
                 pdf["output"] = str(dest / pdf_path.name)
         if local:
             report["source_keys"] = original
+            report["placement_check"] = 1
         for out in publish:
             if out.name not in report["output_keys"]:
                 report["output_keys"][out.name] = _file_key(out)

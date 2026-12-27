@@ -985,7 +985,7 @@ def _placement_basis(project):
     from pmoos.output.docx_writer import _file_key
     from pmoos.normatives.engine import _user_yaml
     root = project_paths(project)["root"]
-    files = ("answers.json", "pk_scheme.json", "registry.json", "versions.json", "index_state.json",
+    files = ("answers.json", "decisions.jsonl", "pk_scheme.json", "registry.json", "versions.json", "index_state.json",
              "content_sigs.json", "bm25_corpus.pkl")
     keys = []
     for path in [*(root / name for name in files), _user_yaml()]:
@@ -999,15 +999,22 @@ def _placement_basis(project):
 def _remember_placements(project, revision, revisions, volumes, *, basis=None):
     from uuid import uuid4
     keys = set()
+    duplicates = set()
     for book in volumes:
         for change in book.get("changes") or []:
             number = str(change.get("number"))
             item = change.get("candidate")
+            if change.get("placement_problem") and change.get("review_place") and revisions.get(number):
+                keys.add(("review", number, revisions[number], change["review_place"]))
             if (not isinstance(item, dict) or not item.get("text") or change.get("candidate_blocked")
                     or not revisions.get(number)):
                 continue
             token = change.get("volume_token") or book.get("volume")
-            keys.add(_placement_key(number, revisions[number], token, item))
+            key = _placement_key(number, revisions[number], token, item)
+            if key in keys:
+                duplicates.add(key)
+            keys.add(key)
+    keys.difference_update(duplicates)
     _placement_previews.pop(project, None)
     if len(_placement_previews) >= 8:
         _placement_previews.pop(next(iter(_placement_previews)))
@@ -1027,9 +1034,12 @@ def api_corr_accept(q, body):
         _, row = _citation_card(body)
         revision, keys, basis, preview_id = _placement_previews.get(project, (None, (), None, None))
         key = _placement_key(number, body["revision"], body.get("volume", ""), body)
-        if (not preview_id or body.get("preview_id") != preview_id or key not in keys
-                or revision != _corr_revision(_corr_dir(project, create=False))
-                or basis != _placement_basis(project)):
+        if not preview_id or body.get("preview_id") != preview_id or key not in keys:
+            raise ValueError("Место не совпадает с текущим предпросмотром. Повторите проверку размещения.")
+        from pmoos.output.placement_source import edition, select_source
+        folder = _corr_dir(project, create=False)
+        source_files = edition(select_source(folder, str(body.get("volume") or "")))
+        if revision != _corr_revision(folder) or basis != _placement_basis(project):
             raise ValueError("Место не совпадает с текущим предпросмотром. Повторите проверку размещения.")
         if row.get("needs_ai") or not str(row.get("user_answer") or row.get("answer") or "").strip():
             raise ValueError("Сначала напишите и сохраните ответ на замечание.")
@@ -1037,9 +1047,47 @@ def api_corr_accept(q, body):
             raise ValueError("Ответ отклонён. Сначала согласуйте его текст.")
         a = accept_placement(body["project"], number, str(body.get("volume", "")),
                              str(body.get("text", "")), mode=str(body.get("mode") or "replace"),
-                             heading=str(body.get("heading") or ""))
+                             heading=str(body.get("heading") or ""), source_files=source_files)
         _placement_previews.pop(project, None)
     return {"ok": True, "status": a.get("status"), "edit_was": a.get("edit_was", "")}
+
+
+def api_return_place(q, body):
+    """Вернуть правку в черновик, не распространяя прежнюю цитату на другой том."""
+    from datetime import datetime
+    from pmoos.output.source_review import restore_place
+    from pmoos.paths import existing_project_only
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, _save
+    project = body["project"]
+    token = str(body.get("volume") or "")
+    with (_single("corr_write", str(project), "Идёт обработка томов. Повторите действие позже."),
+          _corr_file_lock(project), existing_project_only(), _ANSWERS_LOCK):
+        data, a = _citation_card(body)
+        revision, keys, basis, preview_id = _placement_previews.get(project, (None, (), None, None))
+        key = ("review", str(a["number"]), body["revision"], token)
+        places = a.get("placements") or {}
+        folder = _corr_dir(project, create=False)
+        if (not preview_id or body.get("preview_id") != preview_id or key not in keys
+                or revision != _corr_revision(folder) or basis != _placement_basis(project)):
+            raise ValueError("Повторите проверку размещения перед возвратом места на сверку.")
+        if token not in places:
+            from pmoos.output.placement_source import leftover, past_choices
+            previous = leftover(past_choices(folder), a, token)
+            if not previous:
+                raise ValueError("Прежнее место не найдено. Повторите проверку размещения.")
+            places[token] = {"was": previous, "from_journal": True}
+        event = {"at": datetime.now().isoformat(timespec="seconds"), "volume": token,
+                 "previous": places[token], "status": a.get("status"), "force_apply": a.get("force_apply")}
+        event.update(restore_place(a, token, places[token]))
+        a.setdefault("placement_history", []).append(event)
+        del places[token]
+        if not any(not k.startswith("_") for k in places):
+            a.pop("placements", None)
+        _update_force(a, {token: False})
+        a.update(status="draft", flags_stale=True, edited_at=event["at"])
+        _save(project, data)
+        _placement_previews.pop(project, None)
+    return {"ok": True, "status": "draft", "volume": token}
 
 
 def _force_map(raw) -> dict:
@@ -2766,6 +2814,7 @@ ROUTES_JSON["source_review"] = api_source_review
 ROUTES_RAW["source_page"] = api_source_page
 ROUTES_JSON["corr_report"] = api_corr_report
 ROUTES_JSON["corr_accept"] = api_corr_accept
+ROUTES_JSON["return_place"] = api_return_place
 ROUTES_JSON["corr_force"] = api_corr_force           # v0.59, п.1: «Проверено — внести»
 ROUTES_JSON["corr_requisite"] = api_corr_requisite   # v0.63, круг 3: «реквизит верен» у записи «стало»
 ROUTES_JSON["missing_docs"] = api_missing_docs

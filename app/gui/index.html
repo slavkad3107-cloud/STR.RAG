@@ -1624,6 +1624,8 @@ function blockedConfirm(a, list) {
     "— или исправьте «стало». Всё равно поставить отметку?";
 }
 function forceBox(a) {
+  if ((globalThis._previewCh?.[String(a.number)]||[]).some(ch=>ch.placement_problem))
+    return '<div class="warn">Отметка «Проверено — внести» не действует на место из прежней редакции. Сначала сверьте том.</div>';
   if (a.status === "rejected") return "";
   if (!String(a.edit_shall || "").trim() && !Object.values(a.volume_edits || {}).some(e => e && String(e.edit_shall || "").trim())) return "";
   const vols = forceVolumes(a);
@@ -1678,6 +1680,10 @@ function filledBox(a) {
    «указано: Том 6.1, раздел OOS…» в строке размещения — по-русски (ruSec), как «где» */
 function previewBlock(ch, cands) {
   const was = ch.was || "", shall = ch.shall || "";
+  if (ch.placement_problem) return `<div class="warn"><b>Том ${esc(ch.volume)} · сверить место</b>
+    <div>${esc(ch.placement_problem)}</div>
+    ${ch.review_place ? `<button type="button" class="sec" data-returnplace="${esc(ch.review_place)}">Вернуть место на сверку</button>` : ""}
+    <div class="msg">После возврата ответ откроется как черновик. Уточните адрес и «Было» по исходнику, проверьте размещение и согласуйте ответ ещё раз.</div></div>`;
   const hasCand = (cands || []).some(c => String(c.volume) === String(ch.volume));
   const hintNoted = !hasCand && !ch.blocked && ch.mode === "manual" && !!ch.hint;
   // одной строкой: #ansDetail — white-space:pre-wrap, перенос в шаблоне дал бы пустую строку
@@ -2501,6 +2507,20 @@ async function savePreviewCheck() {
   } catch(e) {err(e);}
   finally {unlock();}
 }
+async function returnPlacement(a,volume) {
+  if (!answerCurrent(a) || !answerCanLeave() || !window._previewId) return;
+  if (!confirm(`Вернуть место в томе ${volume} на сверку? Ответ №${a.number} станет черновиком. Текст ответа и прежнее решение в истории сохранятся. Понадобится повторное согласование.`)) return;
+  const project=P, unlock=busyStart("returnPlacement","returnPlacement(");
+  if (!unlock) return;
+  try {
+    await api("return_place",{project,number:a.number,volume,revision:a.revision,preview_id:window._previewId});
+    if (P!==project || !answerCurrent(a)) return;
+    clearAnswerPreview();
+    await renderAnswers(a.number);
+    if(P===project) toast("Место возвращено на сверку. Уточните пункт и цитату «Было» в черновике.");
+  } catch(e) { if (P===project) err(e); }
+  finally {unlock();}
+}
 function showAns(i) {
   if (!answerCanLeave() || (window._ansFor && window._ansFor !== P) || !window._ans[i] || !$("ansRow"+i)) return;
   const a = window._ans[i];
@@ -2616,6 +2636,7 @@ function showAns(i) {
     $("edWas").value = (quotes[+b.dataset.wascand] || {}).quote || "";
     toast("Цитата подставлена в «КАК БЫЛО» — нажмите «💾 Сохранить правку».");
   });
+  $("ansDetail").querySelectorAll("[data-returnplace]").forEach(b => b.onclick = () => returnPlacement(a,b.dataset.returnplace));
   $("ansDetail").querySelectorAll("[data-placecand]").forEach(b => b.onclick = async () => {
     if (!answerCurrent(a) || !answerCanLeave()) return;
     const c = ((window._placeCands||{})[String(a.number)]||[])[+b.dataset.placecand];
@@ -2867,12 +2888,15 @@ async function checkPlacement() {
     const map = {};
     const cands = {};
     const chs = {};
+    const disputed = new Set();
     for (const v of r.volumes) for (const c of v.changes) {
+      if (c.placement_problem) disputed.add(String(c.number));
       map[String(c.number)] = `${v.volume}: ${c.placed}`;
       // «станет» и «было» — ЦЕЛИКОМ (Т8, C6: сервер резал «станет» до 300 знаков); старый сервер — как было
       const shall = c.shall_full || c.correction || "", was = c.was_full || c.was || "";
       (chs[String(c.number)] = chs[String(c.number)] || []).push({volume: c.volume_token || v.volume, placed: c.placed, hint: c.hint || "",
                                                                   blocked: c.candidate_blocked || "", mode: c.mode || "", was, shall,
+                                                                  placement_problem:c.placement_problem, review_place:c.review_place,
                                                                   // v0.59, п.1–3: отметка «Проверено — внести», внесено ли по ней, подставленные значения
                                                                   force_apply: !!c.force_apply, forced: !!c.forced, force_failed: !!c.force_failed, filled: c.filled || []});
       if (c.candidate && c.candidate.text && !c.candidate_blocked && !v.error) (cands[String(c.number)] = cands[String(c.number)] || []).push({volume: c.volume_token || v.volume, text: c.candidate.text, score: c.candidate.score, shall, mode: c.candidate.mode || "replace", heading: c.candidate.heading || "", note: c.candidate.note || "", warn: c.candidate.warn || []});
@@ -2883,6 +2907,7 @@ async function checkPlacement() {
       (missing[String(n)] = missing[String(n)] || []).push(String(mv.volume));
     // v0.62, D-01/D-05: тома, которых нет среди загруженных, и сбой перепроверки «было» — предупреждением над списком
     const pw = [...(r.warnings || []), ...r.volumes.filter(v=>v.error).map(v=>v.volume+" — "+v.error)];
+    if (disputed.size) pw.unshift("Требуется заново выбрать место. Замечания № "+Array.from(disputed).join(", ")+". Правки в эти места не внесутся.");
     if (r.reverify && r.reverify.error)
       pw.push(`⚠ перепроверка «было» и пометок не выполнена (${r.reverify.error}) — пометки могут быть устаревшими`);
     const count = Object.keys(r.preview_checks||{}).length;

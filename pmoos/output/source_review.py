@@ -351,22 +351,31 @@ def apply(answer, body, view, choices):
     answer.update(status="draft", flags_stale=True, edited_at=event["at"])
 
 
+def restore_place(answer, token, place):
+    """Вернуть исходную цитату только там, где хранится текст прежнего выбора."""
+    event = {}
+    if not isinstance(place, dict) or not place.get("was"):
+        return event
+    places = answer.get("placements") or {}
+    if answer.get("edit_was") == place["was"]:
+        answer.update(edit_was=places.get("_orig_was", ""), was_verified=False,
+                      edit_was_unverified="", edit_was_candidates=[])
+        event["edit_was_src"] = answer.pop("edit_was_src", None)
+    edit = (answer.get("volume_edits") or {}).get(token)
+    if isinstance(edit, dict) and edit.get("edit_was") == place["was"]:
+        edit.update(edit_was=place.get("previous_was") or "", edit_was_unverified="",
+                    edit_was_candidates=[], was_verified=False)
+        edit.pop("edit_was_src", None)
+    return event
+
+
 def clear_approvals(answer):
     """Снять решения по прежней правке, вернуть их для журнала изменений."""
     event = {}
     places = answer.get("placements") or {}
     if isinstance(places, dict):
         for token, place in places.items():
-            if not isinstance(place, dict) or not place.get("was"):
-                continue
-            # Принятое место одного тома могло заменить общее «было».
-            # При снятии решения не распространяем его на остальные тома.
-            if answer.get("edit_was") == place["was"]:
-                answer.update(edit_was=places.get("_orig_was", ""), was_verified=False)
-                event["edit_was_src"] = answer.pop("edit_was_src", None)
-            edit = (answer.get("volume_edits") or {}).get(token)
-            if isinstance(edit, dict) and edit.get("edit_was") == place["was"]:
-                edit["was_verified"] = False
+            event.update(restore_place(answer, token, place))
     # Меняется основание ответа. Текст, пользовательские поля и найденные фрагменты сохраняются.
     for field in ("confirmed_requisites", "force_apply", "placements"):
         if field in answer:

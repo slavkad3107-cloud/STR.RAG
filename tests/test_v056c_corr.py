@@ -869,8 +869,11 @@ def test_d13_accepted_place_keeps_warning_in_report_and_pdf(tmp_path, monkeypatc
     pdf.save(str(tmp_path / "_orig" / "Том 6.1.pdf"))
     pdf.close()
     kw = dict(remark="Specify construction waste landfill contract regional operator", edit_location="Том 6.1")
+    from pmoos.output.placement_source import binding, edition
+    place = {"was": sent}
+    place["edition"] = binding(edition(src), "6.1", place)
     _project(tmp_path, monkeypatch, "B3", [
-        _ans("1", shall, edit_was="Waste goes somewhere.", placements={"6.1": {"was": sent}}, **kw),     # место принято
+        _ans("1", shall, edit_was="Waste goes somewhere.", placements={"6.1": place}, **kw),     # место принято
         _ans("2", shall, edit_was=sent, **kw)])                                                          # контроль
     outs, failed = DW.write_corrected_volumes("B3", [str(src)])
     assert not failed
@@ -892,7 +895,10 @@ def test_d13_accepted_insert_after_heading_is_warned(tmp_path, monkeypatch):
     src = tmp_path / "Том 6.1.docx"
     _doc_57().save(str(src))
     clean = "Светильники наружного освещения после замены сдаются на демеркуризацию в лицензированную организацию."
-    _project(tmp_path, monkeypatch, "B3I", [_ans("1", clean, placements={"6.1": {"insert_after": "5.7"}})])
+    from pmoos.output.placement_source import binding, edition
+    place = {"insert_after": "5.7"}
+    place["edition"] = binding(edition(src), "6.1", place)
+    _project(tmp_path, monkeypatch, "B3I", [_ans("1", clean, placements={"6.1": place})])
     outs, failed = DW.write_corrected_volumes("B3I", [str(src)])
     row = DW.last_report("B3I")["volumes"][0]["rows"][0]
     assert row["mode"] == "insert" and row["status"] == "⚠ вставлено по месту, принятому экспертом — проверить текст"

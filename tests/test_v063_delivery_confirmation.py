@@ -56,7 +56,7 @@ def _report(paths, rows, states):
         entries = [dict(number=n, mode=mode, status=status, answer_key=h, verified=verified)
                    for n, h in keys.items()]
         volumes.append(dict(volume=f"Том {token}.docx", output=file.name, rows=entries))
-    data = dict(at="2026-01-15T10:22:23", volumes=volumes, answers_key=writer._answers_key(rows)[1],
+    data = dict(at="2026-01-15T10:22:23", volumes=volumes, placement_check=1, answers_key=writer._answers_key(rows)[1],
                 accepted_keys=keys, output_keys=files)
     report.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     return report

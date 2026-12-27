@@ -3260,12 +3260,13 @@ _EDIT_FIELDS = ("answer", "correction", "edit_location", "edit_was", "edit_shall
 
 
 def accept_placement(project: str, number: str, volume: str, text: str, mode: str = "replace",
-                     heading: str = "") -> dict:
+                     heading: str = "", *, source_files: dict | None = None) -> dict:
     """Место, принятое экспертом, определяет «было» только своего тома.
     При нескольких адресатах сохраняем общее «было» для остальных томов.
-    Храним текст, а не номер абзаца: том могут перезагрузить. v0.59c, Т14в, п.3: под замком записи answers.json."""
+    В интерфейсе решение связано с проверенной редакцией. Старый вызов без
+    данных об исходнике сохраняет выбор для сверки, без автоматического внесения."""
     with _ANSWERS_LOCK:
-        return _accept_placement(project, number, volume, text, mode, heading)
+        return _accept_placement(project, number, volume, text, mode, heading, source_files=source_files)
 
 
 def answer_by_number(data: dict, number: str) -> dict:
@@ -3296,7 +3297,8 @@ def _edit_targets(a: dict) -> set[str]:
     return {str(t).strip() for t in (a.get("volume_edits") or {}) if str(t).strip()}
 
 
-def _accept_placement(project: str, number: str, volume: str, text: str, mode: str, heading: str) -> dict:
+def _accept_placement(project: str, number: str, volume: str, text: str, mode: str, heading: str,
+                      *, source_files=None) -> dict:
     from .source_context import current_issues
     data = load_answers(project)
     a = answer_by_number(data, number)
@@ -3324,11 +3326,14 @@ def _accept_placement(project: str, number: str, volume: str, text: str, mode: s
         raise ValueError("не указан пункт для вставки")
     if mode == "replace" and len(text) < 12:
         raise ValueError("слишком короткий фрагмент места")
+    from ..output.placement_source import binding
     pls = a.setdefault("placements", {})
     if mode == "insert":
         # ДОБАВЛЕНИЕ: эксперт разрешил вставку после заголовка пункта (авто-вставка выключена) — «было» не меняется
         pls[volume] = {"insert_after": heading.strip(),
                        "accepted_at": datetime.now().isoformat(timespec="seconds")}
+        if source_files:
+            pls[volume]["edition"] = binding(source_files, volume, pls[volume])
         if a.get("status") == "proposed":
             a["status"] = "accepted"
         _save(project, data)
@@ -3344,8 +3349,11 @@ def _accept_placement(project: str, number: str, volume: str, text: str, mode: s
         a.update(edit_was=text, was_verified=True, edit_was_unverified="", edit_was_candidates=[])
         a.pop("edit_was_src", None)
     pls[volume] = {"was": text, "accepted_at": datetime.now().isoformat(timespec="seconds")}
+    if source_files:
+        pls[volume]["edition"] = binding(source_files, volume, pls[volume])
     ve = (a.get("volume_edits") or {}).get(volume)
     if isinstance(ve, dict):
+        pls[volume]["previous_was"] = ve.get("edit_was") or ""
         ve.update(edit_was=text, was_verified=True, edit_was_unverified="", edit_was_candidates=[])
         ve.pop("edit_was_src", None)
     if a.get("status") == "proposed":

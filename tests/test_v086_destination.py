@@ -135,6 +135,8 @@ def test_verify_every_reviewed_document(books, change, when):
 def test_placement_bound_to_actual_preview(books, delta):
     c = books
     directory = server._corr_dir(c.project)
+    (directory/"Том 6.1.docx").write_bytes(b"edition 1")
+    c.q = request(c)
     candidate = dict(mode="replace", text="Точный текст найденного в томе абзаца.")
     change = dict(number=7, volume_token="6.1", candidate=candidate, candidate_blocked=delta == "blocked")
     req = dict(c.q, volume="6.1", **candidate)
