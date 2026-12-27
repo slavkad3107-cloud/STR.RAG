@@ -6,6 +6,7 @@ import math
 import re
 import sys
 from contextlib import closing
+from decimal import Context, Decimal, localcontext
 from pathlib import PurePosixPath
 
 from ..pipeline.volnum import file_volume_token
@@ -286,6 +287,51 @@ def _source(project, answer, token, root):
     return name, entry
 
 
+def _show(value):
+    s = format(value, "f")
+    return (s.rstrip("0").rstrip(".") if "." in s else s).replace(".", ",")
+
+
+def _shares(main, notes):
+    """Доли из четырёх категорий и отдельно две возможные базы строки смены."""
+    with localcontext(Context(prec=24)):
+        return _breakdown(main, notes)
+
+
+def _breakdown(main, notes):
+    numbers, lines = main["values"], main["lines"]
+    total, workers, *_, shift = numbers
+    percents = []
+    for i, caption in enumerate(_CAPTIONS, 1):
+        m = re.fullmatch(re.escape(caption)+r" (100|[0-9]{1,2}(?:,[0-9]{1,3})?)%", lines[3*i])
+        _require(m)
+        percents.append(Decimal(m[1].replace(",", ".")))
+
+    def row(label, base, pct, printed):
+        exact = base*pct/100
+        # Учитываем оба соседних целых без навязывания правила округления.
+        close = abs(exact-printed) < 1
+        return dict(label=label, base=base, percent=_show(pct), result=_show(exact),
+                    printed=printed, adjacent=close)
+
+    categories = [row(label, total, pct, n)
+                  for label, pct, n in zip(_CAPTIONS[:4], percents[:4], numbers[1:5])]
+    pct_sum = sum(percents[:4])
+    if pct_sum != 100:
+        notes.append(f"Сумма долей четырёх категорий — {_show(pct_sum)}%. Сверьте разбивку и точность долей.")
+    for item in categories:
+        if not item["adjacent"]:
+            notes.append(f"{item['label']}. В ПОС {item['printed']} чел., "
+                         f"по доле {item['percent']}% от {total} получается {item['result']}. "
+                         "Уточните распределение по категориям.")
+    variants = [row("Все работающие", total, percents[4], shift),
+                row("Только рабочие", workers, percents[4], shift)]
+    if not any(r["adjacent"] for r in variants):
+        notes.append("Число рабочих в смену не получается ни от одной из двух баз "
+                     "даже при округлении вверх или вниз. Проверьте основание расчёта.")
+    return dict(percent_sum=_show(pct_sum), categories=categories, variants=variants)
+
+
 def _compare(original, pos):
     a, b = original["title"], pos["title"]
     _require(a["pk"] and a["pk"] == b["pk"] and a["code"].rsplit("/", 1)[0] == b["code"].rsplit("/", 1)[0]
@@ -306,7 +352,10 @@ def _compare(original, pos):
     for h in original["hits"]:
         if shift != h["workers"]:
             notes.append(f"Пункт {h['point']} ООС указывает {h['workers']} рабочих в смену, ПОС указывает {shift}.")
-    return dict(pos, number=original["number"], oos_sha=original["sha256"], subtotal=subtotal, notes=notes)
+    comparison = dict(pos, number=original["number"], oos_sha=original["sha256"], subtotal=subtotal, notes=notes)
+    if "lines" in pos["hits"][0]:
+        comparison["shares"] = _shares(pos["hits"][0], notes)
+    return comparison
 
 
 def _files(root, names, verify=False):

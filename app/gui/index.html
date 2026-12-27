@@ -209,6 +209,12 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .staffCompare{margin:10px 0 16px;padding:12px;background:white;border-left:3px solid #148271;line-height:1.55}
 .staffCompare p{margin:6px 0}
 .staffCompare ul{padding-left:18px;margin:6px 0}
+.staffCompare details{border-block:1px solid #d5e0e5;margin:10px 0;padding:8px 0}
+.staffCompare summary{cursor:pointer;color:#00595a;font-weight:600}
+.staffShares{display:grid;grid-template-columns:1fr auto;gap:6px 10px;align-items:center;margin:8px 0}
+.staffShares>div{border-top:1px solid #d9e3ea;padding:5px 0;font-variant-numeric:tabular-nums}
+.staffShares>div:nth-child(even){text-align:right}
+.staffShares small{display:block;color:#465b65}
 .reviewImageBox.zoom img{width:auto;max-width:none}
 .sourceCanvas{position:relative;width:100%}
 .sourceCanvas img{display:block;border:0}
@@ -2132,11 +2138,53 @@ function staffPosValid(src,p){
      !Number.isInteger(p.pages)||p.pages<1||typeof p.file!=="string"||!p.file.toLowerCase().endsWith(".pdf")||
      !Array.isArray(p.notes)||!p.notes.every(s=>typeof s==="string")||!Array.isArray(p.hits)||p.hits.length!==2)return false;
   const [a,b]=p.hits;
+  if(p.shares&&(!staffLabels(a?.lines)||b?.lines?.[0]!=="Максимальная численность работающих"||
+     !/^чел\.?$/.test(b?.lines?.[2])))return false;
   return a?.page<b?.heading_page&&a.sheet<b.sheet&&p.hits.every((h,i)=>{
     if(!staffSheetValid(h,p,src.pos_points[i])||h.lines.length!==(i?3:19)||
        !Array.isArray(h.values)||h.values.length!==(i?1:6))return false;
     return h.values.every((v,k)=>Number.isInteger(v)&&v>=0&&String(v)===h.lines[k===5?17:3*k+1]);
   })&&p.subtotal===a.values.slice(1,5).reduce((s,v)=>s+v,0);
+}
+function staffLabels(lines){
+  if(!Array.isArray(lines)||lines.length!==19||lines[0]!=="Максимальное количество работающих"||
+     !/^\(мужчины (?:100|\d{1,2})%\)$/.test(lines[16]))return false;
+  const labels=["Рабочие","ИТР","Служащие","МОП","Рабочие в наиболее многочисленную смену"];
+  return [2,5,8,11,14,18].every(i=>/^чел\.?$/.test(lines[i]))&&
+    labels.every((s,i)=>lines[3*(i+1)]?.replace(/ (?:100|\d{1,2}(?:,\d{1,3})?)%$/,"")===s);
+}
+function staffShares(main,shares){
+  if(!shares)return '<p class="msg">Для проверки долей откройте исходную таблицу ПОС.</p>';
+  const {categories,variants,percent_sum}=shares;
+  const fail=()=>{throw new Error("Проверка долей неполна. Откройте таблицу ПОС заново.");};
+  // Сопоставляем строки ответа с точными долями из PDF в тысячных
+  // процента. При такой точности все произведения целые и меньше 2^53.
+  const scaled=(s,digits)=>{
+    if(typeof s!=="string"||!/^\d{1,6}(,\d{1,5})?$/.test(s))fail();
+    const [whole,fraction=""]=s.split(",");
+    if(fraction.length>digits)fail();
+    return Number(whole+fraction.padEnd(digits,"0"));
+  };
+  if(!staffLabels(main.lines)||!Array.isArray(categories)||!Array.isArray(variants)||categories.length!==4||variants.length!==2||
+     scaled(percent_sum,3)!==categories.reduce((s,r)=>s+scaled(r?.percent,3),0))fail();
+  const list=(items,shift)=>`<div class="staffShares">${items.map((r,i)=>{
+    const k=shift?5:i+1;
+    const source=/^(.+) (\d{1,3}(?:,\d{1,3})?)%$/.exec(main.lines[3*k]);
+    if(!source||!r||r.label!==(shift?["Все работающие","Только рабочие"][i]:source[1])||
+       r.base!==main.values[shift?i:0]||r.printed!==main.values[k]||r.base>99999||r.printed>99999)fail();
+    const percent=scaled(source[2],3),result=r.base*percent;
+    if(percent>100000||scaled(r.percent,3)!==percent||scaled(r.result,5)!==result||
+       r.adjacent!==(Math.abs(result-r.printed*100000)<100000))fail();
+    return `<div><b>${esc(r.label)}</b><small>${r.base} × ${esc(r.percent)}% = ${esc(r.result)}</small></div>
+      <div>ПОС · ${r.printed} чел.<small>${r.adjacent?"":"Вне округления"}</small></div>`;
+  }).join("")}</div>`;
+  return `<details id="staffShares"><summary>Проверить доли и расчёт смены</summary>
+    <p>Доли четырёх категорий · ${esc(percent_sum)}%. Расчёт от максимума на площадке.</p>
+    ${list(categories,false)}
+    <b>Смена · две возможные базы</b>
+    ${list(variants,true)}
+    <p class="msg">Показаны произведения до округления. Пометка «Вне округления» означает, что число в ПОС нельзя получить округлением ни вверх, ни вниз. Базу процента смены и порядок распределения уточните по расчёту.</p>
+  </details>`;
 }
 async function inspectStaff(a){
   if(!answerCurrent(a)||!answerCanLeave()||!a.staff_request)return;
@@ -2239,8 +2287,9 @@ async function inspectStaff(a){
           <p>Рабочие ${w}, ИТР ${e}, служащие ${s}, МОП ${m}. Всего по категориям ${p.subtotal}. В п. ${esc(control.point)} указано ${control.values[0]}.</p>
           <b>Рабочие в наиболее многочисленную смену — ${shift} чел.</b>
           <ul>${rows.join("")}</ul>${p.notes.map(s=>`<p class="nextAction">${esc(s)}</p>`).join("")}
+          ${staffShares(main,p.shares)}
           <p>Для общей численности в смену уточните состав остальных работников. В расчёте отходов проверьте категории и количество дней.</p>
-          <p class="msg">Значения взяты из строк ПОС. Основание процентов и округление требуют проверки. Ответ и документы без изменений.</p>`;
+          <p class="msg">Взяты значения из строк ПОС. Ответ и документы без изменений.</p>`;
         pos=p;hits.push(main,control);
         for(const i of [2,3]){
           const tab=el("staffTab"+i);
