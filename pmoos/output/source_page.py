@@ -139,9 +139,10 @@ def _render(data, number):
 
 def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None = None,
               *, noise: bool = False, waste: bool = False, staff: bool = False,
-              staff_pos: bool = False, staff_waste: bool = False, mass: bool = False) -> dict:
+              staff_pos: bool = False, staff_waste: bool = False, mass: bool = False,
+              tkr: bool = False) -> dict:
     """Номер физической страницы начинается с 1. Копия из браузера остаётся в памяти."""
-    if sum(map(bool, (noise, waste, mass, staff, staff_pos, staff_waste))) > 1:
+    if sum(map(bool, (noise, waste, mass, tkr, staff, staff_pos, staff_waste))) > 1:
         raise ValueError("Выберите один вид проверки страницы.")
     name = _relative(name)
     if not name.lower().endswith(".pdf"):
@@ -175,7 +176,10 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
             raise ValueError(_BAD_SHA)
         if not raw.startswith(b"%PDF-"):
             raise ValueError("В выбранном файле не найден заголовок PDF.")
-        if noise or waste or mass or staff or staff_pos or staff_waste:
+        if tkr:
+            from .tkr_review import analyze
+            result = analyze(raw, page, name)
+        elif noise or waste or mass or staff or staff_pos or staff_waste:
             if mass:
                 from .mass_review import analyze
             elif staff_waste:

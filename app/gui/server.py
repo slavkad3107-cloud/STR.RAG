@@ -1578,13 +1578,13 @@ def api_source_page(q, raw):
         if expected != issue_sources._sha(source["doc_sha"]):
             raise ValueError("Редакция извлечённого текста не совпадает. Сверьте источник заново.")
     review = q.get("check", "")
-    if review not in ("", "noise", "waste", "mass"):
+    if review not in ("", "noise", "waste", "mass", "tkr"):
         raise ValueError("Неизвестный вид проверки страницы.")
     if review and issue_sources._sha(q.get("shown_sha")) != sha:
         raise ValueError("Редакция изменилась. Откройте страницу ещё раз.")
     result = source_page.read_page(q["project"], name, sha, int(q.get("page", "0")),
                                    raw=raw or None, noise=review == "noise", waste=review == "waste",
-                                   mass=review == "mass")
+                                   mass=review == "mass", tkr=review == "tkr")
     with _ANSWERS_LOCK:
         _citation_card(q)
     return result

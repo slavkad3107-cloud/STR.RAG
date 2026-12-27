@@ -2929,6 +2929,41 @@ function massReport(tables){
     <button class="sec" type="button" id="noiseCopy">Скопировать запрос</button> <span id="noiseNotice" role="status"></span></details>`;
 }
 
+function tkrDataValid(data){
+  if(!Array.isArray(data.tables)||data.tables.length!==1)return false;
+  const t=data.tables[0],txt=x=>typeof x==="string"&&x.trim().length>0;
+  if(!t||t.start!==data.page||![t.object,t.pk,t.volume,t.mark,t.position,t.work,t.unit,t.quantity,t.note].every(txt)||
+     !Number.isInteger(t.sheet)||t.sheet<1||!/^\d+(?:[.,]\d+)?\/\d+(?:[.,]\d+)?$/.test(t.quantity)||
+     !Array.isArray(t.page_size)||t.page_size.length!==2||!t.page_size.every(x=>Number.isFinite(x)&&x>0))return false;
+  const box=b=>Array.isArray(b)&&b.length===4&&b.every(Number.isFinite)&&b[0]>=0&&b[1]>=0&&
+    b[0]<b[2]&&b[1]<b[3]&&b[2]<=t.page_size[0]&&b[3]<=t.page_size[1];
+  return box(t.stamp_box)&&Array.isArray(t.cell_boxes)&&t.cell_boxes.length===5&&
+    t.cell_boxes.every((b,i,c)=>box(b)&&b[1]===c[0][1]&&b[3]===c[0][3]&&b[3]<t.stamp_box[1]&&(!i||b[0]===c[i-1][2]));
+}
+const tkrCaution="Сверьте с ООС комплекс, шифр и состав работ. Уточните, учтена ли отдельно бетонная подушка. По длине нельзя установить число камней. Масса отходов требует подтверждения.";
+function tkrText(file,[t]){
+  return [file,massPlace(t),"Том "+t.volume+" · пусковой комплекс "+t.pk,t.object,
+    "Позиция "+t.position+" · "+t.work,"Ед. изм. — "+t.unit+" · Кол-во — "+t.quantity,"Примечание — "+t.note,
+    "Сведения с одного листа ТКР.АД. "+tkrCaution].join("\n");
+}
+function tkrReport([t]){
+  const [length,weight]=t.quantity.split("/");
+  return `<section class="noiseData">
+    <h4>Том ${esc(t.volume)} · пусковой комплекс ${esc(t.pk)} · PDF ${t.start}</h4>
+    <p>${esc(t.object)}</p>
+    <div class="wide"><table><tbody><tr><td class="noiseDivider" colspan="2"><b>Позиция ${esc(t.position)}</b>
+      <button class="sec" type="button" id="noiseRow0_0">Показать строку</button>
+      <p>${esc(t.work)}</p><b>${esc(length)} м · ${esc(weight)} т</b><br>
+      В графах напечатано «${esc(t.unit)}» и «${esc(t.quantity)}».<br>Примечание — ${esc(t.note)}</td></tr>
+      <tr><td class="noiseDivider" colspan="2"><b>${esc(t.mark)} · лист ${t.sheet}</b>
+      <button class="sec" type="button" id="noiseTotal0">Показать штамп</button></td></tr></tbody></table></div>
+    <p class="nextAction">${esc(tkrCaution)}</p>
+    <details><summary>Выдержка для сверки</summary>
+    <label>Текст с адресом источника<textarea id="noiseText" rows="8" readonly></textarea></label>
+    <button class="sec" type="button" id="noiseCopy">Скопировать выдержку</button>
+    <span id="noiseNotice" role="status"></span></details></section>`;
+}
+
 async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1,massPage=0) {
   if(!answerCurrent(a)||!answerCanLeave()) return;
   const args={project:P,number:String(a.number),revision:a.revision,ordinal};
@@ -2967,6 +3002,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
           <button class="sec" id="sourceNext" aria-label="Следующая страница">→</button>
           <button class="sec" id="sourceGo">Открыть</button>
           <button class="sec" id="sourceZoom" disabled>Увеличить</button>
+          <button type="button" class="sec" id="tkrCheck" disabled>Сверить разборку бортового камня</button>
           <button type="button" class="sec" id="noiseCheck" disabled>Проверить суммы шума</button>
           <button type="button" class="sec" id="wasteCheck" disabled>Проверить расчёт ТКО</button>
           <button type="button" class="sec" id="massCheck" disabled>Проверить массу бетонного лома</button>
@@ -2997,7 +3033,9 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   el("sourceAside").hidden=!pdf;
   const check=el("noiseCheck"),panel=el("noisePanel"),report=el("noiseResult");
   const waste=el("wasteCheck"),mass=el("massCheck");
-  const disableChecks=value=>{check.disabled=waste.disabled=mass.disabled=value;};
+  const tkr=el("tkrCheck");
+  tkr.hidden=!/ТКР|бортов(?:ого|ых)\s+кам/i.test([source.file,source.snippet,a.remark].join(" "));
+  const disableChecks=value=>{check.disabled=waste.disabled=mass.disabled=tkr.disabled=value;};
   let returnTo=check;
   let shown=null,canvas=null,marker=null,marked=null,task=0,alignStart=false;
   function unmark(){
@@ -3038,22 +3076,28 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     alignStart=!!hit.alignStart;
     marked=button.closest("tr");marked.classList.add("marked");
     canvas.appendChild(marker);centerMark();
-    message.textContent="Рамкой отмечена строка на странице PDF "+hit.page+".";
+    message.textContent=(hit.stamp?"Рамкой отмечен штамп":"Рамкой отмечена строка")+" на странице PDF "+hit.page+".";
     if(window.innerWidth<=850)imageBox.scrollIntoView({block:"center"});
   }
-  function bindRows(data,isWaste,isMass){
-    function link(button,t,n,boxes,columns=3,paragraph=false){
+  function bindRows(data,isWaste,isMass,isTkr=false){
+    function link(button,t,n,boxes,columns=3,paragraph=false,stamp=false){
       button.title=n===at?"Показать строку на странице":"Открыть страницу и показать строку";
-      const label=isMass?button.textContent:button.closest("tr").cells[0].textContent;
-      button.setAttribute("aria-label","Таблица "+t.number+", "+label+", страница PDF "+n);
+      if(stamp)button.title="Показать штамп на странице";
+      const label=isMass||isTkr?button.textContent:button.closest("tr").cells[0].textContent;
+      button.setAttribute("aria-label",(isTkr?"Позиция "+t.position:"Таблица "+t.number)+", "+label+", страница PDF "+n);
       button.onclick=()=>{
         if(!current()||saving||!shown||panel.hidden)return;
-        const hit={button,page:n,size:isWaste?t.page_size:t.page_sizes?.[n],boxes,columns,
+        const hit={button,page:n,size:isWaste||isTkr?t.page_size:t.page_sizes?.[n],boxes,columns,stamp,
           alignStart:isMass&&paragraph,sha:data.sha256,file:data.file,pages:data.pages};
         if(n===at)highlight(hit);else page(n,hit);
       };
     }
     data.tables.forEach((t,i)=>{
+      if(isTkr){
+        link(el("noiseRow0_0"),t,t.start,t.cell_boxes,5);
+        link(el("noiseTotal0"),t,t.start,[t.stamp_box],1,false,true);
+        return;
+      }
       if(isWaste){
         t.rows.forEach((r,j)=>link(el("noiseRow"+i+"_"+j),t,t.start,r.cell_boxes,isMass?4:7));
         link(el("noiseTotal"+i),t,t.start,t.total.cell_boxes);
@@ -3073,7 +3117,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     const copy=el("noiseCopy");
     if(!copy)return;
     const text=el("noiseText"),notice=el("noiseNotice");
-    text.value=(isMass?massText:isWaste?wasteText:noiseText)(data.file,data.tables);
+    text.value=(isTkr?tkrText:isMass?massText:isWaste?wasteText:noiseText)(data.file,data.tables);
     copy.onclick=async()=>{
       if(!current()||saving||!shown||panel.hidden||shown.sha256!==data.sha256)return;
       if(Number(pages.value)!==at){notice.textContent="Сначала откройте введённую страницу или верните её номер.";return;}
@@ -3084,17 +3128,18 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   check.onclick=()=>checkPage("noise");
   waste.onclick=()=>checkPage("waste");
   mass.onclick=()=>checkPage("mass");
+  tkr.onclick=()=>checkPage("tkr");
   async function checkPage(kind){
-    const isWaste=kind==="waste",isMass=kind==="mass";
+    const isWaste=kind==="waste",isMass=kind==="mass",isTkr=kind==="tkr";
     if(!current()||!shown||saving||check.disabled||waste.disabled||mass.disabled)return;
     if(Number(pages.value)!==at){message.textContent="Откройте введённую страницу перед проверкой.";return;}
     back();
     const id=++task,requested=seq,snapshot=shown;
     const valid=()=>current()&&requested===seq&&task===id&&shown===snapshot;
-    returnTo=isMass?mass:isWaste?waste:check;
+    returnTo=isTkr?tkr:isMass?mass:isWaste?waste:check;
     disableChecks(true);el("sourceEvidence").hidden=true;panel.hidden=false;
-    el("reviewTitle").textContent=isMass?"Масса бетонного лома":isWaste?"Сверка бытовых отходов":"Сверка уровней звука";
-    report.textContent=isWaste||isMass?"Проверяю объём и массу по строкам PDF…":"Проверяю суммы по исходным строкам PDF…";
+    el("reviewTitle").textContent=isTkr?"Ведомость ТКР.АД":isMass?"Масса бетонного лома":isWaste?"Сверка бытовых отходов":"Сверка уровней звука";
+    report.textContent=isTkr?"Сверяю графы, титулы и штамп…":isWaste||isMass?"Проверяю объём и массу по строкам PDF…":"Проверяю суммы по исходным строкам PDF…";
     dlg.scrollTop=0;el("noiseBack").focus({preventScroll:true});
     try{
       const data=await apiRaw("source_page",{...args,page:at,check:kind,shown_sha:snapshot.sha256},file||new Blob([]));
@@ -3102,10 +3147,10 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       if(Number(pages.value)!==at)throw new Error("Номер страницы изменился. Откройте введённую страницу и повторите проверку.");
       if(data.missing||data.page!==at||data.pages!==total||data.sha256!==snapshot.sha256||data.file!==snapshot.file)
         throw new Error("Сверка прервана. Заново откройте страницу той же редакции.");
-      if(!(isMass?massDataValid:isWaste?wasteDataValid:noiseDataValid)(data))throw new Error("Неполные данные сверки. Проверьте строки по оригиналу.");
-      report.innerHTML=(isMass?massReport:isWaste?wasteReport:noiseReport)(data.tables);
-      bindRows(data,isWaste||isMass,isMass);
-      if(isMass&&data.tables.length===1&&data.tables[0].rows.length===1)el("noiseRow0_0").onclick();
+      if(!(isTkr?tkrDataValid:isMass?massDataValid:isWaste?wasteDataValid:noiseDataValid)(data))throw new Error("Неполные данные сверки. Проверьте строки по оригиналу.");
+      report.innerHTML=(isTkr?tkrReport:isMass?massReport:isWaste?wasteReport:noiseReport)(data.tables);
+      bindRows(data,isWaste||isMass,isMass,isTkr);
+      if(isTkr||(isMass&&data.tables.length===1&&data.tables[0].rows.length===1))el("noiseRow0_0").onclick();
     }catch(e){if(valid())report.textContent=e.message;}
     finally{if(valid())disableChecks(false);}
   }
