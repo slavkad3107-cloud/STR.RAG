@@ -38,7 +38,7 @@ def test_d18_background_message_names_real_button(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["x", "--project", "Д18б"])
     B._main()
     msg = B.read_answers_state("Д18б")["message"]
-    assert "⏯" not in msg and "«① Найти ответы»" in msg
+    assert "⏯" not in msg and "«① Сверить и найти ответы»" in msg
     monkeypatch.setattr(B, "run_block1", lambda *a, **k: (_ for _ in ()).throw(B.AnswersFileBroken("файл ответов повреждён")))
     B._main()
     msg = B.read_answers_state("Д18б")["message"]

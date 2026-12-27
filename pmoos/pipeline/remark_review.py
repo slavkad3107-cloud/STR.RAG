@@ -31,6 +31,31 @@ def _file_id(path):
     return None
 
 
+def _same_upload(name, source, previous):
+    """Версия, ранее сохранённая как «Файл (2)», остаётся текущей и при повторном выборе."""
+    import re
+    if source == previous:
+        return True
+    if not previous or source["sha256"] != previous["sha256"]:
+        return False
+    p = Path(name)
+    return bool(re.fullmatch(re.escape(p.stem) + r" \(\d{1,5}\)" + re.escape(p.suffix),
+                             previous["name"]))
+
+
+def _recover_upload(project, data, path, source, identity):
+    """Не трогаем чужую запись. Сохраняем неудавшуюся загрузку вне активного списка."""
+    from tempfile import mkdtemp
+    from . import block1_answers as b
+    if ((b.load_answers(project) or {}) != data or current_file(path.parent) != path
+            or not path.stat().st_ino or path.stat().st_ino != identity
+            or _file_id(path) != source):
+        return False
+    location = Path(mkdtemp(prefix="Незавершённый импорт ", dir=path.parent))
+    path.rename(location / path.name)
+    return True
+
+
 def manual(a):
     return bool((a.get("user_answer") or "").strip() or a.get("expert_fields") or
                 (a.get("status") == "draft" and any(a.get(k) for k in (
@@ -110,8 +135,43 @@ def validate_launch(project, token, source, data, remarks):
             raise ValueError(_STALE)
 
 
+def _drafts(project, data, rows, source, object_type):
+    """Действующие карточки одного вопроса остаются как есть, включая отказы."""
+    from datetime import datetime
+    from .. import __version__
+    from . import block1_answers as b
+    old = _index(data)
+    answers = []
+    archived = list(data.get("superseded_answers") or [])
+    created = []
+    for row in rows:
+        n = row["number"]
+        action = row["action"]
+        if action in ("remove", "change") and old[n] not in archived:
+            archived.append(old[n])
+        if action in ("new", "change"):
+            created.append(n)
+            answers.append(dict(number=n, remark=row["text"], answer="", status="draft",
+                                manual_start=True, needs_ai=False, sources=[]))
+        elif action != "remove":
+            answers.append(old[n])
+    out = dict(data, project=project, object_type=object_type, block=1,
+               answers=answers, count=len(answers), remarks_count=len(answers),
+               remarks_file=source, partial=False,
+               manual_review={"at": datetime.now().astimezone().isoformat(),
+                              "version": __version__, "created": created})
+    out.pop("reset_at", None)
+    if archived:
+        out["superseded_answers"] = archived
+    check_source(project, source)
+    if b.answers_running(project) or data != (b.load_answers(project) or {}):
+        raise ValueError(_STALE)
+    b._save(project, out)
+    return created
+
+
 def review(project, name="", content=b"", *, selected="", stamp="", allow_archive=False,
-           allow_extract=False):
+           allow_extract=False, drafts=False, object_type=""):
     """Без stamp — только просмотр. Повторно проверяем те же байты и решения."""
     from . import block1_answers as b
     directory = project_paths(project)["remarks_dir"]
@@ -149,12 +209,25 @@ def review(project, name="", content=b"", *, selected="", stamp="", allow_archiv
     risk = any(r["action"] in ("remove", "change", "replace") for r in rows)
     plan = None if needs_ai else _plan(remarks)
     digest = _digest(project, source, previous, data, plan, incoming)
+    draft_stamp = _digest("drafts", digest, object_type) if remarks else ""
+    same = _same_upload(name, source, previous)
+    rebind = bool(rows and data.get("remarks_file") != (previous if same else source))
     if not stamp:
         return dict(project=project, source=source, previous=previous, active=data.get("remarks_file"),
-                    same=source == previous, stamp=digest, needs_ai=needs_ai, rows=rows,
-                    counts=counts, total=len(remarks), archive=risk)
-    if stamp != digest:
+                    same=same, stamp=digest, needs_ai=needs_ai, rows=rows,
+                    counts=counts, total=len(remarks), archive=risk, draft_stamp=draft_stamp,
+                    rebind=rebind)
+    if stamp != (draft_stamp if drafts else digest):
         raise ValueError(_STALE)
+    if drafts:
+        from ..projects import require_no_leftover
+        from ..index.indexer import is_running
+        require_no_leftover(project)
+        if is_running(project):
+            raise ValueError("Дождитесь окончания индексации и повторите сверку.")
+        if data.get("project") and data["project"] != project:
+            raise ValueError("Ответы относятся к другому объекту. Проверьте проект.")
+        risk = any(r["action"] in ("remove", "change") for r in rows)
     if risk and not allow_archive:
         raise ValueError("Сначала проверьте, какие карточки перейдут в архив.")
     if needs_ai and not allow_extract:
@@ -165,9 +238,27 @@ def review(project, name="", content=b"", *, selected="", stamp="", allow_archiv
         if data != (b.load_answers(project) or {}) or previous != _file_id(current_file(directory)):
             raise ValueError(_STALE)
         active = current
-        if source != previous:
+        if not same:
             active = save_version(directory, name, content)
+            identity = active.stat().st_ino
         actual = _file_id(current_file(directory, active))
         if not actual or actual["sha256"] != source["sha256"]:
             raise ValueError(_STALE)
+        if drafts:
+            if same and not rebind and all(r["action"] in ("keep", "retry", "replace")
+                                             for r in rows) and list(_index(data)) == [r["number"] for r in rows]:
+                return dict(name=active.name, path=str(active), created=[], total=len(remarks))
+            try:
+                created = _drafts(project, data, rows, actual, object_type)
+            except Exception:
+                if not same:
+                    try:
+                        recovered = _recover_upload(project, data, active, actual, identity)
+                    except (OSError, ValueError):
+                        recovered = False
+                    if not recovered:
+                        raise ValueError("Не удалось подтвердить запись карточек. Сверьте текущий файл "
+                                         "замечаний и ответы перед продолжением.")
+                raise
+            return dict(name=active.name, path=str(active), created=created, total=len(remarks))
         return dict(name=active.name, path=str(active), launch=launch_id(project, actual, data, plan))

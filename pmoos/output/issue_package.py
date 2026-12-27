@@ -47,14 +47,16 @@ def _remark_files(paths):
     return versions(paths["remarks_dir"])
 
 
-def _check_requirements(paths, data):
+def _check_requirements(paths, data, *, for_decision=False):
     """Старые табличные задания читаем локально, без ИИ и запуска Word."""
     from ..ingest.remarks import table_remarks
     files = _remark_files(paths)
     expected = data.get("remarks_file")
+    next_step = ("Откройте «Ответы» и повторите сверку ведомости." if for_decision
+                 else "Обновите ответы и сформируйте раздел.")
     if expected:
         if not files or expected != {"name": files[0].name, "sha256": _hash(files[0])}:
-            raise ValueError("Файл замечаний изменился или недоступен. Обновите ответы и сформируйте раздел.")
+            raise ValueError("Файл замечаний изменился или недоступен. " + next_step)
     if not files:
         return
     path = files[0]
@@ -68,10 +70,15 @@ def _check_requirements(paths, data):
     if not rows:
         if expected:  # Нет табличного разбора. Не вызываем ни Word, ни модель.
             return
-        raise ValueError("Старый список не привязан к файлу замечаний. Обновите ответы и сформируйте раздел.")
-    if [(str(r.number), r.text.split()) for r in rows] != [
-            (str(a.get("number")), (a.get("remark") or "").split()) for a in data["answers"]]:
-        raise ValueError("Номера или текст замечаний изменились. Обновите ответы и сформируйте раздел.")
+        raise ValueError("Старый список не привязан к файлу замечаний. " + next_step)
+    answers = [(str(a.get("number")), (a.get("remark") or "").split()) for a in data["answers"]]
+    required = [(str(r.number), r.text.split()) for r in rows]
+    if for_decision and data.get("partial"):
+        # Поиск прерван или ещё идёт. Нельзя подтвердить чужой вопрос под тем же номером.
+        available = {number for number, _ in answers}
+        required = [(number, text) for number, text in required if number in available]
+    if required != answers:
+        raise ValueError("Номера или текст замечаний изменились. " + next_step)
 
 
 def _inputs(project, paths):

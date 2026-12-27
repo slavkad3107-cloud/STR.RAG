@@ -142,6 +142,9 @@ def test_d08_messages_name_existing_buttons():
             if "⏯" in s or "Журнал индексации" in s or "Журнале индексации" in s:
                 bad.append(f"{py.relative_to(ROOT)}: {s[:60]}")
     assert not bad, bad
-    for btn in ("① Найти ответы", "▶ Индексировать", "📄 Журнал", "🏗 Сформировать раздел ИИ"):
+    # Имя в старой инструкции не доказывает, что в интерфейсе есть такая кнопка.
+    import re
+    assert re.search(r"""<button\b[^>]*\bonclick="ansCtl\('start'\)"[^>]*>\s*① Сверить и найти ответы\s*</button>""", html)
+    for btn in ("① Сверить и найти ответы", "▶ Индексировать", "📄 Журнал", "🏗 Сформировать раздел ИИ"):
         assert btn in html, btn
     assert html.count("showLog('") >= 3

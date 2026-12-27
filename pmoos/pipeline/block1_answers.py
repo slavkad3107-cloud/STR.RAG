@@ -1721,7 +1721,7 @@ def run_block1(project: str, cfg: Config | None = None, *,
     by_num: dict[str, dict] = {n: a for n, a in done_prev.items()}
     total = len(remarks)
     _ans_progress(project, total, len(by_num),
-                  (f"Возобновление: готово {len(by_num)}/{total}…" if by_num
+                  (f"Возобновление: сохранено карточек {len(by_num)}/{total}…" if by_num
                    else f"Старт: замечаний {total}…"))
 
     # 2) обработка ПАКЕТАМИ (v0.33): между пакетами — сохранение на диск,
@@ -1736,8 +1736,8 @@ def run_block1(project: str, cfg: Config | None = None, *,
             _save_merged(project, remarks, by_num, cfg, object_type, partial=True,
                          remarks_file=remarks_file, initial=initial_answers)
             _ans_progress(project, total, len(by_num),
-                          f"⏹ Остановлено: готово {len(by_num)}/{total}. "
-                          f"«① Найти ответы» доделает остальные.", status="paused")
+                          f"⏹ Остановлено: обработано {len(by_num)}/{total}. "
+                          f"«① Сверить и найти ответы» доделает остальные.", status="paused")
             return load_answers(project)
         pack = pending[p0:p0 + pack_size]
         _ans_progress(project, total, len(by_num),
@@ -1789,11 +1789,11 @@ def run_block1(project: str, cfg: Config | None = None, *,
             _ans_progress(project, total, len(by_num),
                           f"⛔ ИИ недоступен — остановлено после пакета "
                           f"{p0 // pack_size + 1}: {str(err)[:220]}. Откройте СЕРВИС, "
-                          f"выберите рабочую модель и снова нажмите «① Найти ответы» — "
+                          f"выберите рабочую модель и снова нажмите «① Сверить и найти ответы» — "
                           f"ответы без ИИ переспросятся.", status="error")
             return load_answers(project)
         _ans_progress(project, total, len(by_num),
-                      f"Готово ответов: {len(by_num)}/{total}")
+                      f"Обработано замечаний: {len(by_num)}/{total}")
 
     out = _save_merged(project, remarks, by_num, cfg, object_type, partial=False,
                        remarks_file=remarks_file, initial=initial_answers)
@@ -1809,8 +1809,13 @@ def run_block1(project: str, cfg: Config | None = None, *,
     # v0.63, D-16: «Готово: 75 ответов» при части ответов без ИИ (заглушки) выглядело как полный успех
     _no_ai = sum(1 for _a in by_num.values() if _a.get("needs_ai") and not manual(_a))
     _manual = sum(1 for _a in by_num.values() if _a.get("needs_ai") and manual(_a))
+    _empty = sum(1 for _a in out["answers"] if _a.get("manual_start") and
+                 not str(_a.get("user_answer") or _a.get("answer") or "").strip())
+    _summary = (f"Обработано замечаний: {len(by_num)}. Без текста ответа: {_empty}. "
+                "Сохранённые ручные правки проверьте отдельно." if _empty
+                else f"Готово: {len(by_num)} ответов.")
     _ans_progress(project, total, len(by_num),
-                  f"Готово: {len(by_num)} ответов." + (
+                  _summary + (
                       f" Из них без ответа ИИ: {_no_ai} — проверьте модель во вкладке СЕРВИС и нажмите "
                       f"«🔁 Дозаполнить» на вкладке ОТВЕТЫ." if _no_ai else "") + (
                       f" Сохранены ручные правки без ответа ИИ ({_manual}). "
@@ -2831,7 +2836,7 @@ def _stub_answer(category: str, srcs: list[dict], error: str | None) -> str:
                           start=1):
         L.append(f"  {i}) {v}")
     L.append("Повторить запрос к ИИ: вкладка СЕРВИС → выбрать рабочую модель → "
-             "ОТВЕТЫ → «① Найти ответы» (такие ответы переспрашиваются).")
+             "ОТВЕТЫ → «① Сверить и найти ответы» (такие ответы переспрашиваются).")
     return "\n".join(L)
 
 
@@ -2858,6 +2863,10 @@ def _merge_batch(project, remarks, by_num, cfg, object_type, *, partial, remarks
     if previous.get("reset_at") and initial:
         raise ValueError("Ответы сброшены во время поиска. Запустите поиск заново.")
     archived = list(previous.get("superseded_answers") or [])
+    # Необработанные карточки нужны даже после остановки в первом пакете,
+    # в том числе при повторе после отказа модели в предыдущем прогоне.
+    # Они остаются на диске, но не прибавляются к счётчику полученных результатов.
+    waiting = {}
     wanted = {str(r.number): r.text.split() for r in remarks}
     for a in previous.get("answers", []):
         n = str(a.get("number"))
@@ -2875,6 +2884,9 @@ def _merge_batch(project, remarks, by_num, cfg, object_type, *, partial, remarks
         # и новая ручная редакция важнее устаревшего пакета, даже на «Стоп».
         status = a.get("status")
         incoming = by_num.get(n, {})
+        if (partial or a.get("manual_start")) and n not in by_num and not changed:
+            waiting[n] = a
+            continue
         keep = (changed or status in ("accepted", "edited") or
                 (status == "draft" and (initial is None or a.get("expert_fields") or a.get("source_history")
                                         or a.get("reask_from") or a.get("restored_from"))) or
@@ -2885,7 +2897,8 @@ def _merge_batch(project, remarks, by_num, cfg, object_type, *, partial, remarks
                 a != by_num.get(n) and a not in archived):
             # Новая генерация не наследует выбранный адрес и его согласование.
             archived.append(a)
-    ordered = [by_num[str(r.number)] for r in remarks if str(r.number) in by_num]
+    saved = {**waiting, **by_num}
+    ordered = [saved[str(r.number)] for r in remarks if str(r.number) in saved]
     out = {
         "project": project, "object_type": object_type,
         "block": 1, "count": len(ordered),
@@ -2970,7 +2983,7 @@ REVERIFY_KEEP_KEYS = ("sources", "source_history", "source_journal", "answer", "
 
 
 def reverify_answers_locked(project: str) -> dict:
-    """volumes.reverify_answers («Сформировать», конец «① Найти ответы») БЕЗ потери отметок и
+    """volumes.reverify_answers («Сформировать», конец «① Сверить и найти ответы») БЕЗ потери отметок и
     правок эксперта: раньше она читала answers.json, 40–80 с перепроверяла все ответы по томам и писала весь файл —
     отметка «Проверено — внести» или правка «стало», поставленная в это окно, затиралась (ревизия R, apply:
     гонка_reverify.py — mark_lost). Теперь: под замком — копия ответов и снимок полей эксперта; перепроверка — вне замка
@@ -3581,7 +3594,9 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
                 # уходили в сдаточные без пометок. Теперь — сверка с источниками ответа (без текста томов) и отметка
                 # «пометки не перепроверены» до полной перепроверки по томам
                 a["flags_stale"] = True
-                warnings.append(STALE_NO_VOLUMES)
+                warnings.append("Нет исходных томов и подтверждённых источников. "
+                                "Загрузите документы и сверьте ответ перед согласованием."
+                                if a.get("manual_start") and not a.get("sources") else STALE_NO_VOLUMES)
                 # проверка R_D, R-D-04: без томов — только ДОБАВЛЕННОЕ экспертом (прежний текст и пометки, зависящие от
                 # тома, не пересчитываются: иначе ложные «[⚠ нет в источниках]» и снятое «уже есть в томе»)
                 _old_text = "\n".join(
@@ -3701,7 +3716,7 @@ def _require_final_text(a: dict, *, working=False) -> None:
     from ..output.answer_pending import pending_reason
     reason = pending_reason(a, working=working)
     if reason:
-        raise ValueError(f"№{a.get('number')}. До согласования нужно {reason}.")
+        raise ValueError(f"№{a.get('number')}. До согласования нужно {reason.rstrip('.')}.")
 
 
 def _require_answer(a: dict) -> None:
@@ -3771,6 +3786,9 @@ def _set_decisions(project: str, decisions: list[dict]) -> dict:
             continue
         a["status"] = status
         applied.append((number, status, user_answer))
+    if accepting:
+        from ..output.issue_package import _check_requirements
+        _check_requirements(project_paths(project), data, for_decision=True)
     require_current_sources(project, accepting)
     if not applied:
         return data
@@ -3796,7 +3814,7 @@ def set_decision(project: str, number: str, *, status: str,
 
 
 # ─────────── фоновая генерация ответов (v0.33 — «как в индексации») ───────────
-# Раньше «① Найти ответы» крутился в процессе интерфейса: час без прогресса,
+# Раньше «① Сверить и найти ответы» крутился в процессе интерфейса: час без прогресса,
 # без пульса и стопа; обрыв вкладки убивал всё. Теперь — отдельный процесс с
 # файлом состояния answers_state.json (прогресс/пульс/пауза), журналом
 # answers_log.txt и возобновлением (готовые ответы не переспрашиваются).
@@ -3922,7 +3940,7 @@ def stop_answers(project: str, *, hard: bool = False) -> bool:
             write_answers_state(project, st)
         else:  # процесса нет — просто зафиксировать паузу
             st.update({"status": "paused", "pid": 0,
-                       "message": "⏹ Остановлено. «① Найти ответы» доделает остальные."})
+                       "message": "⏹ Остановлено. «① Сверить и найти ответы» доделает остальные."})
             write_answers_state(project, st)
         return True
     pid = int(st.get("pid") or 0)
@@ -3936,7 +3954,7 @@ def stop_answers(project: str, *, hard: bool = False) -> bool:
     st = read_answers_state(project)
     st.update({"status": "paused", "pid": 0,
                "message": "✋ Прервано. Пакет в работе не сохранился; "
-                          "«① Найти ответы» доделает оставшиеся."})
+                          "«① Сверить и найти ответы» доделает оставшиеся."})
     write_answers_state(project, st)
     return True
 
@@ -4078,7 +4096,7 @@ def _main() -> None:
                    "message": (f"Повторный поиск прерван. Откройте «Загрузка». Текущие ответы не изменились. {e}"
                                if a.reask else f"Ошибка: {e}" if isinstance(e, AnswersFileBroken) else
                                f"Ошибка: {e}. Готовые ответы сохранены — повторное нажатие "
-                               f"«① Найти ответы» доделает остальные.")})
+                               f"«① Сверить и найти ответы» доделает остальные.")})
         write_answers_state(a.project, st)
     finally:
         _ANS_BG = previous_bg
@@ -4138,7 +4156,7 @@ def _broken_answers_text(p: Path, e: Exception) -> str:
                 f"закройте программу и в папке {p.parent} замените answers.json файлом answers.json.bak)")
     except Exception:  # noqa: BLE001
         return (f"файл ответов answers.json повреждён ({why}), резервной копии нет. Восстановите answers.json из "
-                f"экспорта объекта или удалите его (в папке {p.parent}) и сформируйте ответы заново «① Найти ответы» — "
+                f"экспорта объекта или удалите его (в папке {p.parent}) и сформируйте ответы заново «① Сверить и найти ответы» — "
                 f"решения эксперта при этом пропадут")
 
 
@@ -4220,7 +4238,7 @@ def restore_answers_backup(project: str) -> dict:
         if st.get("status") == "error" and "повреждён" in str(st.get("message") or ""):
             st.update({"status": "paused", "pid": 0,
                        "message": f"Ответы восстановлены из резервной копии от {info['when']} (ответов: "
-                                  f"{info['count']}). «① Найти ответы» доделает недостающие."})
+                                  f"{info['count']}). «① Сверить и найти ответы» доделает недостающие."})
             write_answers_state(project, st)
     except Exception as e:  # noqa: BLE001
         print(f"[block1] состояние после восстановления ответов не обновлено: {e}", flush=True)

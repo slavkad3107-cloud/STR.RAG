@@ -1378,7 +1378,8 @@ async function renderAnswers(number, preview) {
       window._placeWarn = '<div class="warn">За время проверки ответы или тома изменились. Проверьте размещение заново.</div>';
     }
   }
-  const noAi = d.answers.filter(a => !a.manual_input && (a.needs_ai || !(a.answer||"").trim())).length;
+  const unwritten = d.answers.filter(a => a.manual_start && !(a.answer||"").trim());
+  const noAi = d.answers.filter(a => !a.manual_start && !a.manual_input && (a.needs_ai || !(a.answer||"").trim())).length;
   const manualAi = d.answers.filter(a => a.manual_input && a.needs_ai).map(a => "№"+a.number);
   $("tab3").innerHTML = `
   <div class="card"><h3>Ответы на замечания экспертизы</h3>
@@ -1394,11 +1395,14 @@ async function renderAnswers(number, preview) {
     <button class="sec" onclick="ansCtl('stop', true)" title="немедленно: текущий пакет не сохранится">✋ Прервать</button>
     <button class="sec" onclick="decideAll('accepted')" title="принимаются только ответы без пометок проверки; ответы с пометками — по одному, после просмотра">Принять все без пометок</button>
     <button class="sec" onclick="checkPlacement()" title="куда встанет каждая правка в загруженных томах (ВЫГРУЗКА)">🔎 Проверить размещение правок</button>
+    ${unwritten.length ? `<div class="nextAction">Ответ не написан для ${unwritten.length} из ${d.answers.length} замечаний.
+      Выберите строку, введите ответ и нажмите «Сохранить правку». После загрузки документов можно запустить поиск.
+      ${unwritten.some(a=>a.manual_input)?"Карточки с ручными правками поиск пропустит.":""}</div>` : ""}
     ${noAi ? `<div class="warn">⚠ Без ответа ИИ: ${noAi} (показаны варианты-заглушки). Проверьте модель во вкладке СЕРВИС и нажмите
          <button class="act" onclick="ansCtl('start')">🔁 Дозаполнить ${noAi} ответов</button></div>` : ""}
     ${manualAi.length ? '<div class="msg">Ручные правки без ответа ИИ сохранены. Проверьте отдельно '+esc(manualAi.join(", "))+".</div>" : ""}
     <div class="bar"><i id="ansBar"></i></div>
-    <div class="msg" id="ansMsg">—</div>
+    <div class="msg" id="ansMsg" data-manual="${d.manual_review?1:0}">—</div>
     <div id="placeWarn">${window._placeWarn || ""}</div>
     <div id="ansRestore"></div>
     <button class="sec" onclick="showLog('answers', 'ansLog')" title="журнал поиска ответов: ход и причина сбоя">📄 Журнал</button>
@@ -1417,7 +1421,7 @@ async function renderAnswers(number, preview) {
       <option value="sources">Сверить источники (${d.answers.filter(a=>a.source_issues?.length&&a.status!=="rejected").length})</option>
       <option value="changes">Сверить ответ с правкой (${d.answers.filter(a=>a.change_issues?.length&&a.status!=="rejected").length})</option>
       <option value="held">Согласованы с пометками</option><option value="new">Ожидают решения</option>
-      <option value="empty">Нет ответа ИИ</option><option value="edits">Есть правка тома</option>
+      <option value="empty">Без ответа или с заглушкой</option><option value="edits">Есть правка тома</option>
     </select><span class="mut" id="ansCount">Всего ${d.answers.length} · с пометками ${d.answers.filter(flagged).length}</span>
     <button class="sec" id="sourceReopen" hidden onclick="reopenSources()"></button>
     <div class="msg">Принятие текста и внесение правки в том проверяются отдельно. Фильтр влияет только на отображение.</div>
@@ -1431,7 +1435,7 @@ async function renderAnswers(number, preview) {
           <td class="msg">${esc((a.answer||"").slice(0,110))}</td>
           <td>${listBadge(a, stRu)}</td>
           <td class="msg" id="ansPl${i}">${a.edit_shall ? (a.edit_location ? esc(ruSec(a.edit_location).slice(0,40)) : "есть") : "—"}</td>
-        </tr>`).join("") || "<tr><td colspan=5>ответов пока нет — загрузите файл замечаний и нажмите «① Найти ответы»</td></tr>"}
+        </tr>`).join("") || "<tr><td colspan=5>Выберите «Файл замечаний…». Сверьте номера и создайте черновики без ИИ или запустите поиск ответов.</td></tr>"}
       </tbody></table>
     </div>
     <div class="r card" style="max-height:78vh;overflow:auto;flex:1.5">
@@ -1509,6 +1513,7 @@ function flagCls(a) { return flagged(a) ? "w" : a.status === "accepted" ? "g" : 
    (+3)» в колонке 86 px переносился на 4–5 строк): в цветной плашке — статус и число пометок одной строкой, под ней —
    первая пометка мелко, не длиннее двух строк; все пометки — во всплывающей подсказке и в карточке ответа */
 function listBadge(a, stRu) {
+  if(a.manual_start && !(a.answer||"").trim()) return '<span class="badge w">Без ответа</span>';
   if (a.needs_ai || !(a.answer || "").trim()) return `<span class="badge w nowrap">⚠ без ИИ</span>`;
   if(a.pending_reason&&a.status!=="rejected")
     return `<span class="badge w nowrap" title="${esc(a.pending_reason)}">Не готов</span><div class="flag2">${esc(a.pending_reason)}</div>`;
@@ -3024,7 +3029,9 @@ function showAns(i) {
         "Сверьте величины и единицы с цитатами, проверьте ответ и правки каждого тома. Сохраните изменения для повторной проверки."}</div>` :
         a.low_support ? `<div class="warn">⚠ Источники ответа не подтверждены. Проверьте документ и адрес вручную.</div>` : ""}
     ${a.correction_warning ? `<div class="warn">${esc(a.correction_warning)}</div>` : ""}
-    <h3>ОТВЕТ</h3>${ta("edAnswer", a.answer, 6)}
+    <h3>ОТВЕТ</h3>
+    ${a.manual_start && !(a.answer||"").trim()?'<div class="msg">Ответ не написан. Поиск не выполнялся. Можно сохранить место или текст правки отдельно.</div>':""}
+    ${ta("edAnswer", a.answer, 6)}
     <div class="mut">ИСТОЧНИКИ · сверьте фрагмент с индексом и страницей PDF</div>
     ${a.status!=="rejected"?lookupPanel():""}
     ${selectedSources(a)}
@@ -3227,7 +3234,11 @@ async function saveAnsEdit() {
   const ve = veChanges(veOrig(a), veRead(a));
   if (Object.keys(ve).length) fields.volume_edits = ve;
   if (!Object.keys(fields).length) return toast("Поля не изменились. Решение по ответу осталось прежним.");
-  if (!$("edAnswer").value.trim()) return toast("Сначала введите текст ответа.", true);
+  if (!$("edAnswer").value.trim()) {
+    if (!a.manual_start || (a.answer||"").trim()) return toast("Сначала введите текст ответа.", true);
+    delete fields.answer;
+    if (!Object.keys(fields).length) return toast("Введите ответ или заполните другое поле.", true);
+  }
   const submitted = readAnswerFields(a);
   const unlock = busyStart("saveAnsEdit", "saveAnsEdit(");
   if (!unlock) return;
@@ -3507,6 +3518,13 @@ async function openAnswerArchive(){
   }catch(e){if(current()) list.textContent=e.message}
 }
 
+function draftReview(d){
+  const rows=d.rows.map(r=>["retry","replace"].includes(r.action)?{...r,action:"keep"}:r);
+  const counts={};
+  for(const r of rows) counts[r.action]=(counts[r.action]||0)+1;
+  return {...d,rows,counts,archive:!!(counts.change||counts.remove),manualMode:true};
+}
+
 function reviewWindow(d, fresh) {
   // Оставляем исходные пробелы, регистр, числа и пунктуацию. Выделяем
   // отличающийся фрагмент между общими началом и концом без изменения текста.
@@ -3527,26 +3545,33 @@ function reviewWindow(d, fresh) {
   const count=k=>d.counts[k]||0, risks=count("change")+count("remove")+count("replace");
   const ask=count("new")+count("retry")+count("change")+count("replace");
   const labels={keep:"Сохранить",change:"В архив и запросить",remove:"В архив",new:"Новое",retry:"Запросить снова",replace:"В архив и запросить снова"};
+  const manual=!!d.manualMode, create=count("new")+count("change");
+  if(manual) Object.assign(labels,{change:"В архив и создать черновик",new:"Создать черновик"});
+  const separate=!!(risks || count("retry"));
+  const offer=d.draft_stamp && !d.needs_ai && (create || count("remove") || d.rebind);
   const statuses={accepted:"принято",edited:"изменено",rejected:"отклонено",draft:"черновик",proposed:"предложено"};
   const info=d.same ? "Текущий файл" : "После сохранения эта ведомость станет текущей. Ранее собранный комплект потребует сверки.";
   const old=d.previous ? (d.previous.name===d.source.name ? "Имя совпадает с текущим файлом, содержимое отличается." :
     "Сейчас в объекте «"+d.previous.name+"».") : "В объекте пока нет ведомости.";
   box.innerHTML=`<div class="remTop"><div class="mut">${esc(d.project)} · ${esc(d.source.name)} · ${esc(d.source.sha256.slice(0,12))}</div>
-    <h2 id="remTitle">Сверка замечаний</h2>
+    <h2 id="remTitle">${manual?"Ручная работа без ИИ":"Сверка замечаний"}</h2>
     <div>${esc(d.same ? info : old+" "+info)}</div>
     ${d.needs_ai ? '<p class="warn">Разобрать список без ИИ не удалось. Ответов в этом объекте ещё нет. Можно выбрать другую ведомость.</p>' :
-    `<div class="remCounts"><span>В файле <b>${d.total}</b></span><span>Сохранятся <b>${count("keep")}</b></span><span>Для поиска <b>${ask}</b></span><span>В архив <b>${risks}</b></span></div>
+    `<div class="remCounts"><span>В файле <b>${d.total}</b></span><span>Сохранятся <b>${count("keep")}</b></span><span>${manual?"Новых черновиков":"Для поиска"} <b>${ask}</b></span><span>В архив <b>${risks}</b></span></div>
     <div class="row"><input type="search" aria-label="Номер или текст" placeholder="Номер или текст замечания">
     <select aria-label="Показать замечания"><option value="">Все строки</option><option value="risk">Перейдут в архив</option>
-    <option value="manual">С ручными правками</option><option value="ask">Для поиска</option><option value="keep">Сохранятся</option></select>
+    <option value="manual">С ручными правками</option><option value="ask">${manual?"Новые черновики":"Для поиска"}</option><option value="keep">Сохранятся</option></select>
     <span class="mut" aria-live="polite" data-count></span></div>`}</div>
     <div class="remRows"></div>
     <div class="remFoot">
+      ${manual?'<div>Для совпавших номеров и вопросов сохранятся все карточки, включая отклонённые. Новые откроются без текста ответа и согласования.</div>':""}
       ${risks ? `<label><input type="checkbox" data-consent> Проверил изменения. При запуске прежние карточки (${risks}) перейдут в архив, их согласование не переносится.</label>` : ""}
       ${d.needs_ai ? '<label><input type="checkbox" data-consent> Разрешаю разбор текста настроенной моделью. Если она облачная, текст уйдёт поставщику.</label>' : ""}
       <div class="row"><button class="sec" data-back>Отмена</button>
-      ${fresh && !d.same && !d.needs_ai ? '<button class="sec" data-do="save">Только сохранить файл</button>' : ""}
-      <button class="act" data-do="start">${d.needs_ai ? "Разобрать с ИИ и найти ответы" :
+      ${!manual && fresh && !d.same && !d.needs_ai ? '<button class="sec" data-do="save">Только сохранить файл</button>' : ""}
+      ${offer && !manual && separate ? '<button class="sec" data-manual>Сверить для работы без ИИ…</button>' : ""}
+      ${offer && (manual||!separate) ? `<button class="${manual?"act":"sec"}" data-do="drafts">${create?"Создать черновики без ИИ ("+create+")":"Обновить список без ИИ"}</button>` : ""}
+      <button class="act" data-do="start" ${manual?"hidden":""}>${d.needs_ai ? "Разобрать с ИИ и найти ответы" :
         ask ? (fresh&&!d.same?"Сохранить и найти ответы":"Найти ответы")+" ("+ask+")" :
         risks ? "Применить изменения без запроса к ИИ" : "Сверить без запроса к ИИ"}</button></div>
       <small>Просмотр не меняет объект. Архивирование карточек происходит при обработке списка.</small>
@@ -3577,6 +3602,7 @@ function reviewWindow(d, fresh) {
   }
   return new Promise(resolve=>{
     const approve=el("[data-consent]");
+    if(el("[data-manual]")) el("[data-manual]").onclick=()=>box.close("manual");
     for(const button of box.querySelectorAll("[data-do]")){
       button.disabled=!!approve;
       button.onclick=()=>{ if(!approve||approve.checked) box.close(button.dataset.do); };
@@ -3605,18 +3631,28 @@ async function upRemarks(f, existing=false) {
   if ($("remInp")) $("remInp").value="";
   let saved=false;
   try {
-    const d=await apiRaw("remarks_review",args,blob);
+    let d=await apiRaw("remarks_review",args,blob);
     if (!active() || !answerCanLeave()) return;
-    const how=await reviewWindow(d,!!f);
-    if (!active() || !["save","start"].includes(how) || !answerCanLeave()) return;
+    let how=await reviewWindow(d,!!f);
+    if (how==="manual" && active() && answerCanLeave()){
+      d=draftReview(d);
+      how=await reviewWindow(d,!!f);
+      if(how!=="drafts") return;
+    }
+    if (!active() || !["save","start","drafts"].includes(how) || !answerCanLeave()) return;
     label("Проверяю редакцию…");
-    const r=await apiRaw("remarks_review",{...args,step:"commit",stamp:d.stamp,
+    const drafts=how==="drafts";
+    const r=await apiRaw("remarks_review",{...args,step:drafts?"drafts":"commit",stamp:drafts?d.draft_stamp:d.stamp,
       archive:d.archive?"1":"0",extract:d.needs_ai?"1":"0"},blob);
     if(!active()) return;
     remarksPath=r.path;
     saved=true;
     label("Файл: "+r.name);
     if(how==="save") return toast("Ведомость сохранена. Поиск не запускался.");
+    if(drafts){
+      toast("Новых черновиков "+r.created.length+". Всего замечаний "+r.total+". Поиск не запускался.");
+      return await renderAnswers(r.created[0]);
+    }
     if (!answerCanLeave()) return;
     const result=await api("answers_ctl",{project,action:"start",remarks_path:r.path,launch:r.launch});
     if(!active()) return;
@@ -5376,7 +5412,12 @@ async function pollStates() {
       const t = a.total || 0, dn = a.done || 0;
       $("ansBar").style.width = (t ? Math.round(dn/t*100) : 0) + "%";
       const m = `[${a.status||"—"}] ${dn}/${t}` + (a.message ? ` · ${a.message}` : "");
-      $("ansMsg").textContent = m;
+      const state=$("ansMsg");
+      if(a.status==="running") state.dataset.manual="0";
+      if(state.dataset.manual==="1"){
+        $("ansBar").style.width="0%";
+        state.textContent="Ручная работа. Поиск по этой сверке не запускался.";
+      }else state.textContent = m;
       // перерисовать список ОДИН раз на переходе running→done (иначе цикл)
       if (a.status === "done" && window._ansWasRunning &&
           $("tab3").classList.contains("on")) { window._ansWasRunning = false; renderAnswers(); }

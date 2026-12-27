@@ -476,13 +476,15 @@ def api_remarks_review(q, body_bytes):
     from pmoos.pipeline.remark_review import review
     name = urllib.parse.unquote(q.get("name", ""))
     stamp = q.get("stamp", "")
-    if q.get("step") == "commit" and not stamp:
+    step = q.get("step", "")
+    if step in ("commit", "drafts") and not stamp:
         raise ValueError("Сначала откройте сверку ведомости.")
-    if q.get("step") != "commit":
+    if step not in ("commit", "drafts"):
         stamp = ""
     return review(q["project"], name, body_bytes, selected=q.get("selected", ""),
                   stamp=stamp, allow_archive=q.get("archive") == "1",
-                  allow_extract=q.get("extract") == "1")
+                  allow_extract=q.get("extract") == "1", drafts=step == "drafts",
+                  object_type=_ot(q["project"]))
 
 
 def api_answers_ctl(q, body):
@@ -758,7 +760,8 @@ def api_answers(q, body):
     from pmoos.pipeline.source_context import current_issues
     out = []
     with _ANSWERS_LOCK:
-        answers = (load_answers(q["project"]) or {}).get("answers", [])
+        stored = load_answers(q["project"]) or {}
+        answers = stored.get("answers", [])
         context = _answer_context(q["project"], answers)
     # v0.59c (ревизия R, apply): тексты томов для заглушек карточки — один раз на запрос и только если есть ответы без
     # списка перепроверки (у перепроверенных сущности берутся из unsupported_entities_shall)
@@ -793,6 +796,7 @@ def api_answers(q, body):
                "was_verified": bool(a.get("was_verified")),
                "staff_request": staff_request(a),
                "manual_input": manual(raw),
+               "manual_start": bool(raw.get("manual_start")),
                "edit_was_unverified": a.get("edit_was_unverified") or "",
                "oos_volume": label(a),
                "target_volumes": effective(a),
@@ -887,6 +891,7 @@ def api_answers(q, body):
                            for s in srcs]})
     meta = context[3]
     return {"answers": out, "project": q["project"],
+            "manual_review": bool(stored.get("manual_review")),
             "correction_warning": (meta.get("note") or "Перечень корректировки не прочитан.") if meta.get("broken") else ""}
 
 
@@ -1798,7 +1803,7 @@ def api_decide(q, body):
                 if bulk:
                     kept.append(n)
                     continue
-                raise ValueError(f"№{n}. До согласования нужно {reason}.")
+                raise ValueError(f"№{n}. До согласования нужно {reason.rstrip('.')}.")
             if st == "accepted" and (not bulk or status == "proposed"):
                 from pmoos.pipeline.source_context import current_issues
                 if issues := current_issues(a):
@@ -1823,6 +1828,9 @@ def api_decide(q, body):
                     if bulk:
                         kept.append(n)
                         continue
+                    if a.get("manual_start") and not a.get("sources") and a.get("flags_stale"):
+                        raise ValueError(f"№{n}. Нет подтверждённых источников. Загрузите исходные тома "
+                                         "и проверьте текст и место правки.")
                     raise ValueError(f"№{n}. Проверка не завершена. Исправьте ошибки и нажмите "
                                      "«Проверить размещение правок», затем сверьте ответ.")
                 if review_flags(a, any_status=True) and (bulk or (checked and body.get("confirm_flags") is not True)):
@@ -1839,7 +1847,7 @@ def api_decide(q, body):
     if kept:
         msg += f", оставлено на проверку {len(kept)} (есть пометки)"
     if skipped:
-        msg += f", без ответа ИИ — {len(skipped)}"
+        msg += f", без текста ответа или с заглушкой — {len(skipped)}"
     if decided:
         msg += f", уже решены экспертом (не тронуты) — {len(decided)}"
     if missing:
