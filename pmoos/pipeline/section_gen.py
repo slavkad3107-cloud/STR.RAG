@@ -8392,10 +8392,10 @@ def _partial_sig(target: str, indicators: str, units: list[dict], *, project: st
                  indicators_t: str, object_type: str, source_sig: str | None = None) -> str:
     import hashlib
     from .. import __version__
-    # 0.115 меняет только оформление уже готовых глав. Разрешаем продолжать
+    # 0.115 и 0.116 меняют только оформление уже готовых глав. Разрешаем продолжать
     # паузу 0.114, сохраняя проверку источников, структуры, показателей и подсказок.
     # Новые версии по умолчанию получают другой ключ.
-    data_version = "0.114.0" if __version__ == "0.115.0" else __version__
+    data_version = "0.114.0" if __version__ in ("0.115.0", "0.116.0") else __version__
     raw = "|".join([data_version, _GEN_REV, target, indicators, _SYS, _USER, _USER_PARTIAL]
                    + [f"{u['n']}:{u['title']}" for u in units])
     digest = hashlib.sha256(raw.encode("utf-8"))
@@ -9246,16 +9246,17 @@ def _add_marked(par, line: str) -> None:
 _CELL_MARK_RX = re.compile(r"◈|\((?:только ПК|показатель ПК|в томе \d)")
 
 
-def _set_cell(cell, text: str) -> None:
+def _set_cell(cell, text: str, *, fixed=False) -> None:
     from docx.enum.text import WD_COLOR_INDEX
+    from ..output.section_cells import write_plain_cell
     cell.text = ""
     par = cell.paragraphs[0]
     m = _CELL_MARK_RX.search(text or "")
     if not m:
-        par.add_run(text or "")
+        write_plain_cell(cell, par, text or "", fixed=fixed)
         return
     if m.start():
-        par.add_run(text[:m.start()])
+        write_plain_cell(cell, par, text[:m.start()], fixed=fixed)
     r = par.add_run(text[m.start():])
     r.font.highlight_color = WD_COLOR_INDEX.YELLOW
 
@@ -9329,17 +9330,23 @@ def _comparison_view(rows: list[list[str]]) -> tuple[list[list[str]], list[tuple
 
 def _add_table(doc, rows: list[list[str]]) -> None:
     from docx.oxml import OxmlElement
+    from ..output.section_cells import use_fixed_grid
 
     rows, notes = _comparison_view(rows)
     ncols = max(len(r) for r in rows)
     tbl = doc.add_table(rows=len(rows), cols=ncols)
+    fixed = use_fixed_grid(rows, tbl.columns[0].width.twips)
+    if fixed:
+        tbl.autofit = False
     try:
         tbl.style = "Table Grid"
     except Exception:  # noqa: BLE001
         pass
-    for i, row in enumerate(rows):
-        for j in range(ncols):
-            _set_cell(tbl.cell(i, j), row[j] if j < len(row) else "")
+    # До объединения шапки каждая ячейка встречается один раз. tbl.cell()
+    # внутри цикла каждый раз заново разворачивает сетку всей таблицы.
+    for dst, row in zip(tbl.rows, rows):
+        for j, cell in enumerate(dst.cells):
+            _set_cell(cell, row[j] if j < len(row) else "", fixed=fixed)
     # v0.62 (аудит, C-05): ИИ записал объединённую шапку тома в две строки («… | Выброс загрязняющего вещества |» и
     # «|  |  |  |  | г/с | т/год |»): в первой строке граф меньше — графа оставалась без заголовка (прогоны 8, 9: по 9
     # таблиц). Последняя ячейка шапки объединяется над подзаголовками, обе строки — шапка
