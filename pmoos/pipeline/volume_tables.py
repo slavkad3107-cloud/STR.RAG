@@ -253,8 +253,28 @@ def _w_class(s: str) -> str:
     return _ROMAN.get(s, s)
 
 
-def _w_values(lines: list[tuple], j: int, n_vals: int, limit: int = 4) -> tuple[list[str], int]:
+def _w_values(lines: list[tuple], j: int, n_vals: int, limit: int = 4, *, fee=False) -> tuple[list[str], int]:
     """До n_vals чисел подряд (по одному в строке или несколько в строке) с позиции j — ТЕКСТОМ, как в томе."""
+    if fee:
+        # Четыре отдельные графы из PDF имеют приоритет перед делением
+        # по пробелам внутри одной строки («5 170,0» — одна масса).
+        separate = []
+        for pos in range(j, min(len(lines), j + limit + 2)):
+            field = lines[pos][1].strip()
+            if not field:
+                continue
+            if not _F_VAL_RX.fullmatch(field):
+                break
+            separate.append(field)
+            if len(separate) == n_vals:
+                after = next((lines[i][1].strip() for i in range(pos + 1, min(len(lines), pos + 4))
+                              if lines[i][1].strip()), "")
+                if (_W_ROWNO_RX.match(field) and _W_NAME_START_RX.match(after)
+                        and not _F_TOTAL_RX.match(after) and not _F_SECTION_RX.match(after)):
+                    return separate[:-1], pos
+                if _F_VAL_RX.fullmatch(after) and not _W_ROWNO_RX.match(after):
+                    return separate[:-1], pos
+                return separate, pos + 1
     vals: list[str] = []
     k, seen = j, 0
     while k < len(lines) and len(vals) < n_vals and seen < limit:
@@ -266,9 +286,16 @@ def _w_values(lines: list[tuple], j: int, n_vals: int, limit: int = 4) -> tuple[
         if re.fullmatch(r"\d{1,3}", s):
             # целое без дробной части, а за ним наименование — это № следующей строки, а не количество
             nxt = next((lines[q][1].strip() for q in range(k + 1, min(len(lines), k + 4)) if lines[q][1].strip()), "")
-            if _W_NAME_START_RX.match(nxt):
+            if _W_NAME_START_RX.match(nxt) and not (fee and _F_TOTAL_RX.match(nxt)):
                 break
         if _W_NUM_RX.match(s) or _W_NUMS_RX.match(s):
+            if fee and len(vals) + len(s.split()) > n_vals:
+                # Последнее поле с пробелами между тысячами сохраняем целиком.
+                # Число из неоднозначной пары граф не выбираем.
+                if len(vals) == n_vals - 1 and _F_VAL_RX.fullmatch(s):
+                    vals.append(s)
+                    k += 1
+                break
             for tok in s.split():
                 if len(vals) < n_vals:
                     vals.append(tok)
@@ -537,8 +564,15 @@ _F_HEAD_OK_RX = re.compile(r"ставк", re.I)
 _F_HEAD_PAY_RX = re.compile(r"Платеж|Плата", re.I)
 _F_SECTION_RX = re.compile(r"^\s*Период\s+(?:реконструкци|строительств|эксплуатаци)\w*\b", re.I)
 _F_TOTAL_RX = re.compile(r"^\s*(?:ИТОГО|Итого|ВСЕГО|Всего)\b")
-_F_VAL_RX = re.compile(rf"^\s*({_W_NUM}|[-–—])\s*$")
-_F_TAIL_VAL_RX = re.compile(rf"[:\s]({_W_NUM})\s*$")
+_F_NUM = rf"(?:\d{{1,3}}(?:[ \u00a0\u202f]\d{{3}})+(?:[.,]\d+)?|{_W_NUM})"
+_F_VAL_RX = re.compile(rf"^\s*({_F_NUM}|[-–—])\s*$")
+_F_TAIL_VAL_RX = re.compile(rf"[:\s]({_F_NUM})\s*$")
+
+
+def _fee_numeric(value) -> bool:
+    return bool(re.fullmatch(_F_NUM, str(value).strip()))
+
+
 _F_HEAD_LINE_RX = re.compile(r"^(?:N|№|п\.?|п\.\s*п\.?)$|Наименовани|отходов$|Класс|опасност|Количеств|образующ|классам|"
                              r"ности|т/период|Мiотх|ставк|руб\.|Нiбл|Доп\.|фициент|гг\.|Платеж|размещени|пределах|"
                              r"установлен|ных\s+норма|тивов", re.I)
@@ -658,7 +692,7 @@ def parse_fee_tables(units: list[tuple]) -> list[dict]:
                     q += 1
                 if q < n and _W_CLASS_RX.match(lines[q][1]):
                     klass, q = _w_class(lines[q][1]), q + 1
-                vals, q2 = _w_values(lines, q, 4, limit=6)
+                vals, q2 = _w_values(lines, q, 4, limit=6, fee=True)
                 name = ue._dehyphen_join(parts)
                 if name and vals:
                     tab["items"].append({"type": "row", "no": mno.group(1), "name": name, "class": klass,
@@ -682,55 +716,46 @@ def parse_fee_tables(units: list[tuple]) -> list[dict]:
             _src_done(tab)
             _w_dropped_only(tab)
             # v0.62 (аудит, C-04): итоги платы, которые есть в томе рядом с таблицей, а в разобранной таблице их нет
-            if not any(it["type"] == "total" and _dec(it.get("value")) is not None for it in tab["items"]):
+            if not any(it["type"] == "total" and _fee_numeric(it.get("value")) for it in tab["items"]):
                 if units_tot is None:
                     units_tot = fee_totals(units)
                 p0, p1 = (tab["pages"][0], tab["pages"][-1] + 2) if tab["pages"] else (None, None)
                 tab["vol_totals"] = [x for x in units_tot if p0 is not None and x.get("page") is not None
                                      and p0 <= x["page"] <= p1]
-            tab["status"] = fee_status(tab)
-            tab["ok"] = tab["status"].startswith("сверено")
+            tab.update(_fee_check(tab))
             tables.append(tab)
         i = max(k, i + 1)
     return tables
 
 
-def fee_status(t: dict) -> str:
-    """Контроль разобранной таблицы платы: номера строк подряд, 4 значения у строки, итоги тома = сумме плат строк
-    (итог «за период» — всем строкам периода, прочий итог — строкам после предыдущего итога; «-» — ноль)."""
+def _fee_sequence(t: dict) -> str:
+    """Нумерация единого источника, до разбиения его на периоды."""
     rows = [it for it in t["items"] if it["type"] == "row"]
-    nos = [int(r["no"]) for r in rows if str(r.get("no", "")).isdigit()]
-    if nos and nos != list(range(nos[0], nos[0] + len(nos))):
+    nos = [int(str(r["no"])) for r in rows if re.fullmatch(r"[0-9]{1,9}", str(r.get("no", "")))]
+    if not rows or len(rows) != len(nos) or nos != list(range(nos[0], nos[0] + len(nos))):
         return "проверить: строки тома разобраны не все (номера строк не по порядку)"
-    why = _completeness_problem(t, rows, nos)          # v0.62 (аудит, C-04)
+    # Внутри вырезки допускается, например, начало с № 9. У всей таблицы
+    # нумерация уже проверена и первый номер сверяется с единицей.
+    if "_first_fee_no" in t:
+        if str(t["_first_fee_no"]) != str(nos[0]):
+            return "проверить: пропущена первая строка периода"
+        return t.get("_source_issue", "")
+    return _completeness_problem(t, rows, nos)
+
+
+def _fee_parse_issue(t: dict) -> str:
+    why = t.get("_source_issue") or _fee_sequence(t)
     if why:
         return why
-    short = [r["no"] for r in rows if len(r["vals"]) < 4]
+    rows = [it for it in t["items"] if it["type"] == "row"]
+    short = [r["no"] for r in rows if len(r.get("vals") or []) != 4]
     if short:
         return f"проверить: у строки № {short[0]} разобраны не все значения (масса, ставка, коэффициент, плата)"
-    since: list = []
-    for it in t["items"]:
-        if it["type"] == "row":
-            since.append(it)
-            continue
-        if it["type"] != "total":
-            continue
-        tv = _dec(it.get("value"))
-        if tv is None:
-            since = []
-            continue
-        sel = [r for r in rows if r.get("period") == it.get("period")] if re.search(r"за\s+период", it["label"], re.I) \
-            else since
-        vs = [v for v in (_dec(r["vals"][3]) for r in sel) if v is not None]
-        if not vs or not _sum_ok(vs, tv):
-            s = sum(vs, Decimal(0))
-            return (f"проверить: сумма плат строк ({ue._num_text(format(s, 'f'))} руб.) ≠ «{_clip_label(it['label'])}» "
-                    f"тома ({it['value']})")
-        since = []
-    tots = [it for it in t["items"] if it["type"] == "total" and _dec(it.get("value")) is not None]
-    if not tots:
-        # v0.62 (аудит, C-04): итоги платы тома есть рядом с таблицей, но с ней не прочитаны — строки разобраны не все или
-        # таблица оборвалась; итогов нет вовсе — сверить нечем (раньше в обоих случаях «сверено: строк N; итогов в томе нет»)
+    if t.get("address_issue"):
+        return "проверить: адрес источника противоречив. Сверьте таблицу с оригиналом и обновите индекс"
+    if t.get("read_error"):
+        return "проверить: при чтении страниц таблицы была ошибка. Сверьте строки с оригиналом"
+    if not any(it["type"] == "total" and _fee_numeric(it.get("value")) for it in t["items"]):
         vt_ = t.get("vol_totals") or []
         if vt_:
             x = vt_[-1]
@@ -738,12 +763,55 @@ def fee_status(t: dict) -> str:
                     f"прочитан — строки таблицы разобраны не все или таблица оборвалась после строки № "
                     f"{rows[-1]['no'] if rows else '—'}; сверьте таблицу с томом")
         return (f"проверить: {NO_TOTALS_WORDS} (разобрано строк {len(rows)}) — сверьте с томом, особенно последние строки")
-    return f"сверено: строк {len(rows)}, итоги тома = сумме плат строк"
+    return ""
+
+
+def _fee_check(t: dict) -> dict:
+    from .fee_review import review
+
+    problem = _fee_parse_issue(t)
+    check = review(t["items"])
+    if problem:
+        status = problem
+    elif check["issues"]:
+        status = "проверить: " + check["issues"][0]["message"]
+    else:
+        count = sum(it["type"] == "row" for it in t["items"])
+        status = f"сверено: строк {count}, итоги тома = сумме плат строк"
+    return dict(status=status, ok=not problem and not check["issues"],
+                fee_review=check, fee_parse_issue=problem)
+
+
+def fee_status(t: dict) -> str:
+    """Проверить структуру, видимые множители и суммы напечатанных платежей."""
+    return _fee_check(t)["status"]
 
 
 def _clip_label(s: str, n: int = 60) -> str:
     s = re.sub(r"\s+", " ", s or "").strip()
     return s if len(s) <= n else s[:n - 1].rstrip() + "…"
+
+
+def _fee_bad_sources(chunks, file):
+    failed, conflict, available = set(), set(), set()
+    pdf = file.lower().endswith(".pdf")
+    for c in chunks:
+        if c.get("file") != file:
+            continue
+        page = ue._page_no(c)
+        if pdf and page and str(c.get("text") or "").strip():
+            available.add(page)
+        if c.get("error"):
+            failed.add(page)
+        if c.get("source_conflict"):
+            conflict.add(page)
+        if pdf:
+            location = re.match(r"\s*стр\.?\s*(\d{1,8})\b", str(c.get("loc") or ""), re.I)
+            if location and c.get("page_number") is not None:
+                loc = int(location[1])
+                if str(loc) != str(c["page_number"]):
+                    conflict.update((page, loc))
+    return failed, conflict, available
 
 
 def fee_tables(chunks: list[dict], pk_file: dict[str, str],
@@ -757,12 +825,33 @@ def fee_tables(chunks: list[dict], pk_file: dict[str, str],
         by_file = ue.stitch_chunks([c for c in chunks if c.get("file") in files])
     out: dict[tuple[str, str], list[dict]] = {}
     for pk, f in pk_file.items():
+        bad_pages, conflicts, available = _fee_bad_sources(chunks, f)
         for t in parse_fee_tables(by_file.get(f) or []):
             pers = list(dict.fromkeys(it.get("period", PER_U) for it in t["items"] if it["type"] == "row"))
+            sequence = _fee_sequence(t)
+            if any(it["type"] == "total" and it.get("period") not in pers for it in t["items"]):
+                sequence = sequence or "проверить: период итога не соответствует периоду строк"
             for per in pers:
                 items = [it for it in t["items"] if it.get("period") == per]
                 part = dict(t, kind="fee", pk=pk, file=f, period_key=per, items=items,
                             pages=sorted({it["page"] for it in items if it.get("page") is not None}))
+                if len(pers) > 1:
+                    part["_first_fee_no"] = next(it["no"] for it in items if it["type"] == "row")
+                    part["vol_totals"] = [x for x in t.get("vol_totals", []) if _f_period(x["label"]) == per]
+                if sequence:
+                    part["_source_issue"] = sequence
+                pages = part["pages"]
+                if pages and f.lower().endswith(".pdf") and pages[-1] > pages[0] + 1:
+                    interior = sum(pages[0] < p < pages[-1] for p in available)
+                    if interior < pages[-1] - pages[0] - 1:
+                        part["read_error"] = True
+                for field, errors in (("read_error", bad_pages), ("address_issue", conflicts)):
+                    if None in errors or t.get("page") in errors or (
+                            pages and any(pages[0] <= p <= pages[-1] for p in errors if p is not None)):
+                        part[field] = True
+                if part.get("address_issue"):
+                    part["pages"] = []
+                part.update(_fee_check(part))
                 out.setdefault((pk, per), []).append(part)
     return out
 
@@ -796,7 +885,7 @@ def fee_totals(units: list[tuple]) -> list[dict]:
                 break
             parts.append(u)
         label = re.sub(r"\s+", " ", ue._dehyphen_join(parts)).strip()
-        if val and _dec(val) is not None and _FEE_TOTAL_LINE_RX.match(label) and re.search(r"отход|период", label, re.I):
+        if val and _fee_numeric(val) and _FEE_TOTAL_LINE_RX.match(label) and re.search(r"отход|период", label, re.I):
             out.append({"label": label, "value": val, "page": lines[i][0]})
         i = max(q, i + 1)
     return out
@@ -1080,10 +1169,20 @@ def waste_md(t: dict, num: str) -> str:
 def fee_md(t: dict, num: str) -> str:
     """Таблица платы за размещение отходов тома (v0.58): строки-разделы, строки и итоги — как в томе, на своих местах;
     числа — текстом, как в томе (программа плату не пересчитывает)."""
-    out = [caption(t, num), "",
+    out = []
+    review = t.get("fee_review") or {}
+    for issue in review.get("issues", []):
+        if issue["kind"] == "no_total" and t.get("fee_parse_issue"):
+            continue
+        where = f", стр. {issue['page']}" if issue.get("page") and not t.get("address_issue") else ""
+        src = f"табл. {t['table_no']}" if t.get("table_no") else "таблица платы"
+        out.append(f"◈ ПРОВЕРИТЬ: плата за отходы, {src} [{t['file']}{where}], {issue['message']}.")
+    if out:
+        out.append("")
+    out.extend([caption(t, num), "",
            "| № п.п. | Наименование отходов | Класс опасности | Количество, т/период | Ставка платы, руб./т | "
            "Доп. коэффициент | Плата, руб./период |",
-           "| --- | --- | --- | --- | --- | --- | --- |"]
+           "| --- | --- | --- | --- | --- | --- | --- |"])
     for it in t["items"]:
         if it["type"] == "section":
             out.append(f"|  | {_cell(it['text'])} |  |  |  |  |  |")

@@ -5879,6 +5879,8 @@ def _vt_missing(p: dict, vt, pk: str, pers: list[str], ai: bool) -> list[str]:
     tail = " Таблица ИИ не приводится: её значения не сверены с таблицей тома." if ai else ""
     what = _VT_KIND_WORDS[kind]
     if not miss:
+        if have and note and kind == "fee":
+            return [f"◈ ПРОВЕРИТЬ: плата за отходы, {who} — {note}"]
         if have or not ai:
             return []
         perw = ({PER_C: ", период строительства", PER_O: ", период эксплуатации"}.get(pers[0], "")
@@ -5929,7 +5931,10 @@ def _vt_fill(text: str, plan: dict | None, vt, n: str, info: dict | None = None)
                 for t in vt.tables(p["kind"], pk, per):
                     k += 1
                     num = f"{n}.{k}"
-                    if not t.get("ok"):
+                    if t.get("address_issue") or t.get("read_error"):
+                        parts.append(f"◈ ПРОВЕРИТЬ: плата за отходы [{t['file']}]. "
+                                     f"{t['status'].removeprefix('проверить: ').capitalize()}.")
+                    elif not t.get("ok") and (not t.get("fee_review") or t.get("fee_parse_issue")):
                         why = "; ".join(t.get("problems") or []) or t.get("status", "")
                         pg = ", ".join(str(x) for x in (t.get("pages") or []))
                         # v0.62 (аудит, C-04): таблица без итогов в томе — разобрана, но полноту проверить нечем
@@ -5941,6 +5946,8 @@ def _vt_fill(text: str, plan: dict | None, vt, n: str, info: dict | None = None)
                     placed.append({"num": num, "kind": p["kind"], "pk": pk, "period": per, "file": t["file"],
                                    "src_table": t.get("table_no", ""),
                                    "pages": t.get("pages") or [], "year": t.get("year", ""), "ok": bool(t.get("ok"))})
+                    if t.get("fee_review"):
+                        placed[-1].update(fee_review=t["fee_review"], status=t.get("status", ""))
             ms = _vt_missing(p, vt, pk, pers, pk in ai_pks)
             parts += ms
             missing.extend(ms)
@@ -8122,7 +8129,9 @@ _REFUSAL_RX = re.compile(
     r"(?:извините|к сожалению|прошу прощения)[^\n]{0,60}?(?:не могу|не в состоянии|не имею возможности)"
     r"|\bI(?:'m| am) (?:sorry|unable)\b|\bas an AI\b|\bI can(?:not|'t)\b"
     r"|надеюсь,? (?:это|мой ответ) поможет|дайте (?:мне )?знать|с радостью помогу|вот подраздел,? который", re.I)
-NO_REFS_MARK = "◈ ПРОВЕРИТЬ: в подразделе нет ни одной ссылки на исходные данные — сверьте каждое утверждение с документами проекта."
+_SECTION_NO_REFS = "◈ ПРОВЕРИТЬ: в подразделе нет ни одной ссылки на исходные данные — сверьте каждое утверждение с документами проекта."
+NO_REFS_MARK = ("◈ ПРОВЕРИТЬ: в ответе ИИ нет ни одной ссылки на исходные данные. "
+                "Сверьте утверждения с документами проекта.")
 
 
 def _repeats(lines: list[str]) -> str:
@@ -8199,7 +8208,7 @@ def mark_no_refs(text: str, ai_text: str | None = None) -> str:
     body = [u for u in (_unmark(ln) for ln in (src or "").splitlines()) if u.strip()]
     if not body or any(_REF_RX.search(ln) for ln in body):
         return text
-    return NO_REFS_MARK + "\n" + text
+    return (_SECTION_NO_REFS if ai_text is None else NO_REFS_MARK) + "\n" + text
 
 # ───────────── обрыв ответа ИИ (Т8, Н8: таблица 5.4.2 кончалась строкой «| ПК 3 | У |» при max_tokens = 3 500) ─────────────
 _GEN_TOKENS = 3500               # длина ответа ИИ на подраздел (как было)
@@ -8389,13 +8398,16 @@ def _source_signature(project: str) -> str:
 
 
 def _partial_sig(target: str, indicators: str, units: list[dict], *, project: str,
-                 indicators_t: str, object_type: str, source_sig: str | None = None) -> str:
+                 indicators_t: str, object_type: str, source_sig: str | None = None,
+                 previous_layout: bool = False) -> str:
     import hashlib
     from .. import __version__
     # 0.115 и 0.116 меняют только оформление уже готовых глав. Разрешаем продолжать
     # паузу 0.114, сохраняя проверку источников, структуры, показателей и подсказок.
     # Новые версии по умолчанию получают другой ключ.
     data_version = "0.114.0" if __version__ in ("0.115.0", "0.116.0") else __version__
+    if previous_layout and __version__ == "0.117.0":
+        data_version = "0.114.0"
     raw = "|".join([data_version, _GEN_REV, target, indicators, _SYS, _USER, _USER_PARTIAL]
                    + [f"{u['n']}:{u['title']}" for u in units])
     digest = hashlib.sha256(raw.encode("utf-8"))
@@ -8403,6 +8415,85 @@ def _partial_sig(target: str, indicators: str, units: list[dict], *, project: st
     # При смене редакции или состава индекса прежний результат уже не проверен.
     digest.update((source_sig or _source_signature(project)).encode())
     return digest.hexdigest()
+
+
+def _backup_fee_pause(project, *, except_sig=None):
+    """Сохранить прежние главы до смены формата, редакции или повтора поиска."""
+    import hashlib
+
+    for source in (_partial_path(project), _reserve_path(project)):
+        try:
+            data = source.read_bytes()
+        except FileNotFoundError:
+            continue
+        try:
+            obj = json.loads(data)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict) or not obj.get("units") or (except_sig and obj.get("sig") == except_sig):
+            continue
+        suffix = hashlib.sha256(data).hexdigest()[:16]
+        dest = source.with_name(f"section_gen_partial.before-fees-{suffix}.json")
+        try:
+            try:
+                with dest.open("xb") as file:
+                    file.write(data)
+            except FileExistsError:
+                pass
+            if dest.read_bytes() != data:
+                raise OSError("Копия не совпала")
+        except OSError as exc:
+            raise RuntimeError("Не удалось сохранить прежнюю главу с расчётом платы. "
+                               "Проверьте доступ к папке проекта.") from exc
+        print(f"[gen] Исходное сохранение до проверки платы — {dest}", flush=True)
+
+
+def _resume_units(project, sig, target, indicators, units, *, volumes=None, **inputs):
+    """Перед повтором поиска пробуем сверить готовые таблицы на месте."""
+    from .. import __version__
+    from .fee_review import refresh_saved
+
+    cached = _load_partial(project, sig)
+    _backup_fee_pause(project, except_sig=sig)
+    original = sig
+    if not cached and __version__ == "0.117.0":
+        original = _partial_sig(target, indicators, units, project=project, previous_layout=True, **inputs)
+        cached = _load_partial(project, original)
+    backed_up = original != sig
+    for unit in units:
+        key = str(unit["n"])
+        if key not in cached:
+            continue
+        saved = cached[key]
+        tables = saved.get("vtables") or []
+        prior = original != sig
+        possible_fee = (key == "10.2" or _VT_FEE_CH_RX.search(unit.get("title") or ""))
+        actual_fee = (not isinstance(tables, list) or
+                      any(isinstance(t, dict) and t.get("kind") == "fee" for t in tables)
+                      or "— Плата за размещение отходов," in str(saved.get("text") or ""))
+        if not actual_fee and not (prior and possible_fee):
+            continue
+        checked = refresh_saved(saved, volumes)
+        if not backed_up and not checked:
+            _backup_fee_pause(project)
+            backed_up = True
+        if checked:
+            if prior:
+                # Перед пометкой об ответе иногда стоит пометка о существующем томе.
+                lines = checked["text"].split("\n")
+                for i, line in enumerate(lines):
+                    if line == _SECTION_NO_REFS:
+                        lines[i] = NO_REFS_MARK
+                        break
+                    if line.strip() and not line.startswith("◈"):
+                        break
+                checked["text"] = "\n".join(lines)
+            cached[key] = checked
+            print(f"[gen] Подраздел {key} — плата сверена повторно без обращения к ИИ.", flush=True)
+        else:
+            cached.pop(key)
+            print(f"[gen] Подраздел {key} — повторный поиск из-за изменения таблицы платы.", flush=True)
+    return cached
 
 
 def _load_partial(project: str, sig: str) -> dict[str, dict]:
@@ -8505,6 +8596,7 @@ def _ai_who(cfg) -> tuple[str, str]:
 
 
 _MARK_KINDS = (
+    ("плата за отходы", r"(?<![«\"])◈ ПРОВЕРИТЬ: плата за отходы\b"),
     ("ВНЕСТИ", r"(?<![«\"])◈ ВНЕСТИ"),        # v0.59: упоминание в кавычках («помечено «◈ ВНЕСТИ»») — не пометка
     ("обрыв", r"◈ ОБРЫВ"),
     ("источник", re.escape(_CHECK_FILE)),
@@ -8605,7 +8697,6 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
     # и при повторном запуске с теми же показателями берутся оттуда
     sig = _partial_sig(target, indicators, units, project=project, indicators_t=indicators_t,
                        object_type=object_type, source_sig=source_sig)
-    cached = _load_partial(project, sig)
     pk_vals = pk_only_values(project)
     # сверка значений со страницами базы (Т8, Б-Т8-4): корпус поиска и пусковые комплексы объекта
     try:
@@ -8641,7 +8732,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                           if not t.get("ok"))
                 print(f"[gen] таблицы томов ООС ({', '.join(sorted(pk_file.values()))}): выбросов {n_e}, отходов {n_w}"
                       f", платы за отходы {n_f}"
-                      + (f", разобраны не полностью {bad}" if bad else "") + (f"; сбой: {vtab.error}" if vtab.error else "")
+                      + (f", требуют проверки {bad}" if bad else "") + (f"; сбой: {vtab.error}" if vtab.error else "")
                       + f"; {time.time() - t_vt:.1f} с", flush=True)
                 for (_k, _pk), _note in sorted((getattr(vtab, "notes", None) or {}).items()):
                     print(f"[gen] ВНИМАНИЕ, ПК {_pk}: {_note}", flush=True)     # v0.63: том DOCX без таблиц программы
@@ -8649,6 +8740,8 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             print(f"[gen] таблицы томов ООС не собраны ({str(e)[:160]})", flush=True)
             vtab = None
 
+    cached = _resume_units(project, sig, target, indicators, units, volumes=vtab, indicators_t=indicators_t,
+                           object_type=object_type, source_sig=source_sig)
     prov0, model0 = _ai_who(cfg)
     log_u: dict = {}                          # журнал текущего подраздела: обращения к ИИ, кто ответил, повтор
     alt_on = {"provider": ""}                 # другая модель для пустого подраздела (v0.57)
