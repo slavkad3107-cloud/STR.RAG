@@ -5564,11 +5564,11 @@ def _title_pk_of(pages: dict[int, str]) -> tuple[str | None, int | None]:
     return None, None
 
 
-def detect_pk_scheme(project: str) -> dict:
+def detect_pk_scheme(project: str, *, title_pages=None) -> dict:
     """ПК томов проекта по титулам: {"volumes": {том: ПК}, "files": {файл: [ПК, стр.]}, "conflicts": [тома, у файлов
     которых титулы называют разные ПК — у них ПК нет], "checked": были ли в кэше первые страницы томов}."""
     try:
-        pages = (_project_corpus(project).get("pages") or {}) if project else {}
+        pages = title_pages if title_pages is not None else ((_project_corpus(project).get("pages") or {}) if project else {})
     except Exception as e:  # noqa: BLE001
         print(f"[pk] кэш страниц проекта не прочитан: {e}", flush=True)
         pages = {}
@@ -5616,7 +5616,7 @@ def temporary_pk_scheme():
         _PK_TL.project = project
 
 
-def pk_scheme(project: str | None) -> dict:
+def pk_scheme(project: str | None, *, title_pages=None) -> dict:
     """Схема ПК проекта (см. выше): {"mode": "auto" | "none", "volumes": {том: ПК}, "detected": {...}, "manual": {...},
     "note": строка для журнала и предпросмотра («» — ПК есть), "problem": что не так с pk_scheme.json («» — всё в
     порядке)}. Итог по титулам записывается в pk_scheme.json (ручные поля сохраняются)."""
@@ -5656,7 +5656,7 @@ def pk_scheme(project: str | None) -> dict:
         else:
             mode = _PK_MODES[raw]
             manual = {str(k).strip(): _pk_norm(v) for k, v in man.items()}
-    det = detect_pk_scheme(project)
+    det = detect_pk_scheme(project) if title_pages is None else detect_pk_scheme(project, title_pages=title_pages)
     vols = dict(det.get("volumes") or {})
     for k, v in manual.items():
         if v:

@@ -1,4 +1,4 @@
-"""Повторный поиск по адресной дозагрузке. Варианты ИИ не редактируют рабочие ответы."""
+"""Повторный поиск по адресной дозагрузке или выбору замечаний. Варианты хранятся отдельно."""
 from __future__ import annotations
 
 import hashlib
@@ -112,21 +112,34 @@ def start(project, body, object_type):
         raise ValueError("Обновите список и выберите замечания для повторного поиска.")
     if B.answers_running(project):
         raise ValueError("Сейчас уже идёт поиск ответов.")
-    # Первый вызов может создать схему по титульным листам. Закрепляем уже эту редакцию.
-    from .volumes import use_project
-    use_project(project)
+    if body.get("mode") not in (None, "project") or ("selection" in body and not body.get("mode")):
+        raise ValueError(STALE)
+    chosen = body.get("mode") == "project"
+    if chosen:
+        from . import project_search
+        data = B.load_answers(project) or {}
+        if project_search.selection(project, data) != body.get("selection"):
+            raise ValueError(STALE)
+    else:
+        # Прежний режим создаёт схему по титулам до привязки запроса.
+        from .volumes import use_project
+        use_project(project)
     data = B.load_answers(project) or {}
     files = inventory(project)
     job = dict(project=project, id=uuid.uuid4().hex, at=datetime.now().astimezone().isoformat(),
                items={}, context=_context(project, data), object_type=object_type)
+    if chosen:
+        job["selection"] = body["selection"]
     for n in nums:
         current = _answer(data, n)
         if revision(current, files.get(n, [])) != revisions.get(n):
             raise ValueError(STALE)
-        docs = verified_files(project, n)
-        if not docs:
+        docs = verified_files(project, n, allow_empty=True) if chosen else verified_files(project, n)
+        if not docs and not chosen:
             raise ValueError(f"Нет проиндексированных документов для №{n}.")
         job["items"][n] = dict(before=current, docs=docs, state="pending")
+    if chosen:
+        project_search.Corpus(project, data, job["selection"])
     _save(project, job)
     try:
         pid = B.start_answers_background(project, object_type=object_type, reask=job["id"])
@@ -140,7 +153,7 @@ def start(project, body, object_type):
     return dict(ok=True, marked=len(nums), job=job["id"], pid=pid)
 
 
-def _check(project, job, number, item, data, *, restoring=False):
+def _check(project, job, number, item, data, *, restoring=False, corpus=None):
     current = _answer(data, number)
     if restoring:
         # Возвращаем именно сохранённую ручную редакцию как непроверенный черновик.
@@ -152,7 +165,16 @@ def _check(project, job, number, item, data, *, restoring=False):
         return current
     if _context(project, data) != job["context"] or current != item["before"]:
         raise ValueError(STALE)
-    if verified_files(project, number) != item["docs"]:
+    if "selection" in job:
+        from . import project_search
+        if corpus is None:
+            project_search.Corpus(project, data, job["selection"])
+        else:
+            corpus.check(data)
+        docs = verified_files(project, number, allow_empty=True)
+    else:
+        docs = verified_files(project, number)
+    if docs != item["docs"]:
         raise ValueError(STALE)
     return current
 
@@ -171,11 +193,18 @@ def _validate(number, item, candidate):
 
 def run(project, key, *, engine=B, cfg=None):
     """Отдельный путь без слияния с answers.json, в том числе при остановке и ошибке."""
-    from .volumes import use_project
+    from .volumes import use_project, temporary_pk_scheme
     from ..projects import require_no_leftover
     require_no_leftover(project)
-    use_project(project)
     job = _read(project, key)
+    if "selection" in job:
+        with temporary_pk_scheme():
+            return _generate(project, job, engine, cfg)
+    use_project(project)
+    return _generate(project, job, engine, cfg)
+
+
+def _generate(project, job, engine, cfg):
     cfg = cfg or engine.load_config()
     obj = job["object_type"]
     codes = engine.source_section_codes(obj, cfg.get("target_section", "OOS") or "OOS")
@@ -183,22 +212,38 @@ def run(project, key, *, engine=B, cfg=None):
     if not total or any(item["state"] != "pending" for item in job["items"].values()):
         raise ValueError("Этот повторный поиск уже выполнялся.")
     complete = done = 0
+    corpus = None
+    place = "«Ответы» → «Поиск по выбранным»" if "selection" in job else "«Загрузка»"
     for number, item in job["items"].items():
         if engine._ans_stop_requested(project):
             engine._ans_progress(project, total, done, "Повторный поиск остановлен. Готовые варианты "
-                                 "сохранены на вкладке «Загрузка». Текущие ответы не изменились.", "paused")
+                                 f"сохранены в {place}. Текущие ответы не изменились.", "paused")
             return
         engine._ans_progress(project, total, done, f"Повторный поиск по замечанию №{number}…")
         try:
-            old = _check(project, job, number, item, engine.load_answers(project) or {})
+            data = engine.load_answers(project) or {}
+            options = {}
+            if "selection" in job:
+                from . import project_search
+                if corpus is None:
+                    corpus = project_search.Corpus(project, data, job["selection"])
+                    from . import volumes
+                    volumes.pk_scheme(project, title_pages=corpus.titles)
+                    volumes.use_project(project)
+
+                def check_before_send():
+                    _check(project, job, number, item, engine.load_answers(project) or {}, corpus=corpus)
+
+                options = dict(checked_corpus=corpus, before_send=check_before_send)
+            old = _check(project, job, number, item, data, corpus=corpus)
             remark = engine.Remark(number, old["remark"], old.get("category") or "", old.get("source_hint") or "")
             result = engine._answer_pack(project, cfg, obj, [remark], codes, None,
-                                         required_supplements=set(item["docs"]))
+                                         required_supplements=set(item["docs"]), **options)
             if len(result) != 1:
                 raise ValueError("Не получен однозначный ответ на замечание.")
             candidate = result[0]
             _validate(number, item, candidate)
-            _check(project, job, number, item, engine.load_answers(project) or {})
+            _check(project, job, number, item, engine.load_answers(project) or {}, corpus=corpus)
             item.update(state="ready", candidate=candidate)
             complete += 1
         except ValueError as exc:
@@ -208,7 +253,7 @@ def run(project, key, *, engine=B, cfg=None):
             item.update(state="failed", message="Ошибка при повторном поиске. Проверьте индекс и подключение к ИИ.")
         _save(project, job)
         done += 1
-    engine._ans_progress(project, total, done, f"Готово вариантов {complete} из {total}. Откройте «Загрузка» "
+    engine._ans_progress(project, total, done, f"Готово вариантов {complete} из {total}. Откройте {place} "
                          "для сравнения и выбора вручную.", "done" if complete == total else "partial")
 
 
@@ -306,7 +351,8 @@ def review(project, body):
     if not restoring and latest_job.get("job") != job["id"]:
         raise ValueError(STALE)
     new = _draft(item, restoring)
-    stamp = _digest([job["id"], number, item, active])
+    from .input_recovery import scope
+    stamp = _digest([scope(project), job["id"], number, item, active])
     try:
         _check(project, job, number, item, data, restoring=restoring)
         if restoring and active.get("reask_stamp") != _content_stamp(active):

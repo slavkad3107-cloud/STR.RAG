@@ -102,11 +102,13 @@ def _superseded(path, number, names):
     return obsolete
 
 
-def _selection(project, number, paths):
+def _selection(project, number, paths, *, allow_empty=False):
     indexed = _indexed(project, number)
     found = set(inventory(project).get(number, []))
     names = found.union(indexed)
     if not names:
+        if allow_empty:
+            return {}
         raise ValueError(f"Нет догруженных файлов для замечания №{number}. Добавьте документ в карточке.")
     inactive = _superseded(paths["versions"], number, names)
     selected = {}
@@ -157,12 +159,12 @@ def _attributes(path):
     return info.st_size, info.st_mtime_ns, info.st_ino
 
 
-def verified_files(project: str, number: str) -> dict[str, str]:
+def verified_files(project: str, number: str, *, allow_empty=False) -> dict[str, str]:
     """Вернуть точные ключи индекса и SHA-256 исходных байтов. Частичный набор недопустим."""
     if not supplement_prefix(number):
         raise ValueError("Укажите номер замечания для проверки догрузки.")
     paths = project_paths(project)
-    selected = _selection(project, number, paths)
+    selected = _selection(project, number, paths, allow_empty=allow_empty)
     stamps = {}
     for rel, expected in selected.items():
         # Имя уже найдено в uploads. В качестве ключа поиска оставляем написание из индекса.
@@ -174,7 +176,7 @@ def verified_files(project: str, number: str) -> dict[str, str]:
         if digest != expected:
             raise ValueError(f"Файл «{rel}» изменился после индексации. Загрузите верную редакцию "
                              "или повторите индексацию.")
-    if (selected != _selection(project, number, paths)
+    if (selected != _selection(project, number, paths, allow_empty=allow_empty)
             or any(_attributes(path) != stamp for path, stamp in stamps.items())):
         raise ValueError("Во время проверки изменились файлы или выбор редакций. Повторите запрос.")
     return selected

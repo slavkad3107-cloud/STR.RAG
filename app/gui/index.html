@@ -326,6 +326,11 @@ dialog.remReview{color:#193545;border:1px solid var(--line);border-radius:14px;w
 .remReview mark{color:#7b2c09;background:#ffd8bd;font-weight:700;padding:1px 2px}
 .remReview mark.added{background:#b4edda;color:#095a42}
 .remReview input[type=search]{min-width:0;flex:1}.remReview label{display:block;color:#873606}
+.remReview .askRow{padding:10px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.remReview .askRow label{color:inherit;display:flex;align-items:baseline;gap:8px;cursor:pointer}
+.askRow label b{white-space:nowrap;color:var(--b)}.askRow label input{flex-shrink:0}
+.askRow .msg,.askRow .warn{margin:5px 0 0 24px}.askRow button{margin:5px 0 0 24px}
+.remReview .askRow:has(:checked){background:#e6f4f3}
 @media(max-height:610px){.remReview[open]{display:block}.remReview .remRows{max-height:50vh}}
 dialog.oldAnswers{width:min(1140px,96vw);height:90vh}
 .oldAnswers .remTop .row{justify-content:space-between;margin:5px 0}
@@ -826,7 +831,7 @@ function reaskText(a) {
     ${[...(a.context_gaps||[]),...(a.source_issues||[])].map(t=>`<p class="warn">${esc(t)}</p>`).join("")}
     <details><summary>Источники · ${sources.length}</summary><ol>${sources.join("")}</ol></details>`;
 }
-async function showReask(it,project) {
+async function showReask(it,project,parent) {
   const number=String(it.number), job=it.proposal.job;
   const epoch=window._ansEpoch;
   let saving=false;
@@ -846,7 +851,7 @@ async function showReask(it,project) {
     const d=await api("reask",{project,job,number,action:"inspect"});
     if(!current()) return;
     area.innerHTML=`<h2>Замечание №${esc(number)}</h2><p>${esc(d.remark)}</p>
-      <b>Документы в запросе</b><p>${esc(d.files.join("\n"))}</p>
+      <b>${d.files.length?"Дополнительные документы в запросе":"Поиск по документам проекта"}</b><p>${esc(d.files.join("\n"))}</p>
       <div class="issueDiff"><section class="issuePart"><h3>Текущий ответ</h3>${reaskText(d.current)}</section>
       <section class="issuePart"><h3>${d.restore?"Прежняя редакция":"Предложение ИИ"}</h3>${reaskText(d.option)}</section></div>
       <p class="warn">${esc(d.problem||"Выбор сохранит текущую редакцию в истории и заменит ответ черновиком. Прежние подтверждения и размещение будут сняты. Заново проверьте источники, числа и адреса правок.")}</p>
@@ -865,6 +870,7 @@ async function showReask(it,project) {
         await api("reask",{project,job,number,action:d.restore?"restore":"choose",revision:d.revision});
         if(!current()) return;
         dlg.close();
+        if(parent?.open)parent.close();
         if(!answerCanLeave()) return;
         resetAnswerView();
         toast("Сохранён черновик. Проверьте ответ перед принятием.");
@@ -876,6 +882,103 @@ async function showReask(it,project) {
   } catch(e){if(current())area.textContent=e.message;}
 }
 
+
+async function openProjectSearch(){
+  if(!P || !answerCanLeave())return;
+  const project=P, epoch=window._ansEpoch, dlg=document.createElement("dialog");
+  dlg.className="remReview";
+  dlg.setAttribute("aria-label","Поиск по выбранным замечаниям");
+  dlg.innerHTML=`<div class="remTop"><div class="row"><h2>Поиск по выбранным</h2>
+    <button class="sec" type="button" data-close>Закрыть</button></div>
+    <p>${esc(project)} · Варианты ИИ хранятся отдельно. Заменить ответ можно только после сравнения.</p>
+    <div class="row"><input type="search" data-find aria-label="Номер или текст замечания" placeholder="Номер или текст замечания">
+    <label><input data-ready type="checkbox"> Для сравнения</label></div></div>
+    <div class="remRows" data-results>Сверяю состав проекта…</div>
+    <div class="remFoot"><div data-note class="warn" role="alert"></div>
+    Поиск использует индекс проекта и прикреплённые документы. При облачной модели вопрос и фрагменты документов передаются провайдеру.
+    <div class="row"><button class="act" data-start disabled>Найти варианты</button>
+    <button class="sec" data-clear disabled>Снять выбор</button>
+    <span data-count role="status"></span></div></div>`;
+  const get=key=>dlg.querySelector("[data-"+key+"]");
+  const close=get("close"), find=get("find"), only=get("ready"), list=get("results");
+  const run=get("start"), clear=get("clear"), count=get("count"), note=get("note");
+  const current=()=>dlg.open && P===project && epoch===window._ansEpoch;
+  let busy=false;
+  close.onclick=()=>{if(!busy)dlg.close();};
+  dlg.oncancel=e=>{if(busy)e.preventDefault();};
+  dlg.onclose=()=>dlg.remove();
+  document.body.appendChild(dlg);
+  dlg.showModal();
+  try{
+    const data=await api("missing_docs",undefined,{selection:"1"});
+    if(!current()){dlg.close();return;}
+    if(!data.selection)throw new Error("Обновите программу и повторите выбор.");
+    const items=data.items;
+    const states={proposed:"предложен",draft:"черновик",accepted:"принят",edited:"правка",rejected:"отклонён"};
+    const results={pending:"Идёт поиск",ready:"Вариант готов",failed:"Не получен ответ",stale:"Карточка изменилась",
+                   stopped:"Запрос прерван",chosen:"Выбран черновик",restored:"Прежний текст возвращён"};
+    const compare=it=>["ready","chosen","stale"].includes(it.proposal?.state);
+    list.innerHTML=items.map((it,i)=>{
+      const p=it.proposal;
+      return `<div class="askRow" data-row="${i}"><label><input type="checkbox" data-mark="${i}" ${data.running?"disabled":""}>
+        <b>№${esc(it.number)}</b> <span>${esc(it.remark)}</span></label>
+        <div class="msg">${esc(states[it.status]||it.status||"Без статуса")} · ${it.loaded.length?"Дополнительно — "+it.loaded.map(esc).join(", "):"Документы проекта"}</div>
+        ${p?`<div class="${p.message?"warn":"msg"}">${esc(results[p.state]||"Проверьте запрос")} ${esc(p.message||"")}</div>`:""}
+        ${compare(it)?`<button class="sec" data-view="${i}">${p.state==="chosen"?"Прежний ответ":"Сравнить ответы"}</button>`:""}
+        ${it.previous_job && it.previous_job!==p?.job?`<button class="sec" data-back="${i}">Прежний ответ</button>`:""}</div>`;
+    }).join("") || "Сначала выберите ведомость и создайте карточки на вкладке «Ответы».";
+    note.textContent=[data.running?"Идёт поиск. Для сравнения откройте список после завершения.":"",...data.warnings||[]].filter(Boolean).join(" ");
+    const rows=Array.from(list.querySelectorAll("[data-row]"));
+    const marks=Array.from(list.querySelectorAll("[data-mark]"));
+    const chosen=()=>items.filter((it,i)=>marks[i].checked);
+    function update(){
+      const q=find.value.trim().toLowerCase().replace(/^№\s*/,"");
+      let shown=0;
+      rows.forEach((row,i)=>{
+        const it=items[i];
+        const match=/^\d+(?:\.\d+)*$/.test(q)?String(it.number)===q:it.remark.toLowerCase().includes(q);
+        row.hidden=!match || (!!only.checked && !compare(it) && !it.previous_job);
+        if(!row.hidden)shown++;
+      });
+      const sel=chosen();
+      run.disabled=clear.disabled=busy || data.running || !sel.length;
+      count.textContent=`Показано ${shown} из ${items.length} · Выбрано ${sel.length}`+
+        (sel.length?" · №"+sel.slice(0,8).map(it=>it.number).join(", ")+(sel.length>8?"…":""):"");
+    }
+    find.oninput=only.onchange=list.onchange=update;
+    clear.onclick=()=>{for(const mark of marks)mark.checked=false;update();};
+    for(const b of list.querySelectorAll("[data-view],[data-back]"))b.onclick=()=>{
+      if(busy || !current())return;
+      const it=items[b.dataset.view??b.dataset.back];
+      showReask(b.dataset.back!=null?{...it,proposal:{job:it.previous_job}}:it,project,dlg);
+    };
+    update();
+    find.focus();
+    run.onclick=async()=>{
+      if(busy || data.running || !current() || !answerCanLeave())return;
+      const sel=chosen(), numbers=sel.map(it=>String(it.number));
+      if(!numbers.length || !confirm("Начать поиск по замечаниям №"+numbers.join(", ")+"? Текущие ответы сохранятся. При облачной модели данные передаются провайдеру."))return;
+      if(!current())return;
+      busy=close.disabled=true;
+      for(const mark of marks)mark.disabled=true;
+      update();
+      note.textContent="Проверяю редакции документов и фрагменты индекса…";
+      try{
+        const revisions=Object.fromEntries(sel.map(it=>[it.number,it.revision]));
+        const r=await api("reask",{project,action:"start",mode:"project",numbers,revisions,selection:data.selection});
+        if(!r.pid || r.marked!==numbers.length)throw new Error("Запуск не подтверждён. Обновите список.");
+        if(!current())return;
+        dlg.close();
+        toast("Поиск запущен. Для сравнения снова откройте «Поиск по выбранным».");
+      }catch(e){if(current())note.textContent=e.message;}
+      finally{
+        busy=close.disabled=false;
+        for(const mark of marks)mark.disabled=false;
+        update();
+      }
+    };
+  }catch(e){if(current()){list.textContent="";note.textContent=e.message;}}
+}
 
 async function reviewVersions(){
   const project=P,epoch=window._ansEpoch;
@@ -1563,6 +1666,7 @@ async function renderAnswers(number, preview) {
       remarksPath === null ? "Дождитесь загрузки или выберите файл заново." :
       ((window._info||{}).remarks||[]).length ? "последний файл: " + esc(window._info.remarks[0]) : "файл не выбран"}</span><br>
     <button class="act" onclick="ansCtl('start')">① Сверить и найти ответы</button>
+    <button class="sec" onclick="openProjectSearch()">Поиск по выбранным</button>
     <button class="sec" onclick="ansCtl('stop')" title="после текущего пакета, всё готовое сохранится">⏹ Стоп</button>
     <button class="sec" onclick="ansCtl('stop', true)" title="немедленно: текущий пакет не сохранится">✋ Прервать</button>
     <button class="sec" onclick="decideAll('accepted')" title="принимаются только ответы без пометок проверки; ответы с пометками — по одному, после просмотра">Принять все без пометок</button>

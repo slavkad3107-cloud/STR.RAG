@@ -2327,7 +2327,8 @@ def _sheet_hits(project: str, cfg: Config, retr, remarks: list, oos_map: dict, f
 
 def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                  src_codes: list, progress=None, *,
-                 required_supplements: set[str] | None = None) -> list[dict]:
+                 required_supplements: set[str] | None = None,
+                 checked_corpus=None, before_send=None) -> list[dict]:
     """Обработать ПАКЕТ замечаний: retrieval → задания ИИ → batch → сборка.
     Тело прежнего монолитного run_block1, вынесенное для пакетного режима; поиск — collect_context_hits (v0.58)."""
     if progress:
@@ -2344,6 +2345,10 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
     mem_k = _num_setting(cfg, "memory.k", 2, int)
     jobs, ctx_sources = [], []
     for r, hits in zip(remarks, hits_per):
+        if checked_corpus is not None:
+            from ..ingest.supplements import supplement_number
+            hits = [h for h in hits if supplement_number((h.get("payload") or {}).get("file"))
+                    in ("", str(r.number))]
         # v0.58: отбор фрагментов — свой бюджет у тома-адресата, прицельные все, общий поиск ≥ 3 (_select_context)
         _sel = _select_context(hits, _num_setting(cfg, "retrieval.top_k", 8, int),
                                min_general=_num_setting(cfg, "answers.context_min_general", 3, int),
@@ -2352,10 +2357,18 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                            max_chars=_num_setting(cfg, "retrieval.snippet_chars", 3000, int),
                            table_chars=_num_setting(cfg, "retrieval.table_snippet_chars", 0, int) or None,
                            min_general=_num_setting(cfg, "answers.context_min_general", 3, int))
+        if checked_corpus is not None:
+            checked_corpus.evidence(_sel, str(r.number))
         windows = []
         ctx, srcs = _format_context(_sel, limit=len(_sel), windows=windows,
                                     max_chars=_num_setting(cfg, "retrieval.snippet_chars", 3000, int),
                                     table_chars=_num_setting(cfg, "retrieval.table_snippet_chars", 0, int) or None)
+        if checked_corpus is not None:
+            for h, card, win in zip(_sel, srcs, windows):
+                if (h.get("payload") or {}).get("table_src") == "grid" and h.get("parts"):
+                    note = h["text"][h["parts"][-1]["end"]:].strip()
+                    if note and note not in win.prompt:
+                        ctx += f"\n[{card['n']}] {note}\n"
         ctx_sources.append((srcs, hits, windows))
         _tv = tv_by_idx.get(len(jobs), [])
         _vb = ""
@@ -2376,6 +2389,8 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         _unnum = (vol_hits_by_idx.get(len(jobs)) or {}).get("") or []
         if _unnum:
             old = _unnum[0]
+            if checked_corpus is not None:
+                checked_corpus.evidence([old], str(r.number))
             _vb += ("Кандидат для проверки «было» — том без номера. Используй ТОЛЬКО для дословной цитаты "
                     "и поиска адреса, данные для «стало» из него не брать. "
                     + str((old.get("payload") or {}).get("file") or "") + "\n"
@@ -2432,6 +2447,8 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
     deliveries = [_delivery(i, job) for i, job in enumerate(jobs)]
     if progress:
         progress(0, len(remarks), "Генерация ответов ИИ (параллельно)…")
+    if before_send:
+        before_send()
     results = batch_chat(cfg, jobs, processor=_process, module="module4",
                          role="answer", json_mode=True)
 
@@ -2456,6 +2473,8 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             if required_supplements is not None:
                 for i, job in zip(bad, retry_jobs):
                     _delivery(i, job)
+            if before_send:
+                before_send()
             retry_res = batch_chat(cfg, retry_jobs, processor=_process,
                                    module="module4", role="answer",
                                    json_mode=True, use_cache=False)

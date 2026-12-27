@@ -941,6 +941,10 @@ def api_missing_docs(q, body):
         data = B.load_answers(p) or {}
         jobs, warnings = reask.latest(p, data)
         loaded = inventory(p)
+        selection = None
+        if q.get("selection") == "1":
+            from pmoos.pipeline.project_search import selection as snapshot
+            selection = snapshot(p, data)
     items = []
     for a in data.get("answers", []):
         n = str(a.get("number"))
@@ -949,15 +953,16 @@ def api_missing_docs(q, body):
         task = pending_reason(a)
         ans = str(a.get("user_answer") or a.get("answer") or "")
         need = ans.lstrip().lower().startswith("требуется") or bool(not miss and task)
-        if not (att or miss or need or n in loaded or n in jobs):
+        if not (selection or att or miss or need or n in loaded or n in jobs):
             continue
         files = sorted(loaded.get(n, []))
-        items.append({"number": n, "remark": (a.get("remark") or "")[:160], "status": a.get("status"),
+        remark = a.get("remark") or ""
+        items.append({"number": n, "remark": remark if selection else remark[:160], "status": a.get("status"),
                       "attachments": att, "missing_data": miss, "requires": need, "pending_reason": task,
                       "loaded": files, "revision": reask.revision(a, files), "proposal": jobs.get(n),
                       "previous_job": a.get("reask_from") if a.get("status") == "draft" else None})
     return {"items": items, "total": len(items), "warnings": warnings, "running": B.answers_running(p),
-            "loaded_total": sum(len(it["loaded"]) for it in items)}
+            "loaded_total": sum(len(it["loaded"]) for it in items), "selection": selection}
 
 
 def api_reask(q, body):
@@ -967,7 +972,7 @@ def api_reask(q, body):
         with B._ANSWERS_LOCK:
             return reask.review(project, body)
     with (_single("corr_write", project, "Идёт запись томов. Дождитесь окончания."),
-          _corr_file_lock(project), B._ANSWERS_LOCK):
+          _corr_file_lock(project), B._ANSWERS_LOCK, B.answer_write_lock(project)):
         if action == "start":
             return reask.start(project, body, _ot(project))
         if action in ("choose", "restore"):
