@@ -2218,6 +2218,29 @@ function staffShares(main,shares){
     <p class="msg">Показаны произведения до округления. Пометка «Вне округления» означает, что число в ПОС нельзя получить округлением ни вверх, ни вниз. Базу процента смены и порядок распределения уточните по расчёту.</p>
   </details>`;
 }
+function staffWasteValid(data,res){
+  const c=res?.context,h=data.hits[1];
+  if(!c||res.number!==data.number||res.sha256!==data.sha256||res.file!==data.file||
+     res.pages!==data.pages||res.page!==h.page+1||res.page>res.pages||
+     typeof res.image!=="string"||!res.image.startsWith("data:image/png;base64,")||
+     !["workers","shift","sheet","page","code"].every(k=>c[k]===h[k])||
+     !Array.isArray(c.notes)||!c.notes.every(s=>typeof s==="string")||
+     !Number.isInteger(c.days)||c.days<=0||!Number.isInteger(c.other)||c.other<0||
+     typeof c.quote!=="string"||typeof c.duration!=="string"||!/^\d \d{2} \d{3} \d{2} \d{2} \d$/.test(c.waste_code)||
+     !/^[1-9]\d{0,2}([.,]\d{1,2})?$/.test(c.months)||
+     c.duration!==`Общая продолжительность производства работ составит ${c.months} месяцев (${c.days} рабочих дней).`||
+     typeof c.reference!=="string"||!c.reference.endsWith("представлены в таблице "+c.number+".")||
+     !wasteDataValid(res)||res.tables.length!==1)return false;
+  const t=res.tables[0],s=t.summary;
+  const box=(b,size)=>Array.isArray(b)&&b.length===4&&b.every(Number.isFinite)&&b[0]>=0&&b[0]<b[2]&&
+    b[1]>=0&&b[1]<b[3]&&b[2]<=size[0]&&b[3]<=size[1];
+  return s&&s.sheet===h.sheet+1&&s.code===h.code&&s.token===data.volume&&
+    t.number===c.number&&box(c.duration_box,h.size)&&c.duration_box[1]>h.boxes.at(-1)[1]&&
+    Array.isArray(c.reference_boxes)&&c.reference_boxes.length===2&&
+    c.reference_boxes.every(b=>box(b,h.size))&&c.reference_boxes[0][1]>c.duration_box[3]&&
+    c.reference_boxes[1][1]>c.reference_boxes[0][1]&&t.rows.length===2&&
+    [...t.rows,t.total].every(r=>Array.isArray(r.cell_boxes)&&r.cell_boxes.length&&r.cell_boxes.every(b=>box(b,t.page_size)));
+}
 async function inspectStaff(a){
   if(!answerCurrent(a)||!answerCanLeave()||!a.staff_request)return;
   const dlg=document.createElement("dialog"),project=P;
@@ -2245,6 +2268,7 @@ async function inspectStaff(a){
         <div class="reviewBtns" role="group" aria-label="Место в томе">
         ${data.hits.map((h,i)=>`<button id="staffTab${i}">ООС · п. ${esc(h.point)} · л. ${h.sheet}</button>`).join("")}
         <button id="staffTab2" hidden></button><button id="staffTab3" hidden></button>
+        <button id="staffWaste" class="sec">К расчёту отходов</button>
         <button id="staffZoom" class="sec">Весь лист</button>
         <button id="staffFit" class="sec">Увеличить</button>
         <button id="staffToggle" class="sec">Скрыть рамку</button></div>
@@ -2254,6 +2278,9 @@ async function inspectStaff(a){
         </div><div class="msg" id="staffPage" role="status"></div>
       </article>
       <aside class="reviewAside">
+        <div id="staffWasteStatus" role="status" class="msg"></div>
+        <section id="staffWasteContent" hidden></section>
+        <div id="staffPeople">
         ${data.pos?`<button class="act" id="staffPos">Сверить с ПОС · том ${esc(data.pos)}</button>
           <div id="staffPosStatus" role="status" class="msg"></div>
           <section id="staffCompare" class="staffCompare" hidden></section>`:""}
@@ -2263,16 +2290,17 @@ async function inspectStaff(a){
         ${data.notes.map(s=>`<p class="nextAction">${esc(s)}</p>`).join("")}
         <div id="staffHint"><b>Что сверить по ПОС</b>
         <p>${data.pos?`Том ${esc(data.pos)}, п. ${data.pos_points.map(esc).join(" и п. ")}. `:""}Сравните максимум работающих на площадке, общую численность в смену и рабочих в смену. Это разные показатели.</p>
-        <p class="msg">Показано, что написано в ООС. Данные ПОС и правильность расчёта не подтверждены. Ответ и том не изменены.</p></div>
+        <p class="msg">Показано, что написано в ООС. Данные ПОС и правильность расчёта не подтверждены. Ответ и том не изменены.</p></div></div>
       </aside></div>`;
     body.hidden=false;
     const img=el("staffImage"),canvas=el("staffCanvas"),frame=el("staffMark"),scroll=el("staffScroll");
     frame.hidden=false;
     let at=0,large=true,zoomed=false;
     const hits=data.hits.slice(),label=status.textContent;
-    let pos=null;
+    let pos=null,wasteData=null,selection=null;
+    const wasteBtn=el("staffWaste"),wasteBox=el("staffWasteContent"),people=el("staffPeople");
     function size(){
-      const {size:[w,h],boxes}=hits[at];
+      const {size:[w,h],boxes}=selection||hits[at];
       const min=i=>Math.min(...boxes.map(b=>b[i])),max=i=>Math.max(...boxes.map(b=>b[i]));
       const x=min(0),y=min(1),r=max(2),b=max(3);
       canvas.style.aspectRatio=w+" / "+h;
@@ -2286,6 +2314,8 @@ async function inspectStaff(a){
     }
     function show(i){
       if(!active())return;
+      selection=null;wasteBox.hidden=true;people.hidden=false;
+      wasteBtn.className="sec";wasteBtn.setAttribute("aria-pressed","false");
       at=i;
       const h=hits[i],doc=i<2?data:pos;
       for(let j=0;j<hits.length;j++){
@@ -2305,10 +2335,67 @@ async function inspectStaff(a){
     }
     img.onerror=()=>{if(active()){body.hidden=true;status.className="warn";status.textContent="Не удалось показать нужный лист. Откройте оригинал тома.";}};
     for(const i of [0,1])el("staffTab"+i).onclick=()=>show(i);
+    function highlightWaste(boxes,title,previous=false){
+      if(!active()||!wasteData||wasteBox.hidden)return;
+      const t=wasteData.tables[0],ctx=wasteData.context;
+      const page=previous?ctx.page:t.start,sheet=previous?ctx.sheet:t.summary.sheet;
+      selection={boxes,size:previous?hits[1].size:t.page_size};
+      status.textContent=label;
+      scroll.setAttribute("aria-label","Исходный лист ООС");
+      img.alt=`${title} · лист ${sheet} · страница PDF ${page} из ${data.pages}`;
+      el("staffPage").textContent=img.alt;
+      img.src=previous?hits[1].image:wasteData.image;
+      frame.hidden=false;el("staffToggle").textContent="Скрыть рамку";size();
+    }
+    function showWaste(){
+      const t=wasteData.tables[0],c=wasteData.context;
+      people.hidden=true;wasteBox.hidden=false;
+      for(let j=0;j<hits.length;j++){
+        el("staffTab"+j).className="sec";el("staffTab"+j).setAttribute("aria-pressed","false");
+      }
+      wasteBtn.className="act";wasteBtn.setAttribute("aria-pressed","true");
+      highlightWaste(t.rows.flatMap(r=>r.cell_boxes).concat(t.total.cell_boxes),"Таблица "+t.number);
+    }
+    wasteBtn.onclick=async()=>{
+      if(!active()||wasteBtn.disabled)return;
+      if(wasteData){showWaste();return;}
+      const message=el("staffWasteStatus");
+      message.className="msg";message.textContent="Проверяю срок, ссылку и расчёт на следующем листе…";
+      wasteBtn.disabled=true;
+      if(data.pos&&!pos)el("staffPos").disabled=true;
+      try{
+        const res=await api("source_review",{action:"staff_waste",project,number:String(a.number),revision:a.revision,shown_sha:data.sha256});
+        if(!active()){if(!closed)close();return;}
+        if(!staffWasteValid(data,res))throw new Error("Связь с таблицей не подтверждена. Сверьте листы вручную.");
+        const t=res.tables[0],c=res.context;
+        const intro=`ООС, п. ${hits[1].point}, лист ${c.sheet}, PDF ${c.page}. В смену ${c.shift} чел., из них рабочих ${c.workers}. ИТР, служащие и охрана — ${c.other} чел. ${c.duration} Код отхода в ООС — ${c.waste_code}.`;
+        wasteBox.innerHTML=`<h3>Численность и рабочие дни</h3><div>${esc(intro)}</div>
+          <div class="reviewBtns"><button class="sec" id="staffDuration">Показать срок</button>
+          <button class="sec" id="staffReference">Ссылка на таблицу ${esc(t.number)}</button></div>
+          ${c.notes.map(s=>`<p class="nextAction">${esc(s)}</p>`).join("")}
+          <div class="msg">Код из ООС с классификатором не сверен. Уточните занятость по дням и состав категории «Сотрудники» в исходной ведомости.</div>
+          ${wasteReport(res.tables)}`;
+        el("staffDuration").onclick=()=>highlightWaste([c.duration_box],"Срок по ООС",true);
+        el("staffReference").onclick=()=>highlightWaste(c.reference_boxes,"Ссылка на таблицу "+t.number,true);
+        t.rows.forEach((r,j)=>{el("noiseRow0_"+j).onclick=()=>highlightWaste(r.cell_boxes,r.role);});
+        el("noiseTotal0").onclick=()=>highlightWaste(t.total.cell_boxes,"Итог таблицы "+t.number);
+        el("wasteParagraph0").onclick=()=>highlightWaste([t.summary.box],"Пояснение под таблицей "+t.number);
+        const text=el("noiseText"),notice=el("noiseNotice");
+        text.value=[intro,c.reference,...c.notes,wasteText(res.file,res.tables)].join("\n");
+        el("noiseCopy").onclick=async()=>{
+          if(!active()||wasteBox.hidden)return;
+          try{await navigator.clipboard.writeText(text.value);notice.textContent="Скопировано";}
+          catch(e){text.select();notice.textContent="Текст выделен. Нажмите Ctrl+C.";}
+        };
+        message.textContent="";wasteData=res;wasteBtn.textContent="Таблица "+t.number+" · л. "+t.summary.sheet;
+        showWaste();
+      }catch(e){if(active()){message.className="warn";message.textContent=e.message;}}
+      finally{wasteBtn.disabled=false;if(data.pos&&!pos)el("staffPos").disabled=false;}
+    };
     if(data.pos)el("staffPos").onclick=async()=>{
       const btn=el("staffPos"),state=el("staffPosStatus"),box=el("staffCompare");
       if(!active()||btn.disabled||pos)return;
-      btn.disabled=true;state.className="msg";state.textContent="Сверяю редакции, шифры и численность в двух пунктах ПОС…";
+      btn.disabled=true;wasteBtn.disabled=true;state.className="msg";state.textContent="Сверяю редакции, шифры и численность в двух пунктах ПОС…";
       try{
         const p=await api("source_review",{action:"staff_pos",project,number:String(a.number),revision:a.revision,shown_sha:data.sha256});
         if(!active()){if(!closed)close();return;}
@@ -2331,6 +2418,7 @@ async function inspectStaff(a){
         box.hidden=false;btn.hidden=true;state.textContent="";el("staffHint").hidden=true;
         show(2);el("staffTab2").focus();
       }catch(e){if(active()){btn.disabled=false;state.className="warn";state.textContent=e.message;}}
+      finally{wasteBtn.disabled=false;}
     };
     el("staffZoom").onclick=()=>{large=!large;zoomed=false;size();};
     el("staffFit").onclick=()=>{large=true;zoomed=!zoomed;size();};
