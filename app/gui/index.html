@@ -111,6 +111,29 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 @media(max-width:850px){.steps{grid-template-columns:1fr}.split{flex-direction:column}.split .l,.split .r{width:100%;min-width:0}header #modeTag{margin-left:0}main{padding:8px}}
 .reviewSheet{width:min(1350px,96vw);max-height:92vh;padding:0 20px 20px;border:0;border-radius:12px;color:#183748}
 .reviewSheet::backdrop{background:#102e41aa}
+.reviewSheet.versionReview{width:min(910px,96vw);padding-bottom:0}
+.versionReview .editionHead,.versionReview .editionFoot{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;position:sticky;z-index:1;background:#fff;flex-wrap:wrap}
+.versionReview .editionHead{top:0;border-bottom:1px solid var(--line)}
+.versionReview .editionFoot{bottom:0;border-top:1px solid var(--line)}
+.editionFoot div{flex:1 1 270px;line-height:1.45}
+.editionGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px;margin:14px 0}
+.editionGrid div{background:#e8f4f3;color:#214a54;padding:10px 12px;border-radius:8px;font-size:13px}
+.editionGrid b{font-size:21px;display:block;color:#11596a}
+.versionReview details{padding:10px 0}
+.versionReview summary{cursor:pointer;color:#115e77;font-weight:600}
+.versionReview .editionCover{padding:2px 8px 10px 36px;font-size:13px}
+.editionCover p{padding:10px;background:#f5f8fa;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.versionReview fieldset{margin:12px 0;border:1px solid #b5cdd1;border-radius:9px;min-width:0;padding:10px}
+.versionReview legend{font-weight:bold;padding:0 6px}
+.versionReview label.versionOption{display:flex;align-items:flex-start;gap:10px;border:1px solid transparent;padding:8px;border-radius:6px;cursor:pointer}
+.versionOption:has(input:checked){background:#e2f2ef;border-color:#95bdb3}
+.versionOption input,.versionReview input[type=checkbox]{accent-color:#147465;width:17px;height:17px;flex-shrink:0}
+.versionOption small,.versionReview .versionFile{display:block;color:#4f6473;overflow-wrap:anywhere}
+.versionReview .versionFile{padding:7px;border-top:1px solid var(--line)}
+.versionReview textarea{display:block;font:inherit;width:100%;margin:6px 0 12px;padding:8px;scroll-margin-bottom:125px}
+.versionReview .versionReason{margin-top:14px;padding:12px;background:#f3f7fa;border-radius:8px}
+.versionReview .versionCheck{display:flex;align-items:flex-start;gap:6px;font-weight:500;cursor:pointer}
+.versionReview #editionError{white-space:pre-line;overflow-wrap:anywhere}
 .reviewSheet.routeSheet{width:min(760px,96vw)}
 .routeSheet h3{margin-top:16px}
 .routeSheet .routeTable{display:grid;grid-template-columns:minmax(0,1fr) 92px 92px;border:1px solid var(--line);border-radius:8px;overflow:hidden}
@@ -592,11 +615,14 @@ function renderUpload() {
       откорректированная), здесь видно все версии; отметьте актуальную — поиск, ответы и
       генерация используют только её. Список появляется после индексации.</div>
     <div id="verBox" class="msg">…</div>
+    <div class="actions"><button type="button" class="sec" id="verReview">Проверить реестр редакций</button>
+      <span class="mut" id="verHint">Сверить состав базы и восстановить пустой реестр.</span></div>
   </div>`;
   const dz = $("drop");
   dz.ondragover = e => { e.preventDefault(); dz.classList.add("hov"); };
   dz.ondragleave = () => dz.classList.remove("hov");
   dz.ondrop = e => { e.preventDefault(); dz.classList.remove("hov"); upFiles(e.dataTransfer.files); };
+  $("verReview").onclick=()=>reviewVersions();
   loadVersions();
   loadMissingDocs();
 }
@@ -785,6 +811,107 @@ async function showReask(it,project) {
 }
 
 
+async function reviewVersions(){
+  const project=P,epoch=window._ansEpoch;
+  if(!project){toast("Сначала выберите объект.");return;}
+  const dlg=document.createElement("dialog");
+  dlg.className="reviewSheet versionReview";
+  dlg.setAttribute("aria-label","Реестр редакций");
+  dlg.innerHTML=`<div class="editionHead"><div><b>Реестр редакций</b> · ${esc(project)}</div>
+    <button class="sec" type="button" id="editionCancel">Закрыть</button></div>
+    <div id="editionBody"></div><div class="warn" id="editionError" role="alert"></div>
+    <div class="editionFoot"><div role="status" id="editionStatus">Сверяю файлы и текст с индексом. Это может занять несколько секунд…</div>
+      <button type="button" id="editionSave" class="act" disabled hidden>Восстановить реестр</button></div>`;
+  document.body.appendChild(dlg);
+  const el=id=>dlg.querySelector("#"+id),part=el("editionBody"),error=el("editionError"),
+    status=el("editionStatus"),save=el("editionSave"),cancel=el("editionCancel");
+  const current=()=>dlg.open&&P===project&&window._ansEpoch===epoch;
+  let busy=false,dirty=false;
+  const unload=ev=>{if(busy||dirty){ev.preventDefault();ev.returnValue="";}};
+  const exit=()=>{dlg.close();dlg.remove();window.removeEventListener("beforeunload",unload);};
+  cancel.onclick=()=>{if(!busy&&(!dirty||confirm("Закрыть без сохранения выбора редакций?")))exit();};
+  dlg.oncancel=ev=>{ev.preventDefault();cancel.onclick();};
+  window.addEventListener("beforeunload",unload);
+  dlg.showModal();
+  try{
+    const data=await api("version_recovery",{project,action:"inspect"});
+    if(!current())return;
+    const conflict=data.groups.filter(g=>g.multi);
+    const ref=v=>(v.answers||[]).length?"Ссылки из замечаний №"+v.answers.join(", №"):"Ссылок в ответах нет";
+    const detail=v=>`${esc(v.file)}<small>${esc(v.chunks)} фрагм. · ${v.saved?"исходник совпал":"по индексу"} · ${esc(ref(v))}</small>`;
+    const state=({missing:"Файл реестра отсутствует",empty:"Реестр пуст",filled:"Есть сохранённый реестр"})[data.registry];
+    part.innerHTML=`<div class="editionGrid"><div><b>${data.verified} из ${data.files}</b>Проверено по индексу</div>
+      <div><b>${data.chunks.toLocaleString("ru-RU")}</b>Фрагментов в базе</div>
+      <div><b>${data.originals}</b>Совпали подлинники</div>
+      <div><b>${data.conflicts}</b>Групп для сверки</div></div>
+      <b>${esc(state)}</b>
+      ${data.notices.map(n=>`<p class="msg">${esc(n)}</p>`).join("")}
+      ${data.errors.length?`<div class="nextAction">${data.errors.map(esc).join("<br>")}</div>`:""}
+      <details><summary>Проверенные файлы · ${data.verified}</summary>
+       ${data.groups.flatMap(g=>g.versions.map(v=>`<div class="versionFile"><b>${esc(g.section)}</b> · ${detail(v)}</div>`)).join("")}</details>`;
+    if(!data.available){
+      status.textContent=data.reason;
+      if(data.errors.length)error.textContent="Проверьте перечисленные расхождения. Существующий реестр сохранён.";
+      return;
+    }
+    part.insertAdjacentHTML("beforeend",`<div id="editionForm">
+      ${conflict.length?'<p>Сверьте титул, шифр, состав и дату редакции. Дата выгрузки и число фрагментов не определяют актуальность.</p>':""}
+      ${conflict.map((g,i)=>`<fieldset><legend>${esc(g.section)} · ${esc(g.base)}</legend>
+       ${g.versions.map((v,k)=>`<label class="versionOption"><input type="radio" name="edition${i}" id="edition${i}_${k}">
+       <span>${detail(v)}</span></label>${v.cover?`<details class="editionCover"><summary>Страница 1 · показать текст из базы</summary><p>${esc(v.cover)}</p></details>`:""}`).join("")}
+       <label class="versionOption"><input type="radio" name="edition${i}" id="edition${i}_all"><span>Самостоятельные документы
+       <small>Оставить все активными в разных группах, например отдельные приложения.</small></span></label></fieldset>`).join("")}
+      <div id="editionImpact" class="nextAction"></div>
+      <div class="versionReason"><label>Основание решения<textarea id="editionNote" rows="2" maxlength="2000"
+        placeholder="По каким подлинникам сверены состав и редакции"></textarea></label>
+      <label class="versionCheck"><input id="editionConfirm" type="checkbox"><span>Проверил состав и выбор редакций. Восстановить реестр по индексу. Программа сохранит прежнее состояние, файлы и ответы останутся на месте.</span></label></div></div>`);
+    const form=el("editionForm"),note=el("editionNote"),confirmed=el("editionConfirm"),impact=el("editionImpact");
+    const selections=()=>Object.fromEntries(conflict.flatMap((g,i)=>{
+      const active=g.versions.find((v,k)=>el("edition"+i+"_"+k).checked);
+      if(active)return [[g.key,active.file]];
+      return el("edition"+i+"_all").checked?[[g.key,{separate:true}]]:[];
+    }));
+    const update=()=>{
+      const chosen=selections(),left=conflict.length-Object.keys(chosen).length;
+      const off=conflict.flatMap(g=>typeof chosen[g.key]==="string"?g.versions.filter(v=>v.file!==chosen[g.key]):[]);
+      const refs=[...new Set(off.flatMap(v=>v.answers||[]))];
+      impact.textContent="Из поиска будут исключены редакции · "+off.length+". "+
+        (refs.length?"Сверьте прежние ссылки в замечаниях №"+refs.join(", №")+". ":"")+"Согласования не переносятся.";
+      status.textContent=left?"Осталось выбрать групп · "+left:!note.value.trim()?"Укажите основание решения.":
+        !confirmed.checked?"Подтвердите проверку состава.":"Можно сохранить выбор.";
+      save.disabled=busy||!!left||!confirmed.checked||!note.value.trim();
+    };
+    const reset=()=>{dirty=true;confirmed.checked=false;update();};
+    conflict.forEach((g,i)=>{
+      g.versions.forEach((v,k)=>{el("edition"+i+"_"+k).onchange=reset;});
+      el("edition"+i+"_all").onchange=reset;
+    });
+    note.oninput=reset;
+    confirmed.onchange=()=>{dirty=true;update();};
+    save.hidden=false;update();
+    save.onclick=async()=>{
+      if(!current()||busy||save.disabled)return;
+      const changes=selections();
+      busy=save.disabled=cancel.disabled=form.inert=true;
+      status.textContent="Повторно проверяю файлы и сохраняю реестр…";
+      try{
+        const out=await api("version_recovery",{project,action:"apply",stamp:data.stamp,
+          selections:changes,note:note.value.trim(),confirm:confirmed.checked});
+        if(!current())return;
+        if(!out.ok)throw new Error("Сверьте результат на вкладке «Загрузка».");
+        dirty=false;busy=cancel.disabled=false;save.hidden=true;
+        part.innerHTML=`<h3>Реестр восстановлен</h3><p>Файлов · ${out.files}. Групп · ${out.groups}. Исключено из поиска · ${out.inactive.length}.</p>
+        <p>Резервная копия и протокол в папке объекта · ${esc(out.backup)}</p>
+        ${out.affected.length?`<p class="nextAction">Проверьте ссылки в замечаниях №${esc(out.affected.join(", №"))}.</p>`:""}`;
+        status.textContent="Ответы и подлинники сохранены без изменений.";
+        invalidateIssue();clearAnswerPreview();await loadVersions();
+      }catch(e){if(current()){busy=cancel.disabled=false;status.textContent="Повторите проверку перед записью.";error.textContent=e.message;}}
+      finally{if(dlg.open&&!current())exit();}
+    };
+  }catch(e){if(current()){status.textContent="Проверьте исходные данные объекта.";error.textContent=e.message;}}
+  finally{if(dlg.open&&!current())exit();}
+}
+
 async function loadVersions() {
   const box = $("verBox");
   if (!box) return;
@@ -796,6 +923,7 @@ async function loadVersions() {
   if(!current())return;
   const multi = (d.groups || []).filter(g => g.multi);
   const single = (d.groups || []).length - multi.length;
+  if($("verHint"))$("verHint").textContent=d.recovered?"Реестр восстановлен · "+d.recovered.slice(0,10):"Проверить состав базы и восстановить пустой реестр.";
   if (!multi.length) {
     box.textContent = (d.groups || []).length
       ? `Документов с несколькими редакциями нет (томов: ${single}).`
@@ -820,11 +948,12 @@ async function loadVersions() {
   box.querySelectorAll("[data-vgroup]").forEach(r => r.onchange = async () => {
     if(!current())return;
     try {
-      await api("version_set", {project, group: r.dataset.vgroup, file: r.dataset.vfile});
+      await api("version_set", {project, group: r.dataset.vgroup, file: r.dataset.vfile,revision:d.revision});
       if(!current())return;
+      invalidateIssue();clearAnswerPreview();
       toast("Актуальная редакция: " + r.dataset.vfile);
       loadVersions();
-    } catch (e) { if(current())err(e); }
+    } catch (e) { if(current()){err(e);await loadVersions();} }
   });
 }
 async function upFiles(files) {

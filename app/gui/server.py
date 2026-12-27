@@ -2358,13 +2358,48 @@ def api_versions(q, body):
         groups.append({"key": gkey, "section": g.get("section"), "base": g.get("base"),
                        "versions": g.get("versions") or [], "multi": len(g.get("versions") or []) > 1})
     groups.sort(key=lambda g: (not g["multi"], g["section"] or "", g["base"] or ""))
-    return {"groups": groups, "warnings": data.get("content_warnings") or [],
-            "inactive": sorted(inactive_files(p))}
+    result = {"groups": groups, "warnings": data.get("content_warnings") or [],
+              "inactive": sorted(inactive_files(p))}
+    if data.get("recovery"):
+        from pmoos.versioning.recovery import _digest
+        result.update(revision=_digest(data), recovered=data["recovery"].get("at"))
+        result["inactive"] = sorted(v["file"] for g in groups for v in g["versions"] if not v.get("is_current"))
+    return result
+
+
+def api_version_recovery(q, body):
+    """Проверка по запросу. Простой просмотр вкладки не восстанавливает реестр."""
+    from pmoos.index.indexer import is_running
+    from pmoos.pipeline.block1_answers import answers_running
+    from pmoos.versioning.recovery import recover
+    if not isinstance(body, dict) or not isinstance(body.get("project"), str):
+        raise ValueError("Выберите объект.")
+    project = body["project"]
+
+    def busy():
+        return is_running(project) or answers_running(project) or (_JOBS.get(project) or {}).get("running")
+
+    with _single("version_recovery", project, "Идёт проверка реестра этого объекта. Дождитесь окончания."):
+        if body.get("action") == "apply":
+            with _corr_file_lock(project):
+                return recover(body, busy)
+        return recover(body, busy)
 
 
 def api_version_set(q, body):
-    from pmoos.versioning.versions import set_current_version
-    set_current_version(body["project"], body["group"], body["file"])
+    from pmoos.versioning import recovery, versions
+    project = body["project"]
+    with _corr_file_lock(project), versions._versions_lock:
+        root = recovery.docs._root(project)
+        data = recovery._read_registry(root, project)
+        if (data or {}).get("recovery") or body.get("revision"):
+            if not data or body.get("revision") != recovery._digest(data):
+                raise ValueError(recovery.STALE)
+            from pmoos.index.indexer import is_running
+            from pmoos.pipeline.block1_answers import answers_running
+            if is_running(project) or answers_running(project) or (_JOBS.get(project) or {}).get("running"):
+                raise ValueError(recovery.BUSY)
+        versions.set_current_version(project, body["group"], body["file"])
     return {"ok": True}
 
 
@@ -2550,6 +2585,7 @@ ROUTES_JSON = {
     "corr_issue": api_corr_issue,
     "project_delete": api_project_delete, "project_export": api_project_export,
     "versions": api_versions, "version_set": api_version_set,
+    "version_recovery": api_version_recovery,
     "ai_options": api_ai_options, "ai_probe": api_ai_probe, "ai_select": api_ai_select,
     "gen": api_gen, "gen_state": api_gen_state, "object_type": api_object_type,
 }

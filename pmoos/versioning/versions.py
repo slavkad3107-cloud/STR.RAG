@@ -238,19 +238,24 @@ def analyze_versions(project: str, *, object_type: str = "площадной", p
                 return old
             raise ValueError("Индекс недоступен. Проверьте копию проекта перед определением редакций.")
         indexed = {Path(name).name for name in state.get("files") or {}}
-        registered = {v["file"] for g in (old or {}).get("groups", {}).values() for v in g["versions"]}
+        registered = {v["file"].replace("\\", "/").rsplit("/", 1)[-1]
+                      for g in (old or {}).get("groups", {}).values() for v in g["versions"]}
         if preview and indexed:
             if old and registered and indexed.issubset(registered):
                 return old
             if not registered and (old is not None or len(indexed) > 1):
                 return dict(project=project, groups={}, object_type=object_type,
                             content_warnings=["Индекс есть, но реестр редакций отсутствует или пуст. "
-                                              "Восстановите versions.json из копии проекта."])
+                                              "Нажмите «Проверить реестр редакций» или восстановите versions.json из копии проекта."])
         data = _analyze_uploads(project, object_type=object_type)
         def files(group):
             return sorted(v["file"] for v in group["versions"])
         present = {name for group in data["groups"].values() for name in files(group)}
         known = indexed | registered
+        # Восстановленные группы могут связывать разные имена по номеру
+        # тома. Повторный анализ тех же файлов не должен разъединять выбор.
+        if old and old.get("recovery") and present == registered == indexed:
+            return old
         if not known.issubset(present) or (preview and indexed and present - known):
             if old is not None:
                 if preview and indexed - registered:
@@ -423,6 +428,11 @@ def _choose_version(project: str, group_key: str, filename: str) -> dict:
     """Пользователь вручную выбирает актуальную версию (требование: дать выбрать)."""
     paths = project_paths(project)
     data = json.loads(paths["versions"].read_text(encoding="utf-8-sig"))
+    if data.get("recovery"):
+        from .recovery import _assess, STALE
+        view = _assess(project, paths["root"])
+        if view["errors"] or _read_versions(paths["versions"]) != data:
+            raise ValueError(STALE)
     g = data["groups"].get(group_key)
     if not g or not any(v["file"] == filename for v in g["versions"]):
         raise ValueError("Такой редакции в группе документов больше нет. Обновите список версий.")
@@ -435,8 +445,10 @@ def _choose_version(project: str, group_key: str, filename: str) -> dict:
 
 def inactive_sources(a: dict, excluded) -> list[str]:
     """Источники уже готового ответа, отключённые при выборе другой редакции."""
+    excluded = {str(f).replace("\\", "/").casefold() for f in excluded}
     return sorted({s["file"] for s in a.get("sources") or [] if isinstance(s, dict)
-                   and s.get("file") in excluded})
+                   and s.get("file") and (str(s["file"]).replace("\\", "/").casefold() in excluded
+                       or str(s["file"]).replace("\\", "/").rsplit("/", 1)[-1].casefold() in excluded)})
 
 
 def inactive_files(project: str) -> set[str]:
@@ -455,11 +467,16 @@ def inactive_files(project: str) -> set[str]:
     out: set[str] = set()
     for g in (data.get("groups") or {}).values():
         vers = g.get("versions") or []
-        if len(vers) < 2:
-            continue
         for v in vers:
-            if not v.get("is_current"):
+            if (v.get("is_current") is False
+                    or (g.get("current_file") and g["current_file"] != v["file"])
+                    or (len(vers) > 1 and v.get("is_current") is not True)):
                 out.add(v["file"])
+                if data.get("recovery"):
+                    # Имена при восстановлении уникальны и без пути. Поиск хранит путь,
+                    # карточки прежнего формата и таблицы могут хранить только имя.
+                    rel = v["file"].replace("\\", "/")
+                    out.update((rel, rel.replace("/", "\\"), rel.rsplit("/", 1)[-1]))
     return out
 
 
