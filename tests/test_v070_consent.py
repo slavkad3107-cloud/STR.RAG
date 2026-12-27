@@ -58,9 +58,18 @@ def test_stale_cannot_be_confirmed_or_promoted_by_placement(case):
     assert not project_paths(case.project)["decisions"].exists()
 
 
+def refresh_card(case):
+    before = saved(case)
+    plan = server.api_corr_preview({}, dict(project=case.project))
+    assert saved(case) == before and before["flags_stale"]
+    with pytest.raises(ValueError):
+        accept(case)
+    server.api_save_check({}, dict(args(case), preview_id=plan["preview_id"], check_token=plan["check_tokens"]["7"]))
+
+
 def test_current_approval_rechecks_real_source_even_for_fresh_card(case):
     correct(case)
-    server.api_corr_preview({}, dict(project=case.project))
+    refresh_card(case)
     card = args(case)
     before = saved(case)
     assert before["status"] == "draft" and not before.get("flags_stale")
@@ -78,7 +87,7 @@ def test_current_approval_rechecks_real_source_even_for_fresh_card(case):
 
 def test_saved_approval_rechecked_before_and_during_writing(case, monkeypatch):
     src = correct(case)
-    server.api_corr_preview({}, dict(project=case.project))
+    refresh_card(case)
     assert accept(case)["count"] == 1
     output = project_paths(case.project)["out"]
     output.mkdir(parents=True, exist_ok=True)

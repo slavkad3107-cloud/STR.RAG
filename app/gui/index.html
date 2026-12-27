@@ -1228,6 +1228,7 @@ async function answersRestore() {
   finally { done(); }
 }
 function clearAnswerPreview() {
+  window._previewChecks = {}; window._previewId = ""; window._checkTokens = {};
   window._placement = {}; window._placeCands = {}; window._previewCh = {};
   window._placeMissing = {}; window._placeWarn = "";
 }
@@ -1305,6 +1306,8 @@ async function renderAnswers(number, preview) {
         d.answers.every(a => a.revision && revisions[String(a.number)] === a.revision)) {
       window._placement = preview.map; window._placeCands = preview.cands; window._previewCh = preview.chs;
       window._placeMissing = preview.missing; window._placeWarn = preview.warn;
+      window._previewChecks = preview.checks || {}; window._previewId = preview.id || "";
+      window._checkTokens = preview.tokens || {};
     } else {
       window._placeWarn = '<div class="warn">За время проверки ответы или тома изменились. Проверьте размещение заново.</div>';
     }
@@ -1339,6 +1342,7 @@ async function renderAnswers(number, preview) {
     <input type="text" id="ansQuery" aria-label="Поиск по замечаниям и ответам" placeholder="Номер, замечание или ответ" oninput="filterAnswers()">
     <select id="ansFilter" aria-label="Показать ответы" onchange="filterAnswers()">
       <option value="all">Все замечания</option><option value="warn">Нужна проверка</option>
+      ${Object.keys(window._previewChecks).length ? `<option value="preview">Отличия при проверке (${Object.keys(window._previewChecks).length})</option>` : ""}
       <option value="pending">Нужен результат или данные (${d.answers.filter(a=>a.pending_reason&&a.status!=="rejected").length})</option>
       <option value="sources">Сверить источники (${d.answers.filter(a=>a.source_issues?.length&&a.status!=="rejected").length})</option>
       <option value="changes">Сверить ответ с правкой (${d.answers.filter(a=>a.change_issues?.length&&a.status!=="rejected").length})</option>
@@ -1353,7 +1357,7 @@ async function renderAnswers(number, preview) {
       <table><thead><tr><th>№</th><th>Замечание</th><th>Ответ</th><th style="width:104px">Статус</th><th style="width:110px">Правка</th></tr></thead>
       <tbody>${d.answers.map((a,i) => `
         <tr id="ansRow${i}" onclick="showAns(${i})" style="cursor:pointer">
-          <td>${esc(a.number)}</td><td class="msg">${esc((a.remark||"").slice(0,110))}</td>
+          <td>${esc(a.number)}${previewCheck(a) ? '<div class="msg">Есть отличия</div>' : ""}</td><td class="msg">${esc((a.remark||"").slice(0,110))}</td>
           <td class="msg">${esc((a.answer||"").slice(0,110))}</td>
           <td>${listBadge(a, stRu)}</td>
           <td class="msg" id="ansPl${i}">${a.edit_shall ? (a.edit_location ? esc(ruSec(a.edit_location).slice(0,40)) : "есть") : "—"}</td>
@@ -1390,6 +1394,7 @@ function filterAnswers(){
   window._ans.forEach((a,i)=>{
     const cond={all:true,warn:flagged(a),held:flagged(a)&&["accepted","edited"].includes(a.status),new:["proposed","draft"].includes(a.status),
       pending:a.pending_reason&&a.status!=="rejected",
+      preview:!!previewCheck(a),
       changes:a.change_issues?.length&&a.status!=="rejected",
       sources:a.source_issues?.length&&a.status!=="rejected",
       empty:a.needs_ai||!(a.answer||"").trim(),edits:a.edit_shall||Object.keys(a.volume_edits||{}).length};
@@ -2458,6 +2463,44 @@ function srcLine(s, unverified,ordinal,found=false) {
     ${s.snippet ? `<div class="msg" style="white-space:pre-wrap">${esc(s.snippet)}</div>` : ""}
   </div>`;
 }
+function previewCheck(a) {
+  const checks=window._previewChecks||{}, key=String(a.number);
+  return Object.prototype.hasOwnProperty.call(checks,key) ? checks[key] : null;
+}
+function previewNotes(check) {
+  if (!check) return "";
+  const labels={answer:"Ответ программы",user_answer:"Текст специалиста",edit_was:"Было",edit_shall:"Стало",edit_location:"Место правки"};
+  const notes=[...(check.added||[]).map(t=>"Новая пометка — "+t),
+    ...(check.cleared||[]).map(t=>"При проверке снята пометка — "+t)];
+  if (check.changes?.length) notes.push("Отличаются результаты проверки — "+check.changes.join(", ")+".");
+  if (check.changes?.includes("подтверждение цитаты"))
+    notes.push(check.was_verified?"Цитата «Было» подтверждена в томе.":"Цитата «Было» не подтверждена.");
+  return `<div class="nextAction"><b>Проверка размещения · ответ не изменён</b>
+    ${notes.map(t=>`<div>${esc(t)}</div>`).join("")}
+    ${Object.entries(check.suggestions||{}).map(([field,text])=>`<details><summary>${esc(labels[field]||field)} после перепроверки</summary>
+    <div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(text||"Пустое поле")}</div></details>`).join("")}
+    <div class="msg">Ниже — сохранённые данные. Перед записью томов программа выполнит проверку повторно.</div></div>`;
+}
+async function savePreviewCheck() {
+  const a=window._ans?.[window._ansSel];
+  if (!a || !answerCurrent(a) || !answerCanLeave()) return;
+  const token=window._checkTokens?.[String(a.number)];
+  if (!token || !window._previewId || !a.flags_stale) return;
+  const checked=previewCheck(a);
+  const changed=Object.keys(checked?.suggestions||{}).length || checked?.changes?.includes("правки по томам");
+  if (changed && !confirm(`Сохранить показанные изменения текста и пометок только в карточке №${a.number}? Согласование выполняется отдельно.`)) return;
+  const unlock=busyStart("savePreviewCheck","savePreviewCheck(");
+  if (!unlock) return;
+  try {
+    await api("save_check",{project:P,number:a.number,revision:a.revision,
+      preview_id:window._previewId,check_token:token});
+    if (!answerCurrent(a)) return;
+    clearAnswerPreview();
+    toast("Результат проверки сохранён. Проверьте ответ перед согласованием.");
+    await renderAnswers(a.number);
+  } catch(e) {err(e);}
+  finally {unlock();}
+}
 function showAns(i) {
   if (!answerCanLeave() || (window._ansFor && window._ansFor !== P) || !window._ans[i] || !$("ansRow"+i)) return;
   const a = window._ans[i];
@@ -2465,12 +2508,17 @@ function showAns(i) {
   document.querySelectorAll("[id^=ansRow]").forEach(r => r.classList.remove("sel"));
   $("ansRow"+i).classList.add("sel");
   const pl = (window._placement||{})[String(a.number)];
+  const check = previewCheck(a), quotes = check?.candidates ?? a.edit_was_candidates ?? [];
   const ws = a.edit_was_src || {};
   const ta = (id, v, rows) => `<textarea id="${id}" rows="${rows}" style="width:100%">${esc(v||"")}</textarea>`;
   $("ansDetail").innerHTML = `
+    ${previewNotes(check)}
     <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${(a.target_volumes||[]).length > 1 ? ` <span class="mut">· тома: ${esc(a.target_volumes.join(", "))}</span>` : (a.oos_volume ? ` <span class="mut">· том: ${esc(a.oos_volume)}</span>` : "")}
       <span class="badge ${flagCls(a)}">${a.pending_reason&&a.status!=="rejected"?"Ответ не готов":esc(answerStatusName(a.status))}${flagged(a) ? " · ⚠ " + esc(a.review_flags.map(v=>v.replace(/^⚠\s*/,"")).join(" · ")) : ""}</span></h3>
-    ${a.flags_stale ? `<div class="nextAction"><b>Нужна повторная проверка.</b> Сохраните изменения и проверьте размещение. Если том ещё не загружен, добавьте его во вкладке «Выгрузка».
+    ${a.flags_stale && window._checkTokens?.[String(a.number)] ? `<div class="nextAction"><b>Сверьте результат выше.</b>
+      <button class="act" onclick="savePreviewCheck()">Сохранить проверку этой карточки</button>
+      <div class="msg">Сохранятся пометки и показанные изменения. Решение о принятии останется за вами.</div></div>` :
+      a.flags_stale ? `<div class="nextAction"><b>Нужна повторная проверка.</b> Сохраните изменения и проверьте размещение. Если том ещё не загружен, добавьте его во вкладке «Выгрузка».
       <button class="sec" onclick="checkPlacement()">Проверить размещение правок</button></div>` : ""}
     ${flagged(a) ? `<div class="warn">⚠ Пометки проверки (так же помечено в сдаточных документах; «Принять все» такой ответ не принимает): ${esc(a.review_flags.join("; "))}.</div>` : ""}
     ${a.change_issues?.length&&a.status!=="rejected"?`<div class="nextAction"><b>Сверьте ответ с правкой</b>
@@ -2533,8 +2581,8 @@ function showAns(i) {
         ${a.pending_reason||a.source_issues?.length||a.status==="draft"||a.status==="rejected" ? `<div class="msg">Том ${esc(c.volume)}. Чтобы выбрать место, сначала завершите и примите ответ.</div>` :
         `<button class="act" data-placecand="${j}" style="padding:1px 8px">${c.mode === "insert" ? `✔ Вставить после заголовка п. ${esc(c.heading)} (том ${esc(c.volume)})` : `✔ Принять место (том ${esc(c.volume)}, сходство ${candPct(c)} %)`}</button>`}
         ${candScoreWarn(c)}${candBody(c)}</div>`).join("") : ""}
-    ${(a.edit_was_candidates||[]).length ? `<div class="mut">Похожие фрагменты тома (выберите дословное «было»):</div>` +
-      a.edit_was_candidates.map((c, i) => `<div style="margin:2px 0;padding:3px 6px;border-left:3px solid var(--line)">
+    ${quotes.length ? `<div class="mut">Похожие фрагменты тома (выберите дословное «было»):</div>` +
+      quotes.map((c, i) => `<div style="margin:2px 0;padding:3px 6px;border-left:3px solid var(--line)">
         <button class="sec" data-wascand="${i}" style="padding:1px 6px">✔ взять</button> <span class="mut">том ${esc(c.volume)} · ${Math.round(c.score*100)}%</span>
         <div class="msg">${esc(c.quote)}</div></div>`).join("") : ""}
     <div class="mut">где найдено «было»:</div>
@@ -2565,7 +2613,7 @@ function showAns(i) {
   // правят верхнее «стало» у ответа с правками по томам — заметное предупреждение сразу (Т9, п. 1)
   $("edShall").addEventListener("input", () => { $("veTopWarn").innerHTML = veTopWarn(a, $("edShall").value); });
   $("ansDetail").querySelectorAll("[data-wascand]").forEach(b => b.onclick = () => {
-    $("edWas").value = (a.edit_was_candidates[+b.dataset.wascand] || {}).quote || "";
+    $("edWas").value = (quotes[+b.dataset.wascand] || {}).quote || "";
     toast("Цитата подставлена в «КАК БЫЛО» — нажмите «💾 Сохранить правку».");
   });
   $("ansDetail").querySelectorAll("[data-placecand]").forEach(b => b.onclick = async () => {
@@ -2576,6 +2624,8 @@ function showAns(i) {
     // неподтверждённые числа/ссылки — тоже в подтверждении (Т8, Б-Т8-3)
     const why = [];
     if (flagged(a)) why.push(`пометки проверки: ${a.review_flags.join("; ")}`);
+    if (check?.added?.length) why.push("новые пометки по тому — "+check.added.join(", "));
+    if (Object.keys(check?.suggestions||{}).length) why.push("текст после проверки отличается от сохранённого. Сверьте отличия в карточке");
     const sw = candServerWarn(c);
     if (candLow(c) && !sw.some(w => w.includes("сходство")))
       why.push(`сходство ${candPct(c)} % — найденный абзац тома будет заменён целиком, сверьте место`);
@@ -2583,7 +2633,7 @@ function showAns(i) {
     if (why.length && !confirm(`Ответ №${a.number}:\n— ${why.join("\n— ")}\n\n` +
         "Принять место и ответ? Пометки останутся в сдаточных документах, пока их причина не исправлена в ответе.")) return;
     try {
-      await api("corr_accept", {project: P, number: a.number, volume: c.volume, text: c.text, mode: c.mode || "replace", heading: c.heading || ""});
+      await api("corr_accept", {project: P, number: a.number, preview_id:window._previewId, volume: c.volume, text: c.text, mode: c.mode || "replace", heading: c.heading || ""});
       if (!answerCurrent(a)) return;
       toast(c.mode === "insert" ? `Вставка после п. ${c.heading} разрешена — правка внесётся при записи. Нажмите «🔎 Проверить размещение» ещё раз.`
                                 : "Место принято: абзац тома стал «было». Нажмите «🔎 Проверить размещение» ещё раз.");
@@ -2799,13 +2849,21 @@ function blockedNotes(chs, cands) {
 async function checkPlacement() {
   if (!answerCanLeave()) return;
   const project = P;
+  const epoch = window._ansEpoch;
   const unlock = busyStart("checkPlacement", "checkPlacement(");
   if (!unlock) return;
   try {
+  clearAnswerPreview();
+  if ($("placeWarn")) $("placeWarn").textContent="Проверяем размещение. Предыдущий просмотр закрыт.";
+  if (window._ansSel>=0) showAns(window._ansSel);
   toast("Анализ томов (десятки секунд)…");
   try {
     const r = await api("corr_preview", {project: P});
-    if (project !== P || !answerCanLeave()) return;
+    if (project !== P || epoch !== window._ansEpoch) return;
+    if (!answerCanLeave()) {
+      if ($("placeWarn")) $("placeWarn").textContent="Есть несохранённые изменения. После сохранения проверьте размещение заново.";
+      return;
+    }
     const map = {};
     const cands = {};
     const chs = {};
@@ -2817,23 +2875,32 @@ async function checkPlacement() {
                                                                   blocked: c.candidate_blocked || "", mode: c.mode || "", was, shall,
                                                                   // v0.59, п.1–3: отметка «Проверено — внести», внесено ли по ней, подставленные значения
                                                                   force_apply: !!c.force_apply, forced: !!c.forced, force_failed: !!c.force_failed, filled: c.filled || []});
-      if (c.candidate && c.candidate.text) (cands[String(c.number)] = cands[String(c.number)] || []).push({volume: c.volume_token || v.volume, text: c.candidate.text, score: c.candidate.score, shall, mode: c.candidate.mode || "replace", heading: c.candidate.heading || "", note: c.candidate.note || "", warn: c.candidate.warn || []});
+      if (c.candidate && c.candidate.text && !c.candidate_blocked && !v.error) (cands[String(c.number)] = cands[String(c.number)] || []).push({volume: c.volume_token || v.volume, text: c.candidate.text, score: c.candidate.score, shall, mode: c.candidate.mode || "replace", heading: c.candidate.heading || "", note: c.candidate.note || "", warn: c.candidate.warn || []});
     }
     // R-F-07: ответы к незагруженному тому — карточка говорит «том не загружен», а не «нажмите Проверить размещение»
     const missing = {};
     for (const mv of (r.missing_volumes || [])) for (const n of (mv.numbers || []))
       (missing[String(n)] = missing[String(n)] || []).push(String(mv.volume));
     // v0.62, D-01/D-05: тома, которых нет среди загруженных, и сбой перепроверки «было» — предупреждением над списком
-    const pw = [...(r.warnings || [])];
+    const pw = [...(r.warnings || []), ...r.volumes.filter(v=>v.error).map(v=>v.volume+" — "+v.error)];
     if (r.reverify && r.reverify.error)
       pw.push(`⚠ перепроверка «было» и пометок не выполнена (${r.reverify.error}) — пометки могут быть устаревшими`);
-    const warn = pw.map(w => '<div class="warn">'+esc(w)+'</div>').join("");
+    const count = Object.keys(r.preview_checks||{}).length;
+    const note = r.reverify?.error ? "Размещение не рассчитано. Повторите проверку." :
+      "Ответы не изменены. " + (count ? `Карточек с отличиями — ${count}. Выберите фильтр «Отличия при проверке».` : "");
+    const warn = '<div class="msg">'+esc(note)+'</div>'+pw.map(w => '<div class="warn">'+esc(w)+'</div>').join("");
     toast(`Размещение: по месту ${(r.stats.replace||0)+(r.stats.insert||0)}, вручную ${r.stats.manual||0}. Только ПРИНЯТЫЕ ответы.` +
           (pw.length ? ` ${pw[0]}${pw.length > 1 ? ` (+${pw.length - 1})` : ""}` : "") + (r.pk_note ? ` Внимание: ${r.pk_note}.` : ""), pw.length > 0);
-    // Проверка могла изменить сам ответ, его пометки, статус и список файлов.
+    // В редакторе остаются сохранённые значения. Показываем результат только на той же редакции.
     const sel = (window._ans||[])[window._ansSel];
-    await renderAnswers(sel?.number, {map, cands, chs, missing, warn, revisions:r.answer_revisions});
-  } catch (e) { err(e); }
+    await renderAnswers(sel?.number, {map, cands, chs, missing, warn, revisions:r.answer_revisions,
+      checks:r.preview_checks, id:r.preview_id, tokens:r.check_tokens});
+  } catch (e) {
+    if (project === P && epoch === window._ansEpoch) {
+      if ($("placeWarn")) $("placeWarn").textContent="Просмотр закрыт. "+e.message;
+      err(e);
+    }
+  }
   } finally { unlock(); }
 }
 async function upRemarks(f) {

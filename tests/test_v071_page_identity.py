@@ -277,6 +277,8 @@ def test_wrong_waste_code_is_suggested_but_not_automatically_replaced(tmp_path, 
     assert not preview["stats"]["replace"]
     current = answers.load_answers(project)["answers"][0]
     assert not current["was_verified"] and current["edit_was_unverified"] == wrong
-    assert any(actual in c["quote"] for c in current["edit_was_candidates"])
+    assert "edit_was_candidates" not in current
+    assert any(actual in c["quote"] for c in preview["preview_checks"]["7"]["candidates"])
     result = server.api_corr_write({}, dict(project=project))
+    assert any(actual in c["quote"] for c in answers.load_answers(project)["answers"][0]["edit_was_candidates"])
     assert result["outputs"] and actual in [p.text for p in Document(result["outputs"][0]).paragraphs]

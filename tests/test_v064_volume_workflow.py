@@ -142,7 +142,8 @@ raise AssertionError("Том снят во время записи")
 def test_preview_rejects_mixed_versions(folder, monkeypatch, change):
     block1_answers._save(P, {"answers": []})
 
-    def preview(project, sources):
+    def preview(project, sources, *, checked_data):
+        assert checked_data == {"answers": []}
         with pytest.raises(RuntimeError, match="обработка"):
             gui.api_corr_delete({}, REQ)
         if change == "document":

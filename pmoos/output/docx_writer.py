@@ -8262,13 +8262,19 @@ def _correction_sources(sources: list) -> list[Path]:
     return srcs
 
 
-def preview_corrections(project: str, sources: list) -> dict:
-    _PLAN_PROJECT["name"] = project
-    _use_pk_scheme(project)                       # v0.62 (A-10): схема пусковых комплексов объекта
+def preview_corrections(project: str, sources: list, *, checked_data: dict | None = None) -> dict:
+    """Используем тот же снимок, по которому перепроверены пометки и цитаты."""
+    from ..pipeline.volumes import temporary_pk_scheme
+    with temporary_pk_scheme():
+        return _preview_plan(project, sources, checked_data)
+
+
+def _preview_plan(project, sources, checked_data):
     """DRY-RUN: тот же план, что и при записи — что и КУДА встанет, с цитатой
     заменяемого фрагмента (декодированной) и оценкой сходства."""
-    from docx import Document
-    data = _load_answers(project)
+    _PLAN_PROJECT["name"] = project
+    _use_pk_scheme(project)
+    data = _load_answers(project) if checked_data is None else checked_data
     answers = [a for a in data.get("answers", [])
                if a.get("status") in ("accepted", "edited")]
     _require_volume_answers(answers)

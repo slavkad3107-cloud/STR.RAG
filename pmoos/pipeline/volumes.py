@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import contextmanager
 from pathlib import Path
 
 from .value_units import SCALED_UNITS
@@ -3594,6 +3595,9 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         except Exception as e:  # noqa: BLE001 — защитная (круг 7, при слиянии): ссылки на страницы не проверены
             print(f"[перепроверка] №{a.get('number')}: ссылки на страницы не проверены: {e}", flush=True)
             _check_fail(a, failed, CHECK_PAGE_REFS, e)
+        # Вывод о готовности опирается на проверку таблиц, но и сам может
+        # дописать предупреждение в предложение, входящее в ключ проверки.
+        table_text = a.get("answer"), a.get("user_answer")
         try:
             from ..table_refs import refresh_table_checks
             changed += refresh_table_checks(a, corpus)
@@ -3613,6 +3617,12 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                 changed += 1
         except Exception as e:  # noqa: BLE001 — защитная (круг 7; раньше без «try» — падала вся перепроверка)
             _check_fail(a, failed, CHECK_READY, e)
+        if table_text != (a.get("answer"), a.get("user_answer")):
+            try:
+                from ..table_refs import refresh_table_checks
+                changed += refresh_table_checks(a, corpus)
+            except Exception as e:  # noqa: BLE001
+                _check_fail(a, failed, CHECK_TABLE_REFS, e)
         if "source_selection_issues" in a:
             try:
                 from .source_context import refresh
@@ -5593,6 +5603,19 @@ def _pk_norm(v) -> str | None:
     return str(int(s)) if s.isdigit() and 1 <= int(s) <= 20 else "?"
 
 
+@contextmanager
+def temporary_pk_scheme():
+    """Расчёт на время просмотра без записи файла и без прогрева общего кэша."""
+    previous = getattr(_PK_TL, "preview", None)
+    project = current_project()
+    _PK_TL.preview = {}
+    try:
+        yield
+    finally:
+        _PK_TL.preview = previous
+        _PK_TL.project = project
+
+
 def pk_scheme(project: str | None) -> dict:
     """Схема ПК проекта (см. выше): {"mode": "auto" | "none", "volumes": {том: ПК}, "detected": {...}, "manual": {...},
     "note": строка для журнала и предпросмотра («» — ПК есть), "problem": что не так с pk_scheme.json («» — всё в
@@ -5608,7 +5631,9 @@ def pk_scheme(project: str | None) -> dict:
             return p.stat().st_mtime
         except OSError:
             return 0.0
-    hit = _PK_CACHE.get(project)
+    preview = getattr(_PK_TL, "preview", None)
+    cache = _PK_CACHE if preview is None else preview
+    hit = cache.get(project)
     if hit and hit[0] == (_mt(cp), _mt(fp)):
         return hit[1]
     saved, problem = None, ""
@@ -5649,7 +5674,7 @@ def pk_scheme(project: str | None) -> dict:
         print(f"[pk] {project}: {problem} — пусковые комплексы определены по титулам томов, файл не изменён", flush=True)
     if note:
         print(f"[pk] {project}: {note}", flush=True)
-    if not problem and det.get("checked"):
+    if preview is None and not problem and det.get("checked"):
         new = {"mode": (saved or {}).get("mode") or "auto", "manual": (saved or {}).get("manual") or {},
                "detected": {k: det.get(k) for k in ("volumes", "files", "conflicts")}, "help": PK_SCHEME_HELP}
         if new != saved:
@@ -5657,7 +5682,7 @@ def pk_scheme(project: str | None) -> dict:
                 fp.write_text(json.dumps(new, ensure_ascii=False, indent=1), encoding="utf-8")
             except OSError as e:
                 print(f"[pk] {PK_SCHEME_FILE} не записан: {e}", flush=True)
-    _PK_CACHE[project] = ((_mt(cp), _mt(fp)), sc)
+    cache[project] = ((_mt(cp), _mt(fp)), sc)
     return sc
 
 

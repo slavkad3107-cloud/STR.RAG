@@ -140,8 +140,8 @@ def test_placement_bound_to_actual_preview(books, delta):
     req = dict(c.q, volume="6.1", **candidate)
     with pytest.raises(ValueError):
         server.api_corr_accept({}, req)
-    server._remember_placements(c.project, server._corr_revision(directory), {"7": c.q["revision"]},
-                                [dict(changes=[change])])
+    req["preview_id"] = server._remember_placements(
+        c.project, server._corr_revision(directory), {"7": c.q["revision"]}, [dict(changes=[change])])
     if delta == "replaced":
         (directory/"Том 6.1.docx").write_bytes(b"new")
     if delta == "valid":

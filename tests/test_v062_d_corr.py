@@ -281,9 +281,12 @@ def test_d05_server_reports_reverify_error(monkeypatch):
     pp = _project("Д05", [_ans(1, ["6.1"])])
     _vols(pp, ["6.1"])
     monkeypatch.setattr(B, "reverify_answers_locked", lambda p: (_ for _ in ()).throw(RuntimeError("том не читается")))
+    monkeypatch.setattr("pmoos.pipeline.volumes.reverify_answers",
+                        lambda p, rows: (_ for _ in ()).throw(RuntimeError("том не читается")))
     r = S.api_corr_write({}, {"project": "Д05"})
     assert r["reverify_error"] == "том не читается"
     pv = S.api_corr_preview({}, {"project": "Д05"})
     assert pv["reverify"]["error"] == "том не читается"
+    assert not pv["volumes"] and "Д05" not in S._placement_previews
     html = (Path(S.__file__).with_name("index.html")).read_text(encoding="utf-8")
     assert "r.reverify && r.reverify.error" in html and "r.reverify_error" in html

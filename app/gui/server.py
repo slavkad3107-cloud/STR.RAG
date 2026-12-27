@@ -979,7 +979,25 @@ def _placement_key(number, revision, volume, candidate):
                     candidate.get("text"), candidate.get("heading") or ""])
 
 
-def _remember_placements(project, revision, revisions, volumes):
+def _placement_basis(project):
+    """Место зависит и от соседних правок, версии индекса и показателей объекта."""
+    from pmoos.paths import project_paths
+    from pmoos.output.docx_writer import _file_key
+    from pmoos.normatives.engine import _user_yaml
+    root = project_paths(project)["root"]
+    files = ("answers.json", "pk_scheme.json", "registry.json", "versions.json", "index_state.json",
+             "content_sigs.json", "bm25_corpus.pkl")
+    keys = []
+    for path in [*(root / name for name in files), _user_yaml()]:
+        try:
+            keys.append(_file_key(path))
+        except FileNotFoundError:
+            keys.append(None)
+    return tuple(keys)
+
+
+def _remember_placements(project, revision, revisions, volumes, *, basis=None):
+    from uuid import uuid4
     keys = set()
     for book in volumes:
         for change in book.get("changes") or []:
@@ -993,7 +1011,9 @@ def _remember_placements(project, revision, revisions, volumes):
     _placement_previews.pop(project, None)
     if len(_placement_previews) >= 8:
         _placement_previews.pop(next(iter(_placement_previews)))
-    _placement_previews[project] = revision, keys
+    preview_id = uuid4().hex
+    _placement_previews[project] = revision, keys, basis if basis is not None else _placement_basis(project), preview_id
+    return preview_id
 
 
 def api_corr_accept(q, body):
@@ -1005,9 +1025,11 @@ def api_corr_accept(q, body):
     with _corr_file_lock(project), _ANSWERS_LOCK:
         number = str(body.get("number", ""))
         _, row = _citation_card(body)
-        revision, keys = _placement_previews.get(project, (None, ()))
+        revision, keys, basis, preview_id = _placement_previews.get(project, (None, (), None, None))
         key = _placement_key(number, body["revision"], body.get("volume", ""), body)
-        if key not in keys or revision != _corr_revision(_corr_dir(project)):
+        if (not preview_id or body.get("preview_id") != preview_id or key not in keys
+                or revision != _corr_revision(_corr_dir(project, create=False))
+                or basis != _placement_basis(project)):
             raise ValueError("Место не совпадает с текущим предпросмотром. Повторите проверку размещения.")
         if row.get("needs_ai") or not str(row.get("user_answer") or row.get("answer") or "").strip():
             raise ValueError("Сначала напишите и сохраните ответ на замечание.")
@@ -1016,6 +1038,7 @@ def api_corr_accept(q, body):
         a = accept_placement(body["project"], number, str(body.get("volume", "")),
                              str(body.get("text", "")), mode=str(body.get("mode") or "replace"),
                              heading=str(body.get("heading") or ""))
+        _placement_previews.pop(project, None)
     return {"ok": True, "status": a.get("status"), "edit_was": a.get("edit_was", "")}
 
 
@@ -1783,14 +1806,15 @@ def _export_do(q, body):
     return {"path": str(f(p))}
 
 
-def _corr_dir(project: str) -> Path:
+def _corr_dir(project: str, *, create=True) -> Path:
     """Исходные тома для корректировки живут ОТДЕЛЬНО от tmp_uploads: их не
     трогают ни индексация, ни «Очистить временные файлы»."""
     from pmoos.paths import check_directory, project_paths
     d = project_paths(project)["root"] / "corr_sources"
     for folder in (d, d / "_orig", d / "_orig" / "_заменённые"):
         check_directory(folder)
-    d.mkdir(parents=True, exist_ok=True)
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
     return d
 
 
@@ -1987,46 +2011,143 @@ def api_object_type(q, body):
 
 
 def api_corr_preview(q, body):
-    """DRY-RUN: что и куда встанет — замены по месту / по якорю / в конец."""
+    """Перепроверка и размещение на одном снимке, без изменения объекта."""
+    from pmoos.paths import existing_project_only
+    from pmoos.pipeline.volumes import temporary_pk_scheme
     project = body["project"]
     with (_single("corr_write", str(project), "Идёт обработка томов. Повторите проверку после её завершения."),
-          _corr_file_lock(project)):
+          _corr_file_lock(project), existing_project_only(), temporary_pk_scheme()):
+        _placement_previews.pop(project, None)
         return _corr_preview_do(project)
 
 
+def _preview_revisions(project, answers):
+    context = _answer_context(project, answers)
+    revisions = {str(a.get("number")): _answer_card(a, context)[1] for a in answers}
+    if len({n.strip() for n in revisions}) != len(answers) or any(not n.strip() or n == "None" for n in revisions):
+        raise ValueError("Номера замечаний отсутствуют или повторяются. Проверьте список ответов.")
+    return revisions
+
+
+def _preview_checks(original, checked):
+    """Пометки и предложения показываем отдельно от сохранённых полей специалиста."""
+    from pmoos.output.answers_table import review_flags
+    result = {}
+    if [a.get("number") for a in original] != [a.get("number") for a in checked]:
+        raise RuntimeError("При перепроверке изменился состав ответов. Проверьте список замечаний.")
+    for before, after in zip(original, checked):
+        old = review_flags(before, any_status=True)
+        flags = review_flags(after, any_status=True)
+        suggestions = {}
+        for field in ("answer", "user_answer", "edit_was", "edit_shall", "edit_location"):
+            if (before.get(field) or "") != (after.get(field) or ""):
+                suggestions[field] = after.get(field) or ""
+        for token, edit in (after.get("volume_edits") or {}).items():
+            saved = (before.get("volume_edits") or {}).get(token) or {}
+            for name, label in (("edit_was", "Было"), ("edit_shall", "Стало"), ("edit_location", "Место")):
+                if (edit.get(name) or "") != (saved.get(name) or ""):
+                    suggestions[f"Том {token} · {label}"] = edit.get(name) or ""
+        changes = []
+        for field, label in (("volume_edits", "правки по томам"), ("was_verified", "подтверждение цитаты"),
+                             ("edit_was_candidates", "подходящие цитаты"), ("flags_stale", "актуальность пометок"),
+                             ("table_checks", "сверка таблиц"), ("filled_values", "подставленные значения")):
+            if (before.get(field) or None) != (after.get(field) or None):
+                changes.append(label)
+        if suggestions or flags != old or changes or after.get("checks_failed"):
+            result[str(before["number"])] = {
+                "flags": flags, "added": [v for v in flags if v not in old],
+                "cleared": [v for v in old if v not in flags],
+                "suggestions": suggestions, "changes": changes,
+                "was_verified": bool(after.get("was_verified")),
+                "candidates": after.get("edit_was_candidates") or []}
+    return result
+
+
 def _corr_preview_do(project):
-    from pmoos.output.docx_writer import _answers_key, preview_corrections
-    cdir = _corr_dir(project)
+    from copy import deepcopy
+    from pmoos.output.docx_writer import preview_corrections
+    from pmoos.output.manual_review import _digest
+    from pmoos.pipeline.block1_answers import load_answers, _ANSWERS_LOCK
+    from pmoos.pipeline.volumes import reverify_answers
+    cdir = _corr_dir(project, create=False)
     revision = _corr_revision(cdir)
     srcs = sorted(cdir.glob("*.docx"))
     if not srcs:
         raise FileNotFoundError("сначала загрузите исходные тома (.docx)")
-    # v0.55: перед раскладкой — повторная проверка «было» по ПОЛНОМУ тексту томов
-    # (v0.59c, Т14в, п.3, ревизия R: под замком записи answers.json со слиянием — отметка «Проверено — внести» или правка
-    # эксперта за эти 40–80 с раньше затиралась записью всего файла)
+    with _ANSWERS_LOCK:
+        basis = _placement_basis(project)
+        original = load_answers(project)
+        answers = original.get("answers", [])
+        revisions = _preview_revisions(project, answers)
+    data = deepcopy(original)
+    checked = data.get("answers", [])
     try:
-        from pmoos.pipeline.block1_answers import reverify_answers_locked
-        rv = reverify_answers_locked(project)
+        # Всегда передаём список, даже пустой. Вызов без него сохраняет результат.
+        rv = reverify_answers(project, checked)
+        if rv.get("error") or rv.get("skipped") or (rv.get("note") and not rv.get("volumes")):
+            raise RuntimeError(rv.get("error") or "Не удалось полностью проверить ответы по текстам томов.")
+        checks = _preview_checks(answers, checked)
     except Exception as e:  # noqa: BLE001
-        rv = {"error": str(e)[:120]}
-    from pmoos.pipeline.block1_answers import load_answers, _ANSWERS_LOCK
+        return {"reverify": {"error": str(e)[:200] or type(e).__name__}, "answer_revisions": revisions,
+                "stats": {}, "volumes": [], "total": 0, "preview_checks": {}}
+    out = preview_corrections(project, [str(s) for s in srcs], checked_data=data)
     with _ANSWERS_LOCK:
-        answers = load_answers(project).get("answers", [])
-        key = _answers_key(answers)
-        if rv.get("skipped") or rv.get("verified_answers", key) != key:
-            raise RuntimeError("За время проверки изменились ответы. Повторите проверку размещения.")
-        context = _answer_context(project, answers)
-        revisions = {str(a.get("number")): _answer_card(a, context)[1] for a in answers}
-    out = preview_corrections(project, [str(s) for s in srcs])
-    with _ANSWERS_LOCK:
-        if _answers_key(load_answers(project).get("answers", [])) != key:
-            raise RuntimeError("За время проверки изменились ответы. Повторите проверку размещения.")
         if _corr_revision(cdir) != revision:
             raise RuntimeError("За время проверки изменились исходные тома. Повторите проверку размещения.")
-        _remember_placements(project, revision, revisions, out.get("volumes") or [])
-    out["answer_revisions"] = revisions
-    out["reverify"] = rv
+        if (basis != _placement_basis(project) or load_answers(project) != original
+                or _preview_revisions(project, answers) != revisions):
+            raise RuntimeError("За время проверки изменились ответы или данные объекта. Повторите проверку размещения.")
+        volumes = out.get("volumes") or []
+        if any(book.get("error") for book in volumes):
+            out.setdefault("warnings", []).append("Не все тома прочитаны. Выбор места отключён до повторной проверки.")
+            for book in volumes:
+                for change in book.get("changes") or []:
+                    if change.get("candidate"):
+                        change["candidate_blocked"] = "Не все тома прочитаны."
+        else:
+            out["preview_id"] = _remember_placements(project, revision, revisions, volumes, basis=basis)
+            out["check_tokens"] = {
+                str(a["number"]): _digest(b) for a, b in zip(answers, checked)
+                if a.get("flags_stale") and not b.get("checks_failed") and not b.get("flags_stale")}
+    out.update(answer_revisions=revisions, reverify=rv, preview_checks=checks)
     return out
+
+
+def api_save_check(q, body):
+    """По явной команде сохранить проверку одной карточки. Согласование отдельно."""
+    from copy import deepcopy
+    from pmoos.output.manual_review import _digest
+    from pmoos.paths import existing_project_only
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, _save
+    from pmoos.pipeline.volumes import reverify_answers, temporary_pk_scheme
+    project = body["project"]
+    stale = "Результат устарел. Повторите проверку размещения и сверьте изменения."
+    with (_single("corr_write", str(project), "Идёт обработка томов. Повторите сохранение позже."),
+          _corr_file_lock(project), existing_project_only(), temporary_pk_scheme()):
+        revision, _, basis, preview_id = _placement_previews.get(project, (None, (), None, None))
+        if not preview_id or body.get("preview_id") != preview_id:
+            raise ValueError(stale)
+        cdir = _corr_dir(project, create=False)
+        with _ANSWERS_LOCK:
+            _, row = _citation_card(body)
+            if (not row.get("flags_stale") or basis != _placement_basis(project)
+                    or revision != _corr_revision(cdir)):
+                raise ValueError(stale)
+            work = deepcopy(row)
+        rv = reverify_answers(project, [work])
+        if (rv.get("error") or rv.get("skipped") or not rv.get("volumes") or work.get("checks_failed")
+                or work.get("flags_stale") or work.get("status") != row.get("status")
+                or body.get("check_token") != _digest(work)):
+            raise ValueError(stale)
+        with _ANSWERS_LOCK:
+            data, current = _citation_card(body)
+            if current != row or basis != _placement_basis(project) or revision != _corr_revision(cdir):
+                raise ValueError(stale)
+            current.clear()
+            current.update(work)
+            _save(project, data)
+            _placement_previews.pop(project, None)
+    return {"ok": True, "number": str(work["number"]), "status": work.get("status")}
 
 
 def api_corr_write(q, body):
@@ -2578,7 +2699,7 @@ ROUTES_JSON = {
     "answers_ctl": api_answers_ctl, "answers_state": api_answers_state,
     "answers": api_answers, "decide": api_decide, "export": api_export,
     "uprza": api_uprza, "open": api_open, "health": api_health,
-    "corr_list": api_corr_list, "corr_preview": api_corr_preview,
+    "corr_list": api_corr_list, "corr_preview": api_corr_preview, "save_check": api_save_check,
     "corr_write": api_corr_write, "corr_delete": api_corr_delete,
     "corr_review": api_corr_review,
     "corr_return": api_corr_return,

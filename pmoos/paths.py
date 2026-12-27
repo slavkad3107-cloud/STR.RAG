@@ -36,6 +36,8 @@ from __future__ import annotations
 import os
 import re
 import stat
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 # Корень приложения (папка с кодом). Используется только для чтения шаблонов.
@@ -99,14 +101,35 @@ def check_directory(path: Path) -> None:
         raise ValueError(f"путь «{path}» занят файлом или ссылкой — выберите другой каталог")
 
 
+_READ_EXISTING = ContextVar("read_existing", default=False)
+
+
+@contextmanager
+def existing_project_only():
+    """Запрос просмотра не должен создать удалённый объект или переключить индекс."""
+    token = _READ_EXISTING.set(True)
+    try:
+        yield
+    finally:
+        _READ_EXISTING.reset(token)
+
+
 def project_dir(project: str) -> Path:
+    if _READ_EXISTING.get():
+        q = data_root() / "qdrant"
+        check_directory(q)
+        try:
+            (q / ".reindex-pending.json").lstat()
+        except FileNotFoundError:
+            return _checked_project_dir(project, create=False)
+        raise RuntimeError("Не завершено обновление индекса. Повторно откройте объект перед проверкой.")
     # Первый запрос после обрыва может читать BM25 напрямую, минуя векторную базу.
     from .index.safe_reindex import recover_pending
     recover_pending()
     return _checked_project_dir(project)
 
 
-def _checked_project_dir(project: str) -> Path:
+def _checked_project_dir(project: str, *, create=True) -> Path:
     """Рабочий путь для восстановления под замком, без повторного входа в восстановление."""
     from .projects import check_project_owner
     slug = project_slug(project)
@@ -114,7 +137,10 @@ def _checked_project_dir(project: str) -> Path:
     check_directory(d.parent)
     check_directory(d)
     check_project_owner(project, slug)
-    d.mkdir(parents=True, exist_ok=True)
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
+    elif not d.is_dir():
+        raise FileNotFoundError("Объект не найден. Откройте список объектов заново.")
     return d
 
 
