@@ -538,16 +538,35 @@ def _close(a, b) -> bool:
 
 
 # ───────────────────── сбор данных для главы ─────────────────────
-def _base_files(project: str) -> set[str]:
-    """Имена файлов базы объекта (index_state.json) — с ними сверяются ссылки ИИ."""
+def _base_files(project: str) -> set[str] | None:
+    """Доступные редакции. None — внешний поиск без локального индекса, set() — индекс пуст."""
+    from ..versioning.versions import _read_versions, inactive_files
+    paths = project_paths(project)
+    registry = _read_versions(paths["versions"])
+    p = paths["index_state"]
+    if not p.exists():
+        return set() if registry is not None else None
     try:
-        p = project_paths(project)["index_state"]
-        if not p.exists():
-            return set()
-        files = json.loads(p.read_text(encoding="utf-8")).get("files") or {}
-        return {Path(str(rel)).name for rel in files}
-    except Exception:  # noqa: BLE001
-        return set()
+        files = json.loads(p.read_text(encoding="utf-8-sig"))["files"]
+        if not isinstance(files, dict) or any(not f.strip() for f in files):
+            raise ValueError("files")
+        for group in (registry or {}).get("groups", {}).values():
+            versions = group["versions"]
+            if not isinstance(versions, list) or not versions or any(not v["file"] for v in versions):
+                raise ValueError("versions")
+            if len(versions) > 1:
+                active = [v["file"] for v in versions if v.get("is_current") is True]
+                if len(active) != 1 or group.get("current_file", active[0]) != active[0]:
+                    raise ValueError("current_file")
+        excluded = {_file_key(f) for f in inactive_files(project)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("Проверьте индекс и действующие редакции на вкладке «Загрузка» перед генерацией.") from exc
+    active = {f for f in files if _file_key(f) not in excluded
+              and _file_key(f).rsplit("/", 1)[-1] not in excluded}
+    if len({_file_key(f) for f in files}) != len(files):
+        raise ValueError("Имена документов неразличимы после приведения пробелов, дефисов и регистра. "
+                         "Уточните имена и обновите индекс перед генерацией.")
+    return active
 
 
 _CORPUS: dict[str, tuple[Any, dict]] = {}
@@ -562,21 +581,29 @@ def _corpus_pages(project: str, corpus=None) -> dict:
     """{(файл, номер страницы): [тексты чанков]} — для смысла значения в источнике. Корпус берётся у
     открытого поиска (corpus — объект с texts/payloads) или из кэша поиска bm25_corpus.pkl (векторная
     база не открывается); нет ни того, ни другого — {}."""
+    root = project_paths(project)["root"]
+    def stamp(name):
+        try:
+            st = (root / name).stat()
+            return st.st_mtime_ns, st.st_size, st.st_ino
+        except FileNotFoundError:
+            return None
+    material = (root, stamp("index_state.json"), stamp("versions.json"), stamp("bm25_corpus.pkl"))
     hit = _CORPUS.get(project)
-    if corpus is None and hit and hit[0][0] == "corp":
+    if corpus is None and hit and hit[0] == ("corp", material):
         return hit[1]          # корпус открытого поиска (run_section_gen) — без второй загрузки кэша с диска
     if corpus is not None:
-        key: Any = ("corp", id(corpus))
+        key: Any = ("corp", material)
         texts, pls = getattr(corpus, "texts", None) or [], getattr(corpus, "payloads", None) or []
     else:
         try:
             fp = project_paths(project)["root"] / "bm25_corpus.pkl"
-            key = ("pkl", fp.stat().st_mtime)
+            key = ("pkl", material)
         except Exception:  # noqa: BLE001 — нет кэша поиска / объекта
             return {}
         texts = pls = None
     hit = _CORPUS.get(project)
-    if hit and hit[0] == key:
+    if corpus is None and hit and hit[0] == key:
         return hit[1]
     if texts is None:
         try:
@@ -587,9 +614,13 @@ def _corpus_pages(project: str, corpus=None) -> dict:
             data = None
         except Exception:  # noqa: BLE001
             return {}
+    files = _base_files(project)
+    fs = _Files(files) if files is not None else None
     pages: dict = {}
     for t, pl in zip(texts, pls):
         pl = pl or {}
+        if pl.get("error") or (fs is not None and not fs.resolve(str(pl.get("file") or ""))):
+            continue
         if pl.get("table_src") == "grid":
             continue      # v0.63 (C-06): таблица по линиям сетки повторяет текст своей страницы — он уже в корпусе
         pages.setdefault((str(pl.get("file") or ""), _page_key(pl.get("loc"))), []).append(t or "")
@@ -717,12 +748,38 @@ def _single_pk(files: list[str], valid: set[str] | None = None) -> tuple[str | N
     return pks[0], toks[0]
 
 
+def _generation_indicators(project: str) -> dict:
+    """Отбор до группировки, чтобы старый вариант не вытеснил действующий в паспорте ПК."""
+    from ..data import registry as R
+    records = R.load_registry(project).get("indicators") or {}
+    files = _base_files(project)
+    if files is None:
+        return records
+    fs = _Files(files)
+    current = {}
+    for key, record in records.items():
+        variants = []
+        for variant in record.get("variants") or []:
+            sources = variant.get("sources") or []
+            active = [s for s in sources if fs.resolve(s.get("file"))]
+            if active:
+                variants.append(dict(variant, sources=active, count=len(active))
+                                if len(active) != len(sources) else variant)
+        item = dict(record, variants=variants)
+        prov = record.get("provenance") or {}
+        if prov.get("file") and not fs.resolve(prov["file"]):
+            # Не заменять главное значение автоматически. Активные варианты доступны в паспорте.
+            item.update(value="", provenance={})
+        current[key] = item
+    return current
+
+
 def indicator_records(project: str, target: str = "OOS") -> list[dict]:
     """Показатели реестра: значение, источник, ПК (все источники значения — тома одного пускового комплекса),
     own — источник значения — том САМОГО генерируемого раздела, варианты с их ПК."""
     try:
         from ..data import registry as R
-        inds = (R.load_registry(project).get("indicators") or {})
+        inds = _generation_indicators(project)
         defs = R.INDICATORS
     except Exception:  # noqa: BLE001
         return []
@@ -783,7 +840,7 @@ def _passport_lines(project: str, *, target: str = "OOS", for_target: bool = Fal
             return []
         own_files = set(omap.values())
         labels = {m["key"]: m["label"] for m in R.INDICATORS}
-        pp = passport(project)
+        pp = passport(project, indicators=_generation_indicators(project))
     except Exception:  # noqa: BLE001 — паспорт вторичен
         return []
     lines = []
@@ -1022,8 +1079,42 @@ def _hit_window(h: dict, per: int, per_table: int = 0) -> str:
     return merged[start:end]
 
 
+def _addressed_hits(hit: dict) -> list[tuple[dict, bool]]:
+    """Разделить склейку до нормализации текста. Смещения в parts относятся к исходной строке."""
+    if _unreliable_hit(hit):
+        return []
+    if not hit.get("parts"):
+        return [(hit, True)]
+    from .source_context import _segments
+    raw, pl = hit["text"], hit["payload"]
+    groups = []
+    for start, end, part, center in _segments(hit, raw):
+        loc = part.get("loc") or (pl.get("loc") if center else "")
+        page = part.get("page_number") or part.get("page") or (pl.get("page_number") if center else None)
+        if not loc and page:
+            loc = f"стр. {page}"
+        if not loc and not center:
+            continue
+        if groups and groups[-1][0] == loc and not raw[groups[-1][2]:start].strip(" …\r\n\t"):
+            groups[-1][2] = end
+            groups[-1][3] = groups[-1][3] or center
+        else:
+            groups.append([loc, start, end, center])
+    if len(groups) == 1 and groups[0][1] == 0 and groups[0][2] == hit["parts"][-1]["end"]:
+        return [(dict(hit, payload=dict(pl, loc=groups[0][0])), True)]
+    windows = []
+    for loc, start, end, center in groups:
+        body = raw[start:end]
+        if end == hit["parts"][-1]["end"] and _GRID_PART_NOTE_RX.search(raw[end:]):
+            body += raw[end:]
+        payload = dict(pl, loc=loc, text=pl.get("text") if center else body)
+        windows.append((dict(payload=payload, text=body,
+                             hit_offset=max(0, (hit.get("hit_offset") or 0) - start) if center else 0), center))
+    return windows
+
+
 def _fragments_text(hits: list[dict], limit_chars: int = _FRAGS_LIMIT, per_fragment: int = 1500,
-                    per_table: int = _TABLE_FRAGMENT) -> str:
+                    per_table: int = _TABLE_FRAGMENT, *, addresses: list[str] | None = None) -> str:
     """Фрагменты для промпта. Окно — вокруг САМОГО найденного чанка: поиск подклеивает соседей (expand_hits:
     чанк-1, чанк, чанк+1), а первые 900 знаков склейки были в основном ПРЕДЫДУЩИМ чанком (медиана чанка
     939 знаков; приёмка Т7: у 13 из 15 пустых подразделов нужное лежало на найденных страницах — «A = 160» на
@@ -1031,15 +1122,25 @@ def _fragments_text(hits: list[dict], limit_chars: int = _FRAGS_LIMIT, per_fragm
     общий объём, пропускается — следующие, покороче, ещё могут войти."""
     out, total = [], 0
     for h in hits:
-        pl = h.get("payload") or {}
-        txt = _hit_window(h, per_fragment, per_table)
-        if not txt:
-            continue
-        piece = f"[{_norm_chars(str(pl.get('file', '?')))}, {pl.get('loc', '')}] {txt}"
-        if total + len(piece) > limit_chars:
-            continue
-        out.append(piece)
-        total += len(piece)
+        # Сначала резервируем место для найденной части. Публикуем в порядке страниц.
+        selected = []
+        found = _addressed_hits(h)
+        for i, (window, center) in sorted(enumerate(found), key=lambda x: not x[1][1]):
+            pl = window.get("payload") or {}
+            txt = _hit_window(window, per_fragment, per_table)
+            name, loc = str(pl.get("file", "?")), pl.get("loc", "")
+            piece = f"[{name}, {loc}] {txt}"
+            size = len(piece) + (2 if total else 0)
+            if not txt or total + size > limit_chars:
+                if center:
+                    break
+                continue
+            selected.append((i, piece, f"{name} {loc}".strip()))
+            total += size
+        for _, piece, address in sorted(selected):
+            out.append(piece)
+            if addresses is not None and address not in addresses:
+                addresses.append(address)
     return "\n\n".join(out) or "(фрагменты не найдены)"
 
 
@@ -1158,8 +1259,7 @@ def pk_only_values(project: str) -> list[tuple[str, str, str, str]]:
     выдавать за показатель всего объекта (приёмка Т5/Т6: «50,96 т/год», «200 455 м²» ПК 3
     расходились по всем подразделам)."""
     try:
-        from ..data import registry as R
-        inds = (R.load_registry(project).get("indicators") or {})
+        inds = _generation_indicators(project)
     except Exception:  # noqa: BLE001
         return []
     valid = _valid_pks(project)
@@ -1874,75 +1974,111 @@ _EXT_RX = r"\.(?:pdf|docx?|xlsx?|rtf|txt|odt)"
 
 
 def _file_key(name: str) -> str:
-    return re.sub(r"[^0-9a-zа-я]+", "", _norm_chars(name).lower().replace("ё", "е"))
+    # 6.1.1, 6.11 и 6-11 — разные обозначения. Не склеиваем даже цифры через пробел.
+    return " ".join(_norm_chars(name).replace("\\", "/").casefold().split())
+
+
+def _unreliable_hit(hit: dict) -> bool:
+    if hit.get("source_conflict") or (hit.get("payload") or {}).get("error"):
+        return True
+    if hit.get("parts") or len(hit.get("expanded_from") or []) > 1:
+        from .source_context import _segments
+        return not _segments(hit, hit.get("text") or "")
+    return False
 
 
 class _Files:
-    """Сверка имён файлов из ссылок ИИ с базой объекта: точное → без пробелов/дефисов/регистра →
-    единственный файл базы с тем же номером тома (удалённый дубль «Раздел ПД №5_ПОС1_том 5.1.1.1.pdf» →
-    «Том 5.1.1.1_717-14-15-П-1-ПОС1.pdf»)."""
+    """Сверка источника по полному имени. Совпадение номера тома не доказывает тождество редакций."""
 
     def __init__(self, files: set[str] | None):
         self.files = set(files or ())
-        self.keys = {_file_key(f): f for f in self.files}
-        self.toks: dict[str, list[str]] = {}
-        try:
-            from .volumes import volume_token
-            for f in self.files:
-                t = volume_token(f)
-                if t:
-                    self.toks.setdefault(t, []).append(f)
-            self._vt = volume_token
-        except Exception:  # noqa: BLE001
-            self._vt = lambda s: ""
+        self.keys: dict[str, str | None] = {}
+        for f in self.files:
+            key = _file_key(f)
+            for alias in {key, key.rsplit("/", 1)[-1]}:
+                self.keys[alias] = f if alias not in self.keys else None
 
     def resolve(self, name: str) -> str | None:
-        name = _norm_chars(name or "").strip()
-        if not self.files or name in self.files:
+        name = (name or "").strip()
+        if name in self.files:
             return name
-        k = _file_key(name)
-        if k in self.keys:
-            return self.keys[k]
-        tok = self._vt(name)
-        cands = self.toks.get(tok) or []
-        return cands[0] if tok and len(cands) == 1 else None
+        return self.keys.get(_file_key(name))
+
+    def hits(self, hits: list[dict]) -> list[dict]:
+        """Отбирать до передачи модели, включая повторный запрос по томам раздела."""
+        selected = []
+        for hit in hits:
+            if _unreliable_hit(hit):
+                continue
+            pl = hit.get("payload") or {}
+            name = self.resolve(str(pl.get("file") or ""))
+            if name:
+                if name == pl["file"]:
+                    selected.append(hit)
+                else:
+                    parts = [dict(p, file=name) for p in hit.get("parts") or []]
+                    selected.append(dict(hit, payload=dict(pl, file=name), parts=parts))
+        return selected
+
+_CHECK_FILE = "◈ ПРОВЕРИТЬ: источник "
+
+
+def _ref_parts(inner: str) -> list[tuple[str, str]]:
+    """Оставить рядом с каждым файлом его собственные страницы, включая «; стр. 126»."""
+    parts: list[tuple[str, str]] = []
+    for item in inner.split(";"):
+        part = item.strip()
+        if not part:
+            continue
+        start = re.match(r"(.+?" + _EXT_RX + r")(?=$|[\s,])", part, re.I)
+        if not start:
+            if parts and parts[-1][0] and _ref_pages(part):
+                name, tail = parts[-1]
+                parts[-1] = (name, tail + "; " + part)
+            else:
+                parts.append(("", part))
+            continue
+        name, pos = start.group(1), start.end()
+        for match in re.finditer(r",\s*([^,;]+?" + _EXT_RX + r")(?=$|[\s,])", part[pos:], re.I):
+            parts.append((name, part[pos:start.end() + match.start()]))
+            name, pos = match.group(1), start.end() + match.end()
+        parts.append((name, part[pos:]))
+    return parts
 
 
 def _fix_refs(text: str, files: set[str] | None) -> str:
     """Ссылки «[файл, стр.]» — имена файлов приводятся к именам базы объекта; ссылки на файлы, которых в
     базе нет, заменяются пометкой (приёмка Т7: 9 из 543 ссылок вели на несуществующие файлы)."""
-    if not text or not files:
+    if not text or files is None:
         return text
     fs = _Files(files)
 
     def repl(m):
         inner = m.group(1)
-        if not re.search(_EXT_RX, inner, re.I):
+        if inner.startswith(_CHECK_FILE) or not re.search(_EXT_RX, inner, re.I):
             return m.group(0)
         good, bad = [], []
-        for part in inner.split(";"):
-            mm = re.match(r"\s*(.+?" + _EXT_RX + r")(.*)$", part, re.I | re.S)
-            if not mm:
-                if part.strip():
-                    good.append(part.strip())
-                continue
-            fixed = fs.resolve(mm.group(1))
-            if fixed:
-                good.append((fixed + mm.group(2)).strip())
+        for name, tail in _ref_parts(inner):
+            fixed = fs.resolve(name) if name else None
+            if re.search(_EXT_RX, tail, re.I):
+                bad.append((name + tail).strip())
+            elif not name:
+                good.append(tail)
+            elif fixed:
+                good.append((fixed + tail).strip())
             else:
-                bad.append(re.sub(_EXT_RX + r"$", "", _norm_chars(mm.group(1)).strip(), flags=re.I))
-        if not bad:
-            return "[" + "; ".join(good) + "]"
-        msg = "; ".join(f"«{b}»" for b in bad)
-        return ("[" + "; ".join(good) + "] " if good else "") + f"[◈ ПРОВЕРИТЬ: источник {msg} не найден в базе объекта]"
-    return re.sub(r"\[([^\[\]\n]{3,400})\]", repl, text)
+                bad.append((name + tail).strip())
+        chunks = ["[" + "; ".join(good) + "]"] if good else []
+        chunks.extend(f"[{_CHECK_FILE}«{b}» не подтверждён в действующей базе]" for b in bad)
+        return " ".join(chunks)
+    return _REF_RX.sub(repl, text)
 
 
 def _sources_of(hits: list[dict], fs: "_Files | None" = None) -> list[str]:
     srcs: list[str] = []
-    for h in hits:
+    for h in (w for hit in hits for w, _ in _addressed_hits(hit)):
         pl = h.get("payload") or {}
-        f = _norm_chars(str(pl.get("file") or "")).strip()
+        f = str(pl.get("file") or "").strip()
         if fs is not None and f:
             f = fs.resolve(f) or ""
         s = f"{f} {pl.get('loc', '')}".strip() if f else ""
@@ -2319,7 +2455,7 @@ def mark_unsupported_numbers(text: str, context: str, *, src: "_Src | None" = No
 #        столбец «ПК N», упоминание ПК в предложении); общее для объекта (документ без ПК) не помечается;
 #   G3 — та же ли в источнике единица (не т/год и г/с вместо мг/м³) и роль (не итог «Всего веществ» вместо вещества);
 #   G4 — кратности, доли ПДК, превышения ИИ не вычисляет: значение должно стоять в источнике дословно.
-_REF_RX = re.compile(r"\[([^\[\]\n]{3,400})\]")
+_REF_RX = re.compile(r"\[([^\[\]\n]{3,})\]")
 _PAGE_MARK_RX = re.compile(r"(?<![А-Яа-яЁё])(?:стр|с|л|лист\w*)\.?\s*(\d[\d\s,–—-]*)", re.I)
 # «ПК 1‑3» — диапазон (не один ПК), а «ПК 1 – 7,3 км» — ПК 1 и его значение
 _PK_AT_RX = re.compile(r"(?:(?<![А-Яа-яЁёA-Za-z])ПК|пусков\w*\s+комплекс\w*)\s*(?:№\s*)?(\d)(?!\d|[.,+]\d)"
@@ -2374,19 +2510,10 @@ def _parse_refs(inner: str) -> list[tuple[str, list[int]]]:
     """«A.pdf, стр. 54 (таблица); B.pdf, стр. 38, 445» → [(«A.pdf», [54]), («B.pdf», [38, 445])]. Несколько файлов
     через запятую в одной части («ППО 2.3.pdf, стр. 20, ПОС 5.1.3.pdf, стр. 100») — каждый со своими страницами (Т9:
     «48 чел. — нет на указанной странице» при верной ссылке на ПОС 5.1.3, стр. 100 — второй файл не разбирался)."""
-    out: list[tuple[str, list[int]]] = []
-    for part in (inner or "").split(";"):
-        mm = re.match(r"\s*(.+?" + _EXT_RX + r")\s*,?\s*(.*)$", part, re.I | re.S)
-        if mm:
-            name, rest = mm.group(1), mm.group(2)
-            more = list(re.finditer(r",\s*([^,;]+?" + _EXT_RX + r")", rest, re.I))
-            segs = [(name, rest[:more[0].start()] if more else rest)]
-            for i, fm in enumerate(more):
-                segs.append((fm.group(1), rest[fm.end():more[i + 1].start() if i + 1 < len(more) else len(rest)]))
-            out += [(_norm_chars(n).strip(), _ref_pages(s)) for n, s in segs]
-        elif out and _ref_pages(part):          # «[ПОС1.pdf, стр. 93; стр. 126]» — страница того же файла
-            out[-1] = (out[-1][0], sorted(set(out[-1][1] + _ref_pages(part))))
-    return out
+    if not inner or inner.lstrip().startswith(_CHECK_FILE):
+        return []
+    return [(name.strip(), _ref_pages(rest.lstrip(", "))) for name, rest in _ref_parts(inner)
+            if name and not re.search(_EXT_RX, rest, re.I)]
 
 
 def _line_refs(line: str) -> list[tuple[str, list[int]]]:
@@ -2731,8 +2858,7 @@ class _Src:
         self.valid = valid or None
         self.pk_on = valid is None or bool(valid)          # пустое множество — объект без ПК: G2 выключен
         names = {f for f, _ in self.pages} | {f for f, _, _ in self.frags}
-        self._names = names
-        self._keys = {_file_key(f): f for f in names}
+        self._files = _Files(names)
         self._pk: dict = {}
         self._tok: dict = {}
         self._ptxt: dict = {}
@@ -2745,8 +2871,7 @@ class _Src:
         self._pctx: dict = {}
 
     def resolve(self, f: str) -> str | None:
-        f = _norm_chars(f or "").strip()
-        return f if f in self._names else self._keys.get(_file_key(f))
+        return self._files.resolve(f)
 
     def tok(self, f: str) -> str:
         if f not in self._tok:
@@ -6643,7 +6768,6 @@ class _VnIndex:
         self.toc: list[tuple[str, str, str, str]] = []
         self.fpk: dict[str, str | None] = {}
         self.ftok: dict[str, str] = {}
-        self._fkey: dict[str, str] = {}
         for (f, pg), texts in (pages or {}).items():
             if _ORS_FILE_RX.search(_norm_chars(f or "")):
                 continue                      # оценка рыночной стоимости — не исходные данные раздела (Т8, Н18)
@@ -6657,7 +6781,6 @@ class _VnIndex:
             else:
                 self.pages.append((f, str(pg), clean, clean.lower().replace("ё", "е")))
             if f not in self.fpk:
-                self._fkey.setdefault(_file_key(f), f)
                 try:
                     from .volumes import volume_token
                     self.ftok[f] = volume_token(f) or ""
@@ -6666,12 +6789,10 @@ class _VnIndex:
                     self.fpk[f] = None
                     self.ftok[f] = ""
 
+        self._files = _Files(set(self.fpk))
+
     def resolve(self, f0: str) -> str | None:
-        """Имя файла из ссылки ИИ → файл корпуса (точно или без пробелов / дефисов / регистра) — v0.59c."""
-        f0 = _norm_chars(f0 or "").strip()
-        if f0 in self.fpk:
-            return f0
-        return self._fkey.get(_file_key(f0))
+        return self._files.resolve(f0)
 
     def named_pages(self, refs: list[tuple[str, list[int]]] | None) -> list[tuple[str, str, str, str, bool]]:
         """Страницы корпуса, названные ИИ в ссылках просьбы: [(файл, стр., текст, нижний регистр, это оглавление)] —
@@ -7069,14 +7190,14 @@ def _vn_by_subject(what: str, lines: list[str], li: int, idx: "_VnIndex", valid:
     if not subject:
         return None
     keys = _vn_keys(subject)
-    hint_f = {f for f in idx.fpk if any(_file_key(f) == _file_key(h) for h in hint)}
+    hint_f = {idx.resolve(h) for h in hint} - {None}
     src_pk = {f for f in hint_f if idx.fpk.get(f)}
     if hint_f and not src_pk:
         # v0.59b (Т14б, 2.5): все ссылки подраздела над пометкой — на документы без деления по пусковым комплексам
         # (ИЭИ — единый отчёт по объекту, слов «пусковой комплекс» в нём нет) → данных по ПК там нет и быть не может:
         # вместо просьбы «внести показатели по ПК 1, 2» — пометка об этом; хоть одна ссылка на том ПК — как раньше
         above = {f for lj in range(li) for f, _p in _line_refs(lines[lj])}
-        above_f = {f for f in idx.fpk if any(_file_key(f) == _file_key(h) for h in above)} | hint_f
+        above_f = ({idx.resolve(h) for h in above} - {None}) | hint_f
         if above_f and all(not idx.fpk.get(f) and not idx.pk_split(f) for f in above_f):
             names = ", ".join(sorted(above_f))
             return (f"◈ ПРОВЕРИТЬ: {what} — текст выше опирается на {names} — документ по объекту в целом, деления по "
@@ -7992,25 +8113,42 @@ def context_path(project: str) -> Path:
     return _stop_path(project).parent / "section_gen_context.json"
 
 
-def _save_context(project: str, results: list[dict], indicators: str, indicators_t: str) -> None:
+def _save_context(project: str, results: list[dict], indicators: str, indicators_t: str, *,
+                  document: Path | None = None, source_sig: str | None = None) -> None:
     """Что видел ИИ в каждом подразделе (фрагменты того захода, чей текст вошёл в документ, и показатели) —
     для контрольной проверки сторожа чисел на настоящем контексте (ревью: прогон 5 сохранил только «Источники»[:12],
     второй заход восстановить было нельзя)."""
     try:
+        import hashlib
         units = {str(r.get("n")): {"mode": r.get("ctx_mode", ""), "placeholder": bool(r.get("placeholder")),
-                                   "fragments": r.get("ctx_fragments", ""), "raw": r.get("raw_text", "")}
+                                   "fragments": r.get("ctx_fragments", ""), "raw": r.get("raw_text", ""),
+                                   "sources": r.get("sources", []),
+                                   "review": [m.group(1) for m in _REF_RX.finditer(r.get("text") or "")
+                                              if m.group(1).startswith(_CHECK_FILE)]}
                  for r in results}
         p = context_path(project)
-        _write_snapshot(p, json.dumps({"saved": datetime.now().isoformat(timespec="seconds"),
-                                       "indicators": indicators, "indicators_target": indicators_t,
-                                       "units": units}, ensure_ascii=False, indent=1))
+        record = {"saved": datetime.now().isoformat(timespec="seconds"), "indicators": indicators,
+                  "indicators_target": indicators_t, "units": units}
+        if document is not None:
+            record.update(document=document.name, document_sha256=hashlib.sha256(document.read_bytes()).hexdigest(),
+                          source_signature=source_sig)
+        payload = json.dumps(record, ensure_ascii=False, indent=1)
+        if document is not None:
+            # Не потерять предыдущий протокол при продолжении, в том числе старый формат до 0.88.
+            history = p.parent / "section_gen_history"
+            history.mkdir(exist_ok=True)
+            for content in ([p.read_text("utf-8")] if p.exists() else []) + [payload]:
+                dst = history / (hashlib.sha256(content.encode("utf-8")).hexdigest() + ".json")
+                if not dst.exists():
+                    _write_snapshot(dst, content)
+        _write_snapshot(p, payload)
     except OSError as exc:
         raise RuntimeError("Не удалось сохранить источники подразделов. Проверьте доступ к папке "
                            "проекта и свободное место, затем продолжите формирование.") from exc
 
 
 # ревизия пост-обработки: кэш прерванного запуска с другой обработкой текста (сторожа, форма) не переиспользуется
-_GEN_REV = "0.58.0-r2"           # r3 — Т8: сверка значений со страницей/ПК/единицей, обрыв ответа, окно таблиц;
+_GEN_REV = "0.88.0-sources"      # сверка ссылок только по действующим документам
 # r4 — ревью Т8fix: подпись строки источника без отката регэкспа, «возможный» обрыв без пометки;
 # r5 — Т9: markdown до сторожей, строка/страница/участок/период/таблица целиком, посторонний алфавит, журнал
 # r6 — Т10: шапка в несколько строк, пересчёт ИИ из другой графы, «E-08» и период, две таблицы с одинаковыми графами,
@@ -8024,8 +8162,28 @@ _GEN_REV = "0.58.0-r2"           # r3 — Т8: сверка значений с�
 #      отхода», цитата подсказки — с ячейки, где стоят слова просьбы
 
 
+def _source_signature(project: str) -> str:
+    """Включить корпус поиска, не удерживая ещё одну копию целиком в памяти."""
+    import hashlib
+    root = _partial_path(project).parent
+    digest = hashlib.sha256()
+    for name in ("index_state.json", "content_sigs.json", "versions.json", "pk_scheme.json",
+                 "registry.json", "bm25_corpus.pkl"):
+        try:
+            stream = (root / name).open("rb")
+        except FileNotFoundError:
+            continue
+        with stream:
+            h = hashlib.sha256()
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                h.update(block)
+        digest.update(name.encode())
+        digest.update(h.digest())
+    return digest.hexdigest()
+
+
 def _partial_sig(target: str, indicators: str, units: list[dict], *, project: str,
-                 indicators_t: str, object_type: str) -> str:
+                 indicators_t: str, object_type: str, source_sig: str | None = None) -> str:
     import hashlib
     from .. import __version__
     raw = "|".join([__version__, _GEN_REV, target, indicators, _SYS, _USER, _USER_PARTIAL]
@@ -8033,14 +8191,7 @@ def _partial_sig(target: str, indicators: str, units: list[dict], *, project: st
     digest = hashlib.sha256(raw.encode("utf-8"))
     digest.update(json.dumps([indicators_t, object_type]).encode())
     # При смене редакции или состава индекса прежний результат уже не проверен.
-    root = _partial_path(project).parent
-    for name in ("index_state.json", "content_sigs.json", "versions.json", "pk_scheme.json"):
-        try:
-            data = (root / name).read_bytes()
-        except FileNotFoundError:
-            continue
-        digest.update(name.encode())
-        digest.update(hashlib.sha256(data).digest())
+    digest.update((source_sig or _source_signature(project)).encode())
     return digest.hexdigest()
 
 
@@ -8146,6 +8297,7 @@ def _ai_who(cfg) -> tuple[str, str]:
 _MARK_KINDS = (
     ("ВНЕСТИ", r"(?<![«\"])◈ ВНЕСТИ"),        # v0.59: упоминание в кавычках («помечено «◈ ВНЕСТИ»») — не пометка
     ("обрыв", r"◈ ОБРЫВ"),
+    ("источник", re.escape(_CHECK_FILE)),
     ("страница", r"нет на указанной странице|а не \d+ \(|нет такой строки"),
     ("строка", r"строка собрана из разных строк"),
     ("участок", r"значение одного участка"),
@@ -8192,15 +8344,29 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
         from ..core.ai_providers import chat as _chat
         chat = _chat
     own_retr = retrieve is None
+    files = _base_files(project)
+    _CORPUS.pop(project, None)
     if retrieve is None:
         retrieve = default_retriever(cfg, project, object_type, target)
     units = form_units(target)
     tname = target_name(target)
+    # При первом обращении сам поиск может создать bm25_corpus.pkl. Фиксируем состав после этого.
+    corpus = None
     if hasattr(retrieve, "corpus"):
-        try:                                   # смысл показателей — из корпуса открытого поиска
-            _corpus_pages(project, retrieve.corpus())  # type: ignore[attr-defined]
+        try:
+            corpus = retrieve.corpus()  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001
             pass
+    source_sig = _source_signature(project)
+    if files != _base_files(project):
+        if own_retr:
+            retrieve.close()  # type: ignore[attr-defined]
+        raise RuntimeError("При открытии поиска изменились редакции. Проверьте состав и повторите генерацию.")
+    if own_retr and files is None:
+        files = set()
+    fs = _Files(files) if files is not None else None
+    if corpus is not None:
+        _corpus_pages(project, corpus)
     try:
         records = indicator_records(project, target)
     except Exception:  # noqa: BLE001
@@ -8209,8 +8375,6 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
     indicators_t = _indicators_text(project, for_target=True, target=target, records=records)
     appendix = indicators_appendix(project, target=target, records=records)
     meanings = _own_meanings(project, records)
-    files = _base_files(project)
-    fs = _Files(files) if files else None
     per = int(cfg.get("gen.fragment_chars", 1500) or 1500)
     lim = int(cfg.get("gen.fragments_chars", _FRAGS_LIMIT) or _FRAGS_LIMIT)
     per_tab = int(cfg.get("gen.table_fragment_chars", _TABLE_FRAGMENT) or _TABLE_FRAGMENT)
@@ -8222,7 +8386,8 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
     # ПРОДОЛЖЕНИЕ ПОСЛЕ ОБРЫВА (18.09: процесс умер на 21-м подразделе из 31 —
     # полчаса работы пропали): готовые подразделы пишутся в section_gen_partial.json
     # и при повторном запуске с теми же показателями берутся оттуда
-    sig = _partial_sig(target, indicators, units, project=project, indicators_t=indicators_t, object_type=object_type)
+    sig = _partial_sig(target, indicators, units, project=project, indicators_t=indicators_t,
+                       object_type=object_type, source_sig=source_sig)
     cached = _load_partial(project, sig)
     pk_vals = pk_only_values(project)
     # сверка значений со страницами базы (Т8, Б-Т8-4): корпус поиска и пусковые комплексы объекта
@@ -8239,6 +8404,8 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             from . import volume_tables as _VTm
             pk_file: dict[str, str] = {}
             for tok, f in oos_volumes(project, target).items():
+                if fs is not None and not fs.resolve(f):
+                    continue
                 pk = _pk_from_token(tok, valid) or f"@{tok}"     # том без ПК (раздел 8 зданий) — сам по себе
                 pk_file.setdefault(pk, f)
             if pk_file:
@@ -8382,7 +8549,12 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             _progress(project, total, k - 1,
                       f"Подраздел {n} ({k}/{total}): поиск данных — «{chapter[:60]}»")
             query = f"{chapter}. {needs[:120]}"
-            hits = retrieve(query)
+            found = retrieve(query) or []
+            hits = fs.hits(found) if fs is not None else [h for h in found if not _unreliable_hit(h)]
+            rejected = len(found) - len(hits)
+            if rejected:
+                print(f"[gen] подраздел {n}: исключены недоступные или противоречивые источники ({rejected})",
+                      flush=True)
             off = [h for h in hits if _off_topic(str(n), h)]
             if off:                                # Т8, Н18: ОРС («ценообразующие факторы») в 2.1 вместо рельефа
                 hits = [h for h in hits if not _off_topic(str(n), h)]
@@ -8393,6 +8565,8 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                    "sources": srcs[:12], "hits": len(hits), "placeholder": False,
                    "needs": needs}
             serr = str(getattr(retrieve, "last_error", "") or "")
+            if not hits and rejected and not serr:
+                serr = "Не удалось подтвердить редакции найденных источников. Проверьте индекс и состав документов."
             if not hits and serr:
                 # D-15: СБОЙ ПОИСКА (база занята и т. п.) — не «в базе нет данных»; не запоминаем: повторный запуск
                 # сделает подраздел заново
@@ -8417,7 +8591,15 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             _progress(project, total, k - 1,
                       f"Подраздел {n} ({k}/{total}): ИИ пишет — «{chapter[:60]}»")
             sys_msg = {"role": "system", "content": _SYS.format(target=tname)}
-            frag1 = _fragments_text(hits, lim, per, per_tab)
+            shown: dict[str, list[str]] = {}
+
+            def fragments(batch):
+                addresses: list[str] = []
+                body = _fragments_text(batch, lim, per, per_tab, addresses=addresses)
+                shown[body] = addresses
+                return body
+
+            frag1 = fragments(hits)
             user1 = _USER.format(target=tname, n=n, chapter=chapter, needs=needs,
                                  indicators=indicators, fragments=frag1)
             ai_failed = False
@@ -8446,15 +8628,18 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                 # ВТОРОЙ ЗАХОД ПО СУЩЕСТВУЮЩИМ ТОМАМ РАЗДЕЛА (приёмка, рек. 13: расчётные главы
                 # 5.x, 8.x, 9.x, 10.x оставались пустыми — расчёты лежат только в томах ООС);
                 # показатели из томов раздела — только здесь и со смыслом из источника
-                hits2 = retrieve.target(query) or []  # type: ignore[attr-defined]
+                found2 = retrieve.target(query) or []  # type: ignore[attr-defined]
+                hits2 = fs.hits(found2) if fs is not None else [h for h in found2 if not _unreliable_hit(h)]
                 target_err = "" if hits2 else str(getattr(retrieve.target, "last_error", "") or "")  # type: ignore[attr-defined]
+                if found2 and not hits2 and not target_err:
+                    target_err = "Редакции найденных источников раздела не подтверждены. Проверьте индекс и состав документов."
                 if target_err:
                     print(f"[gen] подраздел {n}: сбой поиска по томам раздела ({_clip(target_err, 160)}) — второй заход "
                           f"не выполнен", flush=True)
                 if hits2:
                     tsrcs = _sources_of(hits2, fs)
                     _progress(project, total, k - 1, f"Подраздел {n} ({k}/{total}): второй заход — по томам раздела")
-                    frag2 = _fragments_text(hits2 + hits[:4], lim, per, per_tab)
+                    frag2 = fragments(hits2 + hits[:4])
                     user2 = _USER.format(target=tname, n=n, chapter=chapter, needs=needs,
                                          indicators=indicators_t, fragments=frag2)
                     try:
@@ -8471,7 +8656,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                 _progress(project, total, k - 1,
                           f"Подраздел {n} ({k}/{total}): повторный запрос — частичный текст по найденным фрагментам")
                 if hits2:
-                    frag3, ind3 = _fragments_text(hits[:6] + hits2, lim, per, per_tab), indicators_t
+                    frag3, ind3 = fragments(hits[:6] + hits2), indicators_t
                 else:
                     frag3, ind3 = frag1, indicators
                 user3 = _USER.format(target=tname, n=n, chapter=chapter, needs=needs, indicators=ind3,
@@ -8503,7 +8688,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                           f"запрос к другой модели {altp}{'/' + am if am else ''}", flush=True)
                     _progress(project, total, k - 1, f"Подраздел {n} ({k}/{total}): другая модель ИИ — {altp}")
                     if hits2:
-                        frag4, ind4 = _fragments_text(hits[:6] + hits2, lim, per, per_tab), indicators_t
+                        frag4, ind4 = fragments(hits[:6] + hits2), indicators_t
                     else:
                         frag4, ind4 = frag1, indicators
                     user4 = _USER.format(target=tname, n=n, chapter=chapter, needs=needs, indicators=ind4, fragments=frag4)
@@ -8549,7 +8734,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             net_failed = ai_failed or bool(pass2_error or retry_error or target_err)
             res["ctx_fragments"], res["ctx_mode"] = frag_used, mode
             if not ok or not text.strip():
-                need_c = _clean_need(need)
+                need_c = _fix_refs(_clean_need(need), files)
                 # Т10 (Т10-Н9): сырой ответ ИИ последнего прохода — и для заглушки (причину пустого «Введения» прогона 8
                 # по данным проверить было нельзя); причина — по ответу: оборван / один заголовок / «недостаточно»
                 why = _empty_reason(last["raw"], last["trunc"]) if not net_failed else ""
@@ -8623,12 +8808,14 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                 elif alt_used:
                     text = (f"◈ ПРОВЕРИТЬ: текст подраздела написала другая модель ИИ ({alt_used}) — основная модель "
                             f"({prov0 or '?'}{'/' + model0 if model0 else ''}) текста не дала.\n" + text)
-                if mode != "main" and tsrcs:
-                    res["sources"] = list(dict.fromkeys(srcs + tsrcs))[:20]
+                res["sources"] = shown[frag_used]
                 res.update(text=text)
             results.append(res)
             # ЖУРНАЛ ПОДРАЗДЕЛА (Т9): кто писал, сколько обращений, повтор при обрыве, пометки по видам, время
             st_m = _mark_stats(res.get("text", ""))
+            for mark in _REF_RX.finditer(res.get("text", "")):
+                if mark.group(1).startswith(_CHECK_FILE):
+                    print(f"[gen] подраздел {n}: {mark.group(1)}", flush=True)
             print(f"[gen] подраздел {n} готов: " + (f"пустой ({res.get('fail_reason') or res.get('empty_reason') or 'ИИ счёл данные недостаточными'})"
                                                if res.get("placeholder") else
                                                {"main": "по разделам-источникам", "target": "по существующему тому",
@@ -8708,8 +8895,8 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                        f"сделает их. " if failed_n else "")
                     + redo_txt + "Полный документ прошлого запуска (если был) не изменён.")
     out = _write_docx(project, target, tname, results, indicators, appendix=appendix, lit_hint=lit_hint,
-                      out_path=inc_path, incomplete_note=inc_note)
-    _save_context(project, results, indicators, indicators_t)
+                      out_path=inc_path, incomplete_note=inc_note, source_sig=source_sig)
+    _save_context(project, results, indicators, indicators_t, document=out, source_sig=source_sig)
     done_all = len(results) == total
     tot_m: dict[str, int] = {}
     for r in results:
@@ -8734,8 +8921,11 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
     fail_msg = ((f"; {len(failed_n)} — сбой ИИ/поиска ({_lst(failed_n)})" if failed_n else "")
                 + (f"; {len(redo_n)} — с текстом, но часть запросов сорвалась ({_lst(redo_n)})" if redo_n else "")
                 + ("; повторный запуск сделает только их" if failed_n or redo_n else ""))
+    review = tot_m.get("источник", 0)
     _progress(project, total, len(results),
-              (f"Готово: {len(results)} глав → {out.name}" if done_all and not failed_n and not redo_n
+              (f"Черновик. Проверьте ссылки на файлы ({review}) в пометках «◈ ПРОВЕРИТЬ» → {out.name}"
+               if review and done_all and not failed_n and not redo_n
+               else f"Готово: {len(results)} глав → {out.name}" if done_all and not failed_n and not redo_n
                else f"Готово: {len(results)} глав{fail_msg} → {out.name}" if done_all and not failed_n
                else f"Сформировано {n_ok} из {total}{fail_msg} → {out.name}" if done_all
                else f"Остановлено: сформировано {n_ok} из {total}{fail_msg} → {out.name} "
@@ -9061,7 +9251,7 @@ def _checks_of(r: dict) -> list[str]:
 
 def _write_docx(project: str, target: str, tname: str, results: list[dict],
                 indicators: str, *, out_path=None, appendix: list[str] | None = None, lit_hint: str = "",
-                incomplete_note: str = "") -> Path:
+                incomplete_note: str = "", source_sig: str | None = None) -> Path:
     from docx import Document
     from docx.enum.text import WD_COLOR_INDEX
     from docx.shared import Pt, RGBColor
@@ -9184,6 +9374,9 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
     try:
         with open(tmp, "wb") as fh:
             fh.write(buf.getvalue())
+        if source_sig is not None and source_sig != _source_signature(project):
+            raise RuntimeError("За время генерации изменились документы, индекс или редакции. "
+                               "Прежний документ сохранён. Проверьте состав и повторите генерацию.")
         os.replace(str(tmp), str(out))
     except PermissionError as e:
         raise PermissionError(e.errno, f"файл «{out.name}» открыт в другой программе (Word?) — закройте его и "

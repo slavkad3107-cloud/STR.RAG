@@ -4805,13 +4805,13 @@ _PASSPORT_PREFER = {"length_route": ("TKR", "AR", "PPO", "PZU", "POS"),
                     "duration": ("POS", "TKR", "PPO", "PZU")}
 
 
-def passport(project: str) -> dict[str, dict]:
+def passport(project: str, *, indicators: dict | None = None) -> dict[str, dict]:
     """{'1': {'workers': {'value': '82', 'unit': 'чел.', 'file': …, 'alts': [...]}, …}, '2': …}
     — значения показателей по пусковым комплексам (по источнику варианта);
     длина — из ТКР (ПОС даёт длину этапа), сроки/численность — из ПОС; alts —
     расходящиеся значения из других разделов (в ответ выносится расхождение)."""
     from ..data import registry as R
-    inds = (R.load_registry(project).get("indicators") or {})
+    inds = indicators if indicators is not None else (R.load_registry(project).get("indicators") or {})
     out: dict[str, dict] = {}
     for key in _PASSPORT_KEYS:
         rec = inds.get(key) or {}
