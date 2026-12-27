@@ -738,6 +738,7 @@ def _verify_card(body, data, number):
 
 def api_answers(q, body):
     from pmoos.pipeline.legacy_destination import effective, label, inferred
+    from pmoos.pipeline.destination_review import summary as destination_summary
     from pmoos.output.answer_pending import response_reason
     from pmoos.output.answer_changes import issues as change_issues
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers
@@ -782,6 +783,9 @@ def api_answers(q, body):
                "oos_volume": label(a),
                "target_volumes": effective(a),
                "destination_from_remark": bool(inferred(a)),
+               "review_volumes": list(a.get("review_volumes") or []),
+               "destination_history": destination_summary(a),
+               "destination_selected": bool(a.get("destination_choice")),
                "volume_edits": a.get("volume_edits") or {},
                "unsupported_requisites": a.get("unsupported_requisites") or [],
                "location_mismatch": bool(a.get("location_mismatch")),
@@ -964,12 +968,47 @@ def _wo_unchecked(ents) -> list:
     return [x for x in (ents or []) if str(x) != B_LONG_LABEL]
 
 
+# Только предложения, реально показанные в предпросмотре этого процесса.
+# В памяти остаются отпечатки, а не содержимое проектных документов.
+_placement_previews = {}
+
+
+def _placement_key(number, revision, volume, candidate):
+    from pmoos.output.manual_review import _digest
+    return _digest([str(number), revision, str(volume), candidate.get("mode") or "replace",
+                    candidate.get("text"), candidate.get("heading") or ""])
+
+
+def _remember_placements(project, revision, revisions, volumes):
+    keys = set()
+    for book in volumes:
+        for change in book.get("changes") or []:
+            number = str(change.get("number"))
+            item = change.get("candidate")
+            if (not isinstance(item, dict) or not item.get("text") or change.get("candidate_blocked")
+                    or not revisions.get(number)):
+                continue
+            token = change.get("volume_token") or book.get("volume")
+            keys.add(_placement_key(number, revisions[number], token, item))
+    _placement_previews.pop(project, None)
+    if len(_placement_previews) >= 8:
+        _placement_previews.pop(next(iter(_placement_previews)))
+    _placement_previews[project] = revision, keys
+
+
 def api_corr_accept(q, body):
     """УЗЕЛ 1: «Принять место» — найденный программой абзац тома становится «было»."""
-    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, accept_placement, load_answers
-    with _ANSWERS_LOCK:
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, accept_placement
+    if not body.get("revision"):
+        raise ValueError("Откройте актуальную карточку и повторите проверку размещения.")
+    project = body["project"]
+    with _corr_file_lock(project), _ANSWERS_LOCK:
         number = str(body.get("number", ""))
-        row = _verify_card(body, load_answers(body["project"]), number)
+        _, row = _citation_card(body)
+        revision, keys = _placement_previews.get(project, (None, ()))
+        key = _placement_key(number, body["revision"], body.get("volume", ""), body)
+        if key not in keys or revision != _corr_revision(_corr_dir(project)):
+            raise ValueError("Место не совпадает с текущим предпросмотром. Повторите проверку размещения.")
         if row.get("needs_ai") or not str(row.get("user_answer") or row.get("answer") or "").strip():
             raise ValueError("Сначала напишите и сохраните ответ на замечание.")
         if row.get("status") == "rejected":
@@ -993,16 +1032,19 @@ def _force_map(raw) -> dict:
 # перепроверки флагов после отметки (до 30 с, вне замка) хоть одно из них изменилось — флаги, посчитанные по старому
 # «стало», в файл не сливаются (их уже пересчитала сама правка эксперта)
 _EXPERT_KEYS = ("sources", "source_history", "source_journal", "error", "generation_errors", "needs_ai",
+                "target_volumes", "destination_choice", "destination_history", "review_volumes",
+                "source_target_files", "oos_volume",
                 "answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
                 "volume_edits", "status", "user_answer", "expert_fields", "placements",
                 "confirmed_requisites")       # v0.63, круг 3: подтверждения реквизитов — тоже решение эксперта
 
 
 def _force_volumes(a: dict) -> list[str]:
-    """Тома-адресаты ответа для раскладки отметки «*» по томам (target_volumes + правки по томам), как forceVolumes в карточке."""
-    toks = [str(t) for t in (a.get("target_volumes") or []) if str(t).strip()]
-    toks += [str(t) for t in (a.get("volume_edits") or {}) if str(t).strip() and str(t) not in toks]
-    return toks
+    """Прежняя индивидуальная правка сама по себе не расширяет список адресатов."""
+    from pmoos.pipeline.legacy_destination import effective, adjacent_only
+    if adjacent_only(a):
+        return []
+    return effective(a) or [str(t) for t in (a.get("volume_edits") or {}) if str(t).strip()]
 
 
 def _update_force(a, changes):
@@ -1025,6 +1067,9 @@ def _update_force(a, changes):
 
 
 def _check_force_targets(a, changes):
+    from pmoos.pipeline.legacy_destination import adjacent_only
+    if any(changes.values()) and adjacent_only(a):
+        raise ValueError("Сначала выберите том ООС для правки.")
     allowed = _force_volumes(a)
     for tok, on in changes.items():
         # Снять лишнюю отметку из прежней версии должно быть можно.
@@ -1269,6 +1314,31 @@ def _citation_card(body):
         raise ValueError(STALE)
     data = load_answers(project)
     return data, _verify_card(body, data, str(body.get("number", "")))
+
+
+def api_destination(q, body):
+    """Изменение только по открытой карточке и тому же списку редакций."""
+    from pmoos.pipeline import destination_review as dest
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, _save, answers_running
+    from pmoos.index.indexer import is_running
+    if not isinstance(body, dict) or body.get("action") not in ("inspect", "apply"):
+        raise ValueError("Неизвестное действие с томами.")
+    with _ANSWERS_LOCK:
+        data, answer = _citation_card(body)
+        project = body["project"]
+        if answers_running(project) or is_running(project):
+            raise ValueError("Дождитесь окончания индексации и подготовки ответов.")
+        section = str(data.get("target") or _cfg().get("target_section", "OOS") or "OOS")
+        if body["action"] == "inspect":
+            result = dest.inspect(project, answer, section, body["revision"])
+        else:
+            result = dest.apply(project, answer, section, body)
+        _citation_card(body)
+        if body["action"] == "apply":
+            if answers_running(project) or is_running(project):
+                raise ValueError(dest.STALE)
+            _save(project, data)
+        return result
 
 
 def api_source_review(q, body):
@@ -1951,8 +2021,9 @@ def _corr_preview_do(project):
     with _ANSWERS_LOCK:
         if _answers_key(load_answers(project).get("answers", [])) != key:
             raise RuntimeError("За время проверки изменились ответы. Повторите проверку размещения.")
-    if _corr_revision(cdir) != revision:
-        raise RuntimeError("За время проверки изменились исходные тома. Повторите проверку размещения.")
+        if _corr_revision(cdir) != revision:
+            raise RuntimeError("За время проверки изменились исходные тома. Повторите проверку размещения.")
+        _remember_placements(project, revision, revisions, out.get("volumes") or [])
     out["answer_revisions"] = revisions
     out["reverify"] = rv
     return out
@@ -2533,6 +2604,7 @@ def api_correction_page(q, body):
 
 ROUTES_BIN = {"scan": api_scan, "page_scan": api_page_scan, "correction_page": api_correction_page}
 ROUTES_JSON["answer_edit"] = api_answer_edit
+ROUTES_JSON["destination"] = api_destination
 ROUTES_JSON["source_review"] = api_source_review
 ROUTES_RAW["source_page"] = api_source_page
 ROUTES_JSON["corr_report"] = api_corr_report

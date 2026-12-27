@@ -90,6 +90,7 @@ def _answer(data, number):
 def _content_stamp(row):
     """Результаты служебной проверки не являются новой правкой специалиста."""
     keys = (*B.REVERIFY_KEEP_KEYS, "number", "remark", "target_volumes", "reask_from",
+            "destination_choice", "destination_history", "review_volumes", "source_target_files",
             "reask_previous", "edited_at", "restored_from")
     values = {key: row.get(key) for key in keys}
     checks = {"was_verified", "edit_was_unverified", "was_score", "edit_was_candidates", "edit_was_src"}
@@ -266,6 +267,19 @@ def _draft(item, restoring):
     if not restoring:
         new.pop("user_answer", None)
         new.pop("expert_fields", None)
+        if old.get("destination_choice"):
+            # Новый ответ модели не отменяет выбор специалиста. Его прежний
+            # вариант доступен для восстановления через reask_previous.
+            for key in ("destination_choice", "destination_history", "review_volumes",
+                        "source_target_files", "target_volumes", "oos_volume"):
+                new[key] = deepcopy(old.get(key))
+            own = new.get("volume_edits") or {}
+            targets = new["target_volumes"]
+            new["volume_edits"] = {v: own.get(v) or {} for v in targets
+                                   if v in own or len(targets) > 1}
+            new["was_verified"] = False
+            for part in new["volume_edits"].values():
+                part["was_verified"] = False
     else:
         new["was_verified"] = False
         for edit in (new.get("volume_edits") or {}).values():

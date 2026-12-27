@@ -862,6 +862,11 @@ def shall_parts(a: dict) -> list[tuple[str, str, str]]:
         if s and not (_TOP_REF_RX.search(s) and top and not _TOP_REF_RX.search(top)):
             own[str(tok)] = s
     tvs = [str(t) for t in (a.get("target_volumes") or [])] or list(own)
+    if a.get("target_volumes"):
+        own = {k: v for k, v in own.items() if k in tvs}
+    if a.get("destination_choice") and len(tvs) > 1:
+        top = ""
+        own = {k: v for k, v in own.items() if not _TOP_REF_RX.search(v)}
     out: list[tuple[str, str, str]] = []
     if top and (not tvs or any(t not in own and not cleared_shall(a, t) for t in tvs)):
         out.append(("", top, "edit_shall"))

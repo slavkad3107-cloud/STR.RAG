@@ -111,6 +111,28 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 @media(max-width:850px){.steps{grid-template-columns:1fr}.split{flex-direction:column}.split .l,.split .r{width:100%;min-width:0}header #modeTag{margin-left:0}main{padding:8px}}
 .reviewSheet{width:min(1350px,96vw);max-height:92vh;padding:0 20px 20px;border:0;border-radius:12px;color:#183748}
 .reviewSheet::backdrop{background:#102e41aa}
+.reviewSheet.routeSheet{width:min(760px,96vw)}
+.routeSheet h3{margin-top:16px}
+.routeSheet .routeTable{display:grid;grid-template-columns:minmax(0,1fr) 92px 92px;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.routeTable>*{padding:10px 12px;border-bottom:1px solid var(--line);overflow-wrap:anywhere;align-content:center}
+.routeTable>strong{background:#e8f0f3;font-size:13px;text-align:center}
+.routeTable>strong:first-child{text-align:left}
+.routeTable label{text-align:center;cursor:pointer;background:#f8fbfc}
+.routeTable label:has(input:checked){background:#e6f4f0}
+.routeTable input{width:18px;height:18px;accent-color:#147465}
+.routeSheet textarea{display:block;width:100%;margin:6px 0 12px;padding:8px;font:inherit}
+.routeSheet .routeFooter{position:sticky;bottom:-20px;background:white;padding:9px 0;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:1px solid var(--line)}
+.routeSheet #routeStatus{flex:1 1 235px;white-space:pre-line;font-size:13px;line-height:1.45}
+.routeSheet #routeBasis{background:none;border:0;padding:0;text-decoration:underline;color:#125d78;cursor:pointer;font:inherit}
+.routeSheet #routeBasis[hidden]{display:none}
+.routeSheet .routeFooter>div{flex:1 1 235px}
+.routeSheet textarea{scroll-margin-bottom:130px}
+.routeSheet .routeFooter button{margin:5px 0}
+.routeCard{white-space:normal;margin:12px 0;padding:12px;background:#f3f7fa;border:1px solid #cddce5;border-radius:8px}
+.routeCard .reviewBtns{align-items:center;justify-content:space-between}
+.routeCard details{margin-top:8px;overflow-wrap:anywhere}
+.routeCard summary{cursor:pointer;color:#115e77}
+@media(max-width:550px){.routeSheet .routeTable{grid-template-columns:minmax(0,1fr) 67px 67px}.routeTable>*{padding:7px 4px}}
 .reviewSheet .actions{position:sticky;top:0;background:#fff;margin:0;padding:14px 0;align-items:center;z-index:2;border-bottom:1px solid var(--line)}
 .reviewSheet .actions b{margin-right:auto}
 .reviewContent{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:20px;margin-top:14px}
@@ -1385,7 +1407,8 @@ function toggleClip(btn) {
    подставленные значения); защиты структуры тома (таблица, список, граница пункта, штамп) остаются. Сохраняется через
    api corr_force (в answers.json и decisions.jsonl); снятие галочки — убрать отметку. ── */
 function forceVolumes(a) {
-  const s = new Set([...(a.target_volumes || []).map(String), ...Object.keys(a.volume_edits || {}),
+  const targets=(a.target_volumes||[]).map(String);
+  const s = new Set([...(targets.length?targets:Object.keys(a.volume_edits||{})),
                      ...Object.keys(a.force_apply || {}).filter(t => t !== "*")]);
   return [...s].filter(t => t.trim()).sort();
 }
@@ -2119,6 +2142,96 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   };
 }
 
+function routeCard(a){
+  const targets=a.target_volumes||[], review=a.review_volumes||[], history=a.destination_history||[];
+  return `<section class="routeCard" aria-label="Тома для правки и сверки">
+    <div class="reviewBtns"><b>${a.destination_selected?"Править по выбору специалиста":"Тома-адресаты правки"} · ${esc(targets.join(", ")||"Нужно уточнить")}</b>
+      ${a.status!=="rejected"&&!a.no_change?'<button type="button" class="sec" id="routeOpen">Выбрать тома</button>':""}</div>
+    ${review.length?`<div>Сверить · ${esc(review.join(", "))}</div>`:""}
+    ${a.destination_selected&&targets.length>1?'<p class="msg">Заполните «Где», «Было» и «Стало» отдельно для каждого тома ниже. Общая правка не переносится в эти тома.</p>':""}
+    ${history.length?`<details><summary>История выбора · ${history.length}</summary>${history.slice().reverse().map(h=>`<p><b>${esc(h.at)} · ${esc(h.previous.join(", ")||"без адреса")} → ${esc(h.targets.join(", "))}</b><br>Сверка · ${esc(h.review.join(", "))}<br>${esc(h.note)}${h.old_location?`<br>Прежнее место · ${esc(h.old_location)}`:""}</p>`).join("")}</details>`:""}
+    </section>`;
+}
+
+async function chooseVolumes(a){
+  if(!answerCurrent(a))return;
+  if(answerDirty()){toast("Сначала сохраните изменения ответа или отмените ввод.");return;}
+  const args={project:P,number:String(a.number),revision:a.revision};
+  const dlg=document.createElement("dialog");
+  dlg.className="reviewSheet routeSheet";
+  dlg.setAttribute("aria-label","Выбор томов для замечания №"+a.number);
+  dlg.innerHTML=`<div class="actions"><b>Выбрать тома · замечание №${esc(a.number)}</b>
+    <button type="button" class="sec" id="routeClose">Отмена</button></div>
+    <p class="reviewText">${esc(a.remark)}</p>
+    <div class="msg">Прежнее место · ${esc(a.edit_location||"не указано")}</div>
+    <div id="routeForm"></div><p id="routeError" role="alert" class="warn"></p>
+    <div class="routeFooter"><div><div id="routeStatus" role="status">Проверяю редакции документов…</div>
+    <button id="routeBasis" type="button" hidden>Укажите основание выбора</button></div>
+    <button type="button" class="act" id="routeApply" disabled>Сохранить выбор и вернуть в черновики</button></div>`;
+  document.body.appendChild(dlg);
+  const el=id=>dlg.querySelector("#"+id),save=el("routeApply"),cancel=el("routeClose"),
+        status=el("routeStatus"),form=el("routeForm"),error=el("routeError");
+  let busy=false,dirty=false;
+  const current=()=>dlg.open&&answerCurrent(a)&&P===args.project&&a.revision===args.revision&&String(a.number)===args.number;
+  const exit=()=>{dlg.close();dlg.remove();window.removeEventListener("beforeunload",unload);};
+  const unload=ev=>{if(busy||dirty){ev.preventDefault();ev.returnValue="";}};
+  cancel.onclick=()=>{if(!busy&&(!dirty||confirm("Закрыть без сохранения выбора томов?")))exit();};
+  dlg.oncancel=ev=>{ev.preventDefault();cancel.onclick();};
+  window.addEventListener("beforeunload",unload);
+  dlg.showModal();
+  try{
+    const d=await api("destination",{...args,action:"inspect"});
+    if(!current())return;
+    if(!d.stamp||!Array.isArray(d.items)||!d.items.length)throw new Error("Сверьте индексацию томов и их редакции.");
+    form.innerHTML=`<h3>Какие документы проверить и где внести изменения</h3>
+      <p class="msg">«Сверить» оставляет том без изменений. «Править» включает его и в сверку. Проверьте раздел, номер тома и пусковой комплекс по титульному листу.</p>
+      <div class="routeTable"><strong>Том и активная редакция</strong><strong>Сверить</strong><strong>Править</strong>
+      ${d.items.map((row,i)=>`<div><b>${esc(row.volume)}</b><div class="msg">${esc(row.file)}</div>
+        ${row.reason?`<div class="warn">${esc(row.reason)}</div>`:""}</div>`+
+        ["Сверить","Править"].map((label,k)=>`<label><input id="route${k}_${i}" type="checkbox" aria-label="${label} том ${esc(row.volume)}"></label>`).join("")).join("")}</div>
+      <p class="nextAction">Предыдущее решение сохранится в истории. Согласование, выбор абзацев и ручные подтверждения будут сняты. После сохранения уточните место, проверьте каждую правку и заново согласуйте ответ.</p>
+      <label>Основание выбора<textarea maxlength="2000" rows="2" id="routeNote" placeholder="Например, раздел и пусковой комплекс по титульному листу"></textarea></label>`;
+    const note=el("routeNote"),items=d.items.map((row,i)=>{
+      const read=el("route0_"+i),write=el("route1_"+i);
+      write.checked=row.eligible&&d.targets.includes(row.volume);
+      read.checked=write.checked||row.eligible&&d.review.includes(row.volume);
+      write.disabled=!row.eligible;read.disabled=write.checked||!row.eligible;
+      return {row,read,write};
+    });
+    const list=k=>items.filter(x=>x.row.eligible&&x[k].checked).map(x=>x.row.volume);
+    const update=()=>{
+      const review=list("read"),targets=list("write");
+      status.textContent=targets.length?"Править · "+targets.join(", ")+"\nСверить · "+review.join(", "):"Отметьте хотя бы один том для правки.";
+      el("routeBasis").hidden=busy||!targets.length||!!note.value.trim();
+      save.disabled=busy||!targets.length||!note.value.trim()||!targets.every(v=>review.includes(v));
+      error.textContent="";
+    };
+    for(const {read,write} of items){
+      write.onchange=()=>{if(write.checked)read.checked=true;read.disabled=write.checked;dirty=true;update();};
+      read.onchange=()=>{dirty=true;update();};
+    }
+    el("routeBasis").onclick=()=>{note.scrollIntoView({block:"center"});note.focus();};
+    note.oninput=()=>{dirty=true;update();};
+    update();
+    save.onclick=async()=>{
+      if(save.disabled||busy||!current())return;
+      const review=list("read"),targets=list("write");
+      if(!confirm("Сохранить адреса "+targets.join(", ")+" и вернуть ответ №"+a.number+" в черновики?"))return;
+      busy=true;form.inert=save.disabled=cancel.disabled=true;el("routeBasis").hidden=true;
+      status.textContent="Проверяю файлы и сохраняю выбор…";
+      try{
+        const out=await api("destination",{...args,action:"apply",stamp:d.stamp,targets,review,note:note.value.trim()});
+        if(!current())return;
+        if(out.status!=="draft"||String(out.number)!==args.number)throw new Error("Обновите список и проверьте статус ответа.");
+        exit();invalidateIssue();clearAnswerPreview();await renderAnswers(a.number);
+        toast("Выбор сохранён. Проверьте «Где править», «Было» и «Стало», затем заново проверьте размещение.");
+      }catch(e){if(current()){busy=false;form.inert=cancel.disabled=false;update();error.textContent=e.message;}}
+      finally{if(dlg.open&&!current())exit();}
+    };
+  }catch(e){if(current()){status.textContent="";error.textContent=e.message;}}
+  finally{if(dlg.open&&!current())exit();}
+}
+
 function selectedSources(a) {
   const refs=a.sources_unverified?[]:(a.sources||[]), inactive=a.excluded_sources||[];
   if(!refs.length) return "<div class='msg'>Нет выбранных источников</div>";
@@ -2256,7 +2369,7 @@ function showAns(i) {
       <summary style="cursor:pointer;padding:9px 0"><b>Результаты поиска (${a.found_sources.length}) · выбрать источник</b></summary>
       <div class="msg">Сверьте текст и страницу с оригиналом. Можно добавить несколько ссылок по одной, без запроса к ИИ. Сначала сохраните изменения ответа.</div>
       <div style="max-height:364px;overflow:auto">${a.found_sources.map((s,i)=>srcLine(s,false,i,true)).join("")}</div></details>`:""}
-    ${(a.target_volumes||[]).length ? `<div class="mut">Тома-адресаты правки: <b>${esc(a.target_volumes.join(", "))}</b></div>` : ""}
+    ${routeCard(a)}
     ${a.destination_from_remark?'<div class="msg">Адресат восстановлен по тексту замечания. Сверьте поле «Где править» и пункт в подлиннике. Прежняя карточка сохранена.</div>':""}
     ${filledBox(a)}${forceBox(a)}
     ${(a.unsupported_requisites||[]).length ? `<div class="warn">⚠ Реквизиты, которых нет в источниках (проверить/заменить плейсхолдером): ${esc(a.unsupported_requisites.join("; "))}</div>` : ""}
@@ -2319,6 +2432,7 @@ function showAns(i) {
     <div id="ansSaveWarn">${saveWarnHtml((window._saveWarn||{})[String(a.number)])}</div>
     <div id="scanBox2"></div>`;
   window._ansBase = readAnswerFields(a);
+  if($("routeOpen"))$("routeOpen").onclick=()=>chooseVolumes(a);
   // правят верхнее «стало» у ответа с правками по томам — заметное предупреждение сразу (Т9, п. 1)
   $("edShall").addEventListener("input", () => { $("veTopWarn").innerHTML = veTopWarn(a, $("edShall").value); });
   $("ansDetail").querySelectorAll("[data-wascand]").forEach(b => b.onclick = () => {

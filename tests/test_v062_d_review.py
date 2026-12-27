@@ -59,9 +59,11 @@ def _plan(pp, project, names):
 def test_rd01_single_file_odd_number_not_worse_than_main(name):
     pp = _project("РД01", [_ans(1, ["6.1"]), _ans(2, ["6.2"]), _ans(3, ["6.3"])])
     got, pv = _plan(pp, "РД01", [name])
-    assert got[name] == ["1", "2", "3"]                         # как в main: все ответы в единственный том
-    assert not any("не загружен" in w for w in pv["warnings"])  # раньше: «✗ том 6.1/6.2/6.3 не загружен»
-    assert len(pv["warnings"]) == 1 and f"номер тома по имени файла «{name}» не определён" in pv["warnings"][0]
+    assert got[name] == []
+    assert [(m["volume"], m["numbers"]) for m in pv["missing_volumes"]] == [
+        ("6.1", ["1"]), ("6.2", ["2"]), ("6.3", ["3"])]
+    assert all(m["reason"] == "unrecognized" and m["text"] in pv["warnings"] for m in pv["missing_volumes"])
+    assert any(f"номер тома по имени файла «{name}» не определён" in w for w in pv["warnings"])
 
 
 def test_rd01_missing_text_says_how_to_rename():
@@ -76,9 +78,10 @@ def test_rd02_mixed_names_no_foreign_recognized_volume_and_warning():
     pp = _project("РД02", [_ans(1, ["6.1"]), _ans(2, ["6.2"]), _ans(3, ["6.3"]), _ans(4, [], edit_location="")])
     got, pv = _plan(pp, "РД02", ["Том 6.1 ООС.docx", "ООС-2.docx"])
     assert got["Том 6.1 ООС.docx"] == ["1", "4"]                # без адреса — в первый файл, как раньше
-    assert got["ООС-2.docx"] == ["2", "3"]                      # раньше: №2, №3 — в том 6.1 (чужой опознанный)
-    assert len(pv["warnings"]) == 1 and "номер тома не определён по имени файла «ООС-2.docx»" in pv["warnings"][0]
-    assert "правки распределены не по томам" in pv["warnings"][0]
+    assert got["ООС-2.docx"] == []
+    assert [(m["volume"], m["numbers"]) for m in pv["missing_volumes"]] == [("6.2", ["2"]), ("6.3", ["3"])]
+    assert all(m["reason"] == "unrecognized" and m["text"] in pv["warnings"] for m in pv["missing_volumes"])
+    assert any("номер тома не определён по имени файла «ООС-2.docx»" in w for w in pv["warnings"])
 
 
 def test_rd02_address_from_edit_location_when_no_target_volumes():
@@ -93,8 +96,14 @@ def test_rd02_write_reports_unrecognized_as_warning_not_failure():
     pp = _project("РД02в", [_ans(1, ["6.1"])])
     src = _volume(pp["root"] / "corr_sources" / "ООС (ред. 2.1).docx")
     outs, failed = DW.write_corrected_volumes("РД02в", [str(src)])
-    assert outs and failed == []
+    from docx import Document
+    out, = outs
+    texts = [p.text for p in Document(out).paragraphs]
+    assert WAS in texts and _ans(1, ["6.1"])["edit_shall"] not in texts
     rep = DW.last_report("РД02в")
+    missing, = rep["missing_volumes"]
+    assert missing["volume"] == "6.1" and missing["numbers"] == ["1"] and missing["reason"] == "unrecognized"
+    assert failed == [missing["text"]] and "не внесен" in failed[0]
     assert len(rep["warnings"]) == 1 and "не определён" in rep["warnings"][0]
     from pmoos.output.changes_table import statuses_warning
     assert "не определён" in statuses_warning("РД02в")

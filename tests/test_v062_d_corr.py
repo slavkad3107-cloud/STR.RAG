@@ -87,13 +87,16 @@ def test_d01_single_volume_and_no_target_as_before():
     nums = [str(c["number"]) for c in pv["volumes"][0]["changes"]]
     assert nums == ["2"]                                         # без тома-адресата — как раньше; №900 — нет
     assert pv["missing_volumes"][0]["numbers"] == ["900"]
-    # файл тома без номера в имени — все ответы в него (как раньше) и одна строка «номер тома не определён»
+    # Без номера в имени файла допустим только прежний ответ без адреса.
     from docx import Document
     d = Document(); d.add_paragraph(LONG); d.add_paragraph(WAS)
     plain = pp["root"] / "corr_sources2" / "ООС.docx"; plain.parent.mkdir(); d.save(str(plain))
     pv2 = DW.preview_corrections("Д01б", [str(plain)])
-    assert sorted(str(c["number"]) for c in pv2["volumes"][0]["changes"]) == ["2", "900"]
-    assert len(pv2["warnings"]) == 1 and "номер тома по имени файла «ООС.docx» не определён" in pv2["warnings"][0]
+    assert [str(c["number"]) for c in pv2["volumes"][0]["changes"]] == ["2"]
+    missing, = pv2["missing_volumes"]
+    assert missing["numbers"] == ["900"] and missing["volume"] == "6.3" and missing["reason"] == "unrecognized"
+    assert missing["text"] in pv2["warnings"] and "не внесен" in missing["text"]
+    assert any("номер тома по имени файла «ООС.docx» не определён" in w for w in pv2["warnings"])
 
 
 def test_d01_nums_short():

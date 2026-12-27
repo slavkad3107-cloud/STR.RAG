@@ -486,8 +486,14 @@ console.log(JSON.stringify({vols: forceVolumes(a), on61: forceOn(a, "6.1"), on62
   rej: forceBox({status: "rejected", edit_shall: "x"}), empty: forceBox({status: "accepted", edit_shall: "", volume_edits: {}}),
   noVols: forceBox({status: "accepted", edit_shall: "x"}), note: filledNote(a.filled_values)}));
 """)
-    assert o["vols"] == ["6.1", "6.2", "6.3"] and o["on61"] and not o["on62"] and o["star"]
-    assert 'data-force="6.1" checked' in o["box"] and 'data-force="6.2" >' in o["box"] and "внести в том 6.3" in o["box"]
+    # Старая запись не добавляет том к явно выбранным. Отметку старого решения можно снять.
+    assert o["vols"] == ["6.1", "6.2"] and o["on61"] and not o["on62"] and o["star"]
+    assert 'data-force="6.1" checked' in o["box"] and 'data-force="6.2" >' in o["box"] and 'data-force="6.3"' not in o["box"]
+    old = _node(tmp_path, _js_functions("forceVolumes") + r"""
+console.log(JSON.stringify([forceVolumes({volume_edits:{"6.3":{}}}),
+  forceVolumes({target_volumes:["6.1"],force_apply:{"6.3":true}})]));
+""")
+    assert old == [["6.3"], ["6.1", "6.3"]]
     assert "ПРОВЕРЕНО — ВНЕСТИ" in o["box"] and o["rej"] == "" and o["empty"] == ""
     assert 'data-force="*"' in o["noVols"] and "все тома" in o["noVols"]
     assert o["note"] == "«<номер>» → «206» (из источника ответа: ПОС, стр. 12)"

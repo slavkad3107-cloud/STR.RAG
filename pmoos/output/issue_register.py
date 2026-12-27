@@ -196,8 +196,19 @@ def evaluate(data, rep, files, excluded, context, checked_sources, current, avai
             flags.append("В ответе использована отключённая редакция — " + ", ".join(inactive))
         plans = table.volume_parts(a)
         proposed = {t: p["shall"] for p in plans for t in p["volumes"]}
-        specific = [str(t) for t, val in (a.get("volume_edits") or {}).items()
-                    if isinstance(val, dict) and val.get("edit_shall")]
+        specific = [p["volume"] for p in plans if p["volume"]]
+        # Прежняя отметка не разрешает запись в чужую книгу, но спорное
+        # назначение должно остаться открытым в реестре до разбора специалистом.
+        if not a.get("destination_choice"):
+            old = [str(t) for t, val in (a.get("volume_edits") or {}).items()
+                   if isinstance(val, dict) and val.get("edit_shall")]
+            for key in ("placements", "force_apply"):
+                marks = a.get(key)
+                if isinstance(marks, dict):
+                    old.extend(str(t) for t in marks if t and t != "*" and not str(t).startswith("_"))
+            specific.extend(old)
+            if a.get("target_volumes") and set(old) - set(a["target_volumes"]):
+                flags.append("Старое назначение расходится с адресом правки. Сверьте «Выбрать тома» в ответе.")
         from ..pipeline.legacy_destination import effective
         locations = sorted(_volume_tokens(a.get("edit_location") or "")) if not effective(a) else []
         required = list(dict.fromkeys(str(t) for t in (

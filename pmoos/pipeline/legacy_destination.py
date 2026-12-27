@@ -13,9 +13,24 @@ def _saved(a):
     return next(iter(volume_numbers(value)), "") or file_volume_token(value)
 
 
+def adjacent_only(a):
+    """Старое поле «Где править» может повторять ссылку эксперта на ПОС или ТКР."""
+    if a.get("target_volumes") or not re.search(
+            r"(?i)(?<![а-яa-z])(?:п?моос|оос)(?![а-яa-z])", str(a.get("oos_volume") or "")):
+        return False
+    saved = _saved(a)
+    if "." not in saved:
+        return False
+    prefix = saved.split(".", 1)[0] + "."
+    location = standalone_numbers(str(a.get("edit_location") or ""), location=True)
+    direct = standalone_numbers(str(a.get("remark") or ""))
+    return bool(any("." in v for v in location)
+                and not any(v.startswith(prefix) for v in [*direct, *location]))
+
+
 def inferred(a):
     """Указанный в замечании том того же раздела важнее файла первой поисковой находки."""
-    if a.get("target_volumes"):
+    if a.get("target_volumes") or adjacent_only(a):
         return []
     saved = _saved(a)
     direct = standalone_numbers(str(a.get("remark") or ""))
@@ -36,7 +51,7 @@ def inferred(a):
 
 def legacy(a):
     """Если в замечании адреса нет, используем явный адрес правки того же раздела."""
-    if a.get("target_volumes"):
+    if a.get("target_volumes") or adjacent_only(a):
         return []
     primary = inferred(a)
     if primary:
@@ -59,6 +74,8 @@ def effective(a):
 
 
 def label(a):
+    if adjacent_only(a):
+        return "Уточнить том ООС"
     volumes = effective(a)
     if len(volumes) > 1:
         return "тома " + ", ".join(volumes)
@@ -71,6 +88,12 @@ def conflict(a):
     """Не выдавать старую правку со спорным адресом, даже если нашлась подходящая фраза."""
     if a.get("_legacy_route_problem"):
         return str(a["_legacy_route_problem"])
+    if adjacent_only(a) and not a.get("no_change"):
+        return ("выбрать том ООС для правки. Прежний адрес ведёт в смежный раздел. "
+                "Откройте «Ответы» → «Выбрать тома» и сверьте пусковой комплекс")
+    if a.get("destination_choice") and not a.get("no_change"):
+        from .destination_review import problem
+        return problem(a)
     volumes = inferred(a)
     if a.get("target_volumes") or a.get("no_change") or not (
             a.get("edit_shall") or a.get("correction") or a.get("volume_edits")):

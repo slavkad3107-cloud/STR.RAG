@@ -93,6 +93,10 @@ def _inputs(project, paths):
     if not isinstance(data, dict):
         raise ValueError("Проверьте список ответов на замечания.")
     context["source_files"] = issue_sources.input_stamp(project, data.get("answers") or [])
+    # В том числе перед фиксацией решения и переносом готового комплекта из временной папки.
+    from ..pipeline.destination_review import issue_stamp
+    if selected := issue_stamp(project, data.get("answers") or []):
+        context["destination_files"] = selected
     files += [root / "manual_review.json", paths["answers"], out / (_REPORT_NAME + ".json"),
               out / (_REPORT_NAME + ".docx")]
     for f in source.glob("*.docx"):

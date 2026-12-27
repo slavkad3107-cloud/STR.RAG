@@ -2970,6 +2970,8 @@ def _save_locked(project: str, data: dict) -> Path:
 # результат для этого ответа не сливается (правка эксперта уже перепроверила ответ сама, отметка — тоже)
 REVERIFY_KEEP_KEYS = ("sources", "source_history", "source_journal", "answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
                       "volume_edits", "status", "user_answer", "expert_fields", "placements", "force_apply", "needs_ai",
+                      "target_volumes", "destination_choice", "destination_history", "review_volumes",
+                      "source_target_files", "oos_volume",
                       # v0.63, круг 3: подтверждения реквизитов («реквизит верен») — тоже решение эксперта: поставленное за
                       # время долгой перепроверки не затирается её итогом
                       "confirmed_requisites", "error", "generation_errors")
@@ -3259,8 +3261,8 @@ _EDIT_FIELDS = ("answer", "correction", "edit_location", "edit_was", "edit_shall
 
 def accept_placement(project: str, number: str, volume: str, text: str, mode: str = "replace",
                      heading: str = "") -> dict:
-    """УЗЕЛ 1: эксперт принял найденное программой место — текст абзаца тома становится
-    дословным «было» (и в правке по этому тому), правка при записи вносится заменой.
+    """Место, принятое экспертом, определяет «было» только своего тома.
+    При нескольких адресатах сохраняем общее «было» для остальных томов.
     Храним текст, а не номер абзаца: том могут перезагрузить. v0.59c, Т14в, п.3: под замком записи answers.json."""
     with _ANSWERS_LOCK:
         return _accept_placement(project, number, volume, text, mode, heading)
@@ -3279,26 +3281,54 @@ def answer_by_number(data: dict, number: str) -> dict:
     return matches[0]
 
 
+def _edit_targets(a: dict) -> set[str]:
+    """Перечень для сверки и прежние индивидуальные поля не расширяют назначение."""
+    from .legacy_destination import adjacent_only, effective
+    if adjacent_only(a):
+        raise ValueError(f"№{a.get('number')}. Указан смежный раздел. Нажмите «Выбрать тома» "
+                         "и укажите том ООС, в котором требуется правка.")
+    selected = set(effective(a))
+    if "destination_choice" in a and (not a.get("target_volumes") or not selected):
+        raise ValueError(f"№{a.get('number')}. Уточните тома для внесения правки.")
+    if selected:
+        return selected
+    # В ранних архивах индивидуальная правка могла быть единственным адресом.
+    return {str(t).strip() for t in (a.get("volume_edits") or {}) if str(t).strip()}
+
+
 def _accept_placement(project: str, number: str, volume: str, text: str, mode: str, heading: str) -> dict:
     from .source_context import current_issues
     data = load_answers(project)
     a = answer_by_number(data, number)
-    if ("source_history" in a or current_issues(a)
+    volume = str(volume or "").strip()
+    targets = _edit_targets(a)
+    if targets and volume not in targets:
+        raise ValueError(f"№{number}. Место не относится к назначенным томам ({', '.join(sorted(targets))}). "
+                         "Уточните адрес правки и повторите проверку размещения.")
+    if volume.startswith("_") or volume == "*":
+        raise ValueError(f"№{number}. Укажите конкретный том для принятия места.")
+    if mode not in ("replace", "insert"):
+        raise ValueError("Выберите замену текста или вставку после заголовка.")
+    if ("destination_choice" in a or "source_history" in a or current_issues(a)
             or any(isinstance(s, dict) and s.get("attribution") == "specialist" for s in a.get("sources") or [])):
         if a.get("status") not in ("accepted", "edited"):
             raise ValueError(f"№{number}. Сначала проверьте ссылки и примите ответ отдельно.")
+        if "destination_choice" in a:
+            _require_answer(a)
         from ..output.source_review import require_current_sources
         require_current_sources(project, [a])
     if a.get("status") == "proposed":
         _require_answer(a)
     text = (text or "").strip()
+    if mode == "insert" and not (heading or "").strip():
+        raise ValueError("не указан пункт для вставки")
+    if mode == "replace" and len(text) < 12:
+        raise ValueError("слишком короткий фрагмент места")
     pls = a.setdefault("placements", {})
     if mode == "insert":
         # ДОБАВЛЕНИЕ: эксперт разрешил вставку после заголовка пункта (авто-вставка выключена) — «было» не меняется
-        if not (heading or "").strip():
-            raise ValueError("не указан пункт для вставки")
-        pls[str(volume or "")] = {"insert_after": heading.strip(),
-                                  "accepted_at": datetime.now().isoformat(timespec="seconds")}
+        pls[volume] = {"insert_after": heading.strip(),
+                       "accepted_at": datetime.now().isoformat(timespec="seconds")}
         if a.get("status") == "proposed":
             a["status"] = "accepted"
         _save(project, data)
@@ -3307,21 +3337,17 @@ def _accept_placement(project: str, number: str, volume: str, text: str, mode: s
             f.write(json.dumps(_audit_entry(data, str(number), "placement", f"том {volume}: вставка после п. {heading}"),
                                ensure_ascii=False) + "\n")
         return a
-    if len(text) < 12:
-        raise ValueError("слишком короткий фрагмент места")
     if "_orig_was" not in pls:
         pls["_orig_was"] = a.get("edit_was") or ""
         pls["_orig_verified"] = bool(a.get("was_verified"))
-    a["edit_was"] = text
-    a["was_verified"] = True
-    a["edit_was_unverified"] = ""
-    a["edit_was_candidates"] = []
-    pls[str(volume or "")] = {"was": text,
-                                                         "accepted_at": datetime.now().isoformat(timespec="seconds")}
-    ve = (a.get("volume_edits") or {}).get(str(volume or ""))
+    if len(targets) <= 1:
+        a.update(edit_was=text, was_verified=True, edit_was_unverified="", edit_was_candidates=[])
+        a.pop("edit_was_src", None)
+    pls[volume] = {"was": text, "accepted_at": datetime.now().isoformat(timespec="seconds")}
+    ve = (a.get("volume_edits") or {}).get(volume)
     if isinstance(ve, dict):
-        ve["edit_was"] = text
-        ve["was_verified"] = True
+        ve.update(edit_was=text, was_verified=True, edit_was_unverified="", edit_was_candidates=[])
+        ve.pop("edit_was_src", None)
     if a.get("status") == "proposed":
         a["status"] = "accepted"
     _save(project, data)
@@ -3359,7 +3385,7 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     # Старые вызовы edit_answer без смены согласования могли вручную
     # заполнить предложение с needs_ai без ошибки генерации. В интерфейсе
     # и CLI такие замены проходят отдельное согласование.
-    was_draft = (a.get("status") == "draft" or "source_history" in a or bool(a.get("error"))
+    was_draft = (a.get("status") == "draft" or "source_history" in a or "destination_choice" in a or bool(a.get("error"))
                  or "source_selection_issues" in a or bool(a.get("source_issues"))
                  or (renew_approval and bool(a.get("needs_ai"))))
     if force_changes:
@@ -3367,6 +3393,12 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
                for tok, on in force_changes.items()):
             raise ValueError("Для каждого тома укажите, поставить или снять отметку.")
         if any(force_changes.values()):
+            targets = _edit_targets(a)
+            if "edit_location" in fields and targets != _edit_targets(dict(a, edit_location=fields["edit_location"])):
+                raise ValueError(f"№{number}. Меняется адрес правки. Сначала сохраните текст и сверьте том.")
+            for tok, on in force_changes.items():
+                if on and tok != "*" and tok not in targets:
+                    raise ValueError(f"№{number}. Том {tok} не среди томов-адресатов правки.")
             if was_draft or a.get("status") not in ("accepted", "edited", "proposed"):
                 raise ValueError(f"№{number}. Сохраните правку, проверьте и примите ответ отдельно.")
             # У старых карточек корректировки поле ответа могло отсутствовать:
@@ -3580,7 +3612,7 @@ _VE_EDIT_FIELDS = ("edit_shall", "edit_was", "edit_location")
 
 def _merge_volume_edits(a: dict, sent, same, warnings: list[str]) -> tuple[dict[str, str], list[str]]:
     """Слить присланные правки по томам с ответом (Т9): только поля _VE_EDIT_FIELDS и только присланные; том — из
-    правок ответа или его томов-адресатов (чужой том — предупреждение). → ({том: прежнее «стало»} у томов, где
+    адресатов ответа, при отсутствии адреса — из прежних правок (чужой том — предупреждение). → ({том: прежнее «стало»} у томов, где
     «стало» изменено; [имена изменённых полей «volume_edits.<том>.<поле>»])."""
     from .volumes import ve_field
     if not isinstance(sent, dict) or not sent:
@@ -3588,7 +3620,7 @@ def _merge_volume_edits(a: dict, sent, same, warnings: list[str]) -> tuple[dict[
     ve = a.get("volume_edits")
     if not isinstance(ve, dict):
         ve = {}
-    allowed = {str(t) for t in ve} | {str(t) for t in (a.get("target_volumes") or [])}
+    allowed = _edit_targets(a)
     shall_changed: dict[str, str] = {}
     changed: list[str] = []
     for tok, upd in sent.items():
@@ -3713,7 +3745,8 @@ def _set_decisions(project: str, decisions: list[dict]) -> dict:
             _require_final_text(a)
             if a.get("status") != status:
                 _require_answer(a)
-            if len(decisions) > 1 and (a.get("status") == "draft" or "source_history" in a):
+            if len(decisions) > 1 and (a.get("status") == "draft" or "source_history" in a
+                                       or "destination_choice" in a):
                 raise ValueError(f"№{number}. Черновик нужно принять отдельно.")
             accepting.append(a)
         if a.get("status") == status and (user_answer is None or a.get("user_answer") == user_answer):

@@ -505,7 +505,10 @@ def inspect_sources(project: str, answers: list[dict], index: dict, excluded: se
                 if isinstance(document, str):
                     raise _Unconfirmed(document)
                 _verify(source, item, document)
-                from ..pipeline.source_scope import has_segment, with_context
+                from ..pipeline.source_scope import has_segment, with_context, destination_hashes
+                if item["sha256"] and item["sha256"] in destination_hashes(answer):
+                    item.update(verified=False, proof="", reason="Это исправляемый том. Выберите независимый источник.")
+                    continue
                 if source.get("attribution") == "specialist" or has_segment(answer):
                     if issue := with_context(answer, source, document):
                         item.update(verified=False, proof="", reason=issue)

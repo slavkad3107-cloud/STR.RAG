@@ -399,7 +399,10 @@ def test_p5a_uncheck_volume_from_star(tmp_path, monkeypatch):
     S_.set_force_apply("С", "73", "*", True)
     assert _saved(pp)["73"]["force_apply"] == {"*": True}
     S_.set_force_apply("С", "73", "6.2", False)
-    assert _saved(pp)["73"]["force_apply"] == {"6.1": True, "6.3": True}       # «*» разложена, 6.2 снят
+    assert _saved(pp)["73"]["force_apply"] == {"6.1": True}  # «*» только в выбранных томах, 6.2 снят
+    with pytest.raises(ValueError, match="6.3"):
+        S_.set_force_apply("С", "73", "6.3", True)
+    assert _saved(pp)["73"]["force_apply"] == {"6.1": True}
     from pmoos.output.docx_writer import force_for
     assert not force_for(_saved(pp)["73"], "6.2") and force_for(_saved(pp)["73"], "6.1")
     S_.set_force_apply("С", "73", "6.1", False)

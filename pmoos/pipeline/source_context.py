@@ -666,7 +666,8 @@ def current_issues(answer: dict) -> list[str]:
             # В прежних карточках ссылки показывают и исходное положение
             # в томе. Уточнение адреса такой ссылки не меняет её назначения.
             destinations = answer.get("source_target_files") or ()
-            if "source_journal" in answer or any(s.get("attribution") == "specialist" for s in sources):
+            if (answer.get("destination_choice") or "source_journal" in answer
+                    or any(s.get("attribution") == "specialist" for s in sources)):
                 destinations = targets(answer, [s.get("file") for s in sources])
             issues.extend(check_values(sources, final_answer_text(answer), answer.get("correction"),
                                        answer.get("edit_shall"), answer.get("volume_edits") or {},
@@ -682,7 +683,7 @@ def refresh(answer):
     """Пересчитать проверяемые значения после ручной правки. Ошибки выбора источника не снимаем."""
     if "source_selection_issues" not in answer:
         return
-    if "source_history" in answer or "source_journal" in answer:
+    if "source_history" in answer or "source_journal" in answer or answer.get("destination_choice"):
         issues = current_issues(dict(answer, source_issues=[]))
     else:
         # На этапе подбора фрагментов до формирования карточки журнал

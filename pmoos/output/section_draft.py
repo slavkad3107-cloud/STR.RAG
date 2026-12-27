@@ -171,10 +171,18 @@ def build_section_draft(project: str, target: str = "OOS",
     from ..pipeline.legacy_destination import conflict, effective
     unresolved = []
     for a in accepted:
-        if not (a.get("edit_shall") or a.get("correction")):
+        if not (a.get("edit_shall") or a.get("correction") or a.get("destination_choice")):
             continue
         if reason := conflict(a):
             unresolved.append((a.get("number"), reason))
+            continue
+        if a.get("destination_choice"):
+            from .answers_table import volume_parts
+            for part in volume_parts(a):
+                scoped = dict(a, edit_location=part["location"], edit_shall=part["shall"],
+                              target_volumes=part["volumes"])
+                ci = _chapter_for(scoped)
+                (by_chapter.setdefault(ci, []) if ci else unassigned).append(scoped)
             continue
         ci = _chapter_for(a)
         (by_chapter.setdefault(ci, []) if ci else unassigned).append(a)
@@ -202,8 +210,10 @@ def build_section_draft(project: str, target: str = "OOS",
     if unassigned:
         add_heading(doc, "Правки, не отнесённые к главам (разложить вручную)", level=1)
         for a in unassigned:
+            tokens = effective(a) if a.get("destination_choice") else []
+            address = ("[том " + ", ".join(tokens) + "] ") if tokens else ""
             pa = doc.add_paragraph(
-                f"[№{a.get('number')}] {a.get('edit_shall') or a.get('correction')}")
+                f"[№{a.get('number')}] {address}{a.get('edit_shall') or a.get('correction')}")
             pa.runs[0].font.size = Pt(10)
 
     if unresolved:

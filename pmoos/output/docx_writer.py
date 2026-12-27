@@ -24,6 +24,7 @@ import threading
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -332,10 +333,12 @@ def _match_volume(a: dict, src: Path) -> bool:
     случай (05.09): полтора десятка правок «Том 6.2/6.3» ложились в том 6.1."""
     tok = _src_volume_token(src)
     # 0) v0.55: тома-адресаты, определённые из текста замечания при ответе
-    from ..pipeline.legacy_destination import effective
+    from ..pipeline.legacy_destination import adjacent_only, effective
+    if adjacent_only(a) or _foreign_section(a, src):
+        return False
     tv = effective(a)
-    if tv and tok:
-        return tok in tv
+    if tv:
+        return _file_volume_token(src, set(tv)) in tv
     # Приоритет: 1) «Том X.Y» в «где править» (ИИ пишет адрес правки);
     # 2) служебное поле «Том ООС»; 3) только если оба пусты — тома из текста
     # замечания (ревью: в замечании часто упомянут ЧУЖОЙ том — «см. том 5.1
@@ -2569,6 +2572,12 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         # «заявлению о сделанном» снимал признак, и в «_РУЧНЫЕ_ПРАВКИ» появлялись заготовки приложений №15/№37)
         e["suspect"] = bool(a.get("unsupported_requisites")) or any(
             _entity_in(str(x), shall) and not _entity_in(str(x), was) for x in (a.get("unsupported_entities_shall") or []))
+        if a.get("_needs_volume_text"):
+            e.update(hint=f"Укажите отдельный текст «Стало» для тома {vol_token} в «Ответах». "
+                          "Общий текст в этот том не перенесён.",
+                     force=False, force_failed=bool(e["force"]), attachments=[], suspect=True)
+            plan.append(e)
+            continue
         from .answer_changes import unsafe_replacement
         if shall and (mismatch := unsafe_replacement(a, vol_token, was, shall)):
             from ..pipeline.legacy_destination import display_location
@@ -8079,43 +8088,34 @@ def _plan_for(src, mine: list[dict], *, fresh: bool = False):
 
 
 def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]:
-    """Ответы данного тома: по полю «Том ООС» и по «Том X.Y» в тексте ответа.
-    Ответ, называющий несколько томов («Том 6.1, Том 6.2, Том 6.3»), идёт в
-    КАЖДЫЙ из них; не отнесённые ни к одному тому — в первый."""
-    # v0.62, D-01: ответ, адресованный только незагруженным томам, в чужой том не идёт — ни при одном, ни при
-    # нескольких томах (раньше: один том брал все ответы, несовпавшие — в первый том). Номер тома файла засчитывается,
-    # только если он есть среди номеров томов объекта (проверка R_D: «ООС (ред. 2.1)», «…_от_15.11.2026»)
-    _known = _known_volume_tokens(answers)
-    _ftok = [_file_volume_token(s2, _known) for s2 in srcs]
-    from ..pipeline.legacy_destination import legacy
-    # В старой карточке установлен явный адрес. Не применять к ней правило
-    # «единственный файл» или «первая неопознанная книга».
-    answers = [a for a in answers if not (vols := legacy(a)) or _ftok[si] in vols]
-    _loaded = {t for t in _ftok if t}
-    _unrec = [i for i, t in enumerate(_ftok) if not t]
-    if _loaded and not _unrec:
-        answers = [a for a in answers if not _addressed_unloaded(a, _loaded, _known)]
-    if len(srcs) <= 1:
-        mine = list(answers)
-    else:
-        matched_ids = {id(a) for s2 in srcs for a in answers if _match_volume(a, s2)}
-        mine = [a for a in answers if _match_volume(a, src)]
-        _unm = [a for a in answers if id(a) not in matched_ids]
-        if _loaded and _unrec:
-            # часть файлов не опознана: ответ с адресом, которого нет среди опознанных файлов, — в неопознанный файл
-            # (может быть тем томом), а не в чужой опознанный; ответ без адреса — в первый файл, как раньше
-            if si == _unrec[0]:
-                mine += [a for a in _unm if _addressed_tokens(a, _known)]
-            if si == 0:
-                mine += [a for a in _unm if not _addressed_tokens(a, _known)]
-        elif si == 0:
-            mine += _unm
+    """Явный адрес требует ровно одной книги с этим номером.
+
+    Неопознанные и повторяющиеся адреса остаются в unloaded_volumes. Лишь
+    прежние карточки без адресата могут использовать первый исходный файл.
+    """
+    from ..pipeline.legacy_destination import adjacent_only, conflict
+    known = _known_volume_tokens(answers)
+    tokens = [_file_volume_token(book, known) for book in srcs]
+    token = tokens[si]
+    unique = bool(token) and tokens.count(token) == 1
+    mine, unassigned = [], []
+    for a in answers:
+        if adjacent_only(a):
+            continue
+        targets = _addr_core(a, known)
+        if targets:
+            if unique and token in targets and not _foreign_section(a, src):
+                mine.append(a)
+        elif len(srcs) == 1 or _match_volume(a, src):
+            mine.append(a)
+        elif si == 0 and not any(_match_volume(a, other) for other in srcs):
+            unassigned.append(a)
+    mine.extend(unassigned)
     # ПРАВКА ПО ТОМУ (v0.55): если ИИ дал volume_edits для этого тома (свои
     # числа по пусковому комплексу) — подставляем их вместо общих полей
     tok = _src_volume_token(src)
     out = []
     for a in mine:
-        from ..pipeline.legacy_destination import conflict
         if problem := conflict(a):
             # Индивидуальная правка не должна скрывать конфликт общей карточки.
             a = dict(a, _legacy_route_problem=problem)
@@ -8134,7 +8134,16 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
         top_shall = (a.get("edit_shall") or "").strip()
         manual = set(a.get("expert_fields") or [])
         was_key = f"volume_edits.{tok}.edit_was"
-        from ..pipeline.volumes import cleared_shall
+        from ..pipeline.volumes import _TOP_REF_RX, cleared_shall
+        separate = bool(a.get("destination_choice") and len(a.get("target_volumes") or []) > 1)
+        if separate and not a.get("no_change"):
+            own = (ve.get("edit_shall") or "").strip() if isinstance(ve, dict) else ""
+            if not own or _TOP_REF_RX.search(own):
+                # Передаём в перечень незавершённое задание. Не допускаем
+                # подстановку общего текста ни из edit_shall, ни из correction.
+                out.append(dict(a, edit_shall="", correction="", edit_was="",
+                                edit_location=f"Том {tok}", _needs_volume_text=True))
+                continue
         if cleared_shall(a, tok):
             # Явное снятие правки одного тома не разрешает заменить её общим текстом.
             out.append(dict(a, edit_shall="", correction="", _manual_clear=True))
@@ -8146,7 +8155,7 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
         has_fill = bool(a.get("filled_values") or a.get("filled_values_volume"))
         fvv = a.get("filled_values_volume") if isinstance(a.get("filled_values_volume"), dict) else {}
         top_fill = list(a.get("filled_values") or (fvv.get(tok) if tok else None) or [])
-        if isinstance(ve, dict) and (ve.get("edit_shall") or "").strip() \
+        if not separate and isinstance(ve, dict) and (ve.get("edit_shall") or "").strip() \
                 and _META_RX.search(ve["edit_shall"]) and top_shall and not _META_RX.search(top_shall):
             # ИИ в правке по тому сослался на общее поле («см. поле edit_shall») —
             # берём общий текст правки, место и «было» — из правки по тому
@@ -8186,6 +8195,8 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
             return bool(s_) and not (_META_RX.search(s_) and top and not _META_RX.search(top))
         top_of = {id(a2): (a0.get("edit_shall") or "").strip() for a0, a2 in zip(mine, out)}   # верхнее «стало» ответа
         for k, a in enumerate(out):
+            if a.get("destination_choice") and len(a.get("target_volumes") or []) > 1:
+                continue  # Есть только индивидуальная правка либо ручное задание.
             ve_all = a.get("volume_edits") or {}
             top0 = top_of.get(id(a), (a.get("edit_shall") or "").strip())
             if _own_used(ve_all.get(tok), top0):
@@ -8238,6 +8249,19 @@ def _require_volume_answers(answers: list[dict]) -> None:
                              "Введите ответ специалиста, проверьте и согласуйте его заново.")
 
 
+def _correction_sources(sources: list) -> list[Path]:
+    """Два исходника не должны претендовать на одно имя выходного файла."""
+    srcs = [Path(s) for s in sources if s]
+    stems = set()
+    for src in srcs:
+        key = src.stem.casefold()
+        if key in stems:
+            raise ValueError(f"В списке несколько файлов с одним именем «{src.stem}». "
+                             "Оставьте одну редакцию или уточните имена исходных томов.")
+        stems.add(key)
+    return srcs
+
+
 def preview_corrections(project: str, sources: list) -> dict:
     _PLAN_PROJECT["name"] = project
     _use_pk_scheme(project)                       # v0.62 (A-10): схема пусковых комплексов объекта
@@ -8249,7 +8273,7 @@ def preview_corrections(project: str, sources: list) -> dict:
                if a.get("status") in ("accepted", "edited")]
     _require_volume_answers(answers)
     _PLAN_PROJECT["all_tv"] = (project, _all_target_tokens(data))   # R-D-07: тома-адресаты всех ответов
-    srcs = [Path(s) for s in sources if s]
+    srcs = _correction_sources(sources)
     result = {"volumes": [], "total": 0, "accepted": len(answers),
               "stats": {"replace": 0, "insert": 0, "manual": 0, "skip": 0}}
     try:                                          # v0.62 (A-10): ПК по титулам не найдены — строка в предпросмотре
@@ -8521,7 +8545,7 @@ def write_corrected_volumes(project: str, sources: list, *,
     pp = project_paths(project)
     dest = pp["out"]
     dest.mkdir(parents=True, exist_ok=True)
-    srcs = [Path(s) for s in sources if s]
+    srcs = _correction_sources(sources)
     managed = pp["root"] / "corr_sources"
     local = bool(srcs) and all(src.parent == managed for src in srcs)
     original = _source_keys(srcs)
@@ -8807,26 +8831,62 @@ _EXPLICIT_VOL_RX = re.compile(r"том[аеу]?\s*(?:№\s*)?(\d+(?:\.\d+)+)")
 def _file_volume_token(src, known: set) -> str:
     """Номер тома файла. Явный «том N.N» в имени засчитывается всегда (повторная проверка R_D, R-D-07); номер без
     слова «том» — только если он есть среди номеров томов объекта (иначе «»: «ООС (ред. 2.1)», «…_от_15.11.2026»)."""
-    m = _EXPLICIT_VOL_RX.search(Path(src).stem.lower())
-    if m:
-        return m.group(1)
+    from ..pipeline.volnum import volume_numbers
+    stem = Path(src).stem.lower()
+    named = set(volume_numbers(stem.replace("_", " ")))
     t = _src_volume_token(Path(src))
-    return t if t and t in known else ""
+    if named and named != {t}:
+        return ""
+    return t if t and (t in known or _EXPLICIT_VOL_RX.search(stem)) else ""
+
+
+@lru_cache(maxsize=256)
+def _named_sections(stem: str) -> frozenset[str]:
+    """Только явные коды. Номер раздела ПД зависит от вида объекта и редакции."""
+    from ..ingest.sections import KEYWORDS, TARGET_SECTIONS, all_sections
+    tokens = {word.casefold() for word in re.findall(r"[А-Яа-яЁёA-Za-z]+", stem)
+              if word.isupper() or word.casefold() not in {"во", "под", "см", "ос"}}
+    codes = set()
+    for code, spec in {**all_sections(), **TARGET_SECTIONS}.items():
+        names = {code.casefold(), spec["short"].casefold(), *KEYWORDS.get(code, {}).get("tok", ())}
+        if names & tokens:
+            codes.add(code)
+    if "моос" in tokens:
+        codes.add("OOS")
+    return frozenset(codes)
+
+
+def _foreign_section(a: dict, src) -> str:
+    """Совпадение номера не отменяет явный выбор раздела специалистом."""
+    chosen = a.get("destination_choice")
+    section = str(chosen.get("section") or "").upper() if isinstance(chosen, dict) else ""
+    if not section:
+        return ""
+    codes = _named_sections(Path(src).stem)
+    return section if codes and codes != {section} else ""
 
 
 def _addr_core(a: dict, known: set) -> list[str]:
     """Тома-адресаты по замечанию: target_volumes; их нет — тома из «где править», если это тома объекта."""
-    from ..pipeline.legacy_destination import effective
+    from ..pipeline.legacy_destination import adjacent_only, effective
+    from ..pipeline.volnum import standalone_numbers
+    if adjacent_only(a):
+        return []
     toks = effective(a)
     if not toks:
-        toks = sorted(t for t in _volume_tokens(a.get("edit_location") or "") if t in known)
+        # У старых карточек без замечания и без поля «Том ООС» единственный
+        # адрес находится в «Где править». Сохраняем весь перечисленный набор.
+        named = standalone_numbers(a.get("edit_location") or "", location=True)
+        toks = [t for t in named if t in known or not (a.get("remark") or a.get("oos_volume"))]
     return toks
 
 
 def _addressed_tokens(a: dict, known: set = frozenset()) -> list[str]:
-    """Тома-адресаты ответа (_addr_core) + тома, где эксперт принял место или отметил «Проверено — внести» (его
-    решение по тому — тоже адрес)."""
+    """Ранее принятые места могут подсказать адрес только в отсутствие явных адресатов."""
+    from ..pipeline.legacy_destination import adjacent_only
     toks = _addr_core(a, known)
+    if toks or adjacent_only(a):
+        return toks
     for k in list((a.get("placements") or {}).keys()) + list((a.get("force_apply") or {}).keys()
                                                              if isinstance(a.get("force_apply"), dict) else []):
         k = str(k).strip()
@@ -8835,15 +8895,8 @@ def _addressed_tokens(a: dict, known: set = frozenset()) -> list[str]:
     return toks
 
 
-def _addressed_unloaded(a: dict, loaded: set, known: set = frozenset()) -> bool:
-    """Ответ адресован томам, ни один из которых не загружен (без тома-адресата — False: как раньше)."""
-    return bool(_addr_core(a, known)) and not any(t in loaded for t in _addressed_tokens(a, known))
-
-
 def unrecognized_volume_files(answers: list[dict], sources: list) -> list[dict]:
-    """v0.62 (проверка R_D, R-D-01/02): файлы томов, номер которых по имени не опознан (нет среди томов объекта), →
-    [{"file", "text"}]. Один такой файл — все правки идут в него (как раньше); несколько файлов — правки распределены
-    не по томам. Номеров томов объекта нет совсем — [] (сверять не с чем, как раньше)."""
+    """Файлы без распознанного номера. Правки с явным адресом в них не записываются."""
     known = _known_volume_tokens(answers)
     srcs = [Path(s) for s in sources if s]
     if not known or not srcs:
@@ -8858,8 +8911,8 @@ def unrecognized_volume_files(answers: list[dict], sources: list) -> list[dict]:
             text = (f"⚠ номер тома по имени файла «{s.name}» не определён — проверьте назначение правок. "
                     "Укажите номер тома в имени файла и загрузите его повторно.")
         else:
-            text = (f"⚠ номер тома не определён по имени файла «{s.name}» — правки распределены не по томам; "
-                    f"переименуйте файл, чтобы в имени был номер тома (например, «том {free[0] if free else '…'}»)")
+            text = (f"⚠ номер тома не определён по имени файла «{s.name}». Правки с указанным томом в него "
+                    f"не внесены. Сверьте титул и укажите номер в имени (например, «том {free[0] if free else '…'}»).")
         out.append({"file": s.name, "text": text})
     return out
 
@@ -8888,31 +8941,52 @@ def _nums_short(nums: list[str]) -> str:
 
 
 def unloaded_volumes(answers: list[dict], sources: list) -> list[dict]:
-    """v0.62, D-01: тома, которым адресованы принятые ответы, но которых нет среди загруженных исходных томов →
-    [{"volume": "6.3", "numbers": [...], "text": "✗ том 6.3 не загружен — правки №… не внесены, загрузите том"}].
-    Номер тома у какого-то файла не опознан — [] (какого тома нет, сказать нельзя; см. unrecognized_volume_files)."""
+    """Для каждой неразмещённой правки сообщаем причину и действие специалиста."""
+    from ..pipeline.legacy_destination import adjacent_only
     known = _known_volume_tokens(answers)
-    ftok = [_file_volume_token(s, known) for s in sources if s]
-    if not ftok:
-        return []
-    if not all(ftok):
-        from ..pipeline.legacy_destination import legacy
-        answers = [a for a in answers if legacy(a)]
-    loaded = set(ftok)
-    miss: dict[str, list[str]] = {}
+    books = [(_file_volume_token(s, known), Path(s)) for s in sources if s]
+    loaded = Counter(t for t, _ in books)
+    names = dict(books)
+    miss: dict[tuple[str, str], list[str]] = {}
     for a in answers:
         if a.get("status") not in ("accepted", "edited"):
             continue
-        toks = _addr_core(a, known)
+        toks = [""] if adjacent_only(a) else _addr_core(a, known)
         for t in toks:
-            if t not in loaded and str(a.get("number")) not in miss.setdefault(t, []):
-                miss[t].append(str(a.get("number")))
+            section = _foreign_section(a, names[t]) if t and loaded[t] == 1 else ""
+            if t and loaded[t] == 1 and not section:
+                continue
+            nums = miss.setdefault((t, section), [])
+            if str(a.get("number")) not in nums:
+                nums.append(str(a.get("number")))
 
     def _key(t: str) -> tuple:
         return tuple(int(x) if x.isdigit() else 0 for x in t.split("."))
     out = []
-    for t in sorted(miss, key=_key):
-        nums = miss[t]
+    for t, section in sorted(miss, key=lambda pair: _key(pair[0])):
+        nums = miss[t, section]
+        if section:
+            from ..ingest.sections import target_short
+            out.append({"volume": t, "numbers": nums, "reason": "foreign_section",
+                        "text": f"✗ Для тома {t} выбран раздел {target_short(section)}, а в имени "
+                                f"«{names[t].name}» указан другой раздел. Правки №{_nums_short(nums)} не внесены. "
+                                "Сверьте титул и загрузите исходный том выбранного раздела."})
+            continue
+        if not t:
+            out.append({"volume": "", "numbers": nums, "reason": "adjacent",
+                        "text": f"✗ №{_nums_short(nums)}. Прежний адрес ведёт в смежный раздел. "
+                                "Правки не внесены. Откройте «Ответы» → «Выбрать тома» и укажите том ООС."})
+            continue
+        if loaded[t] > 1:
+            out.append({"volume": t, "numbers": nums, "reason": "duplicate",
+                        "text": f"✗ том {t} загружен в нескольких экземплярах. Правки №{_nums_short(nums)} "
+                                "не внесены. Оставьте для корректировки одну проверенную редакцию тома."})
+            continue
+        if loaded[""]:
+            out.append({"volume": t, "numbers": nums, "reason": "unrecognized",
+                        "text": f"✗ том {t} не опознан среди загруженных файлов. Правки №{_nums_short(nums)} "
+                                f"не внесены. Сверьте титул и загрузите исходный файл с пометкой «том {t}» в имени."})
+            continue
         out.append({"volume": t, "numbers": nums,
                     "text": f"✗ том {t} не загружен — правк{'а' if len(nums) == 1 else 'и'} №{_nums_short(nums)} "
                             f"не внесен{'а' if len(nums) == 1 else 'ы'}, загрузите том; если том загружен под другим "
@@ -10525,5 +10599,7 @@ def unwritten_volumes(project: str) -> dict[str, str]:
     for m in rep.get("missing_volumes") or []:
         t = str((m or {}).get("volume") or "") if isinstance(m, dict) else ""
         if t:
-            out.setdefault(t, f"в томе: ✗ том {t} не загружен — правка не внесена")
+            why = {"duplicate": "загружен в нескольких редакциях", "unrecognized": "не опознан",
+                   "foreign_section": "относится к другому разделу"}.get(m.get("reason"), "не загружен")
+            out.setdefault(t, f"в томе: ✗ том {t} {why} — правка не внесена")
     return out

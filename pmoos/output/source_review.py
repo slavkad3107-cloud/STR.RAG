@@ -28,9 +28,16 @@ def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]
     """Сверить последние замены за один проход по индексу. Проблемы относятся к своим номерам."""
     from ..pipeline.source_context import current_issues
     from ..pipeline.source_scope import has_segment
-    rows, problems = [], {}
+    rows, problems, catalog = [], {}, {}
     for answer in answers:
         from .source_ledger import read
+        if answer.get("destination_choice"):
+            from ..pipeline.destination_review import require_current, STALE as changed
+            try:
+                require_current(project, answer, catalog)
+            except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                problems[str(answer.get("number", ""))] = changed
+                continue
         if "source_history" in answer or "source_journal" in answer or _specialist_positions(answer):
             try:
                 read(answer)
@@ -42,7 +49,7 @@ def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]
             problems[number] = (f"№{number}. Не все ссылки подтверждают ответ. {issues[0]} "
                                 "Откройте «Ответы» → «Сверить источники». Проверьте текст или замените выдержку.")
             continue
-        explicit = has_segment(answer)
+        explicit = has_segment(answer) or bool(answer.get("destination_choice"))
         if "source_history" not in answer and not _specialist_positions(answer):
             if explicit:
                 rows.append(dict(answer, number=str(answer.get("number", ""))))

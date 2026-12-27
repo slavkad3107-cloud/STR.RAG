@@ -12,7 +12,11 @@ def _path(name):
 
 
 def volumes(answer):
-    from .legacy_destination import legacy
+    from .legacy_destination import legacy, adjacent_only
+    if adjacent_only(answer):
+        return set()
+    if answer.get("destination_choice"):
+        return set(answer.get("target_volumes") or [])
     if destinations := legacy(answer):
         return set(destinations)
     tokens = {str(v).strip() for v in answer.get("target_volumes") or []}
@@ -25,13 +29,25 @@ def volumes(answer):
 
 def targets(answer, files):
     names = {_path(f) for f in answer.get("source_target_files") or ()}
+    decision = answer.get("destination_choice") or {}
+    hashes = destination_hashes(answer)
+    if decision:
+        names.update([p.rsplit("/", 1)[-1] for p in names])
     for rows in (answer.get("sources"), answer.get("retrieved_sources")):
         for row in rows or ():
-            if isinstance(row, dict) and str(row.get("tag") or "").startswith("ТОМ-АДРЕСАТ"):
+            if isinstance(row, dict) and (str(row.get("tag") or "").startswith("ТОМ-АДРЕСАТ")
+                                          or str(row.get("raw_sha") or row.get("sha256") or "").lower() in hashes):
                 names.add(_path(row.get("file")))
     destination = volumes(answer)
     return {f for f in files if f and (_path(f) in names or _path(f).rsplit("/", 1)[-1] in names
                                        or file_volume_token(str(f)) in destination)}
+
+
+def destination_hashes(answer):
+    """Сверяем копии адресата, в том числе когда переименованы и файл, и папка."""
+    decision = answer.get("destination_choice") or {}
+    chosen = decision.get("files") or {}
+    return {chosen[v][1] for v in decision.get("targets") or [] if v in chosen and chosen[v][1]}
 
 
 def _labels(text, quote, wanted):
