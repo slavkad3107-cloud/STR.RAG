@@ -2391,6 +2391,12 @@ def api_open(q, body):
     root = data_root().resolve()
     if root not in p.parents and p != root:      # только внутри данных приложения
         raise PermissionError("путь вне каталога данных")
+    if "expected_pdf" in body:
+        from pmoos.output.docx_writer import _file_key
+        original = Path(body["path"])
+        if (p.suffix.lower() != ".pdf" or original.is_symlink() or p != original.absolute()
+                or not p.is_file() or _file_key(p) != body["expected_pdf"]):
+            raise ValueError("Копия PDF изменилась или недоступна. Снова нажмите «Сверить и показать PDF».")
     if body.get("folder") and p.is_file():
         p = p.parent
     os.startfile(p)

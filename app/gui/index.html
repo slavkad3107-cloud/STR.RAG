@@ -187,6 +187,18 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .reviewState.working{color:#13558f;background:#e5f1ff}
 .reviewState.reviewed,.reviewState.verified{color:#14624e;background:#def4e9}
 .reviewSheet .reviewImageBox{overflow:auto;max-height:72vh}
+.pdfPageScroll{max-height:59vh;overflow:auto;background:#e6edf2;border:1px solid #b8cbd8;border-radius:6px;margin:6px 0}
+.pdfPageCanvas{position:relative;margin:auto;line-height:0}
+.pdfPageCanvas img{display:block;width:100%;height:auto;border:none}
+.pdfComparison{padding:10px 14px;background:#f0f6f7;border-radius:8px;margin:12px 0}
+.pdfComparison p{margin:5px 0}
+.pdfComparison .reviewBtns{margin-bottom:10px}
+@media(min-width:851px){
+  #pdfTrialView:not([hidden]):has(#pdfTrialSheet:not([hidden])){display:grid;grid-template-columns:minmax(0,6fr) minmax(0,5fr);gap:20px}
+}
+.pdfPageMark{position:absolute;background:rgba(255,215,19,.32);outline:2px solid #b9500b;outline-offset:1px;pointer-events:none}
+#pdfTrialSheet .reviewBtns{margin:8px 0}
+#pdfTrialStatus{scroll-margin-top:95px}
 .reviewImageBox.zoom img{width:auto;max-width:none}
 .sourceCanvas{position:relative;width:100%}
 .sourceCanvas img{display:block;border:0}
@@ -3672,15 +3684,37 @@ function inspectChange(vi,ri) {
     ${canPdf?`<section class="nextAction">
       <h3>Ссылка в исходной вёрстке</h3>
       <p>Проверочная копия всего PDF с одной заменой. Другие правки, ответы и решения в неё не переносятся.</p>
-      <button type="button" class="act" id="pdfTrial">Создать копию PDF с этой ссылкой</button>
-      <p class="msg" id="pdfTrialStatus" role="status"></p>
+      <button type="button" class="act" id="pdfTrial">Сверить и показать PDF</button>
+      <span class="msg">Если точной копии ещё нет, она появится в папке «Проверка PDF».</span>
+      <div id="pdfTrialResult">
+      <p class="msg" id="pdfTrialStatus" role="status" tabindex="-1"></p>
       <div id="pdfTrialView" hidden>
+        <div id="pdfTrialSheet" hidden>
+          <div class="reviewBtns" role="group" aria-label="Вид листа">
+            <button type="button" id="pdfPageBefore">Было</button>
+            <button type="button" id="pdfPageAfter">Стало</button>
+            <button type="button" class="sec" id="pdfPageZoom">Увеличить</button>
+            <button type="button" class="sec" id="pdfPageMark">Скрыть рамку</button>
+          </div>
+          <div id="pdfPageScroll" class="pdfPageScroll" tabindex="0" role="region" aria-label="Лист с правкой">
+            <div class="pdfPageCanvas" id="pdfPageCanvas">
+              <img id="pdfPageImage" alt="">
+              <span class="pdfPageMark" id="pdfPageBox" aria-hidden="true"></span>
+            </div>
+          </div>
+          <div class="msg" id="pdfPageCaption" role="status"></div>
+        </div>
+        <div>
+        <h3>Сравнение строк</h3>
         <b>Было</b><img id="pdfTrialOld" alt="Строка исходного PDF" style="display:block;width:100%;margin:5px 0 12px">
         <b>Стало</b><img id="pdfTrialNew" alt="Строка проверочной копии PDF" style="display:block;width:100%;margin:5px 0 12px">
-        <button type="button" class="sec" id="pdfTrialOpen">Открыть проверочный PDF</button>
-        <button type="button" class="sec" id="pdfTrialFolder">Показать папку</button>
         <p>Проверьте соседние строки и таблицу. Расчёт и состав техники ещё требуют сверки.</p>
-      </div></section>`:""}
+        <div class="reviewBtns">
+          <button type="button" class="act" id="pdfTrialBack">К заданию</button>
+          <button type="button" class="sec" id="pdfTrialOpen">Открыть файл без рамки</button>
+          <button type="button" class="sec" id="pdfTrialFolder">Показать папку</button>
+        </div></div>
+      </div></div></section>`:""}
     <h3>Источники</h3><p>${esc((r.sources||[]).join("\n")||"Нет привязанных источников")}</p>
     ${r.attachments?.length?`<p><b>Приложить</b> · ${esc(r.attachments.join("; "))}</p>`:""}
     ${r.calc_task?`<p><b>Расчёты</b> · ${esc(r.calc_task)}</p>`:""}
@@ -3757,26 +3791,58 @@ function inspectChange(vi,ri) {
     if(canTarget) el("returnTarget").disabled=saving;
     if(canPdf)el("pdfTrial").disabled=saving;
   };
+  let pdfRequest=0;
   if(canPdf) el("pdfTrial").onclick=async()=>{
     if(!current()||saving||view.returning||view.screen?.pending)return;
+    const request=++pdfRequest;
     const status=el("pdfTrialStatus"), panel=el("pdfTrialView");
+    const resultBox=el("pdfTrialResult"),content=dlg.querySelector(".reviewContent");
+    const home=el("pdfTrial").parentElement;
+    const back=()=>{
+      if(request!==pdfRequest)return;
+      ++pdfRequest;panel.hidden=true;
+      if(content){
+        content.hidden=false;content.style.display="";
+        home.appendChild(resultBox);resultBox.className="";status.textContent="";
+        el("pdfTrial").focus();
+      }
+    };
+    el("pdfTrialBack").onclick=back;
     saving=view.returning=true;syncFields();panel.hidden=true;
     el("pdfTrialOpen").onclick=el("pdfTrialFolder").onclick=null;
     status.className="msg";status.textContent="Сверяю исходную строку, подписи и вёрстку…";
     try{
       const data=await api("corr_return",{...returnParams(view,vi),row_index:ri,number:n,action:"reference_pdf"});
       if(!current())return;
-      if(!data?.path||data.source_sha256!==pdfKey||!data.sha256||data.sha256===pdfKey||
+      if(!data?.path||data.source_sha256!==pdfKey||!/^[a-f0-9]{64}$/.test(data.sha256)||data.sha256===pdfKey||
         !Number.isInteger(data.page)||data.page<1||!Number.isInteger(data.pages)||data.page>data.pages||
-        !data.sheet||!data.phrase||!data.replacement||!savedLink.before.includes(data.phrase)||
+        !Number.isInteger(data.sheet)||data.sheet<=0||typeof data.point!=="string"||!data.point.trim()||
+        ("reused" in data&&typeof data.reused!=="boolean")||
+        !data.phrase||!data.replacement||!savedLink.before.includes(data.phrase)||
         savedLink.before.replace(data.phrase,data.replacement)!==savedLink.after||
         ![data.before_image,data.after_image].every(s=>typeof s==="string"&&s.startsWith("data:image/png;base64,")))
         throw new Error("Не удалось подтвердить соответствие копии заданию. Обновите список.");
       el("pdfTrialOld").src=data.before_image;el("pdfTrialNew").src=data.after_image;
-      el("pdfTrialOpen").onclick=()=>current()&&openPath(data.path);
-      el("pdfTrialFolder").onclick=()=>current()&&openPath(data.path,true);
-      status.textContent=`Пункт ${data.point} · лист ${data.sheet} · страница PDF ${data.page} из ${data.pages}. Изменена только ссылка.`;
+      const sheet=el("pdfTrialSheet");
+      sheet.hidden=true;
+      if(["before_page","after_page","changed","page_size"].some(k=>k in data)){
+        showReferenceSheet(el,data,()=>current()&&request===pdfRequest&&!panel.hidden,onError);
+        sheet.hidden=false;
+      }
+      function onError(e){
+        if(!current()||request!==pdfRequest)return;
+        back();status.className="warn";status.textContent=returnError(e);
+      }
+      el("pdfTrialOpen").onclick=()=>current()&&!panel.hidden&&openPath(data.path,false,onError,data.sha256);
+      el("pdfTrialFolder").onclick=()=>current()&&!panel.hidden&&openPath(data.path,true,onError,data.sha256);
+      const result=data.reused?"Найдена и сверена сохранённая копия.":"Создана проверочная копия.";
+      status.textContent=`Пункт ${data.point} · лист ${data.sheet} · страница PDF ${data.page} из ${data.pages}. ${result} Изменена только ссылка.`;
       panel.hidden=false;
+      if(content){
+        dlg.insertBefore(resultBox,content);resultBox.className="pdfComparison";
+        content.hidden=true;content.style.display="none";status.focus({preventScroll:true});
+      }
+      status.scrollIntoView({block:"start"});
     }catch(e){if(current()){status.className="warn";status.textContent=returnError(e);}}
     finally{saving=view.returning=false;if(current())syncFields();}
   };
@@ -4400,8 +4466,56 @@ function placeHint(a) {
     return esc(`том ${mv.join(", ")} не загружен — правка не размещена; загрузите том во ВЫГРУЗКЕ и нажмите «🔎 Проверить размещение правок»`);
   return "нажмите «🔎 Проверить размещение правок» (нужны загруженные тома во ВЫГРУЗКЕ)";
 }
-async function openPath(p, folder=false, onError=err) {
-  try { await api("open", {path: p, folder}); } catch (e) { onError(e); }
+function showReferenceSheet(el,data,live,onError){
+  const ints=(a,n)=>Array.isArray(a)&&a.length===n&&a.every(Number.isInteger);
+  const invalid=()=>new Error("Не удалось подтвердить место правки на листе. Повторите сверку PDF.");
+  if(!ints(data.page_size,2)||!ints(data.changed,4)||!ints(data.crop,4)||data.before_page===data.after_page||
+     ![data.before_page,data.after_page].every(s=>typeof s==="string"&&s.startsWith("data:image/png;base64,"))) throw invalid();
+  const [w,h]=data.page_size,[x,y,r,b]=data.changed;
+  const [cx,cy,cr,cb]=data.crop;
+  if(!(0<=cx&&cx<=x&&x<r&&r<=cr&&cr<=w&&w<=3200&&0<=cy&&cy<=y&&y<b&&b<=cb&&cb<=h&&h<=3200&&cb-cy<=400))throw invalid();
+  const img=el("pdfPageImage"),box=el("pdfPageBox"),canvas=el("pdfPageCanvas"),scroll=el("pdfPageScroll");
+  Object.assign(box.style,{left:(100*x/w)+"%",top:(100*y/h)+"%",width:(100*(r-x)/w)+"%",height:(100*(b-y)/h)+"%"});
+  canvas.style.aspectRatio=w+" / "+h;
+  let zoomed=false,after=true;
+  box.hidden=false;
+  const caption=()=>{
+    const side=after?"Проверочная копия":"Исходный том";
+    img.alt=`${side}, лист ${data.sheet}, ${after?data.replacement:data.phrase}`;
+    el("pdfPageCaption").textContent=img.alt+(box.hidden?". Рамка скрыта.":". Рамка видна только в программе.");
+    el("pdfPageMark").textContent=box.hidden?"Показать рамку":"Скрыть рамку";
+  };
+  const resize=()=>{
+    canvas.style.width=zoomed?`max(100%, ${w}px)`:"100%";
+    canvas.style.maxWidth=zoomed?"none":`${58*w/h}vh`;
+    el("pdfPageZoom").textContent=zoomed?"Весь лист":"Увеличить";
+    scroll.scrollLeft=zoomed?Math.max(0,(x+r)*canvas.offsetWidth/(2*w)-scroll.clientWidth/2):0;
+    scroll.scrollTop=zoomed?Math.max(0,(y+b)*canvas.offsetHeight/(2*h)-scroll.clientHeight/2):0;
+  };
+  const select=value=>{
+    after=value;
+    for(const [id,active] of [["pdfPageBefore",!after],["pdfPageAfter",after]]){
+      el(id).className=active?"act":"sec";el(id).setAttribute?.("aria-pressed",String(active));
+    }
+    caption();
+    img.src=after?data.after_page:data.before_page;
+  };
+  const fail=()=>{
+    if(!live())return;
+    onError(invalid());
+  };
+  img.onerror=fail;
+  img.onload=()=>{if(img.naturalWidth!==w||img.naturalHeight!==h)fail();};
+  el("pdfPageBefore").onclick=()=>live()&&select(false);
+  el("pdfPageAfter").onclick=()=>live()&&select(true);
+  el("pdfPageZoom").onclick=()=>{if(live()){zoomed=!zoomed;resize();}};
+  el("pdfPageMark").onclick=()=>{if(live()){box.hidden=!box.hidden;caption();}};
+  select(true);resize();
+}
+async function openPath(p, folder=false, onError=err, expectedPdf=null) {
+  const body={path:p,folder};
+  if(expectedPdf)body.expected_pdf=expectedPdf;
+  try { await api("open", body); } catch (e) { onError(e); }
 }
 async function genStart() {
   if (!P) return toast("Объект не выбран.", true);

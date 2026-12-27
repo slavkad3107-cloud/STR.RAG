@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 
@@ -204,9 +205,10 @@ def _pages(doc):
     return result
 
 
-def _render(raw, number):
+def _render(raw, number, expected_pages=None):
     import pypdfium2 as pdfium
     with closing(pdfium.PdfDocument(raw)) as pdf, closing(pdf[number-1]) as page:
+        _require(expected_pages is None or len(pdf) == expected_pages, _UNCHANGED)
         _require(0 < max(page.get_size()) <= 1600)
         with closing(page.render(scale=2)) as bitmap, bitmap.to_pil() as image:
             return image.convert("RGB")
@@ -236,10 +238,12 @@ def _compare(raw, result, number, rect, old_right, control):
 
     def preview(image):
         out = io.BytesIO()
-        image.crop(area).save(out, format="PNG")
+        image.save(out, format="PNG")
         return "data:image/png;base64," + base64.b64encode(out.getvalue()).decode("ascii")
 
-    return dict(before_image=preview(before), after_image=preview(after), changed=list(box))
+    return dict(before_image=preview(before.crop(area)), after_image=preview(after.crop(area)),
+                before_page=preview(before), after_page=preview(after),
+                page_size=list(before.size), crop=list(area), changed=list(box))
 
 
 def build(raw: bytes, hint: dict):
@@ -275,7 +279,7 @@ def build(raw: bytes, hint: dict):
                           font, resources[0][4].encode("ascii"))
         page.insert_font(fontname="SRReference", fontfile=path)
         doc.update_stream(stream, data)
-        result = doc.tobytes(garbage=0, use_objstms=1)
+        result = doc.tobytes(garbage=0, use_objstms=1, no_new_id=doc.xref_get_key(-1, "ID")[0] == "null")
         with fitz.open() as blank:
             model = blank.new_page(width=page.rect.width, height=page.rect.height)
             model.insert_text(origin, new, fontname="SRReference", fontfile=path, fontsize=size)
@@ -291,10 +295,117 @@ def build(raw: bytes, hint: dict):
     return result, proof
 
 
-def _check_transfer(proof, hint, staged, digest):
-    from PIL import Image
+# MuPDF выбирает более короткое представление 16 байт. В литерале допустимы
+# только печатные символы или один экранированный байт, без вложенных строк.
+_PDF_ID = rb"(?:<[A-F0-9]{32}>|\((?:[\x20-\x27\x2a-\x5b\x5d-\x7e]|\\(?:[\\()nrtbf]|[0-3][0-7]{2})){16}\))"
+
+
+def _revision_id(data):
+    """Только второе значение /ID в последнем XRef, записанном нашим генератором."""
+    tail = re.search(rb"\nstartxref\n([0-9]{1,10})\n%%EOF\s*\Z", data[-64:])
+    if tail:
+        start = int(tail[1])
+        header = data[start:start+512].split(b">>\nstream", 1)[0]
+        match = re.match(rb"\d+ 0 obj\n<</Type/XRef(?:/(?:Info|Root) \d+ 0 R){1,2}"
+                         rb"/ID\[" + _PDF_ID + rb"(" + _PDF_ID + rb")\]/Size ", header)
+        if match:
+            return start+match.start(1), start+match.end(1)
+    return None
+
+
+def _same_copy(fresh, saved):
+    if fresh == saved:
+        return True
+    a, b = _revision_id(fresh), _revision_id(saved)
+    if not a or not b or a[0] != b[0]:
+        return False
+    return (memoryview(fresh)[:a[0]] == memoryview(saved)[:b[0]]
+            and memoryview(fresh)[a[1]:] == memoryview(saved)[b[1]:])
+
+
+def existing_copy(folder, prefix, staged):
+    """Заново получаем образец. Совпадение имени или фрагмента листа недостаточно."""
+    from ..paths import is_link_like
+    size = staged.stat().st_size
+    fresh = None
+    names = re.compile(re.escape(prefix)+r"[a-f0-9]{12}\.pdf")
+    for path in sorted(folder.iterdir()):
+        if not names.fullmatch(path.name):
+            continue
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or is_link_like(info) or abs(info.st_size-size) > 48:
+                continue
+            if fresh is None:
+                fresh = staged.read_bytes()
+            with path.open("rb") as stream:
+                saved = stream.read(size+49)
+            if _same_copy(fresh, saved):
+                return path, sha256(saved).hexdigest()
+        except OSError:
+            continue
+    return None
+
+
+def _check_images(proof):
+    """Рамка привязана к разнице двух целых листов в одном масштабе."""
+    from PIL import Image, ImageChops
+
+    def integers(values, length):
+        return isinstance(values, list) and len(values) == length and all(type(v) is int for v in values)
+
+    size, crop = proof.get("page_size"), proof.get("crop")
+    _require(integers(size, 2) and 0 < min(size) and max(size) <= 3200 and integers(crop, 4), _UNCHANGED)
+    x, y, right, bottom = crop
+    a, b, c, d = proof["changed"]
+    _require(0 <= x <= a < c <= right <= size[0] and 0 <= y <= b < d <= bottom <= size[1]
+             and bottom-y <= 400, _UNCHANGED)
+
+    def decode(key, dimensions):
+        encoded = proof.get(key)
+        _require(isinstance(encoded, str) and encoded.startswith("data:image/png;base64,"))
+        try:
+            raw = base64.b64decode(encoded.split(",", 1)[1], validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError(_UNCHANGED) from exc
+        with Image.open(io.BytesIO(raw), formats=["PNG"]) as image:
+            _require(image.size == dimensions and image.mode == "RGB" and not image.is_animated, _UNCHANGED)
+            image.verify()
+        with Image.open(io.BytesIO(raw), formats=["PNG"]) as image:
+            return image.copy()
+
+    pages = []
+    for key in ("before", "after"):
+        page = decode(key+"_page", tuple(size))
+        preview = decode(key+"_image", (right-x, bottom-y))
+        _require(not ImageChops.difference(page.crop(crop), preview).getbbox(), _UNCHANGED)
+        pages.append(page)
+    _require(ImageChops.difference(*pages).getbbox() == (a, b, c, d), _UNCHANGED)
+    return [_pixels(page) for page in pages]
+
+
+def _pixels(page):
+    return [page.width, page.height, sha256(page.tobytes()).hexdigest()]
+
+
+def _render_check(source, staged, page, pages):
+    """Второй процесс читает сами PDF. Снимки от редактора ему не передаём."""
+    statement = []
+    for path in (source, staged):
+        check_size(path.stat().st_size)
+        raw = path.read_bytes()
+        statement.append([sha256(raw).hexdigest(), _pixels(_render(raw, page, pages))])
+    return statement
+
+
+def _check_transfer(proof, hint, staged, digest, *, source):
+    _require(set(proof) == {"before_image", "after_image", "before_page", "after_page", "page_size",
+                            "crop", "changed", "page", "pages", "sheet", "point", "phrase",
+                            "replacement", "font_size", "sha256", "source_sha256"}, _UNCHANGED)
     box = proof.get("changed")
     _require(proof.get("source_sha256") == digest and proof.get("page") == hint["page"]
+             and type(proof["page"]) is int and type(proof["sheet"]) is int
+             and type(proof["font_size"]) in (int, float) and 0 < proof["font_size"] <= 100
              and type(proof.get("pages")) is int and hint["page"] <= proof["pages"] <= 4000
              and proof.get("sheet") == hint.get("sheet") and proof.get("point") == hint.get("point")
              and proof.get("phrase") == hint["phrase"] and proof.get("replacement") == hint["replacement"]
@@ -305,42 +416,38 @@ def _check_transfer(proof, hint, staged, digest):
     _require(data.startswith(b"%PDF-") and data.rstrip().endswith(b"%%EOF")
              and b"startxref" in data[-128:] and len(data) > 256
              and proof.get("sha256") == sha256(data).hexdigest() != digest, _UNCHANGED)
-    sizes = []
-    for key in ("before_image", "after_image"):
-        encoded = proof.get(key)
-        _require(isinstance(encoded, str) and encoded.startswith("data:image/png;base64,"))
-        with Image.open(io.BytesIO(base64.b64decode(encoded.split(",", 1)[1], validate=True)),
-                        formats=["PNG"]) as image:
-            _require(0 < image.width <= 3200 and 0 < image.height <= 400)
-            sizes.append(image.size)
-            image.verify()
-    _require(sizes[0] == sizes[1] and proof["before_image"] != proof["after_image"]
-             and box[2]-box[0] <= sizes[0][0] and box[3]-box[1] <= sizes[0][1], _UNCHANGED)
+    before, after = _check_images(proof)
+    actual = _worker(["--render", str(source.resolve()), str(staged.resolve()),
+                      str(proof["page"]), str(proof["pages"])], b"", 2048)
+    _require(actual == [[digest, before], [proof["sha256"], after]], _UNCHANGED)
 
 
-def create(src, digest, hint, staged):
-    """Чтение и запись PDF в короткоживущем процессе с ограничением времени."""
-    check_size(src.stat().st_size)
-    raw = src.read_bytes()
-    _require(sha256(raw).hexdigest() == digest, _MISMATCH)
+def _worker(args, request, limit):
     env = {k: v for k, v in os.environ.items()
            if not any(t in k.upper() for t in ("TOKEN", "PASSWORD", "SECRET", "API_KEY", "APIKEY"))}
     env.update(PYTHONPATH="", STRRAG_LOCAL_ONLY="1", HF_HUB_OFFLINE="1")
+    proc = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-m", "pmoos.output.pdf_reference", *args],
+        cwd=Path(__file__).resolve().parents[2], env=env, input=request,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60, check=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    _, marker, payload = proc.stdout.rpartition(_MARKER)
+    _require(marker and len(payload) < limit)
+    return json.loads(payload.decode())
+
+
+def create(src, digest, hint, staged):
+    """Чтение и запись PDF в короткоживущих процессах с ограничением времени."""
+    check_size(src.stat().st_size)
+    raw = src.read_bytes()
+    _require(sha256(raw).hexdigest() == digest, _MISMATCH)
     try:
-        proc = subprocess.run(
-            [sys.executable, "-B", "-X", "utf8", "-m", "pmoos.output.pdf_reference", str(staged)],
-            cwd=Path(__file__).resolve().parents[2], env=env,
-            input=json.dumps(hint, ensure_ascii=False).encode()+b"\n"+raw,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60, check=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        _, marker, payload = proc.stdout.rpartition(_MARKER)
-        _require(marker and len(payload) < 3*1024**2)
-        proof = json.loads(payload.decode())
+        proof = _worker([str(staged.resolve())], json.dumps(hint, ensure_ascii=False).encode()+b"\n"+raw, 12*1024**2)
         _require(isinstance(proof, dict))
         if proof.get("error"):
             reason = proof["error"]
             raise ValueError(reason if reason in (_FONT, _MISMATCH, _UNCHANGED, _PROTECTED) else _UNSUPPORTED)
-        _check_transfer(proof, hint, staged, digest)
+        _check_transfer(proof, hint, staged, digest, source=src)
         return proof
     except subprocess.TimeoutExpired as exc:
         raise ValueError("Проверка PDF не завершилась за минуту. Сверьте документ вручную.") from exc
@@ -350,10 +457,13 @@ def create(src, digest, hint, staged):
 
 if __name__ == "__main__":
     try:
-        task = json.loads(sys.stdin.buffer.readline())
-        data, answer = build(sys.stdin.buffer.read(), task)
-        with Path(sys.argv[1]).open("xb") as f:
-            f.write(data)
+        if sys.argv[1] == "--render":
+            answer = _render_check(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]))
+        else:
+            task = json.loads(sys.stdin.buffer.readline())
+            data, answer = build(sys.stdin.buffer.read(), task)
+            with Path(sys.argv[1]).open("xb") as f:
+                f.write(data)
     except ValueError as exc:
         answer = {"error": str(exc)}
     except Exception:

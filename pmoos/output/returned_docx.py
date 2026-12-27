@@ -603,7 +603,7 @@ def _upload(project, body, raw, rep, vol, folder, state, src):
 
 
 def _reference_pdf(project, body, rep, vol, src):
-    """Новая копия одной правки, без записи решения или изменения выпуска."""
+    """Сверить копию одной правки или создать новую, не меняя решения и выпуск."""
     from . import pdf_reference
     ri = _row(vol, body)
     row = vol["rows"][ri]
@@ -626,17 +626,26 @@ def _reference_pdf(project, body, rep, vol, src):
     check_directory(work)
     work.mkdir(exist_ok=True)
     name = pdf.stem[:42].rstrip(". ")
-    target = work / f"Только ссылка · {name} · стр. {hint['page']} · {uuid4().hex[:12]}.pdf"
+    prefix = f"Только ссылка · {name} · стр. {hint['page']} · "
+    target = work / f"{prefix}{uuid4().hex[:12]}.pdf"
     with TemporaryDirectory(dir=work, prefix=".pdf-") as tmp:
         staged = Path(tmp) / "copy.pdf"
         proof = pdf_reference.create(pdf, digest, hint, staged)
+        check_directory(work)
+        found = pdf_reference.existing_copy(work, prefix, staged)
         current, current_vol, _ = _context(project, body)
+        check_directory(work)
         if (current.get("source_keys") != keys or current_vol["rows"][ri].get("target") != row.get("target")
                 or _file_key(src) != doc_key or _file_key(pdf) != digest or _file_key(staged) != proof["sha256"]
                 or target.exists() or target.is_symlink()):
             raise ValueError(CHANGED)
+        if found:
+            saved, actual = found
+            if saved.is_symlink() or not saved.is_file() or _file_key(saved) != actual:
+                raise ValueError(CHANGED)
+            return dict(proof, sha256=actual, path=str(saved), reused=True)
         staged.rename(target)
-    return dict(proof, path=str(target))
+    return dict(proof, path=str(target), reused=False)
 
 
 def process(project, body, raw=None):
