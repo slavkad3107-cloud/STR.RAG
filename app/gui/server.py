@@ -1578,12 +1578,13 @@ def api_source_page(q, raw):
         if expected != issue_sources._sha(source["doc_sha"]):
             raise ValueError("Редакция извлечённого текста не совпадает. Сверьте источник заново.")
     review = q.get("check", "")
-    if review not in ("", "noise", "waste"):
+    if review not in ("", "noise", "waste", "mass"):
         raise ValueError("Неизвестный вид проверки страницы.")
     if review and issue_sources._sha(q.get("shown_sha")) != sha:
         raise ValueError("Редакция изменилась. Откройте страницу ещё раз.")
     result = source_page.read_page(q["project"], name, sha, int(q.get("page", "0")),
-                                   raw=raw or None, noise=review == "noise", waste=review == "waste")
+                                   raw=raw or None, noise=review == "noise", waste=review == "waste",
+                                   mass=review == "mass")
     with _ANSWERS_LOCK:
         _citation_card(q)
     return result
@@ -1750,44 +1751,21 @@ def _answer_edit_locked(body, before, guard=None):
 
 
 def api_page_scan(q, body):
-    """PNG страницы-источника по файлу и месту (для ИСТОЧНИКОВ ответа и «как
-    было»). Исходники после индексации удаляются — тогда доступен только текст."""
-    from pmoos.data import registry as R
-    from pmoos.paths import project_paths
-    from pmoos.index.indexer import _file_sha256
+    """Лист по адресу источника или поля «Было». URL уже декодирован parse_qs."""
+    from pmoos.output import page_scan
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers
-    # parse_qs уже снял кодировку URL. Второй unquote менял имена вроде «100%25.pdf».
-    project, name = q["project"], str(q.get("file") or "").replace("\\", "/")
-    filename = Path(name).name
-    paths = project_paths(project)
-    if "revision" in q:
-        with _ANSWERS_LOCK:
-            _verify_card(q, load_answers(project), q.get("number", ""))
-    src = paths["uploads"] / filename
-    if not filename or not src.is_file() or src.resolve().parent != paths["uploads"].resolve():
-        raise FileNotFoundError("Исходный файл недоступен. Сверьте сохранённую выдержку с оригиналом.")
-    before = src.stat()
-    if paths["index_state"].is_file():
-        try:
-            index = json.loads(paths["index_state"].read_text(encoding="utf-8"))
-            files = index.get("files") or {}
-            entries = [item for rel, item in files.items()
-                       if str(rel).replace("\\", "/").casefold() == name.casefold()]
-        except (ValueError, OSError, AttributeError) as exc:
-            raise ValueError("Не удалось проверить версию файла по списку индексации.") from exc
-        if len(entries) > 1:
-            raise ValueError("В индексе несколько одноимённых файлов. Сверьте источник вручную.")
-        expected = (entries[0] or {}).get("raw_sha") if entries else None
-        if expected and _file_sha256(src) != str(expected).lower():
-            raise ValueError("Содержимое файла изменилось после индексации. Обновите базу и переспросите замечание.")
-    png = R.render_source_page(project, name, q.get("loc", ""))
-    after = src.stat()
-    if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
-        raise ValueError("Файл изменился при открытии листа. Проверьте источник заново.")
-    if not png:
-        raise FileNotFoundError("Лист не найден. Проверьте номер страницы и формат исходника. "
-                                "Карточка показывает выдержку из базы поиска.")
-    return ("image/png", png)
+
+    def card():
+        if "number" in q or "revision" in q:
+            with _ANSWERS_LOCK:
+                return _verify_card(q, load_answers(q["project"]), q.get("number", ""))
+        return None
+
+    before = card()
+    result = page_scan.render(q["project"], q.get("file"), q.get("loc", ""), before)
+    if before is not None and before != card():
+        raise ValueError("Карточка изменилась при открытии листа. Откройте замечание заново.")
+    return result
 
 
 def api_decide(q, body):

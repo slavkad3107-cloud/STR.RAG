@@ -2858,7 +2858,76 @@ async function inspectStaff(a){
     show(0);
   }catch(e){if(!closed){status.className="warn";status.textContent=e.message;body.hidden=true;}}
 }
-async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1) {
+function massLink(a){
+  const at=a.edit_was_src;
+  if(!at||!/(?:лом\S*\s+бетон|отход\S*\s+бетон)/i.test(a.remark||"")||
+     !/\.pdf$/i.test(at.file)||!/^стр\. [1-9]\d*$/.test(at.loc))return null;
+  const matches=(a.sources||[]).map((s,i)=>s.file===at.file&&s.loc===at.loc?i:-1).filter(i=>i>=0);
+  return matches.length===1?{ordinal:matches[0],page:Number(at.loc.slice(5))}:null;
+}
+function massDataValid(data){
+  const num=v=>typeof v==="string"&&/^\d+(?:[.,]\d+)?$/.test(v);
+  const text=v=>typeof v==="string"&&!!v.trim();
+  const values=r=>r&&num(r.volume)&&num(r.mass);
+  const cells=(r,n)=>values(r)&&Array.isArray(r.cell_boxes)&&r.cell_boxes.length===n;
+  return Array.isArray(data.tables)&&new Set(data.tables.map(t=>t?.number)).size===data.tables.length&&
+    data.tables.every(t=>t&&text(t.caption)&&text(t.number)&&/^\d+(?:\.\d+)*$/.test(t.number)&&
+      t.start===data.page&&Array.isArray(t.page_size)&&t.page_size.length===2&&t.page_size.every(x=>Number.isFinite(x)&&x>0)&&
+      ((t.mark===""&&t.sheet===null)||(text(t.mark)&&Number.isInteger(t.sheet)&&t.sheet>0))&&
+      Array.isArray(t.rows)&&t.rows.length>0&&t.rows.length<=50&&
+      t.rows.every(r=>cells(r,4)&&text(r.element)&&text(r.work)&&
+        (r.density===null?r.product===null&&r.difference===null:
+          num(r.density)&&num(r.product)&&typeof r.difference==="string"&&/^-?\d+(?:[.,]\d+)?$/.test(r.difference)))&&
+      cells(t.total,3)&&num(t.total.sum_mass)&&num(t.total.sum_volume)&&
+      typeof t.total.mass_matches==="boolean"&&typeof t.total.volume_matches==="boolean"&&
+      (t.summary===null||values(t.summary)&&typeof t.summary.matches==="boolean"&&Array.isArray(t.summary.box)));
+}
+function massPlace(t){
+  return "PDF "+t.start+(t.sheet?" · лист "+t.sheet+" · "+t.mark:" · сверьте лист по штампу");
+}
+function massFormula(r){
+  if(r.density===null)return "В строке нет плотности. Произведение не проверено.";
+  return r.volume+" м³ × "+r.density+" т/м³ = "+r.product+" т. "+
+    (r.difference==="0"?"Совпало по напечатанным значениям.":"Разность «таблица − расчёт» = "+r.difference+" т.");
+}
+function massNotes(t){
+  const sum=t.total;
+  return [(sum.volume_matches&&sum.mass_matches?"Итог совпал с суммой строк.":"Итог отличается от суммы строк.")+
+     " Сумма строк по PDF — "+sum.sum_volume+" м³, "+sum.sum_mass+" т.",
+     t.summary?(t.summary.matches?"В абзаце повторён итог.":"Значения в абзаце отличаются от итога."):"Сверьте пояснение под таблицей вручную."];
+}
+const massRequest="Сверьте состав демонтажа и количество по ведомости работ того же комплекса. Уточните объём, плотность и основания для массы. Проверьте код отхода, сводную таблицу и плату за размещение.";
+function massText(file,tables){
+  return ["Прошу проверить массу бетонного лома. "+file,...tables.flatMap(t=>[
+    massPlace(t)+". "+t.caption,
+    ...t.rows.map(r=>r.element+" · "+r.work+". В таблице "+r.volume+" м³, "+r.mass+" т. "+massFormula(r)),
+    "Итого в таблице "+t.total.volume+" м³, "+t.total.mass+" т.",
+    ...(t.summary?["В абзаце "+t.summary.volume+" м³, "+t.summary.mass+" т."]:[]),...massNotes(t)]),
+    "Расчётное произведение само по себе не устанавливает фактическую массу.",massRequest].join("\n");
+}
+function massReport(tables){
+  if(!tables.length)return `<p class="nextAction">На этой странице не удалось прочитать целую таблицу демонтажа бетонного лома. Нужны четыре графы, код отхода, объём в м³, масса в тоннах и итог. Проверьте номер таблицы и оригинал. Для скана или другой формы требуется ручная сверка.</p>`;
+  const show=(id,text)=>`<button type="button" class="sec" id="${id}">${text}</button>`;
+  return `<p class="msg">Проверяется только таблица на открытой странице. Сверьте её с замечанием. Ответ и том не изменяются.</p><div class="wasteList">`+tables.map((t,i)=>{
+    const sum=t.total,s=t.summary,notes=massNotes(t);
+    const diff=t.rows.filter(r=>r.difference!==null&&r.difference!=="0").length;
+    return `<section class="noiseData"><h4>${esc(t.caption)}</h4><p>${esc(massPlace(t))}</p>
+      ${diff?'<p class="nextAction"><b>Расхождение в строках · '+diff+'</b><br>По произведению нельзя определить, что именно исправить. Нужны исходные данные.</p>':""}
+      <div class="wide"><table><thead><tr><th>Строка и расчёт</th><th>В PDF</th><th>На листе</th></tr></thead><tbody>
+      ${t.rows.map((r,j)=>`<tr><td><b>${esc(r.work)}</b><span class="basis">${esc(r.element)}</span>
+      <span class="basis ${r.difference&&r.difference!=="0"?"different":""}">${esc(massFormula(r))}</span></td>
+      <td class="figures">${esc(r.volume)} м³<br>${esc(r.mass)} т</td><td>${show("noiseRow"+i+"_"+j,"Строка "+(j+1))}</td></tr>`).join("")}
+      <tr><td><b>Итого</b><span class="basis">${esc(notes[0])}</span></td>
+        <td class="figures">${esc(sum.volume)} м³<br>${esc(sum.mass)} т</td><td>${show("noiseTotal"+i,"Итог")}</td></tr>
+      ${s?`<tr><td>${esc(notes[1])}</td><td class="figures">${esc(s.volume)} м³<br>${esc(s.mass)} т</td><td>${show("wasteParagraph"+i,"Абзац")}</td></tr>`:""}
+      </tbody></table></div>${s?"":"<p>"+esc(notes[1])+"</p>"}</section>`;
+  }).join("")+`</div><p>${esc(massRequest)}</p>
+    <details><summary>Запрос расчётчику</summary>
+    <label>Текст для проверки<textarea id="noiseText" rows="8" readonly></textarea></label>
+    <button class="sec" type="button" id="noiseCopy">Скопировать запрос</button> <span id="noiseNotice" role="status"></span></details>`;
+}
+
+async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1,massPage=0) {
   if(!answerCurrent(a)||!answerCanLeave()) return;
   const args={project:P,number:String(a.number),revision:a.revision,ordinal};
   if(found)args.pool="found";
@@ -2897,7 +2966,8 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
           <button class="sec" id="sourceGo">Открыть</button>
           <button class="sec" id="sourceZoom" disabled>Увеличить</button>
           <button type="button" class="sec" id="noiseCheck" disabled>Проверить суммы шума</button>
-          <button type="button" class="sec" id="wasteCheck" disabled>Проверить расчёт отходов</button>
+          <button type="button" class="sec" id="wasteCheck" disabled>Проверить расчёт ТКО</button>
+          <button type="button" class="sec" id="massCheck" disabled>Проверить массу бетонного лома</button>
         </div>
         <p class="msg">Номер в штампе может отличаться. Сверьте таблицу, подпись, единицы и соседние строки.</p>
         <div id="sourceMessage" role="status" class="msg"></div>
@@ -2924,24 +2994,26 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   const pdf=/\.pdf$/i.test(source.file);
   el("sourceAside").hidden=!pdf;
   const check=el("noiseCheck"),panel=el("noisePanel"),report=el("noiseResult");
-  const waste=el("wasteCheck");
+  const waste=el("wasteCheck"),mass=el("massCheck");
+  const disableChecks=value=>{check.disabled=waste.disabled=mass.disabled=value;};
   let returnTo=check;
-  let shown=null,canvas=null,marker=null,marked=null,task=0;
+  let shown=null,canvas=null,marker=null,marked=null,task=0,alignStart=false;
   function unmark(){
-    marker?.remove();marker=null;
+    marker?.remove();marker=null;alignStart=false;
     marked?.classList.remove("marked");marked=null;
   }
   function back(){
     if(marker&&shown)message.textContent=shown.origin+" · редакция PDF совпала с индексом.";
     task++;unmark();
     panel.hidden=true;el("sourceEvidence").hidden=false;
-    report.textContent="";check.disabled=waste.disabled=!shown;
+    report.textContent="";disableChecks(!shown);
   }
   el("noiseBack").onclick=()=>{back();returnTo.focus();};
   function centerMark(){
     if(!marker||!canvas)return;
     imageBox.scrollTop=marker.offsetTop+(marker.offsetHeight-imageBox.clientHeight)/2;
-    imageBox.scrollLeft=marker.offsetLeft+marker.offsetWidth-imageBox.clientWidth+12;
+    imageBox.scrollLeft=alignStart?Math.max(0,marker.offsetLeft-12):
+      marker.offsetLeft+marker.offsetWidth-imageBox.clientWidth+12;
   }
   function highlight(hit){
     unmark();
@@ -2961,26 +3033,29 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     marker=document.createElement("div");marker.className="sourceMarker";
     Object.assign(marker.style,{left:x*100/size[0]+"%",top:y*100/size[1]+"%",
       width:w*100/size[0]+"%",height:h*100/size[1]+"%"});
+    alignStart=!!hit.alignStart;
     marked=button.closest("tr");marked.classList.add("marked");
     canvas.appendChild(marker);centerMark();
     message.textContent="Рамкой отмечена строка на странице PDF "+hit.page+".";
     if(window.innerWidth<=850)imageBox.scrollIntoView({block:"center"});
   }
-  function bindRows(data,isWaste){
-    function link(button,t,n,boxes,columns=3){
+  function bindRows(data,isWaste,isMass){
+    function link(button,t,n,boxes,columns=3,paragraph=false){
       button.title=n===at?"Показать строку на странице":"Открыть страницу и показать строку";
-      button.setAttribute("aria-label","Таблица "+t.number+", "+button.closest("tr").cells[0].textContent+", страница PDF "+n);
+      const label=isMass?button.textContent:button.closest("tr").cells[0].textContent;
+      button.setAttribute("aria-label","Таблица "+t.number+", "+label+", страница PDF "+n);
       button.onclick=()=>{
         if(!current()||saving||!shown||panel.hidden)return;
-        const hit={button,page:n,size:isWaste?t.page_size:t.page_sizes?.[n],boxes,columns,sha:data.sha256,file:data.file,pages:data.pages};
+        const hit={button,page:n,size:isWaste?t.page_size:t.page_sizes?.[n],boxes,columns,
+          alignStart:isMass&&paragraph,sha:data.sha256,file:data.file,pages:data.pages};
         if(n===at)highlight(hit);else page(n,hit);
       };
     }
     data.tables.forEach((t,i)=>{
       if(isWaste){
-        t.rows.forEach((r,j)=>link(el("noiseRow"+i+"_"+j),t,t.start,r.cell_boxes,7));
+        t.rows.forEach((r,j)=>link(el("noiseRow"+i+"_"+j),t,t.start,r.cell_boxes,isMass?4:7));
         link(el("noiseTotal"+i),t,t.start,t.total.cell_boxes);
-        if(t.summary)link(el("wasteParagraph"+i),t,t.start,[t.summary.box],1);
+        if(t.summary)link(el("wasteParagraph"+i),t,t.start,[t.summary.box],1,true);
         return;
       }
       t.rows.concat(t.after_total??[]).forEach((r,j)=>link(el("noiseRow"+i+"_"+j),t,r.page,r.cell_boxes));
@@ -2996,7 +3071,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     const copy=el("noiseCopy");
     if(!copy)return;
     const text=el("noiseText"),notice=el("noiseNotice");
-    text.value=(isWaste?wasteText:noiseText)(data.file,data.tables);
+    text.value=(isMass?massText:isWaste?wasteText:noiseText)(data.file,data.tables);
     copy.onclick=async()=>{
       if(!current()||saving||!shown||panel.hidden||shown.sha256!==data.sha256)return;
       if(Number(pages.value)!==at){notice.textContent="Сначала откройте введённую страницу или верните её номер.";return;}
@@ -3006,17 +3081,18 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   }
   check.onclick=()=>checkPage("noise");
   waste.onclick=()=>checkPage("waste");
+  mass.onclick=()=>checkPage("mass");
   async function checkPage(kind){
-    const isWaste=kind==="waste";
-    if(!current()||!shown||saving||check.disabled||waste.disabled)return;
+    const isWaste=kind==="waste",isMass=kind==="mass";
+    if(!current()||!shown||saving||check.disabled||waste.disabled||mass.disabled)return;
     if(Number(pages.value)!==at){message.textContent="Откройте введённую страницу перед проверкой.";return;}
     back();
     const id=++task,requested=seq,snapshot=shown;
     const valid=()=>current()&&requested===seq&&task===id&&shown===snapshot;
-    returnTo=isWaste?waste:check;
-    check.disabled=waste.disabled=true;el("sourceEvidence").hidden=true;panel.hidden=false;
-    el("reviewTitle").textContent=isWaste?"Сверка бытовых отходов":"Сверка уровней звука";
-    report.textContent=isWaste?"Проверяю объём и массу по строкам PDF…":"Проверяю суммы по исходным строкам PDF…";
+    returnTo=isMass?mass:isWaste?waste:check;
+    disableChecks(true);el("sourceEvidence").hidden=true;panel.hidden=false;
+    el("reviewTitle").textContent=isMass?"Масса бетонного лома":isWaste?"Сверка бытовых отходов":"Сверка уровней звука";
+    report.textContent=isWaste||isMass?"Проверяю объём и массу по строкам PDF…":"Проверяю суммы по исходным строкам PDF…";
     dlg.scrollTop=0;el("noiseBack").focus({preventScroll:true});
     try{
       const data=await apiRaw("source_page",{...args,page:at,check:kind,shown_sha:snapshot.sha256},file||new Blob([]));
@@ -3024,11 +3100,12 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       if(Number(pages.value)!==at)throw new Error("Номер страницы изменился. Откройте введённую страницу и повторите проверку.");
       if(data.missing||data.page!==at||data.pages!==total||data.sha256!==snapshot.sha256||data.file!==snapshot.file)
         throw new Error("Сверка прервана. Заново откройте страницу той же редакции.");
-      if(!(isWaste?wasteDataValid:noiseDataValid)(data))throw new Error("Неполные данные сверки. Проверьте строки по оригиналу.");
-      report.innerHTML=(isWaste?wasteReport:noiseReport)(data.tables);
-      bindRows(data,isWaste);
+      if(!(isMass?massDataValid:isWaste?wasteDataValid:noiseDataValid)(data))throw new Error("Неполные данные сверки. Проверьте строки по оригиналу.");
+      report.innerHTML=(isMass?massReport:isWaste?wasteReport:noiseReport)(data.tables);
+      bindRows(data,isWaste||isMass,isMass);
+      if(isMass&&data.tables.length===1&&data.tables[0].rows.length===1)el("noiseRow0_0").onclick();
     }catch(e){if(valid())report.textContent=e.message;}
-    finally{if(valid())check.disabled=waste.disabled=false;}
+    finally{if(valid())disableChecks(false);}
   }
   async function page(n,hit=null) {
     if(!current()||saving||!pdf) return;
@@ -3037,7 +3114,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     }
     const request=++seq;
     if(!hit)back();
-    unmark();shown=null;canvas=null;check.disabled=waste.disabled=true;
+    unmark();shown=null;canvas=null;disableChecks(true);
     pages.value=n;
     imageBox.replaceChildren();
     message.textContent="Проверяю редакцию PDF…";
@@ -3066,7 +3143,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       image.src=data.image;
       message.textContent=data.origin+" · редакция PDF совпала с индексом.";
       canvas.appendChild(image);imageBox.replaceChildren(canvas);imageBox.scrollTop=imageBox.scrollLeft=0;
-      shown={sha256:data.sha256,page:n,file:data.file,origin:data.origin};check.disabled=waste.disabled=false;
+      shown={sha256:data.sha256,page:n,file:data.file,origin:data.origin};disableChecks(false);
       if(hit)highlight(hit);
       zoom.disabled=false;zoom.textContent="Увеличить";
       zoom.onclick=()=>{const wide=canvas.style.width==="185%";canvas.style.width=wide?"100%":"185%";zoom.textContent=wide?"Увеличить":"По ширине";centerMark();};
@@ -3106,7 +3183,11 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       const original=document.createElement("button");
       original.className="sec";original.textContent="Открыть указанный адрес · "+view.page;
       original.onclick=()=>page(view.page);status.appendChild(original);
-      page(view.page);
+      if(massPage&&massPage===view.page){
+        const request=seq+1;
+        await page(view.page);
+        if(request===seq&&shown?.page===massPage)await checkPage("mass");
+      }else page(view.page);
     }
     if(view.options.length) {
       opts.innerHTML="<h3>Места в этой редакции</h3>"+view.options.map((o,i)=>
@@ -3391,6 +3472,7 @@ function showAns(i) {
   const pl = (window._placement||{})[String(a.number)];
   const check = previewCheck(a), quotes = check?.candidates ?? a.edit_was_candidates ?? [];
   const ws = a.edit_was_src || {};
+  const massTarget=massLink(a);
   const ta = (id, v, rows) => `<textarea id="${id}" rows="${rows}" style="width:100%">${esc(v||"")}</textarea>`;
   $("ansDetail").innerHTML = `
     ${previewNotes(check)}
@@ -3475,6 +3557,7 @@ function showAns(i) {
         <button class="sec" data-wascand="${i}" style="padding:1px 6px">✔ взять</button> <span class="mut">том ${esc(c.volume)} · ${Math.round(c.score*100)}%</span>
         <div class="msg">${esc(c.quote)}</div></div>`).join("") : ""}
     <div class="mut">где найдено «было»:</div>
+    ${massTarget?`<button type="button" class="sec" id="massHere">Сверить массу бетонного лома · PDF ${massTarget.page}</button>`:""}
     ${ws.file ? srcLine(ws, false) : "<div class='msg'>цитата в фрагментах контекста не найдена — проверьте текст «было» по тому</div>"}
     <label>ГДЕ ПРАВИТЬ (том, пункт, таблица): <input type="text" id="edLoc" value="${esc(ruSec(a.edit_location))}" style="width:100%"></label>
     <h3>КАК ДОЛЖНО БЫТЬ</h3>${(a.ve_override||[]).length ? `<div class="mut">В ${a.ve_override.length > 1 ? "тома" : "том"} ${esc(a.ve_override.join(", "))} идут правки по томам (ниже), а не это поле.</div>` : ""}${ta("edShall", a.edit_shall, 5)}
@@ -3584,6 +3667,7 @@ function showAns(i) {
     } catch (e) { err(e); if (b.isConnected) b.disabled = false; }
   });
   $("ansDetail").querySelectorAll("[data-review-source]").forEach(b=>b.onclick=()=>inspectSource(a,Number(b.dataset.reviewSource)));
+  if(massTarget&&$("massHere"))$("massHere").onclick=()=>inspectSource(a,massTarget.ordinal,false,null,massTarget.ordinal+1,massTarget.page);
   if($("checkSourceSet"))$("checkSourceSet").onclick=()=>checkSourceSet(a);
   $("ansDetail").querySelectorAll("[data-exclude-source]").forEach(b=>b.onclick=()=>changeSourceSet(a,Number(b.dataset.excludeSource),false));
   $("ansDetail").querySelectorAll("[data-restore-source]").forEach(b=>b.onclick=()=>changeSourceSet(a,Number(b.dataset.restoreSource),true));

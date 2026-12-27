@@ -137,7 +137,7 @@ def _positions(glyphs, row, boxes, values, fields):
     return positions
 
 
-def _clips_match(page, t):
+def _clips_match(page, t, *, outer_right=False):
     """Текстовый слой может содержать целую цифру за пределами области печати."""
     import fitz
     bounds = fitz.Rect(t["bbox"])
@@ -149,8 +149,11 @@ def _clips_match(page, t):
             return False
         # Word обычно ограничивает вывод внутренним краем рамки каждой ячейки.
         clip = path["scissor"]
+        # У некоторых четырёхколоночных форм внешняя рамка листа входит
+        # в сетку. Припуск направлен только наружу и не скрывает цифры.
         if not clip.contains(bounds) and not any(
-                all(abs(a-b) <= 1 for a, b in zip(clip, cell)) for cell in cells):
+                all(abs(a-b) <= 1 or (outer_right and i == 2 and b == bounds.x1 and 0 < a-b <= 2)
+                    for i, (a, b) in enumerate(zip(clip, cell))) for cell in cells):
             return False
     return True
 
@@ -182,7 +185,7 @@ def _visible_digits(page, bounds, trace):
     return True
 
 
-def _visible(page, t):
+def _visible(page, t, *, outer_right=False, dark_text=False):
     """Отсекаем сканы, скрытый текст и пометки поверх значений, включая подпись."""
     import fitz
     bounds = fitz.Rect(t["bbox"])
@@ -200,6 +203,9 @@ def _visible(page, t):
         return False
     # На поле сетки остаются только видимые горизонтальные надписи.
     trace = [s for s in page.get_texttrace() if bounds.intersects(s["bbox"])]
+    if dark_text and any((s["color"][3] < .6 if s["colorspace"] == 4 else max(s["color"]) > .4)
+                         for s in trace):
+        return False
     if not trace or any(s["type"] != 0 or s["opacity"] < .95 or s.get("layer")
                         or tuple(s["dir"]) != (1., 0.)
                         or (max(s["color"]) < .11 if s["colorspace"] == 4 else min(s["color"]) > .89)
@@ -223,7 +229,7 @@ def _visible(page, t):
                     if (box[0] < r and box[2] > x and box[1] < b - .25*(b-y)
                             and box[3] > y + .25*(b-y)):
                         return False
-    return _clips_match(page, t) and _visible_digits(page, bounds, trace)
+    return _clips_match(page, t, outer_right=outer_right) and _visible_digits(page, bounds, trace)
 
 
 def _outside(page, grids):

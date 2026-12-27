@@ -25,7 +25,7 @@ def run(raw: bytes, page: int, kind: str, message: str) -> dict:
     """Работаем с теми же байтами, что в окне просмотра, после проверки индекса и SHA."""
     if type(page) is not int or page < 1:
         raise ValueError("Для сверки откройте нужную страницу PDF.")
-    if kind not in ("noise", "waste", "staff", "staff_pos", "staff_waste"):
+    if kind not in ("noise", "waste", "mass", "staff", "staff_pos", "staff_waste"):
         raise ValueError("Неизвестный вид проверки страницы.")
     # Отдельный процесс изолирует состояние PyMuPDF от других потоков сервера.
     # Контролируем время даже при остановке внутри нативной функции.
