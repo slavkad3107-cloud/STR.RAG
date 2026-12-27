@@ -289,9 +289,11 @@ def latest(project, data):
 
 
 def _summary(a):
+    from .source_context import current_issues
     fields = ("edit_location", "edit_was", "edit_shall", "volume_edits", "correction", "sources",
-              "missing_data", "attachments", "status", "context_gaps", "source_issues", "ai_model")
-    return dict({k: a.get(k) for k in fields}, answer=a.get("user_answer") or a.get("answer") or "")
+              "missing_data", "attachments", "status", "context_gaps", "ai_model")
+    return dict({k: a.get(k) for k in fields}, answer=a.get("user_answer") or a.get("answer") or "",
+                source_issues=current_issues(a))
 
 
 def _draft(item, restoring):

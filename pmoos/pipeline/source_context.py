@@ -647,6 +647,16 @@ def check_values(sources, answer, correction, shall, volume_edits, target_files=
 
 def current_issues(answer: dict) -> list[str]:
     """Повторная сверка без записи в проект. У старых карточек нет source_selection_issues."""
+    from ..output.answer_basis import warnings
+    issues = _source_issues(answer)
+    if not isinstance(answer.get("sources") or [], list):
+        return issues
+    # Проверяем адреса заново. Не переносим вывод в журнал ошибок выбора,
+    # иначе исправленный текст продолжит ссылаться на старое замечание.
+    return list(dict.fromkeys([*warnings(answer), *issues]))
+
+
+def _source_issues(answer: dict) -> list[str]:
     from ..output.common import final_answer_text
     from ..output.source_ledger import read
     issues = []
@@ -688,7 +698,7 @@ def refresh(answer):
     if "source_selection_issues" not in answer:
         return
     if "source_history" in answer or "source_journal" in answer or answer.get("destination_choice"):
-        issues = current_issues(dict(answer, source_issues=[]))
+        issues = _source_issues(dict(answer, source_issues=[]))
     else:
         # На этапе подбора фрагментов до формирования карточки журнал
         # ещё не создан. Здесь только проверка значений по тексту.

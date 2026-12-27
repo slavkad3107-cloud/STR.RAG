@@ -1736,14 +1736,18 @@ def _incomplete_note(a: dict) -> str:
 
 def _status_ru(a: dict) -> str:
     """Статус + пометки от флагов (Т8, C3): «принято · правка не завершена · числа без источника»."""
+    from .answer_basis import warnings
     st = _STATUS_RU.get(a.get("status", ""), a.get("status", ""))
+    flags = review_flags(a)
+    if a.get("status") != "rejected" and (addresses := warnings(a)):
+        flags = [f for f in flags if f != "источники ответа не подтверждены"] + addresses
     issue = _issue(a)
     if issue is not None:
         if pending_reason(a):
             return " · ".join([issue.summary, "Ответ не готов к выдаче"] +
-                              [f for f in review_flags(a) if f != issue.summary])
-        return " · ".join([issue.summary, "Ответ — " + st] + [f for f in review_flags(a) if f != issue.summary])
-    return " · ".join([st] + review_flags(a))
+                              [f for f in flags if f != issue.summary])
+        return " · ".join([issue.summary, "Ответ — " + st] + [f for f in flags if f != issue.summary])
+    return " · ".join([st] + flags)
 
 
 def _number_mark(a: dict) -> str:
