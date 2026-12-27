@@ -8406,7 +8406,9 @@ def _partial_sig(target: str, indicators: str, units: list[dict], *, project: st
     # паузу 0.114, сохраняя проверку источников, структуры, показателей и подсказок.
     # Новые версии по умолчанию получают другой ключ.
     data_version = "0.114.0" if __version__ in ("0.115.0", "0.116.0") else __version__
-    if previous_layout and __version__ == "0.117.0":
+    if __version__ == "0.118.0":
+        data_version = "0.117.0"  # новая вёрстка, те же проверки платы и тексты
+    if previous_layout and __version__ in ("0.117.0", "0.118.0"):
         data_version = "0.114.0"
     raw = "|".join([data_version, _GEN_REV, target, indicators, _SYS, _USER, _USER_PARTIAL]
                    + [f"{u['n']}:{u['title']}" for u in units])
@@ -8456,7 +8458,7 @@ def _resume_units(project, sig, target, indicators, units, *, volumes=None, **in
     cached = _load_partial(project, sig)
     _backup_fee_pause(project, except_sig=sig)
     original = sig
-    if not cached and __version__ == "0.117.0":
+    if not cached and __version__ in ("0.117.0", "0.118.0"):
         original = _partial_sig(target, indicators, units, project=project, previous_layout=True, **inputs)
         cached = _load_partial(project, original)
     backed_up = original != sig
@@ -9423,7 +9425,7 @@ def _comparison_view(rows: list[list[str]]) -> tuple[list[list[str]], list[tuple
 
 def _add_table(doc, rows: list[list[str]]) -> None:
     from docx.oxml import OxmlElement
-    from ..output.section_cells import use_fixed_grid
+    from ..output.section_cells import format_payment, use_fixed_grid
 
     rows, notes = _comparison_view(rows)
     ncols = max(len(r) for r in rows)
@@ -9461,6 +9463,8 @@ def _add_table(doc, rows: list[list[str]]) -> None:
             for p in c.paragraphs:
                 for r in p.runs:
                     r.bold = True
+    if ncols == 7 and not sub and not notes:
+        format_payment(tbl, rows)
     if notes:
         from docx.enum.text import WD_COLOR_INDEX
         from docx.shared import Pt
