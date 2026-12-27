@@ -86,8 +86,38 @@ def _amounts(kind: str, name: str, text: str) -> Iterator[_Item]:
             yield kind, name, number, unit, raw
 
 
+_RUNOFF = re.compile(r"\b(дождев\w*|тал(?:ый|ого|ом|ому|ым|ые|ых|ыми|ая|ой|ую))\s+"
+                     r"(?:поверхностн\w+\s+)?(?:сток\w*|вод[аыеуах]*)\b", re.I)
+_POLLUTANT = re.compile(r"\b(?:взвешенн\w*\s+веществ\w*|нефтепродукт\w*|хлорид\w*|сульфат\w*|"
+                        r"нитрат\w*|нитрит\w*|фосфат\w*|фосфор\w*|азот\w*|бпк\d*|хпк)\b", re.I)
+
+
+def _runoff(text: str) -> Iterator[_Item]:
+    """В заголовке может быть вид стока, в разных частях строки — разные вещества."""
+    water = substance = ""
+    for cell in re.split(r",\s+(?!\d)|\s+и\s+(?=\D)|\|", text):
+        labels = {m[0].casefold() for m in _POLLUTANT.finditer(cell)}
+        kinds = {"дождевой сток" if m[1].casefold().startswith("дожд") else "талый сток"
+                 for m in _RUNOFF.finditer(cell)}
+        if len(kinds) > 1 or len(labels) > 1:
+            water = substance = ""
+            continue
+        if kinds:
+            water = next(iter(kinds))
+        if labels:
+            substance = next(iter(labels))
+        if not water:
+            continue
+        name = water + (" — " + substance if substance else "")
+        for (number, unit), raw in sc._measures(cell):
+            if unit == "mgl":
+                yield "сток", name, number, unit, raw
+
+
 def _items(text: str, table_code: str, code_column: bool) -> Iterator[_Item]:
     yield from _people(text)
+    if "мг" in text.casefold() and _RUNOFF.search(text):
+        yield from _runoff(text)
     if m := _WASTE.search(text):
         name = " ".join(m[1].strip(" «».,:").casefold().replace("ё", "е").split())
         name = name.removeprefix("количество отходов ")
@@ -162,17 +192,25 @@ def _evidence(sources: Iterable[dict], target_files: Iterable[str]) -> Iterator[
 
 def _warning(claim: _Fact, facts: list[_Fact]) -> str:
     relevant = [f for f in facts if f.kind == claim.kind and f.unit == claim.unit
-                and (not claim.page or claim.page == f.page) and (not claim.table or claim.table == f.table)]
+                and (not claim.page or claim.page == f.page)
+                and (not claim.table or claim.table == f.table or (claim.kind == "сток" and not f.table))]
     same = [f for f in relevant if f.name == claim.name]
     candidates = [f for f in relevant if f.value == claim.value]
     if not candidates:
         return ""  # Проверка самого числа и его единицы остаётся в check_values.
+    if claim.kind == "сток":
+        def compatible(f):
+            a, _, b = claim.name.partition(" — ")
+            c, _, d = f.name.partition(" — ")
+            return a == c and (not b or not d or b[:6] == d[:6])
+        if any(compatible(f) for f in candidates):
+            return ""
     values = {f.value: f for f in same}
     if len(values) > 1:
         first, second = list(values.values())[:2]
         return (f"{claim.address}. Для «{claim.name}» указаны разные значения "
                 f"{first.printed} ({first.address}) и {second.printed} ({second.address}). Уточните источник.")
-    if claim.value in values or not same and claim.kind != "люди":
+    if claim.value in values or not same and claim.kind not in ("люди", "сток"):
         return ""
     if claim.kind == "подпись":
         scopes = {(f.origin, f.page, f.table) for f in same}

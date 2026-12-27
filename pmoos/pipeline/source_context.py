@@ -425,6 +425,8 @@ def _value_text(text):
     """Маскируем шифры и номера из основной проверки и повтор номера листа в штампе."""
     from .volumes import _mask_not_values, _UNIT_AFTER_RX
     from .source_routes import mask_ids
+    from .source_publications import mask_reference_numbers
+    text = mask_reference_numbers(text)
     text = mask_ids(text)
     # «Высота источника 27,8 м» — величина. «Источник №27» и «Источник 6001» — номера.
     for m in reversed(list(re.finditer(r"\bисточник\w*\s+(?=[+−-]?\d)", text, re.I))):
@@ -523,6 +525,7 @@ def check_values(sources, answer, correction, shall, volume_edits, target_files=
     """Точное совпадение цитаты не гарантирует, что в ответ перенесено её число."""
     from .volumes import unsupported_numbers
     from .source_dates import check_dates
+    from .source_publications import mask_reference_numbers
     from .source_letters import check_pairs
     from .source_roles import diagnose
     from .source_routes import check_routes
@@ -557,6 +560,7 @@ def check_values(sources, answer, correction, shall, volume_edits, target_files=
             if {"дн", "ноч"} <= {r for r, _ in group[1]}:
                 pairs.append(group[1])
     evidence = "\n|\n".join(snippets)
+    quantity_evidence = mask_reference_numbers(evidence)
     polarity = {fact for s in snippets for fact in _polarity(s)}
     numbers = {v for v, unit in measures if not unit.startswith("дробь/")}
     tables = set(_tables(remark))
@@ -576,11 +580,11 @@ def check_values(sources, answer, correction, shall, volume_edits, target_files=
             issues.append(f"{label}. В одной из цитат противоположное утверждение. Проверьте отрицание.")
         issues.extend(f"{label}. {reason}" for reason in check_pairs(sources, text, target_files))
         issues.extend(f"{label}. {reason}" for reason in check_designations(snippets, text, remark))
-        issues.extend(f"{label}. {reason}" for reason in check_dates(snippets, text))
+        issues.extend(f"{label}. {reason}" for reason in check_dates(snippets, text, remark=remark))
         value_text = _DASH_VALUE.sub(": ", read_quantity(text))
         value_text, route_issues = check_routes(route_sources, value_text, remark)
         issues.extend(f"{label}. {reason}" for reason in route_issues)
-        missing = dict.fromkeys(unsupported_numbers(value_text, evidence))
+        missing = dict.fromkeys(unsupported_numbers(mask_reference_numbers(value_text), quantity_evidence))
         only_target = []
         masked = _value_text(value_text)
         for key, raw in _measures(masked):
