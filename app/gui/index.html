@@ -6421,9 +6421,12 @@ async function doExport2() {
     const paths = r.paths || {};
     const files = Object.entries(paths).filter(([k, v]) => typeof v === "string" && /\.(csv|txt)$/i.test(v));
     const busy = [].concat(paths.busy || paths.locked || []);
-    if (m) m.innerHTML = `Готово: ${files.length} файлов — ` + files.map(([k, v]) => esc(v.split(/[\\/]/).pop())).join(", ") +
+    const review=Array.isArray(paths.transfer)?paths.transfer:[];
+    if (m) m.innerHTML = (review.length?`<section class="nextAction" role="status"><b>Перенос из расчётных листов в УПРЗА</b>
+      <div style="white-space:pre-line;overflow-wrap:anywhere">${esc(review.join("\n"))}</div></section>`:"") +
+      `Подготовлено файлов — ${files.length}. ` + files.map(([k, v]) => esc(v.split(/[\\/]/).pop())).join(", ") +
       (busy.length ? `<div class="warn">⚠ Были открыты в другой программе (Excel) и записаны под новым именем: ${busy.map(x => esc(String(x).split(/[\\/]/).pop())).join(", ")}</div>` : "");
-    toast("Выгрузка для УПРЗА готова.");
+    toast(review[0]||"Выгрузка для УПРЗА готова.");
     const task = files.find(([k, v]) => /ЗАДАНИЕ/i.test(v));
     if (task) openPath(task[1]); else if (files.length) openPath(files[0][1]);
   } catch (e) { err(e); if (m) m.textContent = "Не удалось: " + (e.message || e); }

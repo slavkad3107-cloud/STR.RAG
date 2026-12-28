@@ -493,6 +493,9 @@ def _write_task_txt(path: Path, project: str, rows: list[dict], extra: dict,
         f"Сформировано: {datetime.now().strftime('%d.%m.%Y %H:%M')}",
         f"Источник данных: {extra.get('origin') or 'раздел ПМООС (ответы Модуля 4)'}.",
         "",
+        "СВЕРКА ПЕРЕНОСА ИЗ РАСЧЁТНЫХ ЛИСТОВ В ПРИЛОЖЕНИЕ УПРЗА",
+        *extra.get("transfer", []),
+        "",
         "ВЫГРУЗКА СПРАВОЧНАЯ: это перенос таблиц выбросов тома в Excel для сверки и ручного ввода",
         "в УПРЗА. Полнота переноса проверена по итоговым строкам «Всего веществ» самого тома (см. «Статус»),",
         "отдельные цифры при необходимости сверьте с томом выборочно; правильность расчётов в томе выгрузка",
@@ -572,7 +575,8 @@ def _write_task_txt(path: Path, project: str, rows: list[dict], extra: dict,
         ok = sum(1 for g in groups.values() for r in g if str(r.get("status", "")).startswith("сверено"))
         chk = sum(1 for g in groups.values() for r in g if str(r.get("status", "")).startswith("проверить"))
         ref = sum(1 for g in groups.values() for r in g if str(r.get("status", "")).startswith("справочно"))
-        lines += ["", f"ИТОГ КОНТРОЛЯ: строк {total}; сверено с итогами тома — {ok}; проверить — {chk}; "
+        lines += ["", "КОНТРОЛЬ ПОЛНОТЫ ПЕРЕЧНЕЙ ВЕЩЕСТВ В CSV",
+                  f"ИТОГ КОНТРОЛЯ: строк {total}; сверено с итогами тома — {ok}; проверить — {chk}; "
                       f"справочно (расчёт источника) — {ref}; не сверялось — {total - ok - chk - ref}."]
         lines += ["", "ВЫБРОСЫ ПО ТОМАМ (ПУСКОВЫМ КОМПЛЕКСАМ) И ПЕРИОДАМ:"]
         names = extra.get("files_by_label") or {}
@@ -685,8 +689,12 @@ def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[
             extra["groups"] = {}
         extra["iza"] = info.get("iza") or []
     else:
-        extra["origin"] = ("в базе проекта таблицы выбросов не найдены — только вещества из "
-                           "текста ответов ИИ без значений" + (f" ({info['error']})" if info.get("error") else ""))
+        extra["origin"] = ("для CSV не получены перечни веществ из основной части томов. "
+                           + ("По тексту ответов собраны только названия без значений. " if rows else "")
+                           + "Сверка приложений показана отдельно"
+                           + (f" ({info['error']})" if info.get("error") else ""))
+    from .uprza_transfer import notices
+    extra["transfer"] = notices(info.get("transfer"))
     extra["tables"] = info.get("tables") or []                       # отдельные таблицы DOCX/XLSX
     extra["sheet_offset"] = _sheet_offset(info.get("rows") or [])   # «Стр» против номера листа
     validation = validate_pollutants(rows)  # запись кодов (М6): code_status
@@ -742,6 +750,7 @@ def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[
     extra["busy"], extra["renamed"] = w.busy, w.renamed
     task = _write_task_txt(out / "ЗАДАНИЕ_УПРЗА.txt", project, _summary_for_task(rows), extra, validation, writer=w)
     result["zadanie"] = task
+    result["transfer"] = extra["transfer"]
     result["backups"] = w.backups
     result["busy"] = w.busy
     result["stale"] = stale
