@@ -41,7 +41,7 @@ def test_ambiguous_never_guessed_from_answer(edit):
     assert not fee.requested(dict(ANSWER, answer=TASK, calc_task=TASK, **edit))
 
 
-def sample(change=""):
+def sample(change="", *, first_sheet=11, stamp_code=CODE, pk="I", office="Мусор офисный"):
     try:
         font = str(_font_path())
     except ValueError:
@@ -77,21 +77,21 @@ def sample(change=""):
             text(80, 95, "Том 8.4")
             text(80, 140, "I пусковой комплекс")
         p = new()
-        stamp(11)
+        stamp(first_sheet, stamp_code)
         text(90, 85, "7.4.2. Природоохранные платежи за размещение отходов")
         text(90, 110, "Таблица 7.5.")
         caption = "Расчет платы за размещение отходов на период реконструкции (I пусковой комплекс)"
-        text(90, 130, caption.replace("(I ", "(II ") if change == "pk" else caption)
+        text(90, 130, caption.replace("(I ", "(II ") if change == "pk" else caption.replace("(I ", f"({pk} "))
         y = band(160, ["N", "Наименование\nотходов", "Класс\nопасности", "Масса,\nт/период",
                        "Ставка платы,\nруб./кг" if change == "kg" else "Ставка платы,\nруб./т на 2019 г.",
                        "Доп.\nкоэффициент\n2021 г.", "Плата,\nруб./период"])
         y = band(y, ["Период реконструкции. Твердые коммунальные отходы"])
-        y = band(y, ["1", "Мусор офисный", "4", "2,5", "-", "-", "-"])
+        y = band(y, ["1", office, "4", "2,5", "-", "-", "-"])
         y = band(y, ["ИТОГО ТКО", "-"])
         band(y, ["Период реконструкции. Отходы за исключением ТКО"])
         if change != "missing":
             p = new()
-            stamp(15 if change == "sheet" else 12, "103-П-Б/ООС" if change == "code" else CODE)
+            stamp(15 if change == "sheet" else first_sheet+1, "103-П-Б/ООС" if change == "code" else stamp_code)
             y = band(60, ["2", "Бетон", "5", "1", "1,005", "1", "1,00"])
             y = band(y, ["3", "Стекло", "5", "2", "1,005", "1", "2,01"])
             y = band(y, ["ИТОГО за размещение отходов кроме ТКО", "3,01"])

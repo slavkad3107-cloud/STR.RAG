@@ -99,13 +99,18 @@ def _calculate(data):
                     m3=fmt(product/density, 3), printed_m3=fmt(mass/density, 3))
 
 
-def analyze(raw, page=1):
-    from .source_page import _render
+def _verified(raw, page):
     data = page_review.run(raw, page, "wash", wp._ERROR)
     try:
         fee._verify(raw, data, _same_text, strict_edges=True)
     except Exception as exc:
         raise ValueError(wp._ERROR) from exc
+    return data
+
+
+def analyze(raw, page=1):
+    from .source_page import _render
+    data = _verified(raw, page)
     try:
         extra = wash_water.render(raw, data, _same_text)
     except Exception:

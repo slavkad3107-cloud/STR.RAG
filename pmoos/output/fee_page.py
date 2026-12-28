@@ -99,6 +99,36 @@ def _numeric_visible(page, records, *, row_edges=()):
                 _require(len(g["items"]) == 1 and g["items"][0][0] == "re" and g["scissor"].contains(band))
 
 
+def _ruling_check(page, bands, body):
+    """Горизонтали могут отсутствовать у таблицы только с вертикальными линиями."""
+    import fitz
+    left, right = bands[0][2][0], bands[0][2][-1]
+    area = fitz.Rect(left-.5, bands[0][0]-.9, right+.5, bands[-1][1]+.9)
+    text = [fitz.Rect(box) for _, box, _ in body]
+    horizontal = False
+    for shape in page.get_drawings():
+        b = shape["rect"]
+        if not (area.intersects(b) or any(t.intersects(b) for t in text)):
+            continue
+        if shape["type"] == "s" and b.contains(area):
+            _require(len(shape["items"]) == 1 and shape["items"][0][0] == "re")
+            continue
+        if b.width < 1 and b.height < 1:
+            continue
+        _require(shape["type"] == "f" and len(shape["items"]) == 1 and shape["items"][0][0] == "re")
+        if b.width > 1 and b.height > 1:
+            # Плашка до текста тоже может сделать печать невидимой.
+            _require(shape.get("fill") and min(shape["fill"]) == 1
+                     and not any(t.intersects(b) for t in text)
+                     and any(fitz.Rect(a+.5, top+.5, c-.5, end-.5).contains(b)
+                             for top, end, xs in bands for a, c in zip(xs, xs[1:])))
+        elif b.height < 1 and b.width > 5:
+            _require(shape.get("fill") and max(shape["fill"]) < .5 and shape.get("fill_opacity") == 1)
+            _require(any(abs(y-b.y0) < .25 or abs(y-b.y1) < .25 for band in bands for y in band[:2]))
+            horizontal = True
+    return horizontal
+
+
 def _grid(page, records, start, end, header, edges):
     bands = _rulings(page, start, end)
     if edges is None:
@@ -144,7 +174,7 @@ def _grid(page, records, start, end, header, edges):
         layout.append(dict(kind=kind, rect=[edges[0], top, edges[-1], bottom], fields=texts))
         ordered += lines
     _require(len(ordered) == len(body))
-    return ordered, layout, edges
+    return ordered, layout, edges, bands, _ruling_check(page, bands, body)
 
 
 def _find(doc):
@@ -189,13 +219,13 @@ def _read(doc, pk, title):
             start, end = 0, _mid(follow)
             records = [r for r in records if r not in top]
             labels = [follow]
-        lines, bands, edges = _grid(pg, records, start, end, first, edges)
+        lines, bands, edges, rulings, horizontal = _grid(pg, records, start, end, first, edges)
         for b in bands:
             if b["kind"] != "header":
                 grid.append((n, b))
         shown = records[:3] + labels + lines
         hits.append(dict(page=n, sheet=stamp[1], size=list(pg.rect)[2:], lines=[r[0] for r in shown],
-                         boxes=[r[1] for r in shown], rect=_box(lines)))
+                         boxes=[r[1] for r in shown], rect=_box(lines), bands=rulings, horizontal=horizontal))
         chunks.append(dict(file="source.pdf", page_number=n, loc=f"стр. {n}", is_table=False, text=_text(lines)))
     tabs = vt.fee_tables(chunks, {pk: "source.pdf"})
     _require(set(tabs) == {(pk, vt.PER_C)})

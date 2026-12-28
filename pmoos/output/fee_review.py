@@ -12,6 +12,7 @@ from . import fee_page as fp, page_review, staff_review as sr
 from ..pipeline import fee_review as arithmetic, volume_tables as vt
 
 _ERROR = fp._ERROR
+_CHANGED = "Открытый том изменился. Заново откройте сверку осадка от мойки."
 _MISSING = ("Для сверки нужен назначенный том ООС в PDF с таким же номером и редакцией, "
             "как в замечании и индексе. Проверьте файл в материалах объекта.")
 _TASK = re.compile(
@@ -107,6 +108,7 @@ def validate(result, raw):
         _check(title["count"] in (1, 2) and title["pk"].isdecimal() and len(hits) == 2)
         for hit, page, label in zip(hits, (start, end), (sheet, last)):
             _check(hit["page"] == page and hit["sheet"] == label)
+            _check(type(hit["horizontal"]) is bool and hit["horizontal"] == hits[0]["horizontal"])
             _check(6 <= len(hit["boxes"]) == len(hit["lines"]) <= 1500)
             _check(hit["rect"] == fp._box(list(zip(hit["lines"][4:], hit["boxes"][4:]))))
             _check(hit["lines"][:3] == [title["code"], "Лист", str(label)])
@@ -121,6 +123,20 @@ def validate(result, raw):
         _check(len(result["marks"]) == len(table["items"]))
         previous = {}
         edges = result["marks"][0]["rect"][::2]
+        for i, hit in enumerate(hits):
+            marks = [m for m in result["marks"] if m["page"] == hit["page"]]
+            bands = hit["bands"]
+            _check(len(bands) == len(marks)+(1-i) and len(bands[0][2]) == 8)
+            _check(all(0 <= b[0]-a[1] < 2 for a, b in zip(bands, bands[1:])))
+            for top, end, xs in bands:
+                _check(0 < top < end <= hit["size"][1] and end-top > 9
+                       and fp._aligned([xs[0], xs[-1]], edges))
+                _check(all(a < b for a, b in zip(xs, xs[1:])))
+                if len(xs) == 8:
+                    _check(fp._aligned(xs, hits[0]["bands"][0][2]) and all(b-a > 10 for a,b in zip(xs,xs[1:])))
+            for (top, end, xs), m in zip(bands[1-i:], marks):
+                _check(m["rect"] == [edges[0], top, edges[1], end])
+                _check(len(xs) in {"total": (3, 4), "row": (8,), "section": (2,)}[m["kind"]])
         for i, (mark, row) in enumerate(zip(result["marks"], table["items"])):
             p = mark["page"]
             _check(p == row["page"] and mark["index"] == i and mark["number"] == row.get("no")
@@ -223,19 +239,34 @@ def _calculate(table):
                     total=table["items"][-1]["value"])
 
 
-def analyze(raw, page=1):
-    from .source_page import _render
+def _verified(raw, page):
     result = page_review.run(raw, page, "fee", _ERROR)
     try:
         _verify(raw, result)
     except Exception as exc:
         raise ValueError(_ERROR) from exc
+    return result
+
+
+def analyze(raw, page=1):
+    return _present(raw, _verified(raw, page))
+
+
+def _present(raw, result):
+    import pypdfium2 as pdfium
+    from . import table_image
+    from .source_page import _render
     t = result["table"]
     calc = _calculate(t)
-    for hit in result["hits"]:
-        pages, hit["image"] = _render(raw, hit["page"])
-        _check(pages == result["page_count"])
-        del hit["lines"], hit["boxes"]
+    try:
+        with closing(pdfium.PdfDocument(raw)) as pdf:
+            for hit in result["hits"]:
+                pages, hit["image"] = _render(raw, hit["page"])
+                _check(pages == result["page_count"])
+                table_image.verify(pdf, hit, hit["image"])
+                del hit["lines"], hit["boxes"], hit["bands"], hit["horizontal"]
+    except Exception as exc:
+        raise ValueError(_ERROR) from exc
     return dict(pages=result["page_count"], title=result["title"], hits=result["hits"], marks=result["marks"],
                 source=t["fee_source"], review=t["fee_review"], calc=calc)
 
@@ -244,7 +275,7 @@ def inspect(project, answer):
     return _inspect_volume(project, answer, requested(answer), fee=True)
 
 
-def _inspect_volume(project, answer, query, **mode):
+def _inspect_volume(project, answer, query, *, shown_sha=None, **mode):
     from . import source_page
     from .issue_sources import _relative
     if not query:
@@ -253,6 +284,8 @@ def _inspect_volume(project, answer, query, **mode):
     entry = source_page._index_entry(project, name, registered=True)
     if not entry[2]:
         raise ValueError(_MISSING)
+    if shown_sha is not None and shown_sha != entry[2]:
+        raise ValueError(_CHANGED)
     result = source_page.read_page(project, name, entry[2], 1, **mode)
     if (result.get("missing") or entry != source_page._index_entry(project, name, registered=True)
             or result["title"]["token"] != query["volume"]):

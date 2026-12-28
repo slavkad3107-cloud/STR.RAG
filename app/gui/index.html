@@ -213,6 +213,17 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .washLedger table{table-layout:fixed}
 .washLedger td:not(:first-child){text-align:right}
 .washLedger small{font-size:12px}
+.transfer{min-width:0}
+.transferList{overflow:auto;max-height:46vh;margin-top:8px}
+.transferList table{width:100%;font-size:13px;font-variant-numeric:tabular-nums}
+.transferList td,.transferList th{padding:7px 5px}
+.transferList td:not(:first-child){padding:0;text-align:center;min-width:85px}
+.transferList td small{display:block;color:#245961;font-weight:600;margin-top:4px}
+.transferList .attention{background:#fff3dc}
+.transferList .attention small{color:#7a400c}
+.transferList .feePick{font-size:13px;font-weight:bold;overflow-wrap:anywhere;padding:10px 6px}
+.transfer summary{cursor:pointer;font-weight:600}
+#pairDetail{scroll-margin-top:106px;overflow-wrap:anywhere}
 .washWater .feePick{padding:5px 8px}
 .washWater .diff td{background:#fff0d9;color:#7e3a08;font-weight:bold}
 .washWater .diff .feePick{color:#7e3a08}
@@ -2933,6 +2944,162 @@ async function inspectFee(a){
     }else show(0);
   }catch(e){if(!live()){if(dlg.open)close();return;}body.hidden=true;status.className="warn";status.textContent=e.message;}
 }
+function transferMass(left,right){
+  const parts=s=>{
+    if(typeof s!=="string"||s.length>48||!/^(?:\d+|\d{1,3}(?:[ \u00a0\u202f]\d{3})+)(?:[.,]\d+)?$/.test(s))return null;
+    const [whole,fraction=""]=s.replace(/\s/g,"").split(/[.,]/);
+    return [BigInt(whole+fraction),fraction.length];
+  };
+  const a=parts(left),b=parts(right);
+  if(!a||!b)return null;
+  const [hi,lo]=a[1]>b[1]?[a,b]:[b,a],scale=10n**BigInt(hi[1]-lo[1]);
+  if(hi[0]===lo[0]*scale)return "exact";
+  return (hi[0]+scale/2n)/scale===lo[0]?"rounded":"different";
+}
+function transferValid(a,w,d){
+  if(!washValid(a,w)||!feeValid({...a,fee_request:a.wash_request},d)||
+     d.sha256!==w.sha256||d.pages!==w.pages||d.title.code!==w.title.code||d.title.pk!==w.title.pk)return false;
+  const g=washLedger(w),f=d.transfer;
+  if(!g||!f||g.table!==f.table||!Array.isArray(f.hits)||g.hits.length!==f.hits.length||
+     !g.hits.every((h,i)=>h.page===f.hits[i]?.page&&h.sheet===f.hits[i].sheet&&h.image===f.hits[i].image&&
+       h.size.every((x,j)=>x===f.hits[i].size?.[j]))||g.hits.at(-1).page>=d.hits[0].page||
+     !Array.isArray(f.entries)||g.count!==f.entries.length||!Array.isArray(f.pairs)||
+     f.pairs.length!==d.calc.rows.length||!Array.isArray(f.totals)||f.totals.length!==2)return false;
+  const isBox=r=>{
+    const h=f.hits.find(p=>p.page===r?.page&&p.sheet===r?.sheet),v=r?.rect;
+    return h&&Array.isArray(v)&&v.length===4&&v.every(Number.isFinite)&&v[0]>=0&&v[1]>=0&&
+      v[0]<v[2]&&v[2]<=h.size[0]&&v[1]<v[3]&&v[3]<=h.size[1];
+  };
+  if(!isBox(f.head)||f.head.page!==g.head.page||!f.head.rect.every((x,i)=>x===g.head.rect[i])||
+    !f.entries.every((e,i)=>isBox(e)&&e.number===String(i+1)&&typeof e.name==="string"&&e.name&&
+      /^\d \d{2} \d{3} \d{2} \d{2} [45]$/.test(e.code)&&e.code.at(-1)===e.grade&&
+      [e.mass,e.m3].every(s=>typeof s==="string"&&/^\d+(,\d+)?$/.test(s))))return false;
+  const r=f.entries.find(e=>e.number===g.row.number);
+  if(!r||r.page!==g.row.page||r.code!==g.row.code||r.mass!==g.row.mass||r.m3!==g.row.m3||
+     !r.rect.every((x,i)=>x===g.row.rect[i])||new Set(f.entries.map(e=>e.code)).size!==g.count)return false;
+  const seen=new Set();
+  return f.pairs.every((p,i)=>{
+    const row=d.calc.rows[i];
+    if(!p||p.number!==row.number)return false;
+    if(p.entry===null)return ["ambiguous","none"].includes(p.match)&&p.mass===null;
+    const e=f.entries.find(e=>e.number===p.entry);
+    if(!e||seen.has(p.entry)||e.grade!==row.hazard||!["exact","hyphen"].includes(p.match)||
+       !["exact","rounded","different"].includes(p.mass)||p.mass!==transferMass(e.mass,row.values[0]))return false;
+    seen.add(p.entry);
+    const key=e.name.toLowerCase().replace(/ \(вид обращения [–—-] размещение\)$/,"");
+    const name=row.name.toLowerCase();
+    if(p.match==="exact")return key===name;
+    const [long,short]=key.length>name.length?[key,name]:[name,key];
+    return long.length===short.length+1&&[...long.matchAll(/([а-яё])-(?=[а-яё])/g)]
+      .some(m=>long.slice(0,m.index+1)+long.slice(m.index+2)===short);
+  })&&f.totals.every((t,i)=>t&&t.index===d.marks.length-2+i&&d.marks[t.index]?.page===t.page&&
+    d.marks[t.index].kind==="total"&&typeof t.label==="string"&&typeof t.value==="string"&&
+    (i===0||t.value===d.calc.total));
+}
+function transferPanel(d){
+  const f=d.transfer,c=d.calc,linked=new Set(f.pairs.map(p=>p.entry));
+  const other=f.entries.filter(e=>!linked.has(e.number));
+  const btn=(key,s)=>`<button type="button" class="feePick" data-pick="${key}" aria-pressed="false">${esc(s)}</button>`;
+  const label=p=>{
+    const text=[];
+    if(p.match==="hyphen")text.push("Возможная пара · дефис");
+    if(!p.entry)return p.match==="ambiguous"?"Спорное соответствие":"Нет точной пары";
+    text.push(({exact:"Масса совпала",rounded:"Совпало после округления",different:"Масса различается"})[p.mass]);
+    return text.join(" · ");
+  };
+  const entry=p=>f.entries.find(e=>e.number===p.entry);
+  const review=f.pairs.filter(p=>p.mass!=="exact"||p.match!=="exact").map(p=>"№ "+p.number);
+  const products=c.rows.filter(r=>r.different).map(r=>"№ "+r.number);
+  return `<div class="feeGrid"><div class="transfer">
+    <h3>Перечень ${esc(f.table)} и плата 7.5</h3>
+    <p>Проверьте соответствие по названию и классу. Нажмите массу, чтобы открыть строку на листе.</p>
+    ${review.length?`<div class="warn">Сверьте строки платы ${review.join(", ")}.</div>`:""}
+    <div class="reviewBtns"><button class="sec" data-pick="h">Шапка ${esc(f.table)}</button><button class="sec" data-pick="f">Шапка 7.5 и годы</button></div>
+    <div class="tscroll transferList"><table><thead><tr><th>Отход в 7.5</th><th>${esc(f.table)} · т</th><th>7.5 · т</th></tr></thead>
+    <tbody>${f.pairs.map((p,i)=>{
+      const r=c.rows[i],e=entry(p);
+      return `<tr class="${p.match!=="exact"||p.mass!=="exact"?"attention":""}">
+        <td>${esc(r.name)}<small>${label(p)}${r.exact===undefined?" · Прочерки в плате":""}${r.different?" · Проверить платёж":""}</small></td>
+        <td>${e?btn("e"+e.number,"№ "+e.number+" · "+e.mass):"—"}</td>
+        <td>${btn("r"+i,"№ "+r.number+" · "+r.values[0])}</td></tr>`;
+    }).join("")}</tbody></table></div>
+    ${other.length?`<details open><summary>Отдельные строки перечня (${other.length})</summary>
+      <p class="msg">Для них не выбрана пара в 7.5. Проверьте указанное в томе обращение с отходом.</p>
+      ${other.map(e=>btn("e"+e.number,"№ "+e.number+" · "+e.mass+" т · "+e.name)).join("")}</details>`:""}
+    <h3>Плата за период, руб.</h3>
+    ${f.totals.map((t,i)=>btn("t"+i,(i?"Итог периода":"Размещение без ТКО")+" · "+t.value)).join("")}
+    <p>Сумма напечатанных платежей <b>${esc(c.printed)}</b>. С округлением произведений по строкам <b>${esc(c.rounded)}</b>, после сложения <b>${esc(c.at_end)}</b>.</p>
+    ${products.length?`<p class="warn">До копеек различаются произведения ${products.join(", ")}.</p>`:""}
+    ${d.review.issues.filter(i=>i.kind!=="product").map(i=>`<p class="warn">${esc(i.message)}</p>`).join("")}
+    <p class="msg">Использованы напечатанные ставки и коэффициенты. Прочерки не складываются. Совпадение массы в двух таблицах не подтверждает исходный расчёт. Проверьте точность, период и применимость ставок.</p>
+  </div><div class="feeSheet">
+    <div class="reviewBtns"><strong id="pairAddress"></strong>
+    <button class="sec" id="pairZoom">Увеличить</button><button class="sec" id="pairFrame">Скрыть рамку</button></div>
+    <div class="pdfComparison" id="pairDetail" role="status"></div>
+    <div class="pdfPageScroll" id="pairScroll" tabindex="0" aria-label="Лист тома">
+    <div class="pdfPageCanvas" id="pairCanvas"><img id="pairImage" alt=""><span class="pdfPageMark" id="pairMark" aria-hidden="true"></span></div></div>
+  </div></div>`;
+}
+async function inspectTransfer(a,w,owner){
+  if(!owner()||!washLedger(w))return;
+  const dlg=document.createElement("dialog"),project=P,revision=a.revision;
+  dlg.className="reviewSheet";dlg.setAttribute("aria-label","Перечень отходов и плата");
+  dlg.innerHTML=`<div class="actions"><b>№ ${esc(a.number)} · Том ${esc(w.volume)} · Перечень и плата</b>
+    <button class="sec" id="pairClose">К расчёту мойки</button></div>
+    <p class="msg" id="pairStatus" role="status">Сверяю наименования, классы и массы в той же редакции PDF…</p>
+    <div id="pairBody" hidden></div>`;
+  document.body.appendChild(dlg);
+  const el=id=>dlg.querySelector("#"+id),body=el("pairBody"),status=el("pairStatus");
+  const live=()=>dlg.open&&owner()&&project===P&&revision===a.revision;
+  const close=()=>{dlg.close();dlg.remove()};
+  el("pairClose").onclick=close;dlg.oncancel=e=>{e.preventDefault();close()};dlg.showModal();
+  const fail=msg=>{body.hidden=true;status.className="warn";status.textContent=msg};
+  try{
+    const d=await api("source_review",{project,revision,number:String(a.number),action:"wash_fee",shown_sha:w.sha256});
+    if(!live()){if(dlg.open)close();return}
+    if(!transferValid(a,w,d))throw new Error("Не удалось подтвердить совпадение редакции и строк. Снова откройте исходный том.");
+    const f=d.transfer,rows=d.calc.rows;
+    status.textContent=`${d.file} · ПК ${d.title.pk} · ${f.entries.length} строк перечня и ${rows.length} строк платы. Ответ и том не изменены.`;
+    body.innerHTML=transferPanel(d);body.hidden=false;
+    const buttons=[...dlg.querySelectorAll("[data-pick]")],scroll=el("pairScroll"),canvas=el("pairCanvas"),img=el("pairImage"),mark=el("pairMark");
+    let current,zoom=false,seq=0;
+    function show(key){
+      if(!live()){if(dlg.open)close();return}
+      current=key;
+      const n=Number(key.slice(1)),token=++seq,ledger=key[0]==="e"||key==="h";
+      let item,details;
+      if(key==="h"){item=f.head;details="Перечень отходов · объём в м³ и масса в тоннах."}
+      else if(key==="f"){item=d.hits[0];details=d.source.header}
+      else if(ledger){
+        item=f.entries[n-1];
+        details=`№ ${item.number} · ${item.name}. ФККО ${item.code}, класс ${item.grade}. ${item.mass} т, ${item.m3} м³.`;
+      }else if(key[0]==="t"){
+        const t=f.totals[n];item=d.marks[t.index];details=t.label+" "+t.value+" руб.";
+      }else{
+        const r=rows[n],[mass,rate,factor,paid]=r.values;item=d.marks[r.index];
+        details=`№ ${r.number} · ${r.name} · класс ${r.hazard}. ${mass} т`+
+          (r.exact===undefined?" · В плате стоят прочерки.":` × ${rate} руб./т × ${factor} = ${r.exact} руб. До копеек ${r.rounded} руб. Напечатано ${paid} руб.`);
+      }
+      const h=(ledger?f.hits:d.hits).find(x=>x.page===item.page),[width,height]=h.size,[x,y,r,b]=item.rect;
+      buttons.forEach(t=>t.setAttribute("aria-pressed",String(t.dataset.pick===key)));
+      el("pairAddress").textContent=`Табл. ${ledger?f.table:"7.5"} · PDF ${h.page} · лист ${h.sheet}`;
+      el("pairDetail").textContent=details;
+      Object.assign(mark.style,{left:x/width*100+"%",top:y/height*100+"%",width:(r-x)/width*100+"%",height:(b-y)/height*100+"%"});
+      canvas.style.width=zoom?`max(100%, ${Math.round(width*2.15)}px)`:"100%";canvas.style.aspectRatio=width+" / "+height;
+      const center=()=>{if(token!==seq||!live())return;
+        scroll.scrollTop=Math.max(0,canvas.offsetHeight*y/height-scroll.clientHeight*.16);
+        scroll.scrollLeft=Math.max(0,canvas.offsetWidth*r/width-scroll.clientWidth*.96);
+      };
+      img.alt=el("pairAddress").textContent;img.onload=center;img.onerror=()=>{if(live()&&token===seq)fail("Не удалось показать лист. Проверьте PDF.")};
+      if(img.src!==h.image)img.src=h.image;center();
+    }
+    for(const t of buttons)t.onclick=()=>{show(t.dataset.pick);if(innerWidth<900)el("pairDetail").scrollIntoView({block:"start"})};
+    el("pairZoom").onclick=e=>{zoom=!zoom;e.currentTarget.textContent=zoom?"По ширине":"Увеличить";show(current)};
+    el("pairFrame").onclick=e=>{mark.hidden=!mark.hidden;e.currentTarget.textContent=mark.hidden?"Показать рамку":"Скрыть рамку"};
+    const sludge=f.pairs.findIndex(p=>p.entry===w.ledger.row.number);
+    show(sludge<0?"e"+w.ledger.row.number:"r"+sludge);
+  }catch(e){if(!live()){if(dlg.open)close();return}fail(e.message)}
+}
 function washValid(a,d){
   if(!d||d.number!==String(a.number)||d.volume!==a.wash_request?.volume||d.title?.token!==d.volume||
      d.file!==a.oos_volume||!/^[a-f0-9]{64}$/.test(d.sha256)||!Number.isInteger(d.pages)||
@@ -3087,6 +3254,7 @@ function washPanel(d){
     <div class="reviewBtns">${rows.map(([t,label],i)=>`<button type="button" class="sec" data-wash="${i}" aria-pressed="false" title="${esc(label)}">${esc(t)}</button>`).join("")}</div>
     ${washCompare(d)}
     ${washLedgerView(d)}
+    ${washLedger(d)?'<button type="button" class="act" id="washFee">Сравнить перечень с платой в 7.5</button>':""}
     <h3>Почему важна точность</h3>
     <p>В томе использовано ${u.daily} т/сут. Если подставить указанные пределы и сохранить точность до конца, за ${u.days} дн. получится около <b>${c.period} т</b>. Это контрольный вариант.</p>
     <details><summary>Посмотреть ход расчёта</summary>
@@ -3096,7 +3264,7 @@ function washPanel(d){
     </details>
     <div class="nextAction"><b>До изменения тома</b><p>Сверьте с ПОС число постов и режим их работы. Проверьте протокол влажности и расход воды в м³/ч по паспорту установки. Мощность в кВт для этого не подходит.</p>
     <p>После согласования массы проверьте оба упоминания в п. 5.1, сводный перечень по коду 7 23 101 01 39 4 и строку платы в таблице 7.5.</p></div>
-    <p class="msg">Сверены текстовые строки. Формулы в виде рисунков, оборудование по ПОС, перечень и плата в эту сверку не входят.</p>
+    <p class="msg">Формулы на рисунках и оборудование по ПОС требуют отдельной проверки. Ставки платы не обновлялись.</p>
   </div><div class="feeSheet">
     <div class="reviewBtns"><strong id="washAddress"></strong>
       <button class="sec" id="washZoom">Увеличить</button><button class="sec" id="washFrame">Скрыть рамку</button>
@@ -3126,6 +3294,7 @@ async function inspectWash(a){
     if(!washValid(a,d))throw new Error("Проверьте адрес листа и расчёт в исходном PDF.");
     status.textContent=`${d.file} · ${d.title.code} · ПК ${d.title.pk} · ${d.origin}. Ответ и том не изменены.`;
     body.innerHTML=washPanel(d);body.hidden=false;
+    if(el("washFee"))el("washFee").onclick=()=>inspectTransfer(a,d,live);
     el("washCopy").onclick=async()=>{
       if(!live()){if(dlg.open)close();return;}
       const notice=el("washNotice"),text=el("washBrief");

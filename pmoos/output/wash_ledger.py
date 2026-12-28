@@ -145,7 +145,7 @@ def _read_hit(hit, title, first, previous):
             _check(grade == code[-1])
             name = sr._join(t for t, _ in fields[1])
             _check((code == _CODE) == (name == _NAME))
-            item.update(number=_one(fields[0])[0], code=code, grade=grade)
+            item.update(number=_one(fields[0])[0], code=code, grade=grade, name=name)
         rows.append(item)
     _check(used == len(records))
     return caption, head, rows, edges
@@ -161,7 +161,7 @@ def _sum(total, parts):
                                 if actual.quantize(expected, rounding=ROUND_HALF_UP) == expected else "different")
 
 
-def unpack(hits, data):
+def unpack(hits, data, *, with_entries=False):
     _check(1 <= len(hits) <= 2)
     rows, totals, group = [], [], []
     edges, table, head = None, None, None
@@ -187,10 +187,14 @@ def unpack(hits, data):
             group = []
             totals.append(item)
     _check(len(totals) == 3 and not group and len(set(r["code"] for r in rows)) == len(rows))
-    row = _one(r for r in rows if r["code"] == _CODE)
+    row = dict(_one(r for r in rows if r["code"] == _CODE))
     row.pop("grade")
+    row.pop("name")
     changes = [k for k in ("mass", "m3") if _decimal(row[k]) != _decimal(data[k])]
-    return dict(table=table, count=len(rows), hits=hits, head=head, row=row, totals=totals, changes=changes)
+    result = dict(table=table, count=len(rows), hits=hits, head=head, row=row, totals=totals, changes=changes)
+    if with_entries:
+        result["entries"] = rows
+    return result
 
 
 def _find(doc):
@@ -251,76 +255,10 @@ def validate(result, data):
     return clean
 
 
-def _visible_grid(image, hit):
-    """Проверяем непрерывность сетки на том самом изображении, которое увидит специалист."""
-    w, h = hit["size"]
-    sx, sy = image.width/w, image.height/h
-    _check(min(sx, sy) >= 1.5)
-    ink = image.convert("L").point(lambda x: 255 if x < 190 else 0)
-
-    def edge(x, y, right, bottom, axis):
-        strip = ink.crop((round(x*sx), round(y*sy), round(right*sx), round(bottom*sy)))
-        projection = strip.getprojection()[axis]
-        _check(len(projection) > 5 and all(projection))
-
-    bands = hit["bands"]
-    for i, (top, bottom, xs) in enumerate(bands):
-        for x in xs:
-            edge(x-1, top+1, x+1, bottom-1, 1)
-        if not i:
-            edge(xs[0]+1, top-1.3, xs[-1]-1, top+.8, 0)
-        left = xs[-2] if not i else xs[0]
-        edge(left+1, bottom-.8, xs[-1]-1, bottom+1.3, 0)
-    return ink
-
-
-def _visible_numbers(pdf, hit, ink):
-    """Проверяем каждый знак чисел и кода по собственным координатам PDFium."""
-    from contextlib import closing
-    from pypdfium2.raw import FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_SHADING
-    sx, sy = ink.width/hit["size"][0], ink.height/hit["size"][1]
-    numeric = [(s.replace(" ", ""), box) for s, box in zip(hit["lines"][4:], hit["boxes"][4:])
-               if re.fullmatch(r"\d[\d ,]*", s)]
-    with closing(pdf[hit["page"]-1]) as page, closing(page.get_textpage()) as text:
-        height = page.get_height()
-        count = text.count_chars()
-        _check(0 < count <= 20000)
-        # У частично закрашенной запятой иногда остаются следы краски
-        # сразу на двух краях. Проверяем и наложенные на знак фигуры.
-        paths = []
-        bands = hit["bands"]
-        left, right = bands[0][2][0], bands[0][2][-1]
-        for obj in page.get_objects(filter=[FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_SHADING]):
-            x, y, r, b = obj.get_bounds()
-            # Внешняя рамка уже проверена как контур вокруг всей таблицы.
-            if x < left and r > right and height-b < bands[0][0] and height-y > bands[-1][1]:
-                continue
-            paths.append((x, height-b, r, height-y))
-            _check(len(paths) <= 5000)
-        glyphs = []
-        for i in range(count):
-            x, y, r, b = text.get_charbox(i)
-            if r-x > .15 and b-y > .15:
-                glyphs.append((x, height-b, r, height-y))
-        for value, (x, y, r, b) in numeric:
-            digits = [(l, t, u, v) for l, t, u, v in glyphs if x < (l+u)/2 < r and y < (t+v)/2 < b]
-            _check(len(digits) == len(value))
-            for l, t, u, v in digits:
-                _check(x-1 < l < u < r+1 and y-1 < t < v < b+1)
-                _check(not any(x0 < u and x1 > l and y0 < v and y1 > t for x0, y0, x1, y1 in paths))
-                mark = ink.crop((round(l*sx), round(t*sy), round(u*sx), round(v*sy)))
-                _check(mark.width >= 2 and mark.height >= 2 and mark.getbbox())
-                left, top, right, bottom = mark.getbbox()
-                _check(bottom-top >= mark.height*.55 and right-left >= mark.width*.45)
-
-
 def render(raw, data, compare):
-    import base64
     from contextlib import closing
-    from io import BytesIO
-    from PIL import Image
     import pypdfium2 as pdfium
-    from . import fee_review as fee, source_page
+    from . import fee_review as fee, source_page, table_image
     ledger = data.get("ledger")
     if not ledger:
         return None
@@ -330,8 +268,6 @@ def render(raw, data, compare):
         for hit in ledger["hits"]:
             count, image = source_page._render(raw, hit["page"])
             _check(count == data["page_count"])
-            with Image.open(BytesIO(base64.b64decode(image.split(",", 1)[1]))) as frame:
-                ink = _visible_grid(frame, hit)
-                _visible_numbers(pdf, hit, ink)
+            table_image.verify(pdf, hit, image, ledger=True)
             hits.append(dict(page=hit["page"], sheet=hit["sheet"], size=hit["size"], image=image))
     return dict(ledger, hits=hits)
