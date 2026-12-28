@@ -25,6 +25,7 @@ from docx.enum.section import WD_ORIENT
 
 from ..paths import project_paths
 from ..pipeline.calc_text import display as calc_display
+from ..pipeline import table_location
 from .answer_pending import data_reason, missing_text, pending_reason, response_reason
 from .common import (
     final_answer_text, source_ref, source_ref_lines, set_default_font,
@@ -1523,7 +1524,7 @@ def _delivery_rows(project: str) -> tuple[list[dict], str]:
     rows = _answers(project).get("answers", [])
     _, fresh, meta = _delivery_statuses(project, rows)
     warning = str(meta.get("note") or "") if meta.get("broken") else ""
-    return [_with_corr(a, fresh, meta=meta) for a in rows], warning
+    return [table_location.report_copy(project, _with_corr(a, fresh, meta=meta)) for a in rows], warning
 
 
 def _fresh_statuses(vst: dict, meta: dict) -> dict:
@@ -1627,9 +1628,12 @@ def _edit_block(a: dict) -> str:
             else:
                 parts.append(f"ПРАВКА В {'ТОМА' if len(vols) > 1 else 'ТОМ'} {', '.join(vols)} (общая):" if vols
                              else "ПРАВКА (общая):")
-            if p["location"]:
-                parts.append(f"{where}: {_mark_unconfirmed(ru_sections(p['location']), a)}")
-                parts += _struct_lines(a, [p["volume"]] if p["volume"] else list(vols))
+            targets = [p["volume"]] if p["volume"] else list(vols)
+            note = table_location.report_note(a, targets)
+            if p["location"] or note:
+                loc = _mark_unconfirmed(ru_sections(p["location"] or ""), a)
+                parts.append(f"{where}: {table_location.describe(loc, note)}")
+                parts += _struct_lines(a, targets)
             if p["was"]:
                 parts.append(f"БЫЛО: «{p['was']}»")
             parts.append(f"{proposed}: «{mark_text(plain_md(p['shall']), a)}»")
@@ -1637,7 +1641,8 @@ def _edit_block(a: dict) -> str:
         if a.get("edit_location"):
             from ..pipeline.legacy_destination import display_location
             loc = display_location(a, ru_sections(a["edit_location"]))
-            parts.append(f"{where}: {_mark_unconfirmed(loc, a)}")
+            loc = table_location.describe(_mark_unconfirmed(loc, a), table_location.report_note(a))
+            parts.append(f"{where}: {loc}")
             parts += _struct_lines(a, [])
         if a.get("edit_was"):
             parts.append(f"БЫЛО: «{a['edit_was']}»")
@@ -1689,7 +1694,7 @@ def missing_volumes(a: dict) -> list[str]:
 def _struct_lines(a: dict, vols: list) -> list[str]:
     """v0.62 (A-04): строка «⚠ АДРЕС: …» под «ГДЕ ПРАВИТЬ» — адрес правки не сходится с томом (по томам vols; пусто —
     все тома ответа). Причины одинаковые для нескольких томов — один раз."""
-    st = a.get("location_struct")
+    st = (table_location.other_struct(a) if table_location.report_note(a) else a).get("location_struct")
     if not isinstance(st, dict) or not st:
         return []
     keys = [str(v) for v in vols if str(v) in st] if vols else sorted(st)
@@ -2284,6 +2289,12 @@ def _issue_decision(a: dict, decision, states: dict, meta: dict, *,
 
     if not isinstance(volumes, dict):
         volumes = {}
+    # Подтверждённое размещение фрагмента не решает противоречия адреса.
+    # Сведения о фактически внесённом в старую копию фрагменте сохраняем.
+    if note := table_location.report_note(a):
+        approved = False
+        if note not in reason:
+            reason = "\n".join(filter(None, [reason, note]))
     specific = {}
     common = {}
     for part in volume_parts(a):
@@ -2357,8 +2368,10 @@ def _issue_decision(a: dict, decision, states: dict, meta: dict, *,
 
 def _issue_body(a: dict, issue: _Issue) -> str:
     lines = [issue.summary]
+    details = _edit_block(a)
     if issue.reason and not issue.complete:
-        lines.append(issue.reason)
+        if reason := table_location.separate(issue.reason, a, details):
+            lines.append(reason)
     if issue.attachments:
         lines.append("Приложения\n" + "\n".join(item.line for item in issue.attachments))
     for p in issue.parts:
@@ -2369,8 +2382,8 @@ def _issue_body(a: dict, issue: _Issue) -> str:
             if p["before"]:
                 lines.append(f"Было «{p['before']}»")
             lines.append(f"В файле «{p['after']}»")
-        if p["reason"]:
-            lines.append("Основания и исходные пометки\n" + p["reason"])
+        if reason := table_location.separate(p["reason"], a, details):
+            lines.append("Основания и исходные пометки\n" + reason)
     text = _mark_answer(final_answer_text(a), a)
     if text:
         lines.append(text if issue.complete else "Черновик ответа для проверки\n«" + text + "»")
@@ -2379,7 +2392,6 @@ def _issue_body(a: dict, issue: _Issue) -> str:
         lines.append("Описание предлагаемой правки\n«" + mark_text(corr, a) + "»")
     if edit_incomplete(a) and _reason(a):
         lines.append("Причина проверки исходного предложения\n" + _mark_unconfirmed(fkko_not_number(_reason(a)), a))
-    details = _edit_block(a)
     if details:
         lines.append("Исходное предложение и материалы проверки" + details)
     return "\n\n".join(lines)
@@ -2405,7 +2417,7 @@ def build_issue_documents(project: str, out_dir: Path, decisions: dict, *,
             if isinstance(report_row, dict) and report_row.get("attachments"):
                 reports.setdefault(str(report_row.get("number")), []).append(report_row)
     for original in data:
-        a = dict(_with_corr(original, fresh, meta=meta))
+        a = table_location.report_copy(project, dict(_with_corr(original, fresh, meta=meta)))
         a.pop("_corr_unapplied", None)
         number = str(a.get("number", ""))
         if not number.strip() or number != number.strip() or number == "None" or number in seen:

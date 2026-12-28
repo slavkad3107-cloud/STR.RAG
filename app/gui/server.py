@@ -773,6 +773,7 @@ def api_answer_input(q, body):
 
 def api_answers(q, body):
     from pmoos.pipeline.calc_text import display as calc_display
+    from pmoos.pipeline.table_location import other_struct, reason as table_reason
     from pmoos.pipeline.input_recovery import overview
     from pmoos.pipeline.remark_review import manual
     from pmoos.output.staff_review import requested as staff_request
@@ -848,6 +849,8 @@ def api_answers(q, body):
                # v0.62 (A-04): «где править» не сходится с самим томом — {том: причина}
                "location_struct": a.get("location_struct") or {},
                "location_struct_text": _location_struct_text(a),      # R-A-12: одна причина на ответ
+               "other_struct_text": _location_struct_text(other_struct(a)),
+               "table_address_note": table_reason(q["project"], a),
                # v0.62 (A-03): тома ООС, на которые ссылается ответ, хотя замечание не к ним (другой ПК); ПК томов не
                # известен — мягкая пометка (foreign_volume_soft, правка не уходит в ручные)
                "foreign_volume_refs": a.get("foreign_volume_refs") or [],
@@ -934,6 +937,7 @@ def api_answers(q, body):
 
 def api_missing_docs(q, body):
     """Дозагрузка по ответам, включая текущие предложения и прерванные запросы."""
+    from pmoos.pipeline.table_location import describe, reason as table_reason
     from pmoos.pipeline import block1_answers as B, reask
     from pmoos.pipeline.supplement_index import inventory
     from pmoos.output.answer_pending import missing_text, pending_reason
@@ -961,12 +965,14 @@ def api_missing_docs(q, body):
             continue
         files = sorted(loaded.get(n, []))
         remark = a.get("remark") or ""
+        table_note = table_reason(p, a) if not selection else ""
+        loc = mark_text(ru_sections(a.get("edit_location") or ""), a, numbers=False)
         items.append({"number": n, "remark": remark if selection else remark[:160], "status": a.get("status"),
                       "attachments": att, "missing_data": miss, "requires": need, "pending_reason": task,
                       "work": work, "attachment_labels": [mark_text(x, a) for x in distinct_needs(att)] if work else att,
                       "full_remark": remark, "volume": oos_volume_label(a),
-                      "location": mark_text(ru_sections(a.get("edit_location") or ""), a, numbers=False)
-                      + (" [⚠ адрес правки не сходится с томом]" if a.get("location_struct") else ""),
+                      "location": describe(loc, table_note)
+                      + (" [⚠ адрес правки не сходится с томом]" if a.get("location_struct") and not table_note else ""),
                       "loaded": files, "revision": reask.revision(a, files), "proposal": jobs.get(n),
                       "previous_job": a.get("reask_from") if a.get("status") == "draft" else None})
     return {"items": items, "total": len(items), "warnings": warnings, "running": B.answers_running(p),
@@ -1217,14 +1223,16 @@ def _check_force_targets(a, changes):
                              "Проверьте назначение и выберите нужный том.")
 
 
-def _require_force(project, a, *, working=False):
+def _require_force(project, a, *, working=False, tokens=("*",)):
     from pmoos.pipeline.block1_answers import _require_final_text
+    from pmoos.pipeline.table_location import require as check_table
     from pmoos.output.source_review import require_current_sources
     st, number = a.get("status"), a.get("number")
     if st not in ("accepted", "edited") or a.get("needs_ai") or a.get("error"):
         raise ValueError(f"ответ №{number} {'отклонён' if st == 'rejected' else 'ещё не принят'} — сначала примите "
                          "ответ (кнопка «Принять»), затем поставьте отметку «Проверено — внести».")
     _require_final_text(a, working=working)
+    check_table(project, a, tokens)
     require_current_sources(project, [a])
 
 
@@ -1257,7 +1265,7 @@ def set_force_apply(project: str, number: str, volume: str, on: bool, recheck: b
         if on:
             # Внешний запрос из карточки требует готового ответа. Внутреннюю
             # рабочую отметку дополнительно проверяет план записи каждого тома.
-            _require_force(project, a, working=card is None)
+            _require_force(project, a, working=card is None, tokens=(tok,))
             _check_force_targets(a, {tok: on})
         fa = _update_force(a, {tok: on})
         a["flags_stale"] = True              # до перепроверки (ниже или вызывающим)
@@ -1778,7 +1786,7 @@ def _edit_marks(project, number, changes):
     data = load_answers(project)
     a = answer_by_number(data, number)
     if any(changes.values()):
-        _require_force(project, a)
+        _require_force(project, a, tokens=[tok for tok, enabled in changes.items() if enabled])
     before = _force_map(a.get("force_apply"))
     if _update_force(a, changes) == before:
         return dict(a, unchanged=True)

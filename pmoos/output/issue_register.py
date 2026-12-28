@@ -122,7 +122,7 @@ def _evidence(token, rows, proposed, keys, ambiguous, missing):
     return evidence
 
 
-def evaluate(data, rep, files, excluded, context, checked_sources, current, available):
+def evaluate(data, rep, files, excluded, context, checked_sources, current, available, *, project=None):
     """Пересчитать основания до применения записанных решений специалиста."""
     answers = data["answers"]
     nums = [str(a.get("number", "")) for a in answers]
@@ -171,6 +171,9 @@ def evaluate(data, rep, files, excluded, context, checked_sources, current, avai
         if a.get("error") or a.get("needs_ai"):
             pending_reason = (pending_reason + " Подготовка ответа не завершена. Проверьте ответ.").strip()
         flags = list(table.review_flags(a, any_status=True))
+        from ..pipeline.table_location import reason as table_reason
+        if not a.get("no_change") and (address_note := table_reason(project, a)):
+            flags.append(address_note)
         from ..pipeline.source_context import current_issues
         flags.extend(current_issues(a))
         unfinished = table.pending_reason(a)

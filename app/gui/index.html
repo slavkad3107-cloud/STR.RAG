@@ -4395,7 +4395,7 @@ function showAns(i) {
     ${a.was_kept_from_previous ? `<div class="msg">«Было» сохранено из прошлого прогона (тогда цитата была подтверждена по тому).</div>` : ""}
     ${a.location_mismatch ? `<div class="warn">⚠ «Где править» указывает на чужой том (не том-адресат) — уточните адрес правки в томе ООС.</div>` : ""}
     ${(a.location_item_mismatch && !a.location_mismatch) ? `<div class="warn">⚠ «Где править» не совпадает с адресом замечания${a.location_mismatch_reason ? ": " + esc(a.location_mismatch_reason) : ""} — сверьте пункт, таблицу или приложение.</div>` : ""}
-    ${Object.keys(a.location_struct||{}).length ? `<div class="warn">⚠ ${esc(a.location_struct_text || [...new Set(Object.values(a.location_struct))].join("; "))} — сверьте адрес правки по тому.</div>` : ""}
+    ${a.other_struct_text || (!a.table_address_note && Object.keys(a.location_struct||{}).length) ? `<div class="warn">⚠ ${esc(a.other_struct_text || a.location_struct_text || [...new Set(Object.values(a.location_struct))].join("; "))} — сверьте адрес правки по тому.</div>` : ""}
     ${a.page_refs_text ? `<div class="warn">⚠ ${esc(a.page_refs_text)}. В документах у ссылки стоит пометка «${esc(a.page_refs_marks || "[⚠ значение … на стр. N тома X не найдено — сверить]")}»; сверьте страницу по тому.</div>` : ""}
     ${(a.foreign_volume_soft||[]).length ? `<div class="mut">ℹ Ответ ссылается на ${esc(a.foreign_volume_soft.map(t => "том " + t).join(", "))}, а замечание — к ${esc((a.target_volumes||[]).length > 1 ? "томам " : "тому ")}${esc((a.target_volumes||[]).join(", "))}; пусковой комплекс томов по титулам не определён — проверьте, что ссылка верна (правка вносится обычным порядком).</div>` : ""}
     ${(a.foreign_volume_refs||[]).length ? `<div class="warn">⚠ Ответ ссылается на другой том ООС (${esc(a.foreign_volume_refs.map(t => "том " + t).join(", "))}), а замечание — к ${esc((a.target_volumes||[]).length > 1 ? "томам " : "тому ")}${esc((a.target_volumes||[]).join(", "))}. Если ссылка в «стало», правка в том автоматически не вносится; ссылка бывает законной — решение за вами («Проверено — внести»).</div>` : ""}
@@ -4416,6 +4416,7 @@ function showAns(i) {
     <div class="mut">где найдено «было»:</div>
     ${massTarget?`<button type="button" class="sec" id="massHere">Сверить массу бетонного лома · PDF ${massTarget.page}</button>`:""}
     ${ws.file ? srcLine(ws, false) : "<div class='msg'>цитата в фрагментах контекста не найдена — проверьте текст «было» по тому</div>"}
+    ${a.table_address_note?`<div class="warn" role="note">⚠ ${esc(a.table_address_note)}<br>Запись в том приостановлена. Прежняя отметка «Проверено» не снимает это ограничение.</div>`:""}
     <label>ГДЕ ПРАВИТЬ (том, пункт, таблица): <input type="text" id="edLoc" value="${esc(ruSec(a.edit_location))}" style="width:100%"></label>
     <h3>КАК ДОЛЖНО БЫТЬ</h3>${(a.ve_override||[]).length ? `<div class="mut">В ${a.ve_override.length > 1 ? "тома" : "том"} ${esc(a.ve_override.join(", "))} идут правки по томам (ниже), а не это поле.</div>` : ""}${ta("edShall", a.edit_shall, 5)}
     <div id="veTopWarn">${veTopWarn(a, a.edit_shall)}</div>

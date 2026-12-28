@@ -3344,6 +3344,8 @@ def _accept_placement(project: str, number: str, volume: str, text: str, mode: s
                          "Уточните адрес правки и повторите проверку размещения.")
     if volume.startswith("_") or volume == "*":
         raise ValueError(f"№{number}. Укажите конкретный том для принятия места.")
+    from .table_location import require as check_table
+    check_table(project, a, [volume])
     if mode not in ("replace", "insert"):
         raise ValueError("Выберите замену текста или вставку после заголовка.")
     if ("destination_choice" in a or "source_history" in a or current_issues(a)
@@ -3659,6 +3661,9 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
         if load_answers(project) != expected or answers_running(project):
             raise ValueError("Во время возврата данные изменились. Откройте архив заново.")
         a["status"] = "draft"
+    if force_changes and any(force_changes.values()):
+        from .table_location import require as check_table
+        check_table(project, a, [tok for tok, enabled in force_changes.items() if enabled])
     if before_write is not None:
         before_write()
     _save(project, data)

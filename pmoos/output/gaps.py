@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ..paths import project_paths
+from ..pipeline import table_location
 
 # тип нехватки → как это назвать в ведомости (порядок = приоритет определения)
 KINDS: list[tuple[str, str, str]] = [
@@ -150,11 +151,13 @@ def collect_gaps(project: str, *, answers: list[dict] | None = None) -> dict[str
                         "требуется первичный документ/расчёт")
         if not need and not work["action"]:
             continue
+        note = table_location.reason(project, a)
+        loc = mark_text(ru_sections(a.get("edit_location", "") or ""), a, numbers=False)
         info = {
             "number": str(a.get("number", "")),
             "volume": _vol_label(a),
-            "location": mark_text(ru_sections(a.get("edit_location", "") or ""), a, numbers=False)
-            + (" [⚠ адрес правки не сходится с томом]" if a.get("location_struct") else ""),
+            "location": table_location.describe(loc, note)
+            + (" [⚠ адрес правки не сходится с томом]" if a.get("location_struct") and not note else ""),
             "category": a.get("category", "") or "",
             "remark": (a.get("remark") or "")[:400],
             "status": a.get("status", "proposed"),

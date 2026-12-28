@@ -300,7 +300,7 @@ def _inspect(project, paths, context):
     sources = issue_sources.inspect_sources(project, data["answers"], index, excluded)
 
     def evaluate(current, available):
-        return register.evaluate(data, rep, files, excluded, context, sources, current, available)
+        return register.evaluate(data, rep, files, excluded, context, sources, current, available, project=project)
 
     return data, files, evaluate
 

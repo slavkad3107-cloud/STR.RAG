@@ -11,6 +11,7 @@ from pathlib import Path
 
 from ..paths import project_paths
 from ..pipeline.calc_text import display as calc_display
+from ..pipeline import table_location
 
 
 def _loc_for_volume(loc: str, tok: str) -> str:
@@ -147,6 +148,7 @@ def changes_rows(project: str) -> list[dict]:
             if inc and shall_txt != "—":
                 shall_txt = "[ПРАВКА НЕ ЗАВЕРШЕНА] " + shall_txt
             loc = display_location(a, ru_sections(loc0))
+            note = table_location.reason(project, a, vol_tok)
             if loc and vol_lab and not re.search(r"(?i)том\w*\s*" + re.escape(vol_lab.split()[-1]), loc):
                 loc = f"{vol_lab}: {loc}"                            # том правки виден и при «где» без тома
             # статус строки перечня ЭТОГО тома (ответ в одном томе — статус единственной строки перечня)
@@ -162,7 +164,8 @@ def changes_rows(project: str) -> list[dict]:
                 # v0.62 (проверка R_D, R-D-03): том не записан / не загружен — так и написано
                 "vol_status": _vol_status(st_v) if (st_v or vol_tok not in unwr) else unwr[vol_tok],
                 # v0.62 (A-13): пустой адрес — те же слова, что в ручном файле и PDF (было — имя файла тома)
-                "location": _mark_unconfirmed(loc, a) if loc else (f"{vol_lab}: " if vol_lab else "") + _NO_PLACE,
+                "location": table_location.describe(
+                    _mark_unconfirmed(loc, a) if loc else (f"{vol_lab}: " if vol_lab else "") + _NO_PLACE, note),
                 "was": was_i or "—",              # цитата тома — дословно
                 "shall": shall_txt,
                 "attachments": "; ".join(mark_text(str(x), a) for x in (a.get("attachments") or [])),
@@ -228,7 +231,13 @@ def _write_issue_changes(answers: list[dict], out_path: Path, warning: str) -> P
             address = "\n".join(filter(None, (f"Том {part['token']}" if part["token"] else "",
                                                place or "Место не определено",
                                                part["filename"] if confirmed else "")))
-            reason = "\n".join(dict.fromkeys(x for x in (issue.reason, part["reason"], why) if x))
+            note = table_location.report_note(a, [part["token"]] if part["token"] else [])
+            if not confirmed:
+                address = table_location.describe(address, note)
+            concerns = [table_location.separate(x, a) for x in (issue.reason, part["reason"], why) if x]
+            if confirmed:
+                concerns.append(note)
+            reason = "\n".join(dict.fromkeys(x for x in concerns if x))
             rows.append(dict(
                 number=str(a.get("number", "")), location=address, was=part["before"] if confirmed else "",
                 shall=part["after"] if confirmed else "", plan_before=part["plan_before"],

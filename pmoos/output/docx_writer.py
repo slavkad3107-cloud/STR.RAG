@@ -35,6 +35,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 
 from ..paths import project_paths
 from ..pipeline.calc_text import display as calc_display
+from ..pipeline import table_location
 from ..organization_names import _QNAME_RX, _QNAME_STR_RX, named_organization
 from .common import clean_ctrl  # v0.62 (аудит, C-07)
 from .common import (
@@ -2623,6 +2624,13 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         # «заявлению о сделанном» снимал признак, и в «_РУЧНЫЕ_ПРАВКИ» появлялись заготовки приложений №15/№37)
         e["suspect"] = bool(a.get("unsupported_requisites")) or any(
             _entity_in(str(x), shall) and not _entity_in(str(x), was) for x in (a.get("unsupported_entities_shall") or []))
+        # Страница цитаты не удостоверяет номер таблицы. Даже прежняя отметка
+        # «внести» или отдельно принятое место не устраняют это противоречие.
+        problem = a.get("_table_address_note") or table_location.reason(_PLAN_PROJECT.get("name"), a, vol_token)
+        if problem:
+            e.update(table_address_note=problem, struct_why=_struct_reason(table_location.other_struct(a), vol_token),
+                     candidate_blocked=problem, force=False, force_failed=bool(e["force"]),
+                     place_accepted=False, suspect=True)
         if a.get("_placement_problem"):
             why = a["_placement_problem"]
             e.update(hint=why, candidate_blocked=why, placement_problem=why, was="", place_accepted=False,
@@ -2699,6 +2707,9 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             e["hint"] = ("заглушка вместо значения из тома: " + "; ".join(_ph[:4]) + " — заполнить значениями и внести "
                          "вручную" + (" (расчётное замечание — см. «Задание расчётчику»)"
                                       if calc_task_real(e["calc_task"]) else ""))
+            plan.append(e)
+            continue
+        if problem:
             plan.append(e)
             continue
         if calc_task_real(e["calc_task"]) and (re.search(r"<[^<>\n]{2,80}>", shall) or _CALC_FIELD_RX.search(shall)):
@@ -3302,7 +3313,8 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             # v0.59, п.3: подставленные значения — причина и у строки, ушедшей вручную по другой причине
             # (v0.59c, Т14в, п.4: не у «стало», которое правил эксперт, — оно проверено)
             h0 = (e.get("hint") or "").rstrip("; ")
-            e["hint"] = (h0 + "; " if h0 else "") + _filled_hint(e["filled"], forced=bool(e.get("force")))
+            e["hint"] = (h0 + "; " if h0 else "") + _filled_hint(
+                e["filled"], forced=bool(e.get("force") or e.get("table_address_note")))
         if e["mode"] == "manual" and e.get("defused") and "вместо неподтверждённых реквизитов" not in (e.get("hint") or ""):
             # проверка v0.63 (R63-04): строка ушла вручную по ДРУГОЙ причине (ссылки без источника, расчётная правка…), а
             # в её «стало» программа поставила заглушку: в ручном файле, выноске PDF и финал-проверке стояло «… ____
@@ -3314,6 +3326,8 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             _kh = "; ".join(x for x in _kept_parts(e) if x not in h0)
             if _kh:
                 e["hint"] = (h0 + "; " if h0 else "") + _kh
+        if note := e.get("table_address_note"):
+            e["hint"] = " ".join(filter(None, [note, e.get("hint")]))
         e.pop("_rq", None)
         e.pop("_kept", None)
         e.pop("_own", None)
@@ -8169,6 +8183,16 @@ def _plan_for(src, mine: list[dict], *, fresh: bool = False):
     return doc, plan, ix
 
 
+def uses_common_text(a, tok):
+    """Метаинструкция в томе отсылает к общей правке. Одно правило для плана и проверки адреса."""
+    own = (a.get("volume_edits") or {}).get(tok)
+    if not isinstance(own, dict) or a.get("destination_choice") and len(a.get("target_volumes") or []) > 1:
+        return False
+    shall = (own.get("edit_shall") or "").strip()
+    top = (a.get("edit_shall") or "").strip()
+    return bool(shall and _META_RX.search(shall) and top and not _META_RX.search(top))
+
+
 def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]:
     """Явный адрес требует ровно одной книги с этим номером.
 
@@ -8201,6 +8225,10 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
     files = None
     out = []
     for a in mine:
+        # Проверяем до подстановки альтернативы из «Принять место» и до
+        # вычисления ключа предпросмотра, пока доступна исходная цитата.
+        if note := table_location.reason(_PLAN_PROJECT.get("name"), a, tok):
+            a = dict(a, _table_address_note=note)
         if problem := conflict(a):
             # Индивидуальная правка не должна скрывать конфликт общей карточки.
             a = dict(a, _legacy_route_problem=problem)
@@ -8233,7 +8261,6 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
             if _orig is not None:
                 a = dict(a, edit_was=_orig, was_verified=bool((a.get("placements") or {}).get("_orig_verified")))
         ve = (a.get("volume_edits") or {}).get(tok) if tok else None
-        top_shall = (a.get("edit_shall") or "").strip()
         manual = set(a.get("expert_fields") or [])
         was_key = f"volume_edits.{tok}.edit_was"
         from ..pipeline.volumes import _TOP_REF_RX, cleared_shall
@@ -8257,8 +8284,7 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
         has_fill = bool(a.get("filled_values") or a.get("filled_values_volume"))
         fvv = a.get("filled_values_volume") if isinstance(a.get("filled_values_volume"), dict) else {}
         top_fill = list(a.get("filled_values") or (fvv.get(tok) if tok else None) or [])
-        if not separate and isinstance(ve, dict) and (ve.get("edit_shall") or "").strip() \
-                and _META_RX.search(ve["edit_shall"]) and top_shall and not _META_RX.search(top_shall):
+        if uses_common_text(a, tok):
             # ИИ в правке по тому сослался на общее поле («см. поле edit_shall») —
             # берём общий текст правки, место и «было» — из правки по тому
             a2 = dict(a)

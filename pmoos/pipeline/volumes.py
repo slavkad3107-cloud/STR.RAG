@@ -5217,8 +5217,8 @@ def location_struct_check(project: str | None, a: dict, index: dict | None = Non
     Адрес, который правил эксперт (expert_fields), не сверяется — это его решение."""
     idx_all = index if index is not None else volume_address_index(project)
     tv = [str(t) for t in (a.get("target_volumes") or [])]
-    if not idx_all or not tv:
-        return {}
+    if not idx_all:
+        tv = []  # ниже сохраняется ранее установленное противоречие таблицы и цитаты
     try:
         oos = oos_volumes(project, "OOS") if project else {}
     except Exception:  # noqa: BLE001
@@ -5277,6 +5277,10 @@ def location_struct_check(project: str | None, a: dict, index: dict | None = Non
         if why:
             cur = out.setdefault(tok, [])
             cur += [w for w in why if w not in cur]
+    # Внутри одного и того же пункта могут оказаться разные материалы.
+    from .table_location import detect
+    for tok, message in detect(project, a, idx_all).items():
+        out.setdefault(tok, []).append(message)
     return {tok: "адрес правки не сходится с томом: " + "; ".join(v) for tok, v in out.items()}
 
 
