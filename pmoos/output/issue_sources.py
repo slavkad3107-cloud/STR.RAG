@@ -537,7 +537,11 @@ def inspect_sources(project: str, answers: list[dict], index: dict, excluded: se
     aliases = citation_paths(index)
     documents, uploads = {}, {}
     confirmed = []
+    # Проверка по адресам требуется только при наличии одинаковых файлов.
+    hashes = [_sha(m.get("raw_sha")) for m in names.values() if _sha(m.get("raw_sha"))]
+    duplicates = len(hashes) != len(set(hashes))
     for answer in answers:
+        copies = None
         for value in _sources(answer):
             source = value if isinstance(value, dict) else {}
             snippet = source.get("snippet") or source.get("text")
@@ -565,7 +569,12 @@ def inspect_sources(project: str, answers: list[dict], index: dict, excluded: se
                 if isinstance(document, str):
                     raise _Unconfirmed(document)
                 _verify(source, item, document)
-                from ..pipeline.source_scope import has_segment, with_context, destination_hashes
+                from ..pipeline.source_scope import has_segment, with_context, destination_hashes, target_copies
+                if duplicates and copies is None:
+                    copies = target_copies(answer, names)
+                if copies and rel in copies:
+                    item.update(verified=False, proof="", reason="Это исправляемый том или его копия. Выберите независимый источник.")
+                    continue
                 if item["sha256"] and item["sha256"] in destination_hashes(answer):
                     item.update(verified=False, proof="", reason="Это исправляемый том. Выберите независимый источник.")
                     continue

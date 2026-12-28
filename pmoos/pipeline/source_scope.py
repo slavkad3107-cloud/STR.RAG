@@ -50,6 +50,23 @@ def destination_hashes(answer):
     return {chosen[v][1] for v in decision.get("targets") or [] if v in chosen and chosen[v][1]}
 
 
+def target_copies(answer, files, *, known=None):
+    """Точные копии исправляемых книг, даже до явного выбора тома.
+
+    doc_sha относится к извлечённому тексту. Здесь сравниваем только
+    контрольные суммы самих файлов из индекса и решения специалиста.
+    """
+    if known is None:
+        known = targets(answer, files)
+    fingerprints = {str(s).lower() for s in destination_hashes(answer)}
+    for name in known:
+        sha = files.get(name, {}).get("raw_sha")
+        if isinstance(sha, str) and re.fullmatch(r"[a-fA-F0-9]{64}", sha):
+            fingerprints.add(sha.lower())
+    return {name for name, info in files.items() if name not in known
+            and str(info.get("raw_sha") or "").lower() in fingerprints}
+
+
 def _labels(text, quote, wanted):
     """Два участка в одном фрагменте. Номер таблицы привязываем к её заголовку."""
     from .source_context import _TABLE

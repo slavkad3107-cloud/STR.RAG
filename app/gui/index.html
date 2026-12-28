@@ -2700,7 +2700,7 @@ function lookupPanel() {
     <div class="msg">Если в выдержках нет нужной строки, поищите её во всём индексе. Запрос не отправляется ИИ.</div>
     <div class="actions">
       <input id="lookupText" aria-label="Фраза или число из источника" maxlength="160" style="flex:1;min-width:145px"
-        placeholder="Фраза или число" onkeydown="if(event.key==='Enter'){event.preventDefault();lookupSources('text')}">
+        placeholder="Фраза или число" oninput="clearLookupResults()" onkeydown="if(event.key==='Enter'){event.preventDefault();lookupSources('text')}">
       <button type="button" class="sec" onclick="lookupSources('text')">Найти основание</button>
       <button type="button" class="sec" onclick="lookupSources('target')">Показать в исправляемом томе</button>
       <button type="button" class="sec" onclick="lookupSources('letters')">Найти письма из ответа</button>
@@ -2710,7 +2710,52 @@ function lookupPanel() {
     <div id="lookupHits" style="max-height:360px;overflow:auto"></div>
   </section>`;
 }
-async function lookupSources(mode,originalOrder=false) {
+function clearLookupResults() {
+  const hits=$("lookupHits"), status=$("lookupStatus");
+  if(!hits||!status||(!hits.childElementCount&&!status.childElementCount))return;
+  hits.replaceChildren();
+  status.textContent="Запрос изменён. Нажмите «Найти основание» для нового поиска.";
+}
+function lookupDocumentPicker(data,query,current,catalog) {
+  const files=catalog.files;
+  if(!Array.isArray(files)||!files.length)return;
+  const holder=document.createElement("div"), msg=document.createElement("div");
+  holder.className="msg";
+  const displayed=new Set(data.items.map(s=>s.file)).size;
+  if(data.selected_file){
+    msg.textContent="Показан выбранный документ. Остальные названия — из последнего поиска. Для обновления списка и отметок ПК выберите «Все документы».";
+  }else if(displayed<files.length){
+    msg.textContent="В показанных выдержках представлены "+displayed+" из "+files.length+" документов. Выберите документ, чтобы увидеть его совпадения.";
+  }else{
+    msg.textContent="Документов с подходящими выдержками — "+files.length+".";
+  }
+  holder.appendChild(msg);
+  if(files.length>1||data.selected_file){
+    const label=document.createElement("label"), pick=document.createElement("select");
+    label.textContent="Документ для просмотра";
+    label.htmlFor=pick.id="lookupDocument";
+    pick.style.cssText="display:block;width:100%;max-width:100%;min-width:0;margin:4px 0 8px";
+    const notes={same:"Свой ПК",other:"Другой ПК",conflict:"Сверьте ПК",neutral:"ПК не определён"};
+    pick.add(new Option("Все документы",""));
+    for(const name of files){
+      const note=notes[data.file_status?.[name]];
+      pick.add(new Option((note?note+" · ":"")+name,name));
+    }
+    const selected=data.selected_file||"";
+    pick.value=selected;
+    pick.onchange=()=>{
+      if(!current())return;
+      const name=pick.value;
+      pick.value=selected;
+      if(document.querySelector("dialog[open]"))return;
+      if($("lookupText").value.trim()!==query){clearLookupResults();return;}
+      lookupSources("text",data.pk_available&&!data.pk_prioritized,name,catalog);
+    };
+    holder.append(label,pick);
+  }
+  $("lookupStatus").appendChild(holder);
+}
+async function lookupSources(mode,originalOrder=false,selectedFile="",previous=null) {
   const a=(window._ans||[])[window._ansSel];
   if(!answerCurrent(a)||!answerCanLeave()) return;
   const host=$("sourceLookup"), status=$("lookupStatus"), hits=$("lookupHits"), project=P;
@@ -2725,18 +2770,28 @@ async function lookupSources(mode,originalOrder=false) {
   status.textContent="Проверяю редакции документов и ищу подходящие выдержки…";
   try {
     const data=await api("source_review",{action:"lookup",project,number:String(a.number),revision:a.revision,mode,query,
+      ...(mode==="text"&&selectedFile?{file:selectedFile}:{}),
       original_order:mode==="text"&&originalOrder===true});
     if(!current())return;
     const note=mode==="letters"?" Заголовок подтверждает реквизиты. Содержание и условия проверьте по самому письму.":"";
     const missing=data.missing.length?" Не найдены заголовки для "+data.missing.join(", ")+".":"";
-    status.textContent=(data.items.length?`Найдено вариантов — ${data.items.length} (показано до 12).`+note:
+    status.textContent=(data.items.length?`Показано выдержек — ${data.items.length} (до 12).`+note:
       "Подходящей цитаты не найдено. Проверьте индекс или уточните запрос.")+missing+
       (data.preview_only?" В исправляемом томе можно смотреть место правки. Нужен отдельный источник для подтверждения.":
        data.excluded?" Исправляемые тома исключены из поиска оснований. Сверьте номер тома и участок.":"");
+    if(data.excluded_copies){
+      const copies=document.createElement("div");
+      copies.textContent="Копии исправляемого тома исключены из оснований — "+data.excluded_copies+".";
+      status.appendChild(copies);
+    }
+    if(mode==="text"){
+      const catalog=selectedFile&&previous?previous:{files:data.files};
+      lookupDocumentPicker(data,query,current,catalog);
+    }
     if(data.pk_summary){
       const info=document.createElement("div");
       info.className="pkInfo";info.textContent=data.pk_summary+" ";
-      if(data.pk_available){
+      if(data.pk_available&&!selectedFile){
         const order=document.createElement("button");
         order.type="button";order.className="sec";order.id="pkOrder";
         order.textContent=data.pk_prioritized?"Без приоритета комплекса":"Сначала свой комплекс";
@@ -2751,6 +2806,8 @@ async function lookupSources(mode,originalOrder=false) {
       }
       status.appendChild(info);
     }
+    hits.scrollTop=0;
+    if(selectedFile||previous)$("lookupDocument")?.focus({preventScroll:true});
     data.items.forEach((s,i)=>{
       const el=document.createElement("article");
       el.className="issueSource";

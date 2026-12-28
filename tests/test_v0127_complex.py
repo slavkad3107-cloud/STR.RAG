@@ -28,9 +28,17 @@ def book(*pages, name=A, manual=None):
 
 
 def docs(**extra):
-    return context(**{
+    result = context(**{
         C: [(1, title("II", "8.2"))], A: [(1, title("I", "5.2")), (9, SOURCE)],
         B: [(1, title("II", "5.9")), (8, SOURCE)], **extra})
+    # Этот стенд содержит разные документы. У задания и оснований должны
+    # различаться контрольные суммы, даже если на странице есть общий текст.
+    from hashlib import sha256
+    for name, info in result[1].items():
+        info["raw_sha"] = sha256(name.encode()).hexdigest()
+        for _, _, pl in result[2][name]:
+            pl["raw_sha"] = info["raw_sha"]
+    return result
 
 
 def setup(tmp_path, monkeypatch, ctx):

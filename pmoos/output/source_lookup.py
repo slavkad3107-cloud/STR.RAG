@@ -10,7 +10,7 @@ from time import monotonic
 from . import issue_sources as corpus, source_letter_lookup as letters, source_review
 from . import source_complex
 from .common import final_answer_text
-from ..pipeline.source_scope import targets as _targets, reason
+from ..pipeline.source_scope import targets as _targets, reason, target_copies
 from ..versioning.versions import inactive_files
 
 # В браузер передаём ключ выбора. Обратно оттуда не принимаем ни путь, ни цитату.
@@ -67,6 +67,9 @@ def search(answer: dict, body: dict) -> dict:
         raise ValueError("Выберите поиск по тексту или реквизитам писем.")
     if not isinstance(query, str) or len(query) > 160 or (mode != "letters" and not query.strip()):
         raise ValueError("Введите фрагмент для поиска длиной до 160 знаков.")
+    selected = body.get("file", "")
+    if "file" in body and (mode != "text" or not isinstance(selected, str) or not selected.strip()):
+        raise ValueError("Выберите документ из результатов поиска основания.")
     if answer.get("status") not in ("proposed", "edited", "accepted", "draft"):
         raise ValueError("Сначала верните ответ на рассмотрение.")
     position = len(_found(answer))
@@ -85,7 +88,17 @@ def search(answer: dict, body: dict) -> dict:
         files = source_complex.originals(root, targets)
         scope = source_complex.scope(project, answer, context, targets, initial[0])
     prioritized = bool(scope.pk and body.get("original_order") is not True)
-    groups = {name: rows for name, rows in context[2].items() if (name in targets) == (mode == "target")}
+    copies = target_copies(answer, context[1], known=targets) if mode != "target" else set()
+    groups = {name: rows for name, rows in context[2].items()
+              if (name in targets) == (mode == "target") and name not in copies}
+    # Имя сверяем целиком с допустимыми книгами, включая подпапку.
+    # Оно не используется как путь к произвольному файлу на диске.
+    if selected and selected not in groups:
+        raise ValueError("Документ недоступен для поиска основания. Повторите поиск по всем документам.")
+    if selected:
+        # После выбора полностью проверяем только нужную книгу.
+        groups = {selected: groups[selected]}
+    matched = set()
     selection = (*context[:2], groups, *context[3:])
     missing = []
     if mode == "letters":
@@ -99,7 +112,10 @@ def search(answer: dict, body: dict) -> dict:
             # Порядок файлов, регистрацию и подписи исходного индекса сохраняем.
             if not targets:
                 raise ValueError("Исправляемый том не найден в индексе. Проверьте назначение тома и его загрузку.")
-        options = text_lookup(project, selection, query.strip(), priority=scope.rank if prioritized else None)
+        options = text_lookup(project, selection, query.strip(), priority=scope.rank if prioritized else None,
+                              matched_files=matched if mode == "text" else None)
+        if selected and selected not in matched:
+            raise ValueError("В выбранном документе нет проверяемой выдержки. Повторите поиск по всем документам.")
     if initial is not None:
         source_complex.check(root, initial, files)
     result = []
@@ -127,6 +143,10 @@ def search(answer: dict, body: dict) -> dict:
             if hint := note(groups[source["file"]], source, answer, query):
                 result[-1]["emission_note"] = hint
     data = dict(items=result, missing=missing, excluded=len(targets), preview_only=mode == "target")
+    if mode == "text":
+        names = sorted(matched, key=lambda n: (scope.rank(n) if prioritized else 0, n.casefold(), n))
+        data.update(files=names, selected_file=selected, excluded_copies=len(copies),
+                    file_status={name: scope.describe(name)[0] for name in names})
     if scope.status:
         info = scope.status
         if scope.pk:

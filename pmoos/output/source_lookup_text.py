@@ -171,8 +171,13 @@ def _proposal(document, name, cid, quote, pl) -> dict | None:
 
 
 def text_lookup(project: str, context: tuple, query: str, target_files: Iterable[str] = (), *,
-                priority=None) -> list[dict]:
-    """До 12 самостоятельных проверенных вариантов. Не изменяет карточку или корпус."""
+                priority=None, matched_files: set[str] | None = None) -> list[dict]:
+    """До 12 проверенных выдержек по всему набору или по одному документу.
+
+    В matched_files попадают только книги хотя бы с одной пригодной
+    выдержкой. Имена берём из текущего индекса, без повторного чтения
+    корпуса для каждого документа и без изменения порядка общего поиска.
+    """
     phrase, words = _query(query)
     pair = source_quantities.parse(query)
     _, files, groups, inactive, _ = context
@@ -206,7 +211,13 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
         # Внутри группы ставим нужный комплекс выше до отсечения выдачи.
         return score[0], priority(name) if priority else 0, score[1:], name, cid, quote
 
+    matched = set()
     for score, name, cid, quote, pl in sorted(ranked, key=order):
+        show = len(results) < _LIMIT
+        # За пределом выдачи проверяем до первого годного совпадения
+        # каждой книги. Простого вхождения фразы недостаточно.
+        if not show and (matched_files is None or name in matched):
+            continue
         # Несколько близких наборов ключей могут дать вложенные окна одного адреса.
         windows = seen.setdefault((name, cid), [])
         if any(quote in old or old in quote for old in windows):
@@ -228,10 +239,15 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
         except corpus._Unconfirmed:
             continue
         if candidate:
+            matched.add(name)
+            if not show:
+                continue
             if score[0] == -1:
                 emission_rows.setdefault(page_key, []).append(quote)
             windows.append(quote)
             results.append(candidate)
-            if len(results) >= _LIMIT:
+            if len(results) >= _LIMIT and matched_files is None:
                 break
+    if matched_files is not None:
+        matched_files.update(matched)
     return results

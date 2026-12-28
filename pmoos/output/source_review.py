@@ -372,7 +372,15 @@ def inspect(project, answer, ordinal, *, found=False):
         view["warning"] = str(exc)
     else:
         view["options"], choices = _choices(document, source, result, add_found=found)
-        from ..pipeline.source_scope import has_segment, with_context
+        from ..pipeline.source_scope import destination_hashes, has_segment, target_copies, with_context
+        # Результат мог остаться в архиве до проверки переименованных копий.
+        if (name in target_copies(answer, context[1])
+                or result.get("sha256") and result["sha256"] in destination_hashes(answer)):
+            view["warning"] = "Это исправляемый том или его копия. Выберите независимый источник."
+            view["verified"] = False
+            choices.clear()
+            for item in view["options"]:
+                item["key"] = ""
         if found or source.get("attribution") == "specialist" or has_segment(answer):
             for option in view["options"]:
                 candidate = choices.get(option["key"])
