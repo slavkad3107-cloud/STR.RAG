@@ -37,6 +37,7 @@ th{background:#eef2f7;position:sticky;top:46px}
 /* таблица в своей прокрутке (список ответов): шапка прилипает к верху рамки, а не на 46px ниже — иначе она
    сдвигалась на первую строку (Т8, приёмка: «шапка налезает на первую строку»); z-index — бейджи строк под шапкой */
 .tscroll th{top:0;z-index:2}
+#dieselContent th,#uprMsg th{position:static}
 .nowrap{white-space:nowrap}
 tr:hover td{background:#f7fafd}
 .bar{height:16px;background:#e7ecf3;border-radius:8px;overflow:hidden;margin:6px 0}
@@ -2690,6 +2691,102 @@ function staffWasteValid(data,res){
     c.reference_boxes[1][1]>c.reference_boxes[0][1]&&t.rows.length===2&&
     [...t.rows,t.total].every(r=>Array.isArray(r.cell_boxes)&&r.cell_boxes.length&&r.cell_boxes.every(b=>box(b,t.page_size)));
 }
+function dieselValid(a,d){
+  const q=a.diesel_request,parts=["source","flow","report","header","rows"];
+  if(!d||d.number!==String(a.number)||d.volume!==q.volume||d.title?.token!==q.volume||
+     d.file!==a.oos_volume||!/^[a-f0-9]{64}$/.test(d.sha256)||!Number.isInteger(d.pages)||
+     !Array.isArray(d.hits)||d.hits.length!==5||!d.calc||!Array.isArray(d.notes)||
+     !Array.isArray(d.rows)||!d.rows.length||d.rows.length!==q.sources.length)return false;
+  const valid=d.hits.every((h,i)=>h.role===parts[i]&&Number.isInteger(h.page)&&h.page>0&&h.page<=d.pages&&
+    typeof h.image==="string"&&h.image.startsWith("data:image/png;base64,")&&Array.isArray(h.size)&&
+    h.size.length===2&&h.size.every(x=>Number.isFinite(x)&&x>0)&&Array.isArray(h.lines)&&
+    Array.isArray(h.boxes)&&h.boxes.length>0&&h.boxes.length===h.lines.length&&
+    h.boxes.every(b=>Array.isArray(b)&&b.length===4&&b.every(Number.isFinite)&&b[0]>=0&&b[0]<b[2]&&
+      b[2]<=h.size[0]&&b[1]>=0&&b[1]<b[3]&&b[3]<=h.size[1]));
+  const [s,f,t,h,r]=d.hits;
+  return valid&&s.page===d.calc.page&&f.page===d.calc.flow_page&&f.page===s.page+1&&t.page>f.page&&
+    h.page===t.page+1&&r.page>=h.page&&d.rows.every((x,i)=>x.source===q.sources[i]&&x.page===r.page&&
+      ["single","range","none"].includes(x.coverage));
+}
+function dieselPanel(d){
+  const c=d.calc,fmt=x=>esc(String(x).replace(".",",")),labels=["Расчёт ДЭС","Формула","Вид расчёта","Графы УПРЗА","Строки ДЭС"];
+  const status=x=>x.coverage==="none"?"Нет привязки":(x.different?"Различаются":"Числа равны")+
+    (x.coverage==="range"?" · диапазон":" · один номер");
+  return `<p><b>Приложение 3.1 · №${esc(c.source)} · ${esc(c.model)}</b> · PDF ${c.page}–${c.flow_page}</p>
+    <div class="staffCount">Qог = ${fmt(c.flow)} м³/с
+    <span>· ${c.matches?"Формула даёт то же значение":"По формуле "+fmt(c.computed)+" м³/с. Сверьте расчёт."}</span></div>
+    <div>Мощность ${fmt(c.power)} кВт · расход топлива ${fmt(c.fuel)} г/(кВт·ч) · температура ${fmt(c.temperature)} К · H = ${fmt(c.height)} м</div>
+    <details><summary>Как проверена формула</summary>
+      <p>8,72 × 0,000001 × ${fmt(c.fuel)} × ${fmt(c.power)} / (1,31 / (1 + ${fmt(c.temperature)} / 273)) = ${fmt(c.computed)} м³/с.</p>
+      <p>Формула воспроизведена по листу расчёта. Округление выполнено в конце до точности напечатанного расхода. Применимость методики проверяет специалист.</p></details>
+    <h3>Приложение 4.2 · Параметры источников · PDF ${d.hits[4].page}</h3>
+    <p>${esc(d.hits[2].lines[1])} · ${esc(d.hits[2].lines[2])}</p>
+    <div style="overflow:auto"><table style="min-width:770px;font-variant-numeric:tabular-nums">
+    <thead><tr><th>ИЗА</th><th>Учёт</th><th>Высота, м</th><th>Диаметр, м</th><th>Объём ГВС, м³/с</th><th>Скорость, м/с</th><th>Плотность, кг/м³</th><th>Темп., °C</th><th>Сверка с Qог</th></tr></thead>
+    <tbody>${d.rows.map(x=>`<tr><td>${esc(x.source)}</td><td>${esc(x.sign)}</td><td>${fmt(x.height)}</td>
+    <td>${fmt(x.diameter)}</td><td style="background:#fff0d4"><strong>${fmt(x.flow)}</strong></td>
+    <td>${fmt(x.speed)}</td><td>${fmt(x.density)}</td><td>${fmt(x.temperature)}</td><td>${status(x)}</td></tr>`).join("")}</tbody></table></div>
+    <div class="nextAction">${d.notes.map(esc).join("<br>")}</div>
+    <div class="reviewBtns">${d.hits.map((h,i)=>`<button class="sec" id="dieselTab${i}">${labels[i]} · ${h.page}</button>`).join("")}
+    <button class="sec" id="dieselZoom">Увеличить</button><button class="sec" id="dieselFrame">Скрыть рамки</button></div>
+    <div class="pdfPageScroll" id="dieselScroll" tabindex="0" role="region" aria-label="Лист ООС">
+    <div class="pdfPageCanvas" id="dieselCanvas"><img id="dieselImage" alt=""><div id="dieselMarks"></div></div></div>
+    <div class="msg" id="dieselAddress" role="status"></div>`;
+}
+async function inspectDiesel(a){
+  // Просмотр не уходит из карточки. Набранный, но не сохранённый текст остаётся в полях.
+  if(!answerCurrent(a)||!a.diesel_request)return;
+  const dlg=document.createElement("dialog"),project=P,revision=a.revision;
+  dlg.className="reviewSheet";dlg.setAttribute("aria-label","Проверка расхода ДЭС");
+  dlg.innerHTML=`<div class="actions"><b>№ ${esc(a.number)} · Расход ДЭС · том ${esc(a.diesel_request.volume)}</b>
+    <button class="sec" id="dieselClose">К ответу</button></div>
+    <p id="dieselStatus" role="status" class="msg">Ищу расчёт, формулу и графы на листах исходного PDF…</p>
+    <div id="dieselContent" hidden></div>`;
+  document.body.appendChild(dlg);
+  const el=id=>dlg.querySelector("#"+id),content=el("dieselContent"),status=el("dieselStatus");
+  const close=()=>{dlg.close();dlg.remove();};
+  const active=()=>dlg.open&&project===P&&revision===a.revision&&answerCurrent(a);
+  el("dieselClose").onclick=close;
+  dlg.oncancel=e=>{e.preventDefault();close();};
+  dlg.showModal();
+  try{
+    const d=await api("source_review",{project,revision,number:String(a.number),action:"diesel"});
+    if(!active()){if(dlg.open)close();return;}
+    if(!dieselValid(a,d))throw new Error("Не удалось подтвердить страницы и графы ДЭС. Сверьте оригинал.");
+    status.textContent=`${d.file} · ${d.title.code} · ${d.origin}. Только просмотр. Ответ и том не изменены.`;
+    content.innerHTML=dieselPanel(d);content.hidden=false;
+    const canvas=el("dieselCanvas"),img=el("dieselImage"),marks=el("dieselMarks"),scroll=el("dieselScroll");
+    let at=4,zoom=false;
+    function show(i){
+      if(!active()){if(dlg.open)close();return;}
+      at=i;
+      const h=d.hits[i],[w,height]=h.size;
+      d.hits.forEach((v,j)=>{const t=el("dieselTab"+j);t.className=i===j?"act":"sec";t.setAttribute("aria-pressed",String(i===j));});
+      const groups=i===4?h.boxes.flatMap((b,k)=>k>0&&(k-1)%11===7&&
+        d.rows.some(row=>row.source===h.lines[k-6])?[b]:[]):i===3?h.boxes.slice(14,17):h.boxes;
+      if(!groups.length)throw new Error("Нет координат для показа расхода.");
+      const box=b=>`<span class="pdfPageMark" style="left:${100*b[0]/w}%;top:${100*b[1]/height}%;width:${100*(b[2]-b[0])/w}%;height:${100*(b[3]-b[1])/height}%" aria-hidden="true"></span>`;
+      marks.innerHTML=groups.map(box).join("");
+      canvas.style.width=zoom?`max(100%, ${Math.round(w*2.15)}px)`:"100%";
+      canvas.style.maxWidth=zoom?"none":`${Math.round(w*1.52)}px`;
+      canvas.style.aspectRatio=w+" / "+height;
+      const focus=groups[i===1?groups.length-1:0];
+      const center=()=>{
+        if(at!==i||!dlg.open)return;
+        scroll.scrollLeft=Math.max(0,canvas.offsetWidth*(focus[0]+focus[2])/(2*w)-scroll.clientWidth/2);
+        scroll.scrollTop=Math.max(0,canvas.offsetHeight*(focus[1]+focus[3])/(2*height)-scroll.clientHeight/3);
+      };
+      img.alt=`Лист ООС, страница PDF ${h.page}`;
+      img.onload=center;
+      img.src=h.image;center();
+      el("dieselAddress").textContent=`PDF ${h.page} из ${d.pages} · ${i===4?"Объём ГВС, м³/с":i===3?"Заголовок графы объёма":h.lines.at(-1)}`;
+    }
+    d.hits.forEach((h,i)=>{el("dieselTab"+i).onclick=()=>show(i);});
+    el("dieselZoom").onclick=e=>{zoom=!zoom;e.currentTarget.textContent=zoom?"По ширине":"Увеличить";show(at);};
+    el("dieselFrame").onclick=e=>{marks.hidden=!marks.hidden;e.currentTarget.textContent=marks.hidden?"Показать рамки":"Скрыть рамки";};
+    show(4);
+  }catch(e){if(dlg.open){status.className="warn";status.textContent=e.message;content.hidden=true;}}
+}
 async function inspectStaff(a){
   if(!answerCurrent(a)||!answerCanLeave()||!a.staff_request)return;
   const dlg=document.createElement("dialog"),project=P;
@@ -3744,6 +3841,8 @@ function showAns(i) {
       a.manual_start && !(a.answer||"").trim() ? "" :
       flagged(a) ? `<div class="nextAction"><b>${a.status==="accepted" ? "Текст принят. Остались вопросы к выпуску." : "Перед согласованием"}</b> Сверьте «${esc(a.review_flags[0])}» с источником. После исправления проверьте размещение правки.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>
+    ${a.diesel_request?`<div class="staffSource"><button class="act" id="dieselOpen">Сверить расход ДЭС</button>
+      Приложения 3.1 и 4.2 · том ${esc(a.diesel_request.volume)} · ИЗА ${a.diesel_request.sources.map(esc).join(", ")}</div>`:""}
     ${a.staff_request?`<div class="staffSource"><button class="act" id="staffOpen">Найти численность в ООС</button>
       Пункты ${a.staff_request.points.map(esc).join(" и ")} · по оригиналу тома ${esc(a.staff_request.volume)}</div>`:""}
     ${a.needs_ai && a.error ? `<div class="warn">ПРИЧИНА ОТКАЗА ИИ: ${esc(a.error)}</div>` : ""}
@@ -3833,6 +3932,7 @@ function showAns(i) {
   window._ansBase = readAnswerFields(a);
   beginInput(a);
   if($("routeOpen"))$("routeOpen").onclick=()=>chooseVolumes(a);
+  if(a.diesel_request&&$("dieselOpen"))$("dieselOpen").onclick=()=>inspectDiesel(a);
   if(a.staff_request&&$("staffOpen"))$("staffOpen").onclick=()=>inspectStaff(a);
   // правят верхнее «стало» у ответа с правками по томам — заметное предупреждение сразу (Т9, п. 1)
   $("edShall").addEventListener("input", () => { $("veTopWarn").innerHTML = veTopWarn(a, $("edShall").value); });
