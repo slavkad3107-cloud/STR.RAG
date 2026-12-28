@@ -188,9 +188,10 @@ def _verify(raw, result, compare=_same_text, *, strict_edges=False):
                     if strict_edges and j >= 4:
                         # В сильно растянутой рамке текст по-прежнему совпадёт.
                         # Обе границы должны проходить вплотную к печати.
-                        _check(right-x > 20)
-                        _check(not compare(s, text.get_text_bounded(x+10, height-bottom+2, right, height-y-2)))
-                        _check(not compare(s, text.get_text_bounded(x, height-bottom+2, right-10, height-y-2)))
+                        _check(right-x > 4)
+                        margin = min(10, (right-x)*.8)
+                        _check(not compare(s, text.get_text_bounded(x+margin, height-bottom+2, right, height-y-2)))
+                        _check(not compare(s, text.get_text_bounded(x, height-bottom+2, right-margin, height-y-2)))
 
 
 def _calculate(table):

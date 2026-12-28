@@ -205,6 +205,13 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .feeRows .feeDiff{background:#fff1de}
 .feePick{cursor:pointer;display:block;width:100%;text-align:left;background:transparent;color:#174e68;border:0;padding:9px;font:inherit}
 .feePick:hover,.feePick[aria-pressed=true]{background:#e2eef6;box-shadow:inset 4px 0 #1a6187}
+.washWater{border-bottom:1px solid var(--line);margin:8px 0 12px;padding-bottom:12px}
+.washWater table{width:100%;margin:7px 0;font-size:13px;font-variant-numeric:tabular-nums}
+.washWater td,.washWater th{padding:5px 8px;overflow-wrap:anywhere}
+.washWater td:first-child{padding:0}
+.washWater .feePick{padding:5px 8px}
+.washWater .diff td{background:#fff0d9;color:#7e3a08;font-weight:bold}
+.washWater .diff .feePick{color:#7e3a08}
 #feeDetail{white-space:pre-line;scroll-margin-top:106px;overflow-wrap:anywhere}
 #feeScroll{max-height:55vh}
 @media(max-width:899px){.feeGrid{grid-template-columns:100%}.feeSheet{position:static}.feeRows{max-height:33vh}}
@@ -2937,6 +2944,64 @@ function washValid(a,d){
         box[0]<box[2]&&box[2]<=h.size[0]&&box[1]<box[3]&&box[3]<=h.size[1]))&&
     b.areas[1].every((v,i)=>v===u.box?.[i]);
 }
+function washWaterRows(d){
+  const u=d.inputs,r=d.water,h=r?.hit;
+  const number=v=>typeof v==="string"&&/^\d{1,7}(?:,\d{1,8})?$/.test(v);
+  if(!h||!Number.isInteger(h.page)||!Number.isInteger(h.sheet)||h.page!==r.pdf||h.sheet!==r.sheet||
+     h.page<3||h.sheet<1||h.page>=d.hits[0].page||h.sheet>=d.hits[0].sheet||
+     !Array.isArray(r.limits)||r.limits.length!==4||!Array.isArray(r.changes)||
+     ![r.flow,r.humidity,...r.limits].every(number)||!h.image?.startsWith("data:image/png;base64,")||
+     h.size?.length!==2||!h.size.every(Number.isFinite)||!Array.isArray(h.areas)||h.areas.length!==8||
+     !h.areas.every(box=>box?.length===4&&box.every(Number.isFinite)&&box[0]>=0&&box[1]>=0&&
+       box[0]<box[2]&&box[2]<=h.size[0]&&box[1]<box[3]&&box[3]<=h.size[1]))return null;
+  const fields=[
+    ["flow",0,"Производительность","м³/ч",r.flow,u.flow],
+    ["suspended_in",4,"Взвеси на входе","мг/л",r.limits[0],u.limits[0]],
+    ["suspended_out",5,"Взвеси на выходе","мг/л",r.limits[1],u.limits[1]],
+    ["oil_in",6,"Нефтепродукты на входе","мг/л",r.limits[2],u.limits[2]],
+    ["oil_out",7,"Нефтепродукты на выходе","мг/л",r.limits[3],u.limits[3]]
+  ];
+  const canonical=s=>s.includes(",")?s.replace(/0+$/,"").replace(/,$/,""):s;
+  const changed=fields.filter(([k,i,t,unit,x,y])=>canonical(x)!==canonical(y)).map(([k])=>k);
+  return JSON.stringify(changed)===JSON.stringify(r.changes)?fields:null;
+}
+function washCompare(d){
+  const fields=washWaterRows(d);
+  if(!fields)return '<div class="nextAction">Сопоставить с таблицей 4.1 автоматически не удалось. В разделе водоотведения проверьте расход, концентрации и подпись влажности вручную. Ниже приведён расчёт только по п. 5.1.</div>';
+  const u=d.inputs,r=d.water,count=r.changes.length;
+  const action=(area,text,tip)=>`<button type="button" class="sec" data-water="${area}" aria-pressed="false" title="${esc(tip)}">${esc(text)}</button>`;
+  return `<div class="washWater">
+    <h3>Сравнение с разделом 4.1</h3>
+    <p class="${count?"warn":"msg"}">${count?`Расхождений в пяти величинах — ${count}. Проверьте выделенные строки.`:"Расход и четыре значения концентраций совпали."} Выберите показатель, чтобы увидеть его в томе.</p>
+    <table><thead><tr><th>Показатель</th><th>п. 4.1</th><th>п. 5.1</th></tr></thead><tbody>
+    ${fields.map(([key,area,name,unit,x,y])=>`<tr class="${r.changes.includes(key)?"diff":""}"><td><button class="feePick" type="button" aria-pressed="false" data-water="${area}" title="${name} · п. 4.1 — ${x} ${unit}, п. 5.1 — ${y} ${unit}.">${name}, ${unit}${r.changes.includes(key)?" · различие":""}</button></td><td>${x}</td><td>${y}</td></tr>`).join("")}
+    </tbody></table>
+    <p><b>Влажность требует сверки.</b> В шапке таблицы 4.1 на выходе указано ${r.humidity} %. В расчёте для осадка взято ${u.humidity} %. Уточните, к чему относится шапка. Автоматической замены нет.</p>
+    <div class="reviewBtns">${action(1,"Таблица 4.1","Слева два вещества на входе. Справа те же вещества на выходе. Единица измерения — мг/л.")}
+      ${action(2,"Влажность на выходе",`В шапке указано ${r.humidity} %. Подтвердите применимость к осадку по протоколу.`)}
+      ${action(3,"Связь с разделом 5","Указан осадок с кодом 7 23 101 01 39 4 и дано направление к расчёту в разделе 5.")}</div>
+  </div>`;
+}
+function washBrief(d){
+  const u=d.inputs,c=d.calc,w=d.water,[first,last]=d.hits;
+  const [a,b,e,f]=u.limits;
+  const where=h=>`PDF ${h.page}, лист ${h.sheet}`;
+  const lines=[
+    `№ ${d.number} · ООС, том ${d.volume}, ПК ${d.title.pk} · ${d.title.code}`,
+    "Проверить массу и объём осадка от мойки колёс за период реконструкции. Подготовить расчёт с указанием исходных листов. Итоговая масса пока не согласована.",
+    `Пункт 5.1, ${where(first)}. Для одной установки принято ${u.flow} м³/ч по ${u.hours} ч/сут. Пределы в мг/л, вход и выход соответственно. Взвешенные вещества — ${a} и ${b}, нефтепродукты — ${e} и ${f}. Влажность осадка — ${u.humidity} % по объекту-аналогу. Проверить протокол из приложения ${u.appendix}.`,
+    `Пункт 5.1, ${where(last)}. За ${u.days} дн. в формуле и выводе указаны ${u.mass} т и ${u.m3} м³ при плотности ${u.density} т/м³. Контроль по печатным величинам даёт ${u.daily} т/сут × ${u.days} дн. = ${c.product} т. При подстановке пределов концентраций без промежуточного округления получается около ${c.period} т. Обосновать исходные данные и порядок округления.`
+  ];
+  const fields=washWaterRows(d);
+  if(fields){
+    const changes=fields.filter(([key])=>w.changes.includes(key)).map(([,i,name,unit,x,y])=>`${name} в п. 4.1 — ${x} ${unit}, в п. 5.1 — ${y} ${unit}.`);
+    lines.push(`Пункт 4.1, ${where(w.hit)}. ${changes.length?changes.join(" "):"Производительность и четыре значения концентраций совпали с п. 5.1."} Пояснить, к чему относится пометка «влажность ${w.humidity} %» на выходе в таблице 4.1 и применима ли она к осадку.`);
+  }else{
+    lines.push("Сверить раздел водоотведения вручную. Автоматически установить соответствие с таблицей 4.1 не удалось.");
+  }
+  lines.push("Подтвердить по ПОС число работающих постов, рабочие дни и часы каждого поста либо общее время работы. Сверить производительность по паспорту выбранного оборудования. После согласования проверить оба упоминания в п. 5.1, сводный перечень по коду 7 23 101 01 39 4 и плату в таблице 7.5.");
+  return lines.join("\n\n");
+}
 function washPanel(d){
   const u=d.inputs,c=d.calc,[a,b,e,f]=u.limits;
   const rows=[
@@ -2950,8 +3015,14 @@ function washPanel(d){
   return `<div class="feeGrid"><div>
     <div class="feeSums"><div>Масса в томе<strong>${u.mass} т</strong></div><div>По суточной массе из тома<strong>${c.product} т</strong></div></div>
     <p class="${c.different?"warn":"msg"}">${c.different?`Расхождение на ${c.delta.replace("-","")} т. В томе масса ${c.delta.startsWith("-")?"меньше":"больше"}.`:"Произведение совпало с массой в томе."} Взята одна установка, как в формуле ООС.</p>
+    <details class="washTask"><summary>Задание расчётчику с адресами листов</summary>
+      <p class="msg">Черновик для передачи специалисту. Прежнее задание, правка и решение сохранятся.</p>
+      <textarea id="washBrief" readonly rows="9" style="width:100%;font:inherit;padding:9px" aria-label="Задание расчётчику">${esc(washBrief(d))}</textarea>
+      <div class="reviewBtns"><button class="sec" type="button" id="washCopy">Скопировать задание</button><span role="status" id="washNotice"></span></div>
+    </details>
     <h3>Сверить по листам ООС</h3>
     <div class="reviewBtns">${rows.map(([t,label],i)=>`<button type="button" class="sec" data-wash="${i}" aria-pressed="false" title="${esc(label)}">${esc(t)}</button>`).join("")}</div>
+    ${washCompare(d)}
     <h3>Почему важна точность</h3>
     <p>В томе использовано ${u.daily} т/сут. Если подставить указанные пределы и сохранить точность до конца, за ${u.days} дн. получится около <b>${c.period} т</b>. Это контрольный вариант.</p>
     <details><summary>Посмотреть ход расчёта</summary>
@@ -2961,7 +3032,7 @@ function washPanel(d){
     </details>
     <div class="nextAction"><b>До изменения тома</b><p>Сверьте с ПОС число постов и режим их работы. Проверьте протокол влажности и расход воды в м³/ч по паспорту установки. Мощность в кВт для этого не подходит.</p>
     <p>После согласования массы проверьте оба упоминания в п. 5.1, сводный перечень по коду 7 23 101 01 39 4 и строку платы в таблице 7.5.</p></div>
-    <p class="msg">Проверены текстовые строки на двух листах. Формулы в виде рисунков, оборудование по ПОС, перечень и плата в эту сверку не входят.</p>
+    <p class="msg">Сверены текстовые строки. Формулы в виде рисунков, оборудование по ПОС, перечень и плата в эту сверку не входят.</p>
   </div><div class="feeSheet">
     <div class="reviewBtns"><strong id="washAddress"></strong>
       <button class="sec" id="washZoom">Увеличить</button><button class="sec" id="washFrame">Скрыть рамку</button>
@@ -2978,7 +3049,7 @@ async function inspectWash(a){
   dlg.className="reviewSheet";dlg.setAttribute("aria-label","Осадок от мойки колёс");
   dlg.innerHTML=`<div class="actions"><b>№ ${esc(a.number)} · Осадок от мойки колёс · том ${esc(a.wash_request.volume)}</b>
     <button class="sec" id="washClose">К ответу</button></div>
-    <p id="washStatus" class="msg" role="status">Ищу исходные данные и расчёт на двух листах ООС…</p>
+    <p id="washStatus" class="msg" role="status">Сверяю расчёт и характеристики мойки в исходном томе…</p>
     <div id="washBody" hidden></div>`;
   document.body.appendChild(dlg);
   const el=id=>dlg.querySelector("#"+id),body=el("washBody"),status=el("washStatus");
@@ -2991,14 +3062,24 @@ async function inspectWash(a){
     if(!washValid(a,d))throw new Error("Проверьте адрес листа и расчёт в исходном PDF.");
     status.textContent=`${d.file} · ${d.title.code} · ПК ${d.title.pk} · ${d.origin}. Ответ и том не изменены.`;
     body.innerHTML=washPanel(d);body.hidden=false;
+    el("washCopy").onclick=async()=>{
+      if(!live()){if(dlg.open)close();return;}
+      const notice=el("washNotice"),text=el("washBrief");
+      try{await navigator.clipboard.writeText(text.value);notice.textContent="Задание скопировано.";}
+      catch{if(live()){text.focus();text.select();notice.textContent="Текст выделен. Нажмите Ctrl+C.";}}
+    };
     const buttons=Array.from(dlg.querySelectorAll("[data-wash]")),scroll=el("washScroll"),canvas=el("washCanvas"),mark=el("washMark"),img=el("washImage");
+    const water=Array.from(dlg.querySelectorAll("[data-water]"));
     let zoom=false,current=4,sequence=0;
     function show(i){
       if(!live()){if(dlg.open)close();return;}
       current=i;
-      const token=++sequence,h=d.hits[Math.floor(i/3)],[w,height]=h.size,[x,y,right,bottom]=h.areas[i%3];
+      const extra=i>=6,token=++sequence,h=extra?d.water.hit:d.hits[Math.floor(i/3)];
+      const [w,height]=h.size,[x,y,right,bottom]=h.areas[extra?i-6:i%3];
       buttons.forEach((b,j)=>{b.setAttribute("aria-pressed",String(i===j));b.className=i===j?"act":"sec";});
-      el("washDetail").textContent=buttons[i].title;
+      const chosen=water.find(b=>Number(b.dataset.water)===i-6);
+      water.forEach(b=>{b.setAttribute("aria-pressed",String(b===chosen));if(!b.classList.contains("feePick"))b.className=b===chosen?"act":"sec";});
+      el("washDetail").textContent=(extra?chosen:buttons[i]).title;
       el("washAddress").textContent=`PDF ${h.page} · лист ${h.sheet}`;
       Object.assign(mark.style,{left:x/w*100+"%",top:y/height*100+"%",width:(right-x)/w*100+"%",height:(bottom-y)/height*100+"%"});
       canvas.style.width=zoom?`max(100%, ${Math.round(w*2.15)}px)`:"100%";canvas.style.aspectRatio=w+" / "+height;
@@ -3007,10 +3088,19 @@ async function inspectWash(a){
         scroll.scrollTop=Math.max(0,canvas.offsetHeight*y/height-scroll.clientHeight*.3);
         scroll.scrollLeft=Math.max(0,canvas.offsetWidth*x/w-scroll.clientWidth*.06);
       };
-      img.alt=`Осадок от мойки колёс · лист ${h.sheet} · PDF ${h.page}`;
-      img.onload=center;img.onerror=()=>{if(sequence===token&&dlg.open){body.hidden=true;status.className="warn";status.textContent="Не удалось показать лист. Проверьте исходный PDF.";}};img.src=h.image;center();
+      img.alt=`${extra?"Характеристики мойки":"Осадок от мойки колёс"} · лист ${h.sheet} · PDF ${h.page}`;
+      img.onload=center;img.onerror=()=>{
+        if(sequence!==token||!dlg.open)return;
+        if(extra){
+          const block=dlg.querySelector(".washWater");
+          block.className="nextAction";block.textContent="Не удалось показать лист 4.1. Проверьте характеристики мойки в томе.";
+          show(4);return;
+        }
+        body.hidden=true;status.className="warn";status.textContent="Не удалось показать лист. Проверьте исходный PDF.";
+      };img.src=h.image;center();
     }
     buttons.forEach((b,i)=>{b.onclick=()=>{show(i);if(window.innerWidth<900)el("washAddress").scrollIntoView({block:"center"});};});
+    water.forEach(b=>{b.onclick=()=>{show(6+Number(b.dataset.water));if(window.innerWidth<900)el("washAddress").scrollIntoView({block:"center"});};});
     el("washZoom").onclick=e=>{zoom=!zoom;e.currentTarget.textContent=zoom?"По ширине":"Увеличить";show(current);};
     el("washFrame").onclick=e=>{mark.hidden=!mark.hidden;e.currentTarget.textContent=mark.hidden?"Показать рамку":"Скрыть рамку";};
     show(current);

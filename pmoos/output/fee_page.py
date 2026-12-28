@@ -37,7 +37,7 @@ def _box(rs):
     return [min(x), min(y), max(right), max(bottom)]
 
 
-def _rulings(page, start, end):
+def _rulings(page, start, end, *, columns=7):
     """Находим границы по вертикалям, включая ячейки, объединённые в итогах."""
     groups = defaultdict(list)
     for shape in page.get_drawings():
@@ -50,7 +50,7 @@ def _rulings(page, start, end):
     _require(2 <= len(bands) <= 120)
     _require(all(0 <= b[0]-a[1] < 2 for a, b in zip(bands, bands[1:])))
     edges = bands[0][2]
-    _require(len(edges) == 8 and all(b-a > 10 for a, b in zip(edges, edges[1:])))
+    _require(len(edges) == columns+1 and all(b-a > 10 for a, b in zip(edges, edges[1:])))
     return bands
 
 

@@ -6,7 +6,7 @@ import hashlib
 import re
 import sys
 
-from . import fee_review as fee, page_review, wash_page as wp
+from . import fee_review as fee, page_review, wash_page as wp, wash_water
 
 _TASK = re.compile(
     r"(?:уточнить|проверить|сверить|откорректировать|скорректировать) количество "
@@ -28,6 +28,11 @@ def _review(raw):
     with fitz.open(stream=raw, filetype="pdf") as doc:
         title = wp.sr._title(doc)
         result = wp.extract(doc, title["token"])
+        try:
+            result["water"] = wash_water.extract(doc, title["token"])
+        except (ValueError, RuntimeError, TypeError, IndexError, KeyError, ArithmeticError):
+            # На старой редакции п. 5.1 может читаться и без таблицы 4.1.
+            result["water"] = None
         return dict(result, digest=hashlib.sha256(raw).hexdigest())
 
 
@@ -40,7 +45,12 @@ def validate(result, raw):
         decoded = wp.unpack(result["title"], result["hits"], result["page_count"])
         for key, value in decoded.items():
             wp._check(type(result[key]) is type(value) and result[key] == value)
-        return dict(decoded, title=result["title"], hits=result["hits"], page_count=result["page_count"])
+        clean = dict(decoded, title=result["title"], hits=result["hits"], page_count=result["page_count"])
+        try:
+            clean["water"] = wash_water.validate(result.get("water"), clean)
+        except (TypeError, KeyError, ValueError, IndexError, AttributeError, ArithmeticError):
+            clean["water"] = None
+        return clean
     except (TypeError, KeyError, ValueError, IndexError, AttributeError) as exc:
         raise ValueError(wp._ERROR) from exc
 
@@ -52,7 +62,7 @@ def _same_text(s, actual):
         return True
     if "\x03" not in actual:
         return False
-    if s.startswith("работ, принята установка «"):
+    if "«" in s or "»" in s:
         return fee._same_text(s.replace("«", "©").replace("»", "ª"), actual)
     # В PDFium код 32 перед числом соответствует знаку равенства, а
     # межсловный пробел имеет код 3. Второе написание м3 сверено отдельно.
@@ -88,6 +98,12 @@ def analyze(raw, page=1):
         fee._verify(raw, data, _same_text, strict_edges=True)
     except Exception as exc:
         raise ValueError(wp._ERROR) from exc
+    try:
+        extra = wash_water.render(raw, data, _same_text)
+    except Exception:
+        # Независимая сверка не должна скрывать два проверенных листа п. 5.1.
+        extra = None
+    data.pop("water", None)
     title, count, hits = data.pop("title"), data.pop("page_count"), data.pop("hits")
     for hit in hits:
         pages, hit["image"] = _render(raw, hit["page"])
@@ -96,7 +112,7 @@ def analyze(raw, page=1):
         del hit["lines"]
         spans = ((4, 9), (9, 15), (17, 21)) if hit is hits[0] else ((4, 6), (6, 8), (8, 11))
         hit["areas"] = [wp._box([(None, box) for box in boxes[i:j]]) for i, j in spans]
-    return dict(pages=count, title=title, hits=hits, inputs=data, calc=_calculate(data))
+    return dict(pages=count, title=title, hits=hits, inputs=data, calc=_calculate(data), water=extra)
 
 
 if __name__ == "__main__":
