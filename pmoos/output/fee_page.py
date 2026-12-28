@@ -58,7 +58,7 @@ def _aligned(a, b):
     return len(a) == len(b) and all(abs(x-y) < 1 for x, y in zip(a, b))
 
 
-def _numeric_visible(page, records):
+def _numeric_visible(page, records, *, row_edges=()):
     """Проверяем каждый знак числа, включая узкие запятые и разделённые заливки."""
     import fitz
     traces = page.get_texttrace()
@@ -66,7 +66,7 @@ def _numeric_visible(page, records):
     masks = [(i, fitz.Rect(b)) for i, (kind, b) in enumerate(page.get_bboxlog())
              if kind in {"fill-path", "fill-shade", "stroke-path", "fill-image"}]
     for text, box, _ in records:
-        if not vt._F_VAL_RX.fullmatch(text):
+        if not vt._F_VAL_RX.fullmatch(text) and not (row_edges and re.fullmatch(r"\d(?: \d+){5}", text)):
             continue
         printed = []
         bounds = fitz.Rect(box)
@@ -83,7 +83,13 @@ def _numeric_visible(page, records):
                 # Прямоугольник знака с отступом от рамки по вертикали.
                 glyph = fitz.Rect(x+.08, y+.1, right-.08, bottom-.1)
                 _require(not glyph.is_empty)
-                _require(not any(seq > span["seqno"] and mask.intersects(glyph) for seq, mask in masks))
+                for seq, mask in masks:
+                    if seq <= span["seqno"] or not mask.intersects(glyph):
+                        continue
+                    # У шрифта в итогах перечня нижний край метрики заходит
+                    # на проверенную горизонталь сетки на долю пункта.
+                    _require(mask.width > 5 and 0 < mask.height < 1 and glyph.y1-mask.y0 < .35
+                             and any(abs(y0-mask.y0) < .1 for y0 in row_edges))
         _require("".join(c for _, c in sorted(printed)) == "".join(text.split()))
         # На листах с табличной сеткой каждый clip, затрагивающий число,
         # должен быть сплошным прямоугольником, содержащим все знаки.

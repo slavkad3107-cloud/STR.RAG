@@ -60,19 +60,26 @@ def _boxes(page, t):
     return result if abs(last-t["bbox"][3]) <= 1 else []
 
 
-def _obscured(page, t):
+def _page_layers(page):
+    """Один снимок графических слоёв на время сверки строк одного листа."""
+    import fitz
+    masks = [(seq, fitz.Rect(b)) for seq, (kind, b) in enumerate(page.get_bboxlog())
+             if kind in {"fill-path", "fill-shade"} and min(b[2]-b[0], b[3]-b[1]) > 1]
+    return page.get_image_info(), masks, page.get_texttrace()
+
+
+def _obscured(page, t, *, layers=None):
     # У скана бывают текстовые слова штампа и невидимый слой распознавания.
     # Они не подтверждают печатные числа. Иллюстрация в стороне не мешает.
     import fitz
     bounds = fitz.Rect(t["bbox"])
-    if any(bounds.intersects(im["bbox"]) for im in page.get_image_info()):
+    images, potential, traces = layers if layers is not None else _page_layers(page)
+    if any(bounds.intersects(im["bbox"]) for im in images):
         return True
     # Текст под плашкой остаётся в get_text. Учитываем порядок рисования,
     # не принимаем за плашки фон под буквами и тонкие линии сетки.
-    masks = [(seq, fitz.Rect(b)) for seq, (kind, b) in enumerate(page.get_bboxlog())
-             if kind in {"fill-path", "fill-shade"} and bounds.intersects(b)
-             and min(b[2]-b[0], b[3]-b[1]) > 1]
-    for span in page.get_texttrace():
+    masks = [(seq, rect) for seq, rect in potential if bounds.intersects(rect)]
+    for span in traces:
         if not bounds.intersects(span["bbox"]):
             continue
         if span["type"] == 3 or span["opacity"] == 0:

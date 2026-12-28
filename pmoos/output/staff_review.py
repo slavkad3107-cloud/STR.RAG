@@ -69,7 +69,7 @@ def _records(page):
 
 def _visible(page, rows, *, framed=False):
     import fitz
-    from .noise_tables import _obscured
+    from .noise_tables import _obscured, _page_layers
     from .pdf_reference import _clear_band
     _require(not page.rotation and not page.first_annot and not page.first_widget)
     strokes = [g for g in page.get_drawings() if g["type"] != "f"]
@@ -78,11 +78,12 @@ def _visible(page, rows, *, framed=False):
         # Заливка уже проверяется в _obscured. Края контура проверяем отдельно.
         strokes = [dict(g, type="s") if g["type"] == "fs" and g["seqno"] == 0
                    and g["fill"] == (1., 1., 1.) else g for g in strokes]
+    layers = _page_layers(page)
     for text, box, visible in rows:
         rect = fitz.Rect(box)
         inset = rect.height*.20
         band = rect+(0, inset, 0, -inset)
-        _require(visible and page.rect.contains(band) and not _obscured(page, {"bbox": band}))
+        _require(visible and page.rect.contains(band) and not _obscured(page, {"bbox": band}, layers=layers))
         _clear_band(strokes, band)
 
 

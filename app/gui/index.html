@@ -207,9 +207,12 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .feePick{cursor:pointer;display:block;width:100%;text-align:left;background:transparent;color:#174e68;border:0;padding:9px;font:inherit}
 .feePick:hover,.feePick[aria-pressed=true]{background:#e2eef6;box-shadow:inset 4px 0 #1a6187}
 .washWater{border-bottom:1px solid var(--line);margin:8px 0 12px;padding-bottom:12px}
-.washWater table{width:100%;margin:7px 0;font-size:13px;font-variant-numeric:tabular-nums}
-.washWater td,.washWater th{padding:5px 8px;overflow-wrap:anywhere}
-.washWater td:first-child{padding:0}
+.washWater table,.washLedger table{width:100%;margin:7px 0;font-size:13px;font-variant-numeric:tabular-nums}
+.washWater td,.washWater th,.washLedger td,.washLedger th{padding:5px 8px;overflow-wrap:anywhere}
+.washWater td:first-child,.washLedger td:first-child{padding:0}
+.washLedger table{table-layout:fixed}
+.washLedger td:not(:first-child){text-align:right}
+.washLedger small{font-size:12px}
 .washWater .feePick{padding:5px 8px}
 .washWater .diff td{background:#fff0d9;color:#7e3a08;font-weight:bold}
 .washWater .diff .feePick{color:#7e3a08}
@@ -2983,6 +2986,60 @@ function washCompare(d){
       ${action(3,"Связь с разделом 5","Указан осадок с кодом 7 23 101 01 39 4 и дано направление к расчёту в разделе 5.")}</div>
   </div>`;
 }
+function washLedger(d){
+  const u=d.inputs,g=d.ledger,r=g?.row;
+  const numeric=x=>typeof x==="string"&&/^\d{1,15}(?:,\d{1,8})?$/.test(x);
+  if(!r||!/^5\.\d{1,3}$/.test(g.table)||!Number.isInteger(g.count)||g.count<2||g.count>240||
+      !/^[1-9]\d{0,2}$/.test(r.number)||Number(r.number)>g.count||r.code!=="7 23 101 01 39 4"||
+      !Array.isArray(g.totals)||g.totals.length!==3||!Array.isArray(g.hits)||![1,2].includes(g.hits.length)||
+      !g.hits.every((h,i)=>h&&Number.isInteger(h.page)&&h.page>u.pdf&&h.page<=d.pages&&
+        (!i||h.page===g.hits[0].page+1)&&h.sheet===h.page-u.pdf+u.sheet&&
+        typeof h.image==="string"&&h.image.startsWith("data:image/png;base64,")&&Array.isArray(h.size)&&
+        h.size.length===2&&h.size.every(x=>Number.isFinite(x)&&x>0&&x<=3000)))return null;
+  const ok=ref=>{
+    const h=g.hits.find(p=>p.page===ref?.page&&p.sheet===ref?.sheet),v=ref?.rect;
+    return h&&Array.isArray(v)&&v.length===4&&v.every(Number.isFinite)&&v[0]>=0&&v[1]>=0&&
+      v[0]<v[2]&&v[2]<=h.size[0]&&v[1]<v[3]&&v[3]<=h.size[1];
+  };
+  if(![g.head,r,...g.totals].every(ok)||g.head.page!==g.hits[0].page||!numeric(r.mass)||!numeric(r.m3))return null;
+  const labels=["Итого 4-го класса опасности","Итого 5-го класса опасности","Итого:"];
+  const canonical=s=>s.includes(",")?s.replace(/0+$/,"").replace(/,$/,""):s;
+  const changed=["mass","m3"].filter(k=>canonical(r[k])!==canonical(u[k]));
+  if(JSON.stringify(changed)!==JSON.stringify(g.changes))return null;
+  for(const [i,t] of g.totals.entries()){
+    if(t.label!==labels[i])return null;
+    for(const k of ["mass","m3"]){
+      const x=t[k],y=t["sum_"+k];
+      if(!numeric(x)||!numeric(y))return null;
+      const scale=s=>(s.split(",")[1]||"").length;
+      const delta=scale(y)-scale(x);
+      const rounded=delta>0&&(BigInt(y.replace(",",""))+5n*10n**BigInt(delta-1))/10n**BigInt(delta)===BigInt(x.replace(",",""));
+      if(t["status_"+k]!== (canonical(x)===canonical(y)?"exact":rounded?"rounded":"different"))return null;
+    }
+  }
+  return g;
+}
+function washLedgerView(d){
+  const g=washLedger(d);
+  if(!g)return '<p class="msg">Перечень отходов не удалось сверить автоматически. Проверьте раздел 5.2, код 7 23 101 01 39 4 и оба итога по подлиннику.</p>';
+  const r=g.row;
+  const pick=(i,name,title)=>`<button type="button" class="feePick" data-ledger="${i}" aria-pressed="false" title="${esc(title)}">${esc(name)}</button>`;
+  const value=(t,k)=>{
+    const state=t["status_"+k],sum=t["sum_"+k],x=t[k];
+    if(state==="exact")return `${x}<br><small>Сумма совпала</small>`;
+    const label=state==="rounded"?"После округления":"Расхождение";
+    return `<b>${x}</b><br><small>${label}<br>Сумма ${sum}</small>`;
+  };
+  const msg=g.changes.length===2?"Масса и объём расходятся с п. 5.1.":g.changes.length?"С п. 5.1 расходится "+(g.changes[0]==="mass"?"масса":"объём")+".":"Масса и объём совпадают с напечатанным выводом п. 5.1.";
+  return `<section class="washLedger"><h3>Перечень отходов · таблица ${esc(g.table)}</h3>
+    <p class="${g.changes.length?"warn":"msg"}">${esc(msg)} Это сравнение записей. Сам расчёт ещё нужно проверить.</p>
+    ${pick(0,"Показать заголовок и единицы · PDF "+g.head.page,"Раздел 5.2. Указаны объём в м³ и масса в тоннах за весь период реконструкции. Проверьте название участка по титулу.")}
+    <table><thead><tr><th>Открыть в томе</th><th>Объём, м³</th><th>Масса, т</th></tr></thead><tbody>
+    <tr><td>${pick(1,"№ "+r.number+" · Осадок","Код "+r.code+". Сверьте строку в перечне с выводом п. 5.1 на PDF "+d.inputs.pdf+".")}</td><td>${esc(r.m3)}</td><td>${esc(r.mass)}</td></tr>
+    ${g.totals.map((t,i)=>`<tr><td>${pick(i+2,["IV класс","V класс","Весь перечень"][i],(i===2?"Сумма всех строк перечня":t.label)+". Сложены напечатанные значения строк без промежуточного округления.")}</td><td>${value(t,"m3")}</td><td>${value(t,"mass")}</td></tr>`).join("")}
+    </tbody></table>
+    <p class="mut">Прочитано строк отходов — ${g.count}. Осадок входит в IV класс. V класс показан для контроля общей суммы. Если масса изменится, проверьте также таблицы 7.5 и 7.6.</p></section>`;
+}
 function washBrief(d){
   const u=d.inputs,c=d.calc,w=d.water,[first,last]=d.hits;
   const [a,b,e,f]=u.limits;
@@ -3001,6 +3058,11 @@ function washBrief(d){
     lines.push("Сверить раздел водоотведения вручную. Автоматически установить соответствие с таблицей 4.1 не удалось.");
   }
   lines.push("Подтвердить по ПОС число работающих постов, рабочие дни и часы каждого поста либо общее время работы. Сверить производительность по паспорту выбранного оборудования. После согласования проверить оба упоминания в п. 5.1, сводный перечень по коду 7 23 101 01 39 4 и плату в таблице 7.5.");
+  const g=washLedger(d);
+  if(g){
+    const r=g.row;
+    lines.push(`Пункт 5.2, таблица ${g.table}, заголовок ${where(g.head)}. Строка № ${r.number}, ${where(r)}. Указано ${r.mass} т и ${r.m3} м³. ${g.changes.length?"Есть отличие от п. 5.1. Сверить обе записи.":"Перенос численно совпадает с выводом п. 5.1. Это не подтверждает расчёт."} Проверить итог IV класса (${where(g.totals[0])}), общий итог (${where(g.totals[2])}) и перенос платы в 7.6.`);
+  }else lines.push("Вручную найти строку осадка в перечне п. 5.2 и проверить суммы.");
   return lines.join("\n\n");
 }
 function washPanel(d){
@@ -3024,6 +3086,7 @@ function washPanel(d){
     <h3>Сверить по листам ООС</h3>
     <div class="reviewBtns">${rows.map(([t,label],i)=>`<button type="button" class="sec" data-wash="${i}" aria-pressed="false" title="${esc(label)}">${esc(t)}</button>`).join("")}</div>
     ${washCompare(d)}
+    ${washLedgerView(d)}
     <h3>Почему важна точность</h3>
     <p>В томе использовано ${u.daily} т/сут. Если подставить указанные пределы и сохранить точность до конца, за ${u.days} дн. получится около <b>${c.period} т</b>. Это контрольный вариант.</p>
     <details><summary>Посмотреть ход расчёта</summary>
@@ -3071,16 +3134,20 @@ async function inspectWash(a){
     };
     const buttons=Array.from(dlg.querySelectorAll("[data-wash]")),scroll=el("washScroll"),canvas=el("washCanvas"),mark=el("washMark"),img=el("washImage");
     const water=Array.from(dlg.querySelectorAll("[data-water]"));
+    const ledger=washLedger(d),entries=Array.from(dlg.querySelectorAll("[data-ledger]"));
     let zoom=false,current=4,sequence=0;
     function show(i){
       if(!live()){if(dlg.open)close();return;}
       current=i;
-      const extra=i>=6,token=++sequence,h=extra?d.water.hit:d.hits[Math.floor(i/3)];
-      const [w,height]=h.size,[x,y,right,bottom]=h.areas[extra?i-6:i%3];
+      const extra=i>=6&&i<14,token=++sequence;
+      const ref=i>=14?[ledger.head,ledger.row,...ledger.totals][i-14]:null;
+      const h=ref?ledger.hits.find(p=>p.page===ref.page):extra?d.water.hit:d.hits[Math.floor(i/3)];
+      const [w,height]=h.size,[x,y,right,bottom]=ref?ref.rect:h.areas[extra?i-6:i%3];
       buttons.forEach((b,j)=>{b.setAttribute("aria-pressed",String(i===j));b.className=i===j?"act":"sec";});
       const chosen=water.find(b=>Number(b.dataset.water)===i-6);
       water.forEach(b=>{b.setAttribute("aria-pressed",String(b===chosen));if(!b.classList.contains("feePick"))b.className=b===chosen?"act":"sec";});
-      el("washDetail").textContent=(extra?chosen:buttons[i]).title;
+      entries.forEach((b,j)=>b.setAttribute("aria-pressed",String(i===j+14)));
+      el("washDetail").textContent=(ref?entries[i-14]:extra?chosen:buttons[i]).title;
       el("washAddress").textContent=`PDF ${h.page} · лист ${h.sheet}`;
       Object.assign(mark.style,{left:x/w*100+"%",top:y/height*100+"%",width:(right-x)/w*100+"%",height:(bottom-y)/height*100+"%"});
       canvas.style.width=zoom?`max(100%, ${Math.round(w*2.15)}px)`:"100%";canvas.style.aspectRatio=w+" / "+height;
@@ -3089,9 +3156,14 @@ async function inspectWash(a){
         scroll.scrollTop=Math.max(0,canvas.offsetHeight*y/height-scroll.clientHeight*.3);
         scroll.scrollLeft=Math.max(0,canvas.offsetWidth*x/w-scroll.clientWidth*.06);
       };
-      img.alt=`${extra?"Характеристики мойки":"Осадок от мойки колёс"} · лист ${h.sheet} · PDF ${h.page}`;
+      img.alt=`${ref?"Перечень отходов":extra?"Характеристики мойки":"Осадок от мойки колёс"} · лист ${h.sheet} · PDF ${h.page}`;
       img.onload=center;img.onerror=()=>{
         if(sequence!==token||!dlg.open)return;
+        if(ref){
+          const block=dlg.querySelector(".washLedger");
+          block.className="nextAction";block.textContent="Не удалось показать перечень. Сверьте п. 5.2 по исходному PDF.";
+          show(4);return;
+        }
         if(extra){
           const block=dlg.querySelector(".washWater");
           block.className="nextAction";block.textContent="Не удалось показать лист 4.1. Проверьте характеристики мойки в томе.";
@@ -3102,6 +3174,7 @@ async function inspectWash(a){
     }
     buttons.forEach((b,i)=>{b.onclick=()=>{show(i);if(window.innerWidth<900)el("washAddress").scrollIntoView({block:"center"});};});
     water.forEach(b=>{b.onclick=()=>{show(6+Number(b.dataset.water));if(window.innerWidth<900)el("washAddress").scrollIntoView({block:"center"});};});
+    entries.forEach((b,j)=>{b.onclick=()=>{show(14+j);if(window.innerWidth<900)el("washAddress").scrollIntoView({block:"center"});};});
     el("washZoom").onclick=e=>{zoom=!zoom;e.currentTarget.textContent=zoom?"По ширине":"Увеличить";show(current);};
     el("washFrame").onclick=e=>{mark.hidden=!mark.hidden;e.currentTarget.textContent=mark.hidden?"Показать рамку":"Скрыть рамку";};
     show(current);

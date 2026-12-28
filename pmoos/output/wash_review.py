@@ -6,7 +6,7 @@ import hashlib
 import re
 import sys
 
-from . import fee_review as fee, page_review, wash_page as wp, wash_water
+from . import fee_review as fee, page_review, wash_ledger, wash_page as wp, wash_water
 
 _TASK = re.compile(
     r"(?:уточнить|проверить|сверить|откорректировать|скорректировать) количество "
@@ -33,6 +33,10 @@ def _review(raw):
         except (ValueError, RuntimeError, TypeError, IndexError, KeyError, ArithmeticError):
             # На старой редакции п. 5.1 может читаться и без таблицы 4.1.
             result["water"] = None
+        try:
+            result["ledger"] = wash_ledger.extract(doc, result)
+        except (ValueError, RuntimeError, TypeError, IndexError, KeyError, ArithmeticError):
+            result["ledger"] = None
         return dict(result, digest=hashlib.sha256(raw).hexdigest())
 
 
@@ -50,6 +54,10 @@ def validate(result, raw):
             clean["water"] = wash_water.validate(result.get("water"), clean)
         except (TypeError, KeyError, ValueError, IndexError, AttributeError, ArithmeticError):
             clean["water"] = None
+        try:
+            clean["ledger"] = wash_ledger.validate(result.get("ledger"), clean)
+        except (TypeError, KeyError, ValueError, IndexError, AttributeError, ArithmeticError):
+            clean["ledger"] = None
         return clean
     except (TypeError, KeyError, ValueError, IndexError, AttributeError) as exc:
         raise ValueError(wp._ERROR) from exc
@@ -103,6 +111,11 @@ def analyze(raw, page=1):
     except Exception:
         # Независимая сверка не должна скрывать два проверенных листа п. 5.1.
         extra = None
+    try:
+        ledger = wash_ledger.render(raw, data, _same_text)
+    except Exception:
+        ledger = None
+    data.pop("ledger", None)
     data.pop("water", None)
     title, count, hits = data.pop("title"), data.pop("page_count"), data.pop("hits")
     for hit in hits:
@@ -112,7 +125,7 @@ def analyze(raw, page=1):
         del hit["lines"]
         spans = ((4, 9), (9, 15), (17, 21)) if hit is hits[0] else ((4, 6), (6, 8), (8, 11))
         hit["areas"] = [wp._box([(None, box) for box in boxes[i:j]]) for i, j in spans]
-    return dict(pages=count, title=title, hits=hits, inputs=data, calc=_calculate(data), water=extra)
+    return dict(pages=count, title=title, hits=hits, inputs=data, calc=_calculate(data), water=extra, ledger=ledger)
 
 
 if __name__ == "__main__":
