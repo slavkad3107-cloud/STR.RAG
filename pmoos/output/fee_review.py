@@ -26,6 +26,10 @@ _TASK = re.compile(
 
 def requested(answer):
     """Тема и адрес в исходном замечании. Ни номер строки ведомости, ни вывод ИИ не выбирают том."""
+    return _requested_volume(answer, _TASK)
+
+
+def _requested_volume(answer, task):
     from ..pipeline.legacy_destination import effective
     from ..pipeline.volnum import file_volume_token
     from .issue_sources import _relative
@@ -33,7 +37,7 @@ def requested(answer):
     text = answer.get("remark")
     if not isinstance(text, str) or len(text) > 1200:
         return None
-    match = _TASK.fullmatch(" ".join(text.split()))
+    match = task.fullmatch(" ".join(text.split()))
     if match is None:
         return None
     try:
@@ -146,17 +150,47 @@ def _same_text(value, actual):
     return expected == "".join(decode_garbled_text(shifted).replace("±", "œ").split())
 
 
-def _verify(raw, result):
+def _verify_part(doc, title):
+    from ..ingest.loaders import decode_garbled_text
+    part = sr._oos_part(title)
+    if not part:
+        return
+    # У старых титулов буквам I и точке соответствуют коды 44 и 17.
+    # Часть и ПК сверяем в обоих заголовках независимо от результата разбора.
+    from ..pipeline.volumes import title_pks
+    for i in range(2):
+        with closing(doc[i]) as page, closing(page.get_textpage()) as text:
+            lines = decode_garbled_text(text.get_text_range()).splitlines()
+            heads = [s for s in lines if "пусковойкомплекс" in "".join(s.lower().split())]
+            if i and not heads:
+                _check(title["count"] == 1)
+                continue
+            _check(i < title["count"] and len(heads) == 1)
+            s = "".join(heads[0].lower().split()).replace("\x11", ".")
+            hit = re.fullmatch(r"часть([1-9]\d?)\.([ivx,0-9]+)пусковойкомплекс\.?", s)
+            _check(hit and hit[1] == part)
+            ordinal = hit[2].replace(",", "i").upper()
+            _check(title_pks(ordinal + " пусковой комплекс", title_page=True) == {part})
+
+
+def _verify(raw, result, compare=_same_text, *, strict_edges=False):
     import pypdfium2 as pdfium
     sr._verify_pages(raw, dict(title=result["title"], pages=result["page_count"], hits=[]))
     with closing(pdfium.PdfDocument(raw)) as doc:
+        _verify_part(doc, result["title"])
         for hit in result["hits"]:
             with closing(doc[hit["page"]-1]) as page, closing(page.get_textpage()) as text:
                 _check(all(abs(a-b) < .1 for a, b in zip(hit["size"], page.get_size())))
                 height = page.get_height()
-                for s, (x, y, right, bottom) in zip(hit["lines"], hit["boxes"]):
+                for j, (s, (x, y, right, bottom)) in enumerate(zip(hit["lines"], hit["boxes"])):
                     actual = text.get_text_bounded(x, height-bottom+2, right, height-y-2)
-                    _check(_same_text(s, actual))
+                    _check(compare(s, actual))
+                    if strict_edges and j >= 4:
+                        # В сильно растянутой рамке текст по-прежнему совпадёт.
+                        # Обе границы должны проходить вплотную к печати.
+                        _check(right-x > 20)
+                        _check(not compare(s, text.get_text_bounded(x+10, height-bottom+2, right, height-y-2)))
+                        _check(not compare(s, text.get_text_bounded(x, height-bottom+2, right-10, height-y-2)))
 
 
 def _calculate(table):
@@ -206,16 +240,19 @@ def analyze(raw, page=1):
 
 
 def inspect(project, answer):
+    return _inspect_volume(project, answer, requested(answer), fee=True)
+
+
+def _inspect_volume(project, answer, query, **mode):
     from . import source_page
     from .issue_sources import _relative
-    query = requested(answer)
     if not query:
         raise ValueError(_MISSING)
     name = _relative(answer["oos_volume"])
     entry = source_page._index_entry(project, name, registered=True)
     if not entry[2]:
         raise ValueError(_MISSING)
-    result = source_page.read_page(project, name, entry[2], 1, fee=True)
+    result = source_page.read_page(project, name, entry[2], 1, **mode)
     if (result.get("missing") or entry != source_page._index_entry(project, name, registered=True)
             or result["title"]["token"] != query["volume"]):
         raise ValueError(_MISSING)

@@ -8401,23 +8401,31 @@ def _source_signature(project: str) -> str:
     return digest.hexdigest()
 
 
+# Версия программы и формат сохранённых глав меняются независимо.
+# Запись добавляется после сверки входных данных, подсказок, сборки и проверок
+# глав. Незнакомая версия по умолчанию не заимствует чужое сохранение.
+_PAUSE_LAYOUTS = {
+    "0.115.0": "0.114.0",
+    "0.116.0": "0.114.0",
+    "0.118.0": "0.117.0",
+    "0.132.0": "0.131.0",
+    "0.133.0": "0.131.0",
+}
+_PAUSE_RECHECK = {"0.117.0": "0.114.0", "0.131.0": "0.130.0"}
+
+
+def _pause_layout():
+    from .. import __version__
+    return _PAUSE_LAYOUTS.get(__version__, __version__)
+
+
 def _partial_sig(target: str, indicators: str, units: list[dict], *, project: str,
                  indicators_t: str, object_type: str, source_sig: str | None = None,
                  previous_layout: bool = False) -> str:
     import hashlib
-    from .. import __version__
-    # 0.115 и 0.116 меняют только оформление уже готовых глав. Разрешаем продолжать
-    # паузу 0.114, сохраняя проверку источников, структуры, показателей и подсказок.
-    # Новые версии по умолчанию получают другой ключ.
-    data_version = "0.114.0" if __version__ in ("0.115.0", "0.116.0") else __version__
-    if __version__ == "0.118.0":
-        data_version = "0.117.0"  # новая вёрстка, те же проверки платы и тексты
-    if previous_layout and __version__ in ("0.117.0", "0.118.0"):
-        data_version = "0.114.0"
-    if __version__ == "0.132.0":  # прямой просмотр листов не меняет содержание глав
-        data_version = "0.131.0"
-    if previous_layout and data_version == "0.131.0":
-        data_version = "0.130.0"  # шапку каждой таблицы платы проверяем заново при возобновлении
+    data_version = _pause_layout()
+    if previous_layout:
+        data_version = _PAUSE_RECHECK.get(data_version, data_version)
     raw = "|".join([data_version, _GEN_REV, target, indicators, _SYS, _USER, _USER_PARTIAL]
                    + [f"{u['n']}:{u['title']}" for u in units])
     digest = hashlib.sha256(raw.encode("utf-8"))
@@ -8460,13 +8468,12 @@ def _backup_fee_pause(project, *, except_sig=None):
 
 def _resume_units(project, sig, target, indicators, units, *, volumes=None, **inputs):
     """Перед повтором поиска пробуем сверить готовые таблицы на месте."""
-    from .. import __version__
     from .fee_review import refresh_saved
 
     cached = _load_partial(project, sig)
     _backup_fee_pause(project, except_sig=sig)
     original = sig
-    if not cached and __version__ in ("0.117.0", "0.118.0", "0.131.0", "0.132.0"):
+    if not cached and _pause_layout() in _PAUSE_RECHECK:
         original = _partial_sig(target, indicators, units, project=project, previous_layout=True, **inputs)
         cached = _load_partial(project, original)
     backed_up = original != sig

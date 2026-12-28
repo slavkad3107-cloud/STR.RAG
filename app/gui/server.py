@@ -777,6 +777,7 @@ def api_answers(q, body):
     from pmoos.output.staff_review import requested as staff_request
     from pmoos.output.diesel_review import requested as diesel_request
     from pmoos.output.fee_review import requested as fee_request
+    from pmoos.output.wash_review import requested as wash_request
     from pmoos.pipeline.legacy_destination import effective, label, inferred
     from pmoos.pipeline.destination_review import summary as destination_summary
     from pmoos.output.answer_pending import response_reason
@@ -827,6 +828,7 @@ def api_answers(q, body):
                "staff_request": staff_request(a),
                "diesel_request": diesel_request(a),
                "fee_request": fee_request(a),
+               "wash_request": wash_request(a),
                "manual_input": manual(raw),
                "manual_start": bool(raw.get("manual_start")),
                "edit_was_unverified": a.get("edit_was_unverified") or "",
@@ -1569,7 +1571,7 @@ def _inspect_answer_source(body):
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, answers_running
 
     action, project = body["action"], body.get("project")
-    if action == "fee" and (set(body) != {"action", "project", "number", "revision"} or
+    if action in ("fee", "wash") and (set(body) != {"action", "project", "number", "revision"} or
                             any(not isinstance(s, str) or not s.strip() for s in body.values())):
         raise ValueError(source_review.STALE)
 
@@ -1581,7 +1583,10 @@ def _inspect_answer_source(body):
         with _ANSWERS_LOCK:
             _, answer = _citation_card(body)
         idle()
-        if action == "fee":
+        if action == "wash":
+            from pmoos.output import wash_review
+            result = wash_review.inspect(project, answer)
+        elif action == "fee":
             result = fee_review.inspect(project, answer)
         elif action == "diesel":
             result = diesel_review.inspect(project, answer)
@@ -1608,7 +1613,7 @@ def api_source_review(q, body):
         return _diesel_protocol(body)
     if "lookup" in body and action not in ("inspect_found", "add_found"):
         raise ValueError(source_review.STALE)
-    if action in ("staff", "staff_pos", "staff_waste", "diesel", "fee"):
+    if action in ("staff", "staff_pos", "staff_waste", "diesel", "fee", "wash"):
         try:
             return _inspect_answer_source(body)
         except FileNotFoundError as exc:

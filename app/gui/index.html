@@ -2922,6 +2922,100 @@ async function inspectFee(a){
     }else show(0);
   }catch(e){if(!live()){if(dlg.open)close();return;}body.hidden=true;status.className="warn";status.textContent=e.message;}
 }
+function washValid(a,d){
+  if(!d||d.number!==String(a.number)||d.volume!==a.wash_request?.volume||d.title?.token!==d.volume||
+     d.file!==a.oos_volume||!/^[a-f0-9]{64}$/.test(d.sha256)||!Number.isInteger(d.pages)||
+     d.hits?.length!==2||!d.inputs||!d.calc)return false;
+  const [a1,b]=d.hits,u=d.inputs,c=d.calc;
+  const numeric=x=>typeof x==="string"&&/^-?\d{1,15}(?:,\d{1,9})?$/.test(x);
+  return u.units===1&&Number.isInteger(u.days)&&u.days>0&&u.limits?.length===4&&
+    [u.dry,u.daily,u.mass,u.m3,u.flow,u.hours,u.density,u.humidity,...u.limits,c.product,c.delta,c.period,c.m3,c.printed_m3,c.dry,c.wet].every(numeric)&&
+    b.page===u.pdf&&b.sheet===u.sheet&&a1.page+1===b.page&&a1.sheet+1===b.sheet&&
+    d.hits.every(h=>Number.isInteger(h.page)&&h.page>1&&h.page<=d.pages&&Number.isInteger(h.sheet)&&h.sheet>0&&
+      h.image?.startsWith("data:image/png;base64,")&&h.size?.length===2&&h.areas?.length===3&&
+      h.areas.every(box=>box?.length===4&&box.every(Number.isFinite)&&box[0]>=0&&box[1]>=0&&
+        box[0]<box[2]&&box[2]<=h.size[0]&&box[1]<box[3]&&box[3]<=h.size[1]))&&
+    b.areas[1].every((v,i)=>v===u.box?.[i]);
+}
+function washPanel(d){
+  const u=d.inputs,c=d.calc,[a,b,e,f]=u.limits;
+  const rows=[
+    ["Установка","Мойка колёс · одна установка по ООС. Сопоставьте с количеством постов и режимом в ПОС."],
+    ["Расход воды и влажность",`${u.flow} м³/ч по ${u.hours} ч/сут. Влажность ${u.humidity} % взята для объекта-аналога. Проверьте протокол в приложении ${u.appendix}.`],
+    ["Примеси",`Указано «не более», мг/л. Взвешенные вещества ${a} → ${b}, нефтепродукты ${e} → ${f}. Это не измерения.`],
+    ["За сутки",`В томе сухой осадок ${u.dry} т/сут и влажность ${u.humidity} %. Сверьте графические формулы на листе.`],
+    ["За период",`${u.daily} т/сут × ${u.days} дн. = ${c.product} т. Напечатано ${u.mass} т (${u.m3} м³).`],
+    ["Вывод",`Повторено ${u.mass} т и ${u.m3} м³. При плотности ${u.density} т/м³ для напечатанной массы получается ${c.printed_m3} м³, для произведения — ${c.m3} м³.`]
+  ];
+  return `<div class="feeGrid"><div>
+    <div class="feeSums"><div>Масса в томе<strong>${u.mass} т</strong></div><div>По суточной массе из тома<strong>${c.product} т</strong></div></div>
+    <p class="${c.different?"warn":"msg"}">${c.different?`Расхождение на ${c.delta.replace("-","")} т. В томе масса ${c.delta.startsWith("-")?"меньше":"больше"}.`:"Произведение совпало с массой в томе."} Взята одна установка, как в формуле ООС.</p>
+    <h3>Сверить по листам ООС</h3>
+    <div class="reviewBtns">${rows.map(([t,label],i)=>`<button type="button" class="sec" data-wash="${i}" aria-pressed="false" title="${esc(label)}">${esc(t)}</button>`).join("")}</div>
+    <h3>Почему важна точность</h3>
+    <p>В томе использовано ${u.daily} т/сут. Если подставить указанные пределы и сохранить точность до конца, за ${u.days} дн. получится около <b>${c.period} т</b>. Это контрольный вариант.</p>
+    <details><summary>Посмотреть ход расчёта</summary>
+      <p>Сухой осадок за сутки, т<br>((${a} − ${b}) + (${e} − ${f})) × ${u.flow} × ${u.hours} / 1 000 000 ≈ ${c.dry}</p>
+      <p>С учётом влажности берём сухую массу × 100 / (100 − ${u.humidity}) ≈ ${c.wet} т/сут. Здесь показаны округлённые значения. До умножения на число дней точность сохранена.</p>
+      <p>Пределы концентраций на входе и выходе не доказывают фактическую разность. Схему расчёта и правила округления подтверждает специалист.</p>
+    </details>
+    <div class="nextAction"><b>До изменения тома</b><p>Сверьте с ПОС число постов и режим их работы. Проверьте протокол влажности и расход воды в м³/ч по паспорту установки. Мощность в кВт для этого не подходит.</p>
+    <p>После согласования массы проверьте оба упоминания в п. 5.1, сводный перечень по коду 7 23 101 01 39 4 и строку платы в таблице 7.5.</p></div>
+    <p class="msg">Проверены текстовые строки на двух листах. Формулы в виде рисунков, оборудование по ПОС, перечень и плата в эту сверку не входят.</p>
+  </div><div class="feeSheet">
+    <div class="reviewBtns"><strong id="washAddress"></strong>
+      <button class="sec" id="washZoom">Увеличить</button><button class="sec" id="washFrame">Скрыть рамку</button>
+    </div>
+    <div class="pdfComparison" id="washDetail" role="status"></div>
+    <div class="pdfPageScroll" id="washScroll" tabindex="0" aria-label="Лист ООС, расчёт осадка">
+      <div class="pdfPageCanvas" id="washCanvas"><img id="washImage" alt=""><span id="washMark" class="pdfPageMark" aria-hidden="true"></span></div>
+    </div>
+  </div></div>`;
+}
+async function inspectWash(a){
+  if(!answerCurrent(a)||!a.wash_request)return;
+  const project=P,revision=a.revision,dlg=document.createElement("dialog");
+  dlg.className="reviewSheet";dlg.setAttribute("aria-label","Осадок от мойки колёс");
+  dlg.innerHTML=`<div class="actions"><b>№ ${esc(a.number)} · Осадок от мойки колёс · том ${esc(a.wash_request.volume)}</b>
+    <button class="sec" id="washClose">К ответу</button></div>
+    <p id="washStatus" class="msg" role="status">Ищу исходные данные и расчёт на двух листах ООС…</p>
+    <div id="washBody" hidden></div>`;
+  document.body.appendChild(dlg);
+  const el=id=>dlg.querySelector("#"+id),body=el("washBody"),status=el("washStatus");
+  const live=()=>dlg.open&&project===P&&revision===a.revision&&answerCurrent(a);
+  const close=()=>{dlg.close();dlg.remove();};
+  el("washClose").onclick=close;dlg.oncancel=e=>{e.preventDefault();close();};dlg.showModal();
+  try{
+    const d=await api("source_review",{project,revision,number:String(a.number),action:"wash"});
+    if(!live()){if(dlg.open)close();return;}
+    if(!washValid(a,d))throw new Error("Проверьте адрес листа и расчёт в исходном PDF.");
+    status.textContent=`${d.file} · ${d.title.code} · ПК ${d.title.pk} · ${d.origin}. Ответ и том не изменены.`;
+    body.innerHTML=washPanel(d);body.hidden=false;
+    const buttons=Array.from(dlg.querySelectorAll("[data-wash]")),scroll=el("washScroll"),canvas=el("washCanvas"),mark=el("washMark"),img=el("washImage");
+    let zoom=false,current=4,sequence=0;
+    function show(i){
+      if(!live()){if(dlg.open)close();return;}
+      current=i;
+      const token=++sequence,h=d.hits[Math.floor(i/3)],[w,height]=h.size,[x,y,right,bottom]=h.areas[i%3];
+      buttons.forEach((b,j)=>{b.setAttribute("aria-pressed",String(i===j));b.className=i===j?"act":"sec";});
+      el("washDetail").textContent=buttons[i].title;
+      el("washAddress").textContent=`PDF ${h.page} · лист ${h.sheet}`;
+      Object.assign(mark.style,{left:x/w*100+"%",top:y/height*100+"%",width:(right-x)/w*100+"%",height:(bottom-y)/height*100+"%"});
+      canvas.style.width=zoom?`max(100%, ${Math.round(w*2.15)}px)`:"100%";canvas.style.aspectRatio=w+" / "+height;
+      const center=()=>{
+        if(sequence!==token||!dlg.open)return;
+        scroll.scrollTop=Math.max(0,canvas.offsetHeight*y/height-scroll.clientHeight*.3);
+        scroll.scrollLeft=Math.max(0,canvas.offsetWidth*x/w-scroll.clientWidth*.06);
+      };
+      img.alt=`Осадок от мойки колёс · лист ${h.sheet} · PDF ${h.page}`;
+      img.onload=center;img.onerror=()=>{if(sequence===token&&dlg.open){body.hidden=true;status.className="warn";status.textContent="Не удалось показать лист. Проверьте исходный PDF.";}};img.src=h.image;center();
+    }
+    buttons.forEach((b,i)=>{b.onclick=()=>{show(i);if(window.innerWidth<900)el("washAddress").scrollIntoView({block:"center"});};});
+    el("washZoom").onclick=e=>{zoom=!zoom;e.currentTarget.textContent=zoom?"По ширине":"Увеличить";show(current);};
+    el("washFrame").onclick=e=>{mark.hidden=!mark.hidden;e.currentTarget.textContent=mark.hidden?"Показать рамку":"Скрыть рамку";};
+    show(current);
+  }catch(e){if(!live()){if(dlg.open)close();return;}body.hidden=true;status.className="warn";status.textContent=e.message;}
+}
 function dieselValid(a,d){
   const q=a.diesel_request,parts=["source","flow","report","header","rows"];
   if(!d||d.number!==String(a.number)||d.volume!==q.volume||d.title?.token!==q.volume||
@@ -4159,6 +4253,9 @@ function showAns(i) {
       a.manual_start && !(a.answer||"").trim() ? "" :
       flagged(a) ? `<div class="nextAction"><b>${a.status==="accepted" ? "Текст принят. Остались вопросы к выпуску." : "Перед согласованием"}</b> Сверьте «${esc(a.review_flags[0])}» с источником. После исправления проверьте размещение правки.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>
+    ${a.wash_request?`<div class="staffSource"><button class="act" id="washOpen">Сверить осадок от мойки</button>
+      Том ${esc(a.wash_request.volume)} · одна установка, число дней, масса и объём
+      ${!a.fee_request&&/табл/i.test(a.edit_location||"")?`<div class="warn">В сохранённом месте правки указана таблица. Отдельно сверьте формулу и итоговый абзац об осадке в п. 5.1.</div>`:""}</div>`:""}
     ${a.fee_request?`<div class="staffSource"><button class="act" id="feeOpen">Сверить плату за отходы</button>
       Том ${esc(a.fee_request.volume)} · таблица 7.5 · оба листа, массы, ставки и округление</div>`:""}
     ${a.diesel_request?`<div class="staffSource"><button class="act" id="dieselOpen">Сверить расход ДЭС</button>
@@ -4252,6 +4349,7 @@ function showAns(i) {
   window._ansBase = readAnswerFields(a);
   beginInput(a);
   if($("routeOpen"))$("routeOpen").onclick=()=>chooseVolumes(a);
+  if(a.wash_request&&$("washOpen"))$("washOpen").onclick=()=>inspectWash(a);
   if(a.fee_request&&$("feeOpen"))$("feeOpen").onclick=()=>inspectFee(a);
   if(a.diesel_request&&$("dieselOpen"))$("dieselOpen").onclick=()=>inspectDiesel(a);
   if(a.staff_request&&$("staffOpen"))$("staffOpen").onclick=()=>inspectStaff(a);

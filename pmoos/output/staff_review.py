@@ -97,6 +97,15 @@ def _standalone(page, rows, selected):
                          for im in page.get_image_info()))
 
 
+def _oos_part(title):
+    """Проверка явного шифра -П-N/ООС. Из номера книги ПК не выводим."""
+    ident = re.search(r"[-–—]П[-–—]([1-9]\d?)/ООС$", title["code"], re.I)
+    if ident and re.fullmatch(r"\d+\.\d+", title["token"]):
+        part = ident[1]
+        _require(part == title["token"].split(".")[1] == title["pk"])
+        return part
+
+
 def _title(doc, suffix="ООС"):
     from ..pipeline.volnum import volume_numbers
     from ..pipeline.volumes import _title_pk_of
@@ -117,7 +126,12 @@ def _title(doc, suffix="ООС"):
         _require(not parts or pk)
         _visible(page, codes+labels+parts)
         _standalone(page, rows, codes+labels+parts)
-        titles.append(dict(token=nums[0], code=codes[0][0], pk=pk or ""))
+        item = dict(token=nums[0], code=codes[0][0], pk=pk or "")
+        if suffix == "ООС":
+            part = _oos_part(item)
+            if part:
+                _require(len(parts) == 1 and re.match(r"часть\s+" + part + r"\s*\.", parts[0][0], re.I))
+        titles.append(item)
     _require(titles and all(t == titles[0] for t in titles))
     return dict(titles[0], count=len(titles))
 

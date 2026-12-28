@@ -161,9 +161,9 @@ def _render(data, number):
 def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None = None,
               *, noise: bool = False, waste: bool = False, staff: bool = False,
               staff_pos: bool = False, staff_waste: bool = False, mass: bool = False,
-              tkr: bool = False, diesel: bool = False, fee: bool = False) -> dict:
+              tkr: bool = False, diesel: bool = False, fee: bool = False, wash: bool = False) -> dict:
     """Номер физической страницы начинается с 1. Копия из браузера остаётся в памяти."""
-    if sum(map(bool, (noise, waste, mass, tkr, staff, staff_pos, staff_waste, diesel, fee))) > 1:
+    if sum(map(bool, (noise, waste, mass, tkr, staff, staff_pos, staff_waste, diesel, fee, wash))) > 1:
         raise ValueError("Выберите один вид проверки страницы.")
     name = _relative(name)
     if not name.lower().endswith(".pdf"):
@@ -200,8 +200,10 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
         if tkr:
             from .tkr_review import analyze
             result = analyze(raw, page, name)
-        elif noise or waste or mass or staff or staff_pos or staff_waste or diesel or fee:
-            if fee:
+        elif noise or waste or mass or staff or staff_pos or staff_waste or diesel or fee or wash:
+            if wash:
+                from .wash_review import analyze
+            elif fee:
                 from .fee_review import analyze
             elif diesel:
                 from .diesel_review import analyze
