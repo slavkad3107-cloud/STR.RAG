@@ -37,7 +37,7 @@ def _box(rs):
     return [min(x), min(y), max(right), max(bottom)]
 
 
-def _rulings(page, start, end, *, columns=7):
+def _rulings(page, start, end, *, columns=7, min_rows=2):
     """Находим границы по вертикалям, включая ячейки, объединённые в итогах."""
     groups = defaultdict(list)
     for shape in page.get_drawings():
@@ -47,7 +47,9 @@ def _rulings(page, start, end, *, columns=7):
             _require(shape.get("fill") and max(shape["fill"]) < .5 and shape.get("fill_opacity") == 1)
             groups[round(b.y0, 1), round(b.y1, 1)].append((b.x0+b.x1)*.5)
     bands = [(top, bottom, sorted(xs)) for (top, bottom), xs in sorted(groups.items())]
-    _require(2 <= len(bands) <= 120)
+    _require(min_rows <= len(bands) <= 120)
+    if not bands:
+        return []
     _require(all(0 <= b[0]-a[1] < 2 for a, b in zip(bands, bands[1:])))
     edges = bands[0][2]
     _require(len(edges) == columns+1 and all(b-a > 10 for a, b in zip(edges, edges[1:])))
@@ -99,6 +101,28 @@ def _numeric_visible(page, records, *, row_edges=()):
                 _require(len(g["items"]) == 1 and g["items"][0][0] == "re" and g["scissor"].contains(band))
 
 
+def _label_background(page, labels):
+    """Проверяем и краску под текстом. Контраст всей строки не гарантирует видимость номера."""
+    import fitz
+    fields = []
+    for _, box, _ in labels:
+        rect = fitz.Rect(box)
+        fields.append(rect + (0, rect.height*.20, 0, -rect.height*.20))
+    for shape in page.get_drawings():
+        if shape["type"] not in ("f", "fs"):
+            continue
+        b = shape["rect"]
+        for field in fields:
+            if not field.intersects(b):
+                continue
+            # Штатная белая подложка верхнего номера листа.
+            _require(shape.get("fill") == (1., 1., 1.) and b.contains(field)
+                     and len(shape["items"]) == 1 and shape["items"][0][0] == "re")
+    for kind, box in page.get_bboxlog():
+        if kind in {"fill-image", "fill-shade"}:
+            _require(not any(field.intersects(box) for field in fields))
+
+
 def _ruling_check(page, bands, body):
     """Горизонтали могут отсутствовать у таблицы только с вертикальными линиями."""
     import fitz
@@ -112,6 +136,13 @@ def _ruling_check(page, bands, body):
             continue
         if shape["type"] == "s" and b.contains(area):
             _require(len(shape["items"]) == 1 and shape["items"][0][0] == "re")
+            continue
+        # Нижний край окна с номером листа касается метрики первой строки.
+        if (shape["type"] == "fs" and shape.get("fill") == (1., 1., 1.)
+                and len(shape["items"]) == 1 and shape["items"][0][0] == "re"
+                and b.x0 > .88*page.rect.width and b.y1 < .05*page.rect.height
+                and b.y1 < bands[0][0]-.5
+                and not any(b.intersects(t+(0, t.height*.2, 0, -t.height*.2)) for t in text)):
             continue
         if b.width < 1 and b.height < 1:
             continue
@@ -219,6 +250,7 @@ def _read(doc, pk, title):
             start, end = 0, _mid(follow)
             records = [r for r in records if r not in top]
             labels = [follow]
+        _label_background(pg, records[:3] + labels)
         lines, bands, edges, rulings, horizontal = _grid(pg, records, start, end, first, edges)
         for b in bands:
             if b["kind"] != "header":

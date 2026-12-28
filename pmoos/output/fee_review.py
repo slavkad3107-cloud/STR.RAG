@@ -12,7 +12,7 @@ from . import fee_page as fp, page_review, staff_review as sr
 from ..pipeline import fee_review as arithmetic, volume_tables as vt
 
 _ERROR = fp._ERROR
-_CHANGED = "Открытый том изменился. Заново откройте сверку осадка от мойки."
+_CHANGED = "Открытый том изменился. Заново откройте сверку по исходному PDF."
 _MISSING = ("Для сверки нужен назначенный том ООС в PDF с таким же номером и редакцией, "
             "как в замечании и индексе. Проверьте файл в материалах объекта.")
 _TASK = re.compile(

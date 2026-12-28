@@ -1581,9 +1581,9 @@ def _inspect_answer_source(body):
 
     action, project = body["action"], body.get("project")
     expected = {"action", "project", "number", "revision"}
-    if action == "wash_fee":
+    if action in ("wash_fee", "fee_summary"):
         expected.add("shown_sha")
-    if action in ("fee", "wash", "wash_fee") and (set(body) != expected or
+    if action in ("fee", "wash", "wash_fee", "fee_summary") and (set(body) != expected or
                             any(not isinstance(s, str) or not s.strip() for s in body.values())):
         raise ValueError(source_review.STALE)
 
@@ -1595,7 +1595,10 @@ def _inspect_answer_source(body):
         with _ANSWERS_LOCK:
             _, answer = _citation_card(body)
         idle()
-        if action == "wash_fee":
+        if action == "fee_summary":
+            from pmoos.output import cost_review
+            result = cost_review.inspect(project, answer, body["shown_sha"])
+        elif action == "wash_fee":
             from pmoos.output import wash_fee
             result = wash_fee.inspect(project, answer, body["shown_sha"])
         elif action == "wash":
@@ -1628,7 +1631,7 @@ def api_source_review(q, body):
         return _diesel_protocol(body)
     if "lookup" in body and action not in ("inspect_found", "add_found"):
         raise ValueError(source_review.STALE)
-    if action in ("staff", "staff_pos", "staff_waste", "diesel", "fee", "wash", "wash_fee"):
+    if action in ("staff", "staff_pos", "staff_waste", "diesel", "fee", "wash", "wash_fee", "fee_summary"):
         try:
             return _inspect_answer_source(body)
         except FileNotFoundError as exc:

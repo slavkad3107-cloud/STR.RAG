@@ -41,7 +41,7 @@ def test_ambiguous_never_guessed_from_answer(edit):
     assert not fee.requested(dict(ANSWER, answer=TASK, calc_task=TASK, **edit))
 
 
-def sample(change="", *, first_sheet=11, stamp_code=CODE, pk="I", office="Мусор офисный"):
+def sample(change="", *, first_sheet=11, stamp_code=CODE, pk="I", office="Мусор офисный", summary=None):
     try:
         font = str(_font_path())
     except ValueError:
@@ -97,6 +97,14 @@ def sample(change="", *, first_sheet=11, stamp_code=CODE, pk="I", office="Мус
             y = band(y, ["ИТОГО за размещение отходов кроме ТКО", "3,01"])
             if change != "no_total":
                 y = band(y, ["ИТОГО за период реконструкции:", "3,01"])
+            if summary:
+                text(640, 20, str(first_sheet+1))
+                summary(p, y+28, text, False)
+                p = new()
+                stamp(first_sheet+2, stamp_code)
+                text(640, 20, str(first_sheet+2))
+                summary(p, 60, text, True)
+                return pdf.tobytes()
             text(90, y+28, "7.4.3. Общие затраты")
             text(90, y+48, "Таблица 7.5." if change == "duplicate" else "Таблица 7.6.")
             if change in ("stripe", "fill"):

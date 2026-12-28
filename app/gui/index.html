@@ -223,7 +223,7 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .transferList .attention small{color:#7a400c}
 .transferList .feePick{font-size:13px;font-weight:bold;overflow-wrap:anywhere;padding:10px 6px}
 .transfer summary{cursor:pointer;font-weight:600}
-#pairDetail{scroll-margin-top:106px;overflow-wrap:anywhere}
+#pairDetail,#costDetail{scroll-margin-top:106px;overflow-wrap:anywhere}
 .washWater .feePick{padding:5px 8px}
 .washWater .diff td{background:#fff0d9;color:#7e3a08;font-weight:bold}
 .washWater .diff .feePick{color:#7e3a08}
@@ -2885,6 +2885,7 @@ async function inspectFee(a){
   const project=P,revision=a.revision,dlg=document.createElement("dialog");
   dlg.className="reviewSheet";dlg.setAttribute("aria-label","Плата за размещение отходов");
   dlg.innerHTML=`<div class="actions"><b>№ ${esc(a.number)} · Плата за отходы · том ${esc(a.fee_request.volume)} · таблица 7.5</b>
+    <button class="sec" id="feeSummary" hidden>Сверить сводку затрат 7.6</button>
     <button class="sec" id="feeClose">К ответу</button></div>
     <p id="feeStatus" class="msg" role="status">Ищу оба листа и сверяю графы с исходным PDF…</p>
     <div id="feeBody" hidden></div>`;
@@ -2899,6 +2900,7 @@ async function inspectFee(a){
     if(!feeValid(a,d))throw new Error("Не удалось подтвердить строки и страницы платы. Проверьте оба листа в томе.");
     status.textContent=`${d.file} · ${d.title.code} · ПК ${d.title.pk} · ${d.origin}. Ответ и том не изменены.`;
     body.innerHTML=feePanel(d);body.hidden=false;
+    el("feeSummary").onclick=()=>inspectCost(a,d,live);el("feeSummary").hidden=false;
     const rows=d.calc.rows,scroll=el("feeScroll"),canvas=el("feeCanvas"),mark=el("feeMark"),img=el("feeImage");
     let zoom=false,current,sequence=0;
     function show(i,row=null,summary=false){
@@ -3045,6 +3047,7 @@ async function inspectTransfer(a,w,owner){
   const dlg=document.createElement("dialog"),project=P,revision=a.revision;
   dlg.className="reviewSheet";dlg.setAttribute("aria-label","Перечень отходов и плата");
   dlg.innerHTML=`<div class="actions"><b>№ ${esc(a.number)} · Том ${esc(w.volume)} · Перечень и плата</b>
+    <button class="sec" id="pairSummary" hidden>Сверить сводку затрат 7.6</button>
     <button class="sec" id="pairClose">К расчёту мойки</button></div>
     <p class="msg" id="pairStatus" role="status">Сверяю наименования, классы и массы в той же редакции PDF…</p>
     <div id="pairBody" hidden></div>`;
@@ -3061,6 +3064,7 @@ async function inspectTransfer(a,w,owner){
     const f=d.transfer,rows=d.calc.rows;
     status.textContent=`${d.file} · ПК ${d.title.pk} · ${f.entries.length} строк перечня и ${rows.length} строк платы. Ответ и том не изменены.`;
     body.innerHTML=transferPanel(d);body.hidden=false;
+    el("pairSummary").onclick=()=>inspectCost(a,d,live);el("pairSummary").hidden=false;
     const buttons=[...dlg.querySelectorAll("[data-pick]")],scroll=el("pairScroll"),canvas=el("pairCanvas"),img=el("pairImage"),mark=el("pairMark");
     let current,zoom=false,seq=0;
     function show(key){
@@ -3098,6 +3102,129 @@ async function inspectTransfer(a,w,owner){
     el("pairFrame").onclick=e=>{mark.hidden=!mark.hidden;e.currentTarget.textContent=mark.hidden?"Показать рамку":"Скрыть рамку"};
     const sludge=f.pairs.findIndex(p=>p.entry===w.ledger.row.number);
     show(sludge<0?"e"+w.ledger.row.number:"r"+sludge);
+  }catch(e){if(!live()){if(dlg.open)close();return}fail(e.message)}
+}
+function costCents(s){
+  if(typeof s!=="string"||!/^(?:\d{1,20}|\d{1,3}(?:[ \u00a0\u202f]\d{3}){1,5})(?:[,.]\d{1,2})?$/.test(s))return null;
+  const [whole,fraction=""]=s.replace(/\s/g,"").split(/[,.]/);
+  return BigInt(whole+fraction.padEnd(2,"0"));
+}
+function costValid(a,w,d){
+  if(!feeValid({...a,fee_request:a.fee_request||a.wash_request},d)||d.sha256!==w.sha256||
+     d.pages!==w.pages||d.volume!==w.volume||d.file!==w.file||d.title.code!==w.title.code||
+     !["marks","calc","source","review"].every(k=>JSON.stringify(w[k])===JSON.stringify(d[k]))||
+     !d.hits.every((h,i)=>h.page===w.hits[i].page&&h.sheet===w.hits[i].sheet&&h.image===w.hits[i].image))return false;
+  const f=d.summary,air=f?.source_air,[first,last]=d.hits;
+  if(!Array.isArray(f?.hits)||f.hits.length!==(air===null?1:2))return false;
+  const [end,start]=f.hits;
+  if(!f.hits.every(h=>Number.isInteger(h?.page)&&h.page>1&&h.page<=d.pages&&
+    h.sheet===last.sheet+h.page-last.page&&h.sheet>0&&h.page===(h===end?last.page+1:first.page-1)&&
+    Array.isArray(h.size)&&h.size.length===2&&h.size.every(n=>Number.isFinite(n)&&n>0)&&
+    typeof h.image==="string"&&h.image.startsWith("data:image/png;base64,")))return false;
+  const at=(m,h)=>h&&m?.page===h.page&&m.sheet===h.sheet&&Array.isArray(m.rect)&&m.rect.length===4&&
+    m.rect.every(Number.isFinite)&&m.rect[0]>=0&&m.rect[0]<m.rect[2]&&m.rect[2]<=h.size[0]&&
+    m.rect[1]>=0&&m.rect[1]<m.rect[3]&&m.rect[3]<=h.size[1];
+  const amount=(m,h)=>at(m,h)&&costCents(m.value)!==null;
+  const cents=m=>costCents(m.value),src=f.waste_source;
+  if(!at(f.head,last)||!(at(f.caption,last)||at(f.caption,end))||!amount(src,last)||
+     d.marks.at(-2)?.kind!=="total"||!src.rect.every((x,j)=>x===d.marks.at(-2).rect[j])||
+     !(amount(f.waste,last)||amount(f.waste,end))||!amount(f.air,end)||!amount(f.total,end)||
+     !at(f.note,end)||!f.note.text?.startsWith("*")||!src.text||
+     f.waste_match!==(cents(src)===cents(f.waste))||costCents(f.sum)!==cents(f.waste)+cents(f.air)||
+     f.sum_match!==(costCents(f.sum)===cents(f.total)))return false;
+  if(air===null)return true;
+  return !!air&&at(air.head,start)&&at(air.intro,start)&&!!air.intro.text&&amount(air.total,start)&&
+    /^20\d\d$/.test(air.year)&&Array.isArray(air.rows)&&air.rows.length>0&&air.rows.length<=117&&
+    Array.isArray(air.values)&&air.rows.length===air.values.length&&air.rows.every((r,i)=>
+      amount(r,start)&&!!r.name&&r.value===air.values[i]&&r.rect[1]>=(i?air.rows[i-1].rect[3]:air.head.rect[3]))&&
+    costCents(air.sum)===air.rows.reduce((v,r)=>v+cents(r),0n)&&
+    air.sum_match===(costCents(air.sum)===cents(air.total))&&air.match===(cents(air.total)===cents(f.air));
+}
+function costPanel(d){
+  const f=d.summary,a=f.source_air;
+  const rub=s=>s.replace(/\B(?=(\d{3})+(?=[,.]|$))/g,"\u202f");
+  const pick=(key,text)=>`<button class="feePick" type="button" data-pick="${key}" aria-pressed="false">${esc(text)}</button>`;
+  const row=(name,origin,key,ok)=>`<tr class="${ok?"":"attention"}"><td>${name}<small>${ok==null?"Сверьте вручную":ok?"Совпадает":"Расхождение"}</small></td>
+    <td>${origin}</td><td>${pick(key,rub(f[key].value))}</td></tr>`;
+  const diff=d.calc.rows.filter(r=>r.different).map(r=>"№ "+r.number);
+  return `<div class="feeGrid"><div class="transfer">
+    <h3>Откуда взяты суммы в 7.6</h3>
+    <p>Нажмите сумму, чтобы увидеть её на листе. В последней строке складываются две суммы из 7.6.</p>
+    <div class="tscroll transferList"><table><thead><tr><th>Затраты</th><th>Для сверки, ₽</th><th>В 7.6, ₽</th></tr></thead><tbody>
+      ${row("Отходы без ТКО",pick("waste_source","7.5 · "+rub(f.waste_source.value)),"waste",f.waste_match)}
+      ${row("Выбросы",a?pick("emission","7.4 · "+rub(a.total.value)):"7.4 —","air",a?.match)}
+      ${row("Итого","<b>"+esc(rub(f.sum))+"</b>","total",f.sum_match)}
+    </tbody></table></div>
+    <div class="reviewBtns">${pick("head","Номер 7.6")}${pick("caption","Название и период")}${pick("note","Сноска *")}</div>
+    <p class="msg">${esc(f.note.text)}</p>
+    ${diff.length?`<p class="warn">В 7.5 проверьте округление до копеек · ${diff.join(", ")}.</p>`:""}
+    ${d.review.issues.filter(i=>i.kind!=="product").map(i=>`<p class="warn">${esc(i.message)}</p>`).join("")}
+    ${a?`<h3>Выбросы · таблица 7.4</h3>
+      <p class="${a.sum_match?"":"warn"}">По напечатанным платежам <b>${esc(rub(a.sum))} ₽</b>. ${a.sum_match?"Сумма совпадает с итогом 7.4.":"Сумма расходится с итогом 7.4."}</p>
+      <p class="warn">Вводный абзац говорит об эксплуатации, а таблица и итог относятся к реконструкции. Единицы в шапке — т/год и руб./год. Проверьте период и коэффициент за ${esc(a.year)} г.</p>
+      <div class="reviewBtns">${pick("intro","Вводный абзац")}${pick("columns","Шапка и единицы 7.4")}</div>
+      <details><summary>Платежи по веществам (${a.rows.length})</summary>
+      ${a.rows.map((r,i)=>pick("p"+i,r.name+" · "+rub(r.value)+" ₽")).join("")}</details>`:
+      `<p class="warn">Не удалось подтвердить таблицу 7.4. Сверьте плату за выбросы, период и единицы в подлиннике. В сложении использована строка 7.6.</p>`}
+    <p class="msg">Проверены перенос сумм и сложение. Исходные массы, ставки и коэффициенты требуют отдельного обоснования.</p>
+  </div><div class="feeSheet">
+    <div class="reviewBtns"><strong id="costAddress"></strong>
+    <button class="sec" id="costZoom">Увеличить</button><button class="sec" id="costFrame">Скрыть рамку</button></div>
+    <div class="pdfComparison" id="costDetail" role="status"></div>
+    <div class="pdfPageScroll" id="costScroll" tabindex="0" aria-label="Лист тома">
+    <div class="pdfPageCanvas" id="costCanvas"><img id="costImage" alt=""><span class="pdfPageMark" id="costMark" aria-hidden="true"></span></div></div>
+  </div></div>`;
+}
+async function inspectCost(a,w,owner){
+  if(!owner())return;
+  const dlg=document.createElement("dialog"),project=P,revision=a.revision;
+  dlg.className="reviewSheet";dlg.setAttribute("aria-label","Сводка затрат");
+  dlg.innerHTML=`<div class="actions"><b>№ ${esc(a.number)} · Том ${esc(w.volume)} · Сводка затрат 7.6</b>
+    <button class="sec" id="costClose">К плате за отходы</button></div>
+    <p class="msg" id="costStatus" role="status">Сверяю источники сумм, продолжение таблицы и сноску в том же PDF…</p>
+    <div id="costBody" hidden></div>`;
+  document.body.appendChild(dlg);
+  const el=id=>dlg.querySelector("#"+id),body=el("costBody"),status=el("costStatus");
+  const live=()=>dlg.open&&owner()&&project===P&&revision===a.revision;
+  const close=()=>{dlg.close();dlg.remove()};
+  el("costClose").onclick=close;dlg.oncancel=e=>{e.preventDefault();close()};dlg.showModal();
+  const fail=msg=>{body.hidden=true;status.className="warn";status.textContent=msg};
+  try{
+    const d=await api("source_review",{project,revision,number:String(a.number),action:"fee_summary",shown_sha:w.sha256});
+    if(!live()){if(dlg.open)close();return}
+    if(!costValid(a,w,d))throw new Error("Не удалось подтвердить сводку и источники. Сверьте страницы исходного тома.");
+    const f=d.summary,air=f.source_air;
+    status.textContent=`${d.file} · ПК ${d.title.pk}. Ответ и том не изменены.`;
+    body.innerHTML=costPanel(d);body.hidden=false;
+    const buttons=[...dlg.querySelectorAll("[data-pick]")],scroll=el("costScroll"),canvas=el("costCanvas"),img=el("costImage"),mark=el("costMark");
+    let current,zoom=false,seq=0;
+    function show(key){
+      if(!live()){if(dlg.open)close();return}
+      current=key;
+      const token=++seq,payment=key.startsWith("p");
+      const item=payment?air.rows[Number(key.slice(1))]:({intro:air?.intro,columns:air?.head,emission:air?.total}[key]||f[key]);
+      const h=[...d.hits,...f.hits].find(x=>x.page===item.page),[width,height]=h.size,[x,y,r,b]=item.rect;
+      const title=key==="waste_source"?"7.5":h===f.hits[1]?"7.4":"7.6";
+      const names={waste:"Размещение отходов без ТКО",air:"Выбросы при реконструкции",total:"Итого по таблице",
+        head:"Номер таблицы перед перечнем затрат.",caption:"Ориентировочная стоимость на период реконструкции.",
+        emission:"Итог платы за выбросы",columns:"Ставка в руб./т, коэффициент за "+air?.year+" г."};
+      const details=(item.text||item.name||names[key])+(item.value?" · "+item.value+" руб.":"");
+      buttons.forEach(t=>t.setAttribute("aria-pressed",String(t.dataset.pick===key)));
+      el("costAddress").textContent=`Табл. ${title} · PDF ${h.page} · лист ${h.sheet}`;
+      el("costDetail").textContent=details;
+      Object.assign(mark.style,{left:x/width*100+"%",top:y/height*100+"%",width:(r-x)/width*100+"%",height:(b-y)/height*100+"%"});
+      canvas.style.width=zoom?`max(100%, ${Math.round(width*2.15)}px)`:"100%";canvas.style.aspectRatio=width+" / "+height;
+      const center=()=>{if(token!==seq||!live())return;
+        scroll.scrollTop=Math.max(0,canvas.offsetHeight*y/height-scroll.clientHeight*.16);
+        scroll.scrollLeft=Math.max(0,canvas.offsetWidth*r/width-scroll.clientWidth*.96);
+      };
+      img.alt=el("costAddress").textContent;img.onload=center;img.onerror=()=>{if(live()&&token===seq)fail("Не удалось показать лист. Проверьте PDF.")};
+      if(img.src!==h.image)img.src=h.image;center();
+    }
+    for(const t of buttons)t.onclick=()=>{show(t.dataset.pick);if(innerWidth<900)el("costDetail").scrollIntoView({block:"start"})};
+    el("costZoom").onclick=e=>{zoom=!zoom;e.currentTarget.textContent=zoom?"По ширине":"Увеличить";show(current)};
+    el("costFrame").onclick=e=>{mark.hidden=!mark.hidden;e.currentTarget.textContent=mark.hidden?"Показать рамку":"Скрыть рамку"};
+    show(!f.waste_match?"waste":air&&!air.match?"air":"total");
   }catch(e){if(!live()){if(dlg.open)close();return}fail(e.message)}
 }
 function washValid(a,d){

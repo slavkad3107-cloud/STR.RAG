@@ -9,7 +9,7 @@ def _check(ok):
         raise ValueError("На изображении PDF не удалось подтвердить печать или границы таблицы.")
 
 
-def _visible_grid(image, hit, ledger):
+def _visible_grid(image, hit, ledger, air):
     """Проверяем непрерывность сетки на том самом изображении, которое увидит специалист."""
     w, h = hit["size"]
     sx, sy = image.width/w, image.height/h
@@ -17,8 +17,8 @@ def _visible_grid(image, hit, ledger):
     gray = image.convert("L")
     ink = gray.point(lambda x: 255 if x < 190 else 0)
     # Чёрное на чёрном и бледное на белом могут формально иметь
-    # открытый текст. Проверяем каждую строку, включая шапку и итоги.
-    for x, y, right, bottom in hit["boxes"][4:]:
+    # открытый текст. У платы и сводки проверяем также штамп и номер листа.
+    for x, y, right, bottom in hit["boxes"][4 if ledger else 0:]:
         line = gray.crop((round(x*sx), round(y*sy), round(right*sx), round(bottom*sy)))
         lo, hi = line.getextrema()
         _check(lo < 155 and hi > 195 and hi-lo >= 120)
@@ -36,8 +36,13 @@ def _visible_grid(image, hit, ledger):
             continue
         if not i:
             edge(xs[0]+1, top-1.3, xs[-1]-1, top+.8, 0)
-        left = xs[-2] if ledger and not i else xs[0]
-        edge(left+1, bottom-.8, xs[-1]-1, bottom+1.3, 0)
+        if air and 2 <= i < len(bands)-2:
+            # Объединённая графа доп. коэффициента не имеет внутренних горизонталей.
+            edge(xs[0]+1, bottom-.8, xs[3]-1, bottom+1.3, 0)
+            edge(xs[4]+1, bottom-.8, xs[-1]-1, bottom+1.3, 0)
+        else:
+            left = xs[-2] if ledger and not i else xs[0]
+            edge(left+1, bottom-.8, xs[-1]-1, bottom+1.3, 0)
     return ink, gray
 
 
@@ -56,6 +61,9 @@ def _visible_numbers(pdf, hit, ink, gray):
         # сразу на двух краях. Проверяем и наложенные на знак фигуры.
         paths = []
         bands = hit["bands"]
+        if not bands:
+            _check(not numeric)
+            return
         left, right = bands[0][2][0], bands[0][2][-1]
         for obj in page.get_objects(filter=[FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_SHADING]):
             x, y, r, b = obj.get_bounds()
@@ -83,10 +91,10 @@ def _visible_numbers(pdf, hit, ink, gray):
                 _check(bottom-top >= mark.height*.55 and right-left >= mark.width*.45)
 
 
-def verify(pdf, hit, image, *, ledger=False):
+def verify(pdf, hit, image, *, ledger=False, air=False):
     import base64
     from io import BytesIO
     from PIL import Image
     with Image.open(BytesIO(base64.b64decode(image.split(",", 1)[1]))) as frame:
-        ink, gray = _visible_grid(frame, hit, ledger)
+        ink, gray = _visible_grid(frame, hit, ledger, air)
         _visible_numbers(pdf, hit, ink, gray)

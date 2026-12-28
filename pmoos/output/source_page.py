@@ -162,9 +162,10 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
               *, noise: bool = False, waste: bool = False, staff: bool = False,
               staff_pos: bool = False, staff_waste: bool = False, mass: bool = False,
               tkr: bool = False, diesel: bool = False, fee: bool = False, wash: bool = False,
-              wash_fee: bool = False) -> dict:
+              wash_fee: bool = False, fee_summary: bool = False) -> dict:
     """Номер физической страницы начинается с 1. Копия из браузера остаётся в памяти."""
-    if sum(map(bool, (noise, waste, mass, tkr, staff, staff_pos, staff_waste, diesel, fee, wash, wash_fee))) > 1:
+    if sum(map(bool, (noise, waste, mass, tkr, staff, staff_pos, staff_waste, diesel,
+                      fee, wash, wash_fee, fee_summary))) > 1:
         raise ValueError("Выберите один вид проверки страницы.")
     name = _relative(name)
     if not name.lower().endswith(".pdf"):
@@ -201,8 +202,10 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
         if tkr:
             from .tkr_review import analyze
             result = analyze(raw, page, name)
-        elif noise or waste or mass or staff or staff_pos or staff_waste or diesel or fee or wash or wash_fee:
-            if wash_fee:
+        elif noise or waste or mass or staff or staff_pos or staff_waste or diesel or fee or wash or wash_fee or fee_summary:
+            if fee_summary:
+                from .cost_review import analyze
+            elif wash_fee:
                 from .wash_fee import analyze
             elif wash:
                 from .wash_review import analyze
