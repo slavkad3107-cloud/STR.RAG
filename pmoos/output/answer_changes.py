@@ -5,6 +5,7 @@ import re
 import unicodedata
 
 from .common import final_answer_text
+from .calculation_guard import excerpts, loss as calculation_loss
 
 _PREFIX = re.compile(r"^\s*правка\s+не\s+завершена\b", re.I)
 _MARK = re.compile(r'(?m)(?:^|(?<=[;.!?:]))[^\S\r\n]*(\d{1,3})[.)]\s+(?=[\w«„"“(–—-])')
@@ -123,7 +124,9 @@ def unsafe_replacement(a, volume, was, shall):
     if boundary:
         return boundary
     text = _draft_answer(final_answer_text(a))
-    return next(iter(_road_claims(text, [(volume, was, shall)], a.get("remark") or "", only_volume=volume)), "")
+    road = next(iter(_road_claims(text, [(volume, was, shall)], a.get("remark") or "", only_volume=volume)), "")
+    calculation = calculation_loss(was, shall, excerpts(a, volume))
+    return ". Также нужно ".join(filter(None, (road, calculation)))
 
 
 def issues(a, *, working=False):
@@ -141,6 +144,11 @@ def issues(a, *, working=False):
                 results.append(reason)
         draft = block._draft_answer(text)
         results.extend(_road_claims(draft, edits, a.get("remark") or ""))
+        # В ведомость и дозагрузку идёт первое действие. Новая сверка
+        # не должна вытеснять задание на уточнение длины участка.
+        for token, was, shall in edits:
+            if shall and not a.get("no_change") and (reason := calculation_loss(was, shall, excerpts(a, token))):
+                results.append(reason + (f" (том {token})" if token else ""))
         if _PREFIX.match(_clean(text)) or a.get("answer_overclaims"):
             why = str(a.get("overclaim_reason") or "").strip()
             # В рабочем томе сохраняется прежний порядок проверки реквизитов.

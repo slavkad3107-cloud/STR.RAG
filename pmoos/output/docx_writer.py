@@ -2645,6 +2645,9 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             plan.append(e)
             continue
         from .answer_changes import unsafe_replacement
+        if "=" in shall:
+            from .calculation_guard import excerpts
+            e["_calculation_sources"] = excerpts(a, vol_token)
         if shall and (mismatch := unsafe_replacement(a, vol_token, was, shall)):
             from ..pipeline.legacy_destination import display_location
             e["location"] = display_location(a, e["location"])
@@ -6843,6 +6846,7 @@ def _check_table_room(entry, ix):
 
 def _prepare_replacement(ix, entry):
     """Один и тот же контроль всех мест в предварительном плане и перед записью."""
+    from .calculation_guard import window_loss
     from .word_numbering import MESSAGE, new_marker, numbered
     was = entry.get("was") or ""
     body = _edit_body(entry)
@@ -6852,6 +6856,14 @@ def _prepare_replacement(ix, entry):
         reason = _shape_reason(ix, idx, count, was)
         if not reason:
             change = _replacement_text(ix, idx, count, window.get("kept_heading") or "", was, body)
+            # Сверяем то, что будет удалено, а не только цитату в ответе.
+            # Штампы в keep_lines не стираются. Окружение уже возвращено в change[2].
+            keep = window.get("keep_lines") or []
+            before = "\n".join(ix.text[i] for i in range(idx, idx + count) if i == idx or i not in keep)
+            problem = window_loss(before, change[2], "\n".join(ix.text[max(0, idx-2):idx]),
+                                  "\n".join(ix.text[idx+count:idx+count+2]), entry.get("_calculation_sources"))
+            if problem:
+                reason = "До замены нужно " + problem + "."
             if new_marker(ix.pars[idx].text, change[2]) and numbered(ix.pars[idx]):
                 reason = MESSAGE
         if reason:
@@ -7601,6 +7613,10 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                 else:
                     verified = True
             verification["verified"] = verified
+            # «Стало» может быть лишь частью абзаца. Сохраняем сверенный
+            # текст с окружением для повторной проверки перед выдачей.
+            if verified and e["mode"] == "replace" and "=" in (e.get("found_text") or ""):
+                verification["written_paragraph"] = checks[0]["body"]
         rows.append({"number": num, "mode": e["mode"], "status": status, "note": note, **verification,
                      "remark": e.get("remark") or "",
                      "where": where, "places": places_rows,

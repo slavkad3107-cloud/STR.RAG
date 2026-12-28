@@ -349,6 +349,9 @@ def _choose(project, body, vol, state, folder, src):
             raise ValueError("Укажите текст одного абзаца до 32 000 знаков без переносов строк.")
         if after.strip() == before.strip():
             raise ValueError("Текст не изменился. Введите исправленный вариант абзаца.")
+        from .calculation_guard import require
+        require(before, after, "\n".join(b[1] for b in blocks[max(0, index-2):index]),
+                "\n".join(b[1] for b in blocks[index+1:index+3]))
         target = dict(index=index, place=blocks[index][0], before=before, after=after)
         from .word_numbering import check_sites
         check_sites(src, [target])
@@ -441,6 +444,8 @@ def _draft(src, dst, plan, *, marked=False):
         for row in targets:
             para = paragraphs[row["_target_index"]]
             before, after = row["was"], row["shall"]
+            from .calculation_guard import require
+            require(before, after)
             labels.check(para, before, after)
             edit = _edit_span(para, before, after)
             if not edit:
@@ -678,6 +683,9 @@ def process(project, body, raw=None):
     comment = body.get("comment")
     _validate_note("reviewed", comment)
     if action == "accept":
+        from .calculation_guard import require
+        for fragment in item.get("fragments") or [item]:
+            require(fragment["before"], fragment["after"])
         from .word_numbering import check_sites
         check_sites(src, item.get("fragments") or [item])
     item.update(accepted=action == "accept", decision_revision=item["decision_revision"]+1,

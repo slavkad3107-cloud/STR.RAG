@@ -174,6 +174,7 @@ def _pending(value):
 
 def content_issues(answer, part):
     """Результат сверки файла подтверждает место, но не введённые вручную значения."""
+    from .calculation_guard import loss
     from ..pipeline.source_context import check_values
     from ..pipeline.source_scope import targets
     sources = answer.get("sources") or []
@@ -197,6 +198,8 @@ def content_issues(answer, part):
         before = "\n".join(x["before"] for x in group)
         after = "\n".join(x["after"] for x in group)
         label = f"Том {part['token']}, {text(group, 'place')}."
+        if reason := loss(before, after):
+            findings.append(f"{label} В файле Word нужно {reason}.")
         try:
             old = before.replace("\n", " ")
             new = after.replace("\n", " ")

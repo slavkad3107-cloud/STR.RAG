@@ -507,6 +507,24 @@ def _import_name(base: str, data: dict[str, str]) -> str:
     raise ValueError("не удалось подобрать свободное название для импортируемого объекта")
 
 
+def _move_import(source: Path, destination: Path) -> None:
+    """Распакованный каталог иногда ненадолго занят в Windows. Не заменяем чужую папку."""
+    import time
+    for attempt in range(6):
+        if os.path.lexists(destination):
+            raise FileExistsError("Папка с таким именем уже появилась. Повторите импорт с другим именем.")
+        try:
+            source.rename(destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            if attempt == 5:
+                raise PermissionError("Не удалось переместить папку при импорте. Проверьте права доступа, "
+                                      "закройте открытые файлы и повторите импорт.") from exc
+            time.sleep(0.08 * (attempt + 1))
+
+
 def import_project(zip_path, *, name: str | None = None, remark_choice=None) -> str:
     """Импорт нового объекта. Долгая распаковка идёт вне замка, выбор имени и регистрация — под замком."""
     with tempfile.TemporaryDirectory(dir=data_root(), prefix="_import-") as work:
@@ -525,13 +543,13 @@ def import_project(zip_path, *, name: str | None = None, remark_choice=None) -> 
                     json.dumps(inventory, ensure_ascii=False, indent=2), encoding="utf-8")
             dest = _dir_nocreate(name)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            stage.rename(dest)
+            _move_import(stage, dest)
             try:
                 data[project_slug(name)] = name
                 _write(data)
             except Exception:
                 # Нет записи в реестре — убрать только что созданную копию из списка объектов.
-                dest.rename(stage)
+                _move_import(dest, stage)
                 raise
             return name
 

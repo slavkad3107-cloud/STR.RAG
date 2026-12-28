@@ -73,7 +73,7 @@ def _filename(i, item):
     return f"{i:02d}_{label}_{suffix}.docx"
 
 
-def _evidence(token, rows, proposed, keys, ambiguous, missing):
+def _evidence(token, rows, proposed, keys, ambiguous, missing, sources=()):
     evidence = dict(token=token, kind="open", filename="", place="", proposed=proposed,
                     before="", after="", reason="Нет строки в перечне. Проверьте назначение тома.")
     if missing:
@@ -111,6 +111,13 @@ def _evidence(token, rows, proposed, keys, ambiguous, missing):
                     return evidence
                 before = "" if row["mode"] == "insert" else row.get("found") or row.get("was")
                 after = row.get("shall")
+                if row["mode"] == "replace":
+                    from .calculation_guard import loss
+                    # Старые подтверждения не проверяли сохранность расчёта.
+                    actual = row.get("written_paragraph") or after
+                    if reason := loss(before, actual, sources) or loss(row.get("was"), actual, sources):
+                        evidence["reason"] = f"Том {token}. До выдачи нужно {reason}. Сформируйте раздел заново."
+                        return evidence
             if (not str(evidence["place"]).strip() or not (after or "").strip()
                     or ((kind == "manual" or row["mode"] == "replace") and not (before or "").strip())
                     or (before or "").strip() == after.strip()):
@@ -216,8 +223,9 @@ def evaluate(data, rep, files, excluded, context, checked_sources, current, avai
         locations = sorted(_volume_tokens(a.get("edit_location") or "")) if not effective(a) else []
         required = list(dict.fromkeys(str(t) for t in (
             *_addressed_tokens(a, known), *locations, *specific, *proposed, *assigned[n], *sorted(absent[n]))))
+        from .calculation_guard import excerpts
         parts = [_evidence(t, assigned[n][t], proposed.get(t, ""), accepted.get(n),
-                           tokens[t] > 1, t in absent[n]) for t in required]
+                           tokens[t] > 1, t in absent[n], excerpts(a, t)) for t in required]
         proof = [(v["stamp"], r["review"]["revision"]) for entries in assigned[n].values() for v, r, _ in entries]
         for part in parts:
             if part["kind"] == "manual":

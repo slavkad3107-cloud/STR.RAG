@@ -290,6 +290,13 @@ def compare_docx(original: Path, returned: Path, rows: list[dict]) -> dict:
                for a, b in zip(before, after)):
             raise ValueError("Изменился порядок абзацев DOCX. Проверьте структуру тома.")
     changes = {i for i, (a, b) in enumerate(zip(before, after)) if a.text != b.text}
+    from .calculation_guard import window_loss
+    for i in sorted(changes):
+        problem = window_loss(before[i].text, after[i].text,
+                              "\n".join(b.text for b in before[max(0, i-2):i]),
+                              "\n".join(b.text for b in before[i+1:i+3]))
+        if problem:
+            raise ValueError(f"{before[i].place}. В возвращённом Word нужно {problem}.")
     # Нулевой символ недопустим в XML. Поиск по одной строке не пересечёт
     # границу абзаца и не требует цикла Python по всему тому для каждой правки.
     text = "\0".join(b.text for b in before)
