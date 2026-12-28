@@ -3354,8 +3354,8 @@ def _accept_placement(project: str, number: str, volume: str, text: str, mode: s
             raise ValueError(f"№{number}. Сначала проверьте ссылки и примите ответ отдельно.")
         if "destination_choice" in a:
             _require_answer(a)
-        from ..output.source_review import require_current_sources
-        require_current_sources(project, [a])
+    from ..output.source_review import require_current_sources
+    require_current_sources(project, [a])
     if a.get("status") == "proposed":
         _require_answer(a)
     text = (text or "").strip()
@@ -3649,6 +3649,13 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     source_context.refresh(a)
     if source_context.current_issues(a):
         a["status"] = "draft"
+    from ..versioning.selection import problems as edition_problems
+    if blocked := edition_problems(project, [a]):
+        reason = next(iter(blocked.values()))
+        if force_changes and any(force_changes.values()):
+            raise ValueError(reason)
+        a["status"] = "draft"
+        warnings.append(reason)
     unfinished = pending_reason(a, working=not renew_approval)
     if unfinished:
         a["status"] = "draft"

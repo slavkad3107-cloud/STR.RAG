@@ -443,7 +443,7 @@ def _restore_remarks(stage, order, zip_dates, choice):
             raise ValueError(error)
 
 
-def _unpack_project(zip_path, stage: Path, name: str | None, remark_choice=None) -> tuple[str, dict | None]:
+def _unpack_project(zip_path, stage: Path, name: str | None, remark_choice=None):
     """Распаковка в отдельную пустую папку. Ни один файл существующего объекта не открывается для записи."""
     seen = set()
     zip_dates = {}
@@ -483,7 +483,9 @@ def _unpack_project(zip_path, stage: Path, name: str | None, remark_choice=None)
     _restore_remarks(stage, (meta or {}).get("remarks_order"), zip_dates, remark_choice)
     project_slug(base)  # проверяем исходное название до подбора свободного имени
     (stage / "_project.json").unlink(missing_ok=True)
-    return base.strip(), inventory
+    owners = {item["project"] for item in (meta, inventory) if item and isinstance(item.get("project"), str)
+              and item["project"]}
+    return base.strip(), inventory, next(iter(owners)) if len(owners) == 1 else None
 
 
 def _collection_slugs() -> set[str]:
@@ -531,12 +533,24 @@ def import_project(zip_path, *, name: str | None = None, remark_choice=None) -> 
         stage = Path(work) / "data"
         stage.mkdir()
         try:
-            base, inventory = _unpack_project(zip_path, stage, name, remark_choice)
+            base, inventory, owner = _unpack_project(zip_path, stage, name, remark_choice)
         except zipfile.BadZipFile as e:
             raise ValueError("архив объекта повреждён — проверьте ZIP и повторите импорт") from e
         with _projects_lock():
             data = _read(strict=True)
             name = _import_name(base, data)
+            if owner and name != owner and (stage / "versions.json").is_file():
+                # Переносим только однозначную принадлежность. Повреждённые или
+                # чужие данные оставляем как есть, для сверки с резервной копией.
+                from .versioning.selection import load, EditionError
+                try:
+                    registry, _ = load(stage / "versions.json", owner)
+                except EditionError:
+                    registry = None
+                if registry and registry.get("project") == owner:
+                    registry["project"] = name
+                    (stage / "versions.json").write_text(
+                        json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8")
             if inventory is not None:
                 inventory["project"] = name
                 (stage / "inventory.json").write_text(

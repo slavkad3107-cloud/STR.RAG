@@ -120,7 +120,7 @@ def _index_entry(project, name, *, registered=False):
         info = matches[0][1]
         if info.get("status") != "done" or info.get("error"):
             raise ValueError(_BAD_INDEX)
-        disabled = _editions(root, (), [name], exact=True) if registered else _editions(root, ())
+        disabled = _editions(root, (), [name] if registered else (), exact=registered, project=project)
     except Exception as exc:
         raise ValueError(_BAD_INDEX) from exc
     if name.casefold() in disabled or name.rsplit("/", 1)[-1].casefold() in disabled:

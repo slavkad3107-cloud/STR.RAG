@@ -530,9 +530,8 @@ def check_values(sources, answer, correction, shall, volume_edits, target_files=
     from .source_roles import diagnose
     from .source_routes import check_routes
     from .source_designations import check_designations
-    sources = [s for s in sources if s.get("verified") is not False and not s.get("inactive")
-               and not s.get("source_conflict") and not s.get("error")
-               and s.get("status") not in ("error", "deleted", "skipped", "empty")]
+    from ..versioning.selection import unusable
+    sources = [s for s in sources if not unusable(s)]
     snippets = []
     route_sources = []
     target_keys = set()

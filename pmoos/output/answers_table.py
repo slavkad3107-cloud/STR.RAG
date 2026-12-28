@@ -1494,6 +1494,8 @@ def _review_flags(a: dict, *, incomplete: bool, warning: bool) -> list[str]:
         out.append("источники ответа не подтверждены")
     if a.get("unsupported_refs"):
         out.append("есть ссылки, не прошедшие сверку")
+    if a.get("_edition_error"):
+        out.append(a["_edition_error"])
     if a.get("inactive_sources"):
         out.append("использована отключённая редакция: " + ", ".join(a["inactive_sources"]))
     issue = _issue(a)
@@ -1541,12 +1543,17 @@ def _delivery_statuses(project: str, answers: list[dict] | None) -> tuple[dict, 
         from .docx_writer import volume_statuses, volume_statuses_meta
         meta = volume_statuses_meta(project, answers=answers)
         vst = volume_statuses(project, answers=answers, meta=meta)
-        from ..versioning.versions import inactive_files
-        meta = dict(meta, inactive_files=sorted(inactive_files(project)))
-        return vst, _fresh_statuses(vst, meta), meta
     except Exception as exc:  # noqa: BLE001 — ответ оставляем, ошибку сверки обозначаем
         print(f"[сдаточные] Не удалось проверить перечень корректировки: {str(exc)[:160]}", flush=True)
-        return {}, {}, {"broken": True, "note": "Не удалось сверить перечень с записанными томами."}
+        vst, meta = {}, {"broken": True, "note": "Не удалось сверить перечень с записанными томами."}
+    from ..versioning.selection import read, EditionError
+    try:
+        selected = read(project, check_index=True)
+        warnings = {str(a.get("number", "")): note for a in answers or () if (note := selected.warning(a))}
+        meta = dict(meta, inactive_files=sorted(selected.disabled), edition_warnings=warnings)
+    except EditionError as exc:
+        meta = dict(meta, edition_error=str(exc))
+    return vst, _fresh_statuses(vst, meta), meta
 
 
 def _delivery_rows(project: str) -> tuple[list[dict], str]:
@@ -1583,7 +1590,10 @@ def _with_corr(a: dict, vst: dict, *, meta: dict | None = None) -> dict:
     except Exception:  # noqa: BLE001
         notes = []
     result = dict(a, _corr_notes=notes) if notes else a
-    if meta is not None and "inactive_files" in meta:
+    warning = (meta or {}).get("edition_error") or (meta or {}).get("edition_warnings", {}).get(str(a.get("number", "")))
+    if warning and (a.get("sources") or a.get("inactive_sources")):
+        result = dict(result, _edition_error=warning)
+    elif meta is not None and "inactive_files" in meta:
         from ..versioning.versions import inactive_sources
         disabled = inactive_sources(a, meta["inactive_files"])
         if disabled or a.get("inactive_sources"):
@@ -2308,7 +2318,7 @@ def _issue_decision(a: dict, decision, states: dict, meta: dict, *,
     refs = _source_statuses(a, sources) if check_materials or files else ()
     if refs:
         if (issue_needs_data(a, attachments) or not all(item.verified for item in (*files, *refs))
-                or a.get("needs_ai") or source_warning(a) or a.get("inactive_sources")):
+                or a.get("needs_ai") or source_warning(a) or a.get("inactive_sources") or a.get("_edition_error")):
             approved = False
     if (d.get("no_change") is True and volumes == {} and not states
             and _explanation(a, attachments=attachments)):

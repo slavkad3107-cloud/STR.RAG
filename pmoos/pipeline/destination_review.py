@@ -26,7 +26,7 @@ def _catalog(project, section):
     index = files._read_json(root / "index_state.json")
     if index.get("status") != "done" or index.get("error") or not isinstance(index.get("files"), dict):
         raise ValueError(_MISSING)
-    excluded = files._editions(root, inactive_files(project), index["files"])
+    excluded = files._editions(root, inactive_files(project), index["files"], project=project)
     items, names = defaultdict(list), []
     for path, info in sorted(index["files"].items()):
         if not isinstance(info, dict):

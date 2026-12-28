@@ -41,8 +41,13 @@ PER_U = "период не указан"
 def volume_chunks(project: str, files: list[str], corpus: Any = None) -> list[dict]:
     """Фрагменты (payload: file, loc, page_number, chunk_index, is_table, text) томов files — из корпуса открытого
     поиска (corpus: texts/payloads) или из кэша поиска bm25_corpus.pkl проекта (без Qdrant). Нет ни того, ни другого — []."""
-    from ..versioning.versions import inactive_files
-    want = set(files or ()) - (inactive_files(project) if project else set())
+    from ..versioning.selection import read, Excluded
+    want = set(files or ())
+    if want and project:
+        from ..paths import project_paths
+        project_paths(project)  # завершаем восстановление прерванной переиндексации
+        excluded = Excluded(read(project, check_index=True, chapter=True).disabled)
+        want = {f for f in want if f not in excluded}
     if not want:
         return []
     texts = payloads = None

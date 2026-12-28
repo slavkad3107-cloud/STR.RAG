@@ -1301,7 +1301,13 @@ async function loadVersions() {
   const current=()=>project===P && epoch===window._ansEpoch && box===$("verBox");
   if (!P) { box.textContent = "объект не выбран"; return; }
   let d;
-  try { d = await api("versions"); } catch (e) { if(current())box.textContent = "версии: " + e.message; return; }
+  try { d = await api("versions"); } catch (e) {
+    if(current()){
+      box.textContent = e.message;
+      if($("verHint"))$("verHint").textContent="Перед выбором редакции сверьте реестр с копией этого объекта.";
+    }
+    return;
+  }
   if(!current())return;
   const multi = (d.groups || []).filter(g => g.multi);
   const single = (d.groups || []).length - multi.length;
@@ -2229,6 +2235,7 @@ function blockedConfirm(a, list) {
     "— или исправьте «стало». Всё равно поставить отметку?";
 }
 function forceBox(a) {
+  if (a.edition_blocked && !Object.values(a.force_apply||{}).some(Boolean)) return "";
   if ((globalThis._previewCh?.[String(a.number)]||[]).some(ch=>ch.placement_problem))
     return '<div class="warn">Отметка «Проверено — внести» не действует на место из прежней редакции. Сначала сверьте том.</div>';
   if (a.status === "rejected") return "";
@@ -4795,6 +4802,9 @@ function showAns(i) {
       a.flags_stale ? `<div class="nextAction"><b>Нужна повторная проверка.</b> Сохраните изменения и проверьте размещение. Если том ещё не загружен, добавьте его во вкладке «Выгрузка».
       <button class="sec" onclick="checkPlacement()">Проверить размещение правок</button></div>` : ""}
     ${flagged(a) ? `<div class="warn">⚠ Пометки проверки (так же помечено в сдаточных документах; «Принять все» такой ответ не принимает): ${esc(a.review_flags.join("; "))}.</div>` : ""}
+    ${a.edition_blocked?`<div class="nextAction"><b>Сначала сверьте редакцию источника.</b>
+      Изменения можно сохранить в черновике. До сверки нельзя принять ответ или внести правку в том.
+      <button type="button" class="sec" onclick="showTab(0);if($('tab0').classList.contains('on'))$('verReview')?.focus()">Открыть версии документов</button></div>`:""}
     ${a.change_issues?.length&&a.status!=="rejected"?`<div class="nextAction"><b>Сверьте ответ с правкой</b>
       <ul>${a.change_issues.map(x=>`<li>${esc(x)}</li>`).join("")}</ul>
       ${a.response_reason?`<p>Также нужно ${esc(a.response_reason.replace(/\.+$/,""))}.</p>`:""}
@@ -4802,7 +4812,7 @@ function showAns(i) {
       ${["accepted","edited"].includes(a.status)?"Чтобы снять прежнее согласование, выберите фильтр «Сверить ответ с правкой», найдите номер и верните его в черновики.":""}</div>` :
       a.pending_reason&&a.status!=="rejected"?`<div class="nextAction"><b>Замечание открыто.</b> Нужно ${esc(a.pending_reason.replace(/\.+$/,""))}.
       ${["accepted","edited"].includes(a.status)?"В истории есть прежнее решение. Текущий текст нельзя включить в сверенный комплект.":""}</div>` :
-      a.manual_start && !(a.answer||"").trim() ? "" :
+      a.edition_blocked || (a.manual_start && !(a.answer||"").trim()) ? "" :
       flagged(a) ? `<div class="nextAction"><b>${a.status==="accepted" ? "Текст принят. Остались вопросы к выпуску." : "Перед согласованием"}</b> Сверьте «${esc(a.review_flags[0])}» с источником. После исправления проверьте размещение правки.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>
     ${a.wash_request?`<div class="staffSource"><button class="act" id="washOpen">Сверить осадок от мойки</button>
@@ -4894,11 +4904,14 @@ function showAns(i) {
     <div style="margin-top:8px">
       <button class="act" onclick="saveAnsEdit()">💾 Сохранить правку</button>
       <button class="sec" onclick="resetAnsEdit()">Отменить ввод</button>
-      <button class="act" onclick="decideSel('accepted')" ${a.pending_reason || a.source_issues?.length || a.needs_ai || a.flags_stale || a.checks_failed_note || !(a.answer||"").trim() || a.status==="accepted" ? "disabled" : ""}>✅ Принять</button>
+      <button class="act" onclick="decideSel('accepted')" ${a.edition_blocked || a.pending_reason || a.source_issues?.length || a.needs_ai || a.flags_stale || a.checks_failed_note || !(a.answer||"").trim() || a.status==="accepted" ? "disabled" : ""}>✅ Принять</button>
       <button class="sec" onclick="decideSel('rejected')">✖ Отклонить</button>
     </div>
     <div id="ansSaveWarn">${saveWarnHtml((window._saveWarn||{})[String(a.number)])}</div>
     <div id="scanBox2"></div>`;
+  if (a.edition_blocked) {
+    $("ansDetail").querySelectorAll("[data-placecand], [data-reqok], [data-force]:not(:checked)").forEach(el=>el.disabled=true);
+  }
   window._ansBase = readAnswerFields(a);
   beginInput(a);
   if($("routeOpen"))$("routeOpen").onclick=()=>chooseVolumes(a);

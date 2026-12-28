@@ -551,25 +551,19 @@ def _close(a, b) -> bool:
 # ───────────────────── сбор данных для главы ─────────────────────
 def _base_files(project: str) -> set[str] | None:
     """Доступные редакции. None — внешний поиск без локального индекса, set() — индекс пуст."""
-    from ..versioning.versions import _read_versions, inactive_files
+    from ..versioning.selection import read, require_ready
+    from ..versioning.recovery import _json
     paths = project_paths(project)
-    registry = _read_versions(paths["versions"])
-    p = paths["index_state"]
-    if not p.exists():
-        return set() if registry is not None else None
     try:
-        files = json.loads(p.read_text(encoding="utf-8-sig"))["files"]
-        if not isinstance(files, dict) or any(not f.strip() for f in files):
+        index = _json(paths["index_state"])
+        if index is None:
+            return set() if read(project).present else None
+        require_ready(index, allow_rollback=True)
+        files = index["files"]
+        if not isinstance(files, dict):
             raise ValueError("files")
-        for group in (registry or {}).get("groups", {}).values():
-            versions = group["versions"]
-            if not isinstance(versions, list) or not versions or any(not v["file"] for v in versions):
-                raise ValueError("versions")
-            if len(versions) > 1:
-                active = [v["file"] for v in versions if v.get("is_current") is True]
-                if len(active) != 1 or group.get("current_file", active[0]) != active[0]:
-                    raise ValueError("current_file")
-        excluded = {_file_key(f) for f in inactive_files(project)}
+        selected = read(project, files=files, chapter=True)
+        excluded = {_file_key(f) for f in selected.disabled}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ValueError("Проверьте индекс и действующие редакции на вкладке «Загрузка» перед генерацией.") from exc
     active = {f for f in files if _file_key(f) not in excluded
@@ -8415,6 +8409,7 @@ _PAUSE_LAYOUTS = {
     "0.142.0": "0.131.0",
     "0.143.0": "0.131.0",
     "0.144.0": "0.131.0",
+    "0.145.0": "0.131.0",
     "0.139.0": "0.131.0",
     "0.138.0": "0.131.0",
     "0.137.0": "0.131.0",

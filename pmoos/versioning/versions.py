@@ -209,15 +209,8 @@ def registry_revision(path):
 
 
 def _read_versions(path):
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError) as exc:
-        raise ValueError("Не удалось прочитать реестр редакций. Проверьте копию объекта.") from exc
-    if not isinstance(data, dict) or not isinstance(data.get("groups"), dict):
-        raise ValueError("Нарушена структура реестра редакций. Проверьте копию объекта.")
-    return data
+    from .selection import load
+    return load(path, None)[0]
 
 
 def _save_versions(path, data):
@@ -258,7 +251,8 @@ def analyze_versions(project: str, *, object_type: str = "площадной", p
     from ..index.indexer import read_state
     with _versions_lock:
         paths = project_paths(project)
-        old = _read_versions(paths["versions"])
+        from .selection import load
+        old, selected = load(paths["versions"], project)
         state = read_state(project)
         if state.get("state_broken"):
             if old is not None:
@@ -269,6 +263,7 @@ def analyze_versions(project: str, *, object_type: str = "площадной", p
                       for g in (old or {}).get("groups", {}).values() for v in g["versions"]}
         if preview and indexed:
             if old and registered and indexed.issubset(registered):
+                selected.check(state["files"])
                 return old
             if not registered and (old is not None or len(indexed) > 1):
                 return dict(project=project, groups={}, object_type=object_type,
@@ -348,7 +343,8 @@ def register_supplements(project: str, state: dict, files: list[Path]) -> None:
                                files=additions)
     with _versions_lock:
         path = paths["versions"]
-        old = _read_versions(path)
+        from .selection import load
+        old, _ = load(path, project)
         groups = dict((old or {}).get("groups", {}))
         owners = {v["file"]: key for key, g in groups.items() for v in g["versions"]}
         changed = False
@@ -454,7 +450,10 @@ def set_current_version(project: str, group_key: str, filename: str) -> dict:
 def _choose_version(project: str, group_key: str, filename: str) -> dict:
     """Пользователь вручную выбирает актуальную версию (требование: дать выбрать)."""
     paths = project_paths(project)
-    data = json.loads(paths["versions"].read_text(encoding="utf-8-sig"))
+    from .selection import load
+    data, _ = load(paths["versions"], project)
+    if data is None:
+        raise ValueError("Реестр редакций не найден. Обновите список версий.")
     if data.get("recovery"):
         from .recovery import _assess, STALE
         view = _assess(project, paths["root"])
@@ -479,33 +478,21 @@ def inactive_sources(a: dict, excluded) -> list[str]:
 
 
 def inactive_files(project: str) -> set[str]:
-    """Файлы НЕАКТУАЛЬНЫХ версий (в группах, где версий ≥ 2, все кроме
-    выбранной «актуальной»). Поиск и ответы их не используют (v0.48, ТЗ:
-    «если 2 версии — старая и откорректированная — это должно быть видно и
-    выбрано, что использовать»)."""
-    paths = project_paths(project)
-    p = paths["versions"]
-    if not p.exists():
-        return set()
+    """Чтение для совместимости со старым корпусом, в том числе при неполном индексе.
+
+    Для согласования и поиска selection.read проверяет также состав индекса.
+    При ошибке чтения здесь исключаем весь известный состав, чтобы можно
+    было показать карточку и причину отказа, не подтверждая данные корпуса.
+    """
+    from .selection import read, EditionError
     try:
-        with _versions_lock:
-            data = json.loads(p.read_text(encoding="utf-8-sig"))
-    except Exception:  # noqa: BLE001
-        return set()
-    out: set[str] = set()
-    for g in (data.get("groups") or {}).values():
-        vers = g.get("versions") or []
-        for v in vers:
-            if (v.get("is_current") is False
-                    or (g.get("current_file") and g["current_file"] != v["file"])
-                    or (len(vers) > 1 and v.get("is_current") is not True)):
-                out.add(v["file"])
-                if data.get("recovery"):
-                    # Имена при восстановлении уникальны и без пути. Поиск хранит путь,
-                    # карточки прежнего формата и таблицы могут хранить только имя.
-                    rel = v["file"].replace("\\", "/")
-                    out.update((rel, rel.replace("/", "\\"), rel.rsplit("/", 1)[-1]))
-    return out
+        return set(read(project).disabled)
+    except EditionError:
+        from .recovery import _json
+        files = _json(project_paths(project)["index_state"], {}).get("files") or {}
+        if not files:
+            raise
+        return set(files) | {Path(name).name for name in files}
 
 
 def change_timeline(project: str) -> list[dict]:

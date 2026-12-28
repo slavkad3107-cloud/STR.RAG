@@ -38,7 +38,9 @@ def build_triples(project: str, *, accepted_only: bool = True) -> list[dict]:
         from .common import checked_answers
         pool = checked_answers(project, data, examples=True)
     else:
-        pool = [a for a in answers if a.get("sources")]
+        from ..versioning.selection import problems
+        blocked = problems(project, answers)
+        pool = [a for a in answers if a.get("sources") and str(a.get("number", "")) not in blocked]
 
     # Исключить до поиска отрицательного примера, в том числе в предварительной выборке.
     pool = [a for a in pool if example_ready(a)]

@@ -28,6 +28,8 @@ def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]
     """Сверить последние замены за один проход по индексу. Проблемы относятся к своим номерам."""
     from ..pipeline.source_context import current_issues
     from ..pipeline.source_scope import has_segment
+    from ..versioning.selection import problems as edition_problems
+    blocked = edition_problems(project, answers)
     rows, problems, catalog = [], {}, {}
     for answer in answers:
         from .source_ledger import read
@@ -49,12 +51,16 @@ def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]
             problems[number] = (f"№{number}. Не все ссылки подтверждают ответ. {issues[0]} "
                                 "Откройте «Ответы» → «Сверить источники». Проверьте текст или замените выдержку.")
             continue
+        number = str(answer.get("number", ""))
+        if number in blocked:
+            prefix = "Не удалось проверить изменённые ссылки. " if "source_history" in answer else ""
+            problems[number] = f"№{number}. {prefix}{blocked[number]}"
+            continue
         explicit = has_segment(answer) or bool(answer.get("destination_choice"))
         if "source_history" not in answer and not _specialist_positions(answer):
             if explicit:
                 rows.append(dict(answer, number=str(answer.get("number", ""))))
             continue
-        number = str(answer.get("number", ""))
         try:
             latest = _latest_sources(answer, number)
             rows.append(dict(answer, number=number, sources=answer["sources"] if explicit else latest))

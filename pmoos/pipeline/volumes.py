@@ -91,7 +91,8 @@ def duplicate_volumes(project: str) -> list[dict]:
 def oos_volumes(project: str, target: str = "OOS") -> dict[str, str]:
     """{'6.1': 'Раздел ПД №6_ООС_том 6.1.pdf', …} — тома целевого раздела в базе."""
     from ..versioning.versions import inactive_files
-    inactive = inactive_files(project)
+    from ..versioning.selection import Excluded
+    inactive = Excluded(inactive_files(project))
     out: dict[str, str] = {}
     for rel, fi in _state_files(project).items():
         name = Path(rel).name

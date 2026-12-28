@@ -22,7 +22,7 @@ def _metadata(root, name, stamp):
     return value
 
 
-def _active(root, name, files, stamp):
+def _active(root, name, files, stamp, project):
     if stamp is None:  # Первые версии программы не сохраняли versions.json.
         return
     versions = _metadata(root, "versions.json", stamp)
@@ -37,7 +37,7 @@ def _active(root, name, files, stamp):
             if sum(f.replace("\\", "/").casefold().rsplit("/", 1)[-1] == base for f in files) != 1:
                 raise ValueError("Одноимённые документы в разных папках.")
             key = base
-        disabled = sources._editions(root, (), [key], exact=True)
+        disabled = sources._editions(root, (), [key], exact=True, project=project)
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ValueError("Не удалось подтвердить путь и редакцию в реестре. Проверьте версии документов.") from exc
     if key in disabled or base in disabled:
@@ -107,7 +107,7 @@ def render(project, name, loc, answer):
     info = matches[0][1]
     if not isinstance(info, dict) or info.get("status", "done") != "done" or info.get("error"):
         raise ValueError(page._BAD_INDEX)
-    _active(root, name, files, before["versions.json"])
+    _active(root, name, files, before["versions.json"], project)
     digest = sources._sha(info.get("raw_sha"))
     if not digest:
         raise ValueError("В индексе нет контрольной суммы оригинала. Обновите индекс и сверьте лист.")

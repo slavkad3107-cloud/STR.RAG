@@ -214,13 +214,22 @@ def _corpus(path: Path, sha: str):
     return dict(groups)
 
 
-def _editions(folder, excluded, indexed=(), *, exact=False):
+def _editions(folder, excluded, indexed=(), *, exact=False, project=None):
     disabled = {_relative(name).casefold() for name in excluded}
-    # Не полагаемся на молчаливый возврат пустого множества, если версии повреждены.
-    version_data = _read_json(folder / "versions.json")
-    groups = version_data.get("groups", {})
-    _check(isinstance(groups, dict), _BAD_EDITION)
-    if not groups and (exact or len(indexed) > 1 or (folder / "versions.json").exists()):
+    from ..versioning.selection import load, EditionError, DuplicateFile
+    try:
+        version_data, selected = load(folder / "versions.json", project)
+        if isinstance(indexed, dict):
+            selected.check(indexed)
+    except EditionError as exc:
+        if exact and isinstance(exc, DuplicateFile):
+            # Просмотр по конкретному пути ожидает признак отключения.
+            # Ни одна из запрошенных страниц не подтверждается этим реестром.
+            return disabled | {_relative(name).casefold() for name in indexed}
+        raise _Unconfirmed(str(exc)) from exc
+    disabled.update(_relative(name).casefold() for name in selected.disabled)
+    groups = (version_data or {}).get("groups", {})
+    if not groups and (exact or len(indexed) > 1 or selected.present):
         raise _Unconfirmed("Реестр редакций отсутствует или пуст. Восстановите versions.json "
                            "из копии этой редакции проекта и проверьте выбор документов.")
     registered = set()
@@ -264,7 +273,7 @@ def _index(project, index, excluded):
     stored = _read_json(state)
     _check(all(stored.get(k) == index.get(k) for k in ("files", "status", "index_generation"))
            and not stored.get("error"), _BAD_INDEX)
-    disabled = _editions(root, excluded, index["files"])
+    disabled = _editions(root, excluded, index["files"], project=project)
     files = {}
     seen = set()
     for name, info in index["files"].items():
@@ -443,8 +452,8 @@ def _location_hint(places, snippet, loc):
 
 def _verify(source, item, document):
     places, info, fingerprint, exists = document
-    _check(not source.get("error") and source.get("verified") is not False
-           and source.get("status") not in ("error", "deleted", "skipped", "empty"),
+    from ..versioning.selection import unusable
+    _check(not unusable(source),
            "В источнике уже отмечена ошибка. Проверьте его заново.")
     for field in ("raw_sha", "sha256"):
         if source.get(field):

@@ -880,6 +880,7 @@ def api_answers(q, body):
                # У отклонённого — тоже (any_status): бейдж их не показывает, но «✅ Принять» отклонённого ответа
                # с пометками спрашивает подтверждение (перекрёстная проверка Т8)
                "review_flags": review.flags,
+               "edition_blocked": bool(a.get("_edition_error") or a.get("inactive_sources")),
                "correction_warning": a.get("_corr_unapplied") or "",
                "pending_reason": task or next(iter(changes), ""),
                "change_issues": changes, "response_reason": task,
@@ -1375,7 +1376,7 @@ def set_requisite_confirmed(project: str, number: str, entity: str, on: bool, re
         data = load_answers(project) or {}
         a = _verify_card(card or {}, data, number)
         from pmoos.pipeline.source_context import current_issues
-        if on and ("source_history" in a or current_issues(a)):
+        if on and (a.get("sources") or "source_history" in a or current_issues(a)):
             from pmoos.output.source_review import require_current_sources
             require_current_sources(project, [a])
         texts = [str(a.get("edit_shall") or "")] + [str((ve or {}).get("edit_shall") or "")

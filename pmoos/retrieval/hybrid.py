@@ -707,7 +707,8 @@ class HybridRetriever:
         номеру чанка в этом слое нет), BM25 — по всему корпусу с отбором набора; чанки без единого общего слова
         с запросом остаются в конце списка (набор узкий — по теме по определению)."""
         corp = self._load_corpus(project)
-        inactive = self._inactive(project)
+        from ..versioning.selection import Excluded
+        inactive = Excluded(self._inactive(project))
         keys = [k for k in sorted(chunks, key=lambda k: (str(k[0]), k[1]))
                 if k in corp.by_index and k[0] not in inactive]
         lists: list[list[dict]] = []
@@ -894,8 +895,8 @@ class HybridRetriever:
         """Файлы неактуальных версий документов (выбор пользователя во вкладке
         ЗАГРУЗКА → «Версии документов»): из поиска исключаются, чтобы ответы не
         опирались на старую редакцию тома. Выбор действует со следующего запроса."""
-        from ..versioning.versions import inactive_files
-        return inactive_files(project)
+        from ..versioning.selection import read
+        return set(read(project, check_index=True, search=True).disabled)
 
     def _dense(self, project: str, query: str, *, candidates: int,
                sections, exclude_sections) -> list[dict]:
@@ -914,6 +915,8 @@ class HybridRetriever:
             hits = [h for h in hits if not _is_grid(h.get("payload"))][:base]     # как запрос top=base без таблиц сетки
         inactive = self._inactive(project)
         if inactive:
+            from ..versioning.selection import Excluded
+            inactive = Excluded(inactive)
             hits = [h for h in hits if (h.get("payload") or {}).get("file") not in inactive]
             grid = [h for h in grid if (h.get("payload") or {}).get("file") not in inactive]
         if ff:
@@ -934,7 +937,8 @@ class HybridRetriever:
         out: list[dict] = []
         sset = set(sections) if sections else None
         xset = set(exclude_sections) if exclude_sections else None
-        inactive = self._inactive(project)
+        from ..versioning.selection import Excluded
+        inactive = Excluded(self._inactive(project))
         grid_on = bool(getattr(self, "_grid_on", False))
         n_grid = 0
         for i in order:
@@ -946,7 +950,7 @@ class HybridRetriever:
                 continue
             if xset and sec in xset:
                 continue
-            if inactive and pl.get("file") in inactive:
+            if pl.get("file") in inactive:
                 continue
             ff = getattr(self, "_files_filter", None)
             if ff and pl.get("file") not in ff:
