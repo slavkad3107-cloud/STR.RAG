@@ -3474,6 +3474,8 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     # считаем только текст ответа (как volumes._expert_field), «стало» — когда эксперт изменит его сейчас
     if "expert_fields" not in a and a.get("status") == "edited":
         a["expert_fields"] = ["answer"]
+    from ..output.source_review import missing_basis
+    needed_source = missing_basis(a, project)
     _before = {k: a.get(k) for k in _EDIT_FIELDS + ("attachments",)}
     for k in _EDIT_FIELDS:
         if k in fields:
@@ -3647,6 +3649,10 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
             warnings.append(f"пометки ответа не перепроверены после правки (сбой: {str(ex)[:120]}) — нажмите "
                             f"«🔎 Проверить размещение правок»")
     source_context.refresh(a)
+    # В неполном архиве единственным признаком утраченного выбора может
+    # остаться исходный ответ. Правка поля не заменяет сверку документа.
+    if needed_source and not a.get("sources") and not missing_basis(a, project):
+        a["basis_required"] = True
     if source_context.current_issues(a):
         a["status"] = "draft"
     from ..output.source_review import current_source_problems

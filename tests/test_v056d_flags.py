@@ -205,6 +205,15 @@ def _ve_ans():
             "shall_unverified": True, "missing_data": "", "attachments": [], "sources": [], "retrieved_sources": []}
 
 
+def _volume_warnings(row):
+    # В учебном расчёте оба списка пусты. Правки полей доступны, согласование
+    # отложено. Проверяем новые сообщения отдельно от прежних пометок томов.
+    assert row["status"] == "draft"
+    assert row["warnings"][-2].startswith("№70. Источник не выбран.")
+    assert row["warnings"][-1] == "Сохранён черновик. Проверьте пометки и примите ответ отдельно."
+    return row["warnings"][:-2]
+
+
 def test_t9_4_edit_volume_edits_expert(tmp_path, monkeypatch):
     from pmoos.pipeline.block1_answers import edit_answer, ready_state
     pp = _proj(tmp_path, monkeypatch, "Т9ve", _ve_ans())
@@ -214,7 +223,7 @@ def test_t9_4_edit_volume_edits_expert(tmp_path, monkeypatch):
     assert ve["6.2"]["edit_shall"].startswith("Расход асфальтобетона ПК 2 — 395 т")
     assert ve["6.2"]["edit_location"] == "Том 6.2, п. 3" and ve["6.1"]["edit_shall"].endswith("410 т.")   # частично
     assert "volume_edits.6.2.edit_shall" in r["expert_fields"] and "edit_shall" not in r["expert_fields"]
-    assert r["warnings"] == []
+    assert _volume_warnings(r) == []
     # число эксперта — не догадка ИИ; число ИИ в правке 6.1 — по-прежнему расчётное
     assert r["calc_numbers"] == ["410"] and r["shall_unverified"] is True
     saved = json.loads(pp["answers"].read_text(encoding="utf-8"))["answers"][0]
@@ -231,7 +240,7 @@ def test_t9_4_top_only_edit_warns(tmp_path, monkeypatch):
     from pmoos.pipeline.block1_answers import edit_answer
     _proj(tmp_path, monkeypatch, "Т9vw", _ve_ans())
     r = edit_answer("Т9vw", "70", {"edit_shall": "Расход асфальтобетона ПК 1 — 405 т.", "answer": "Расход асфальтобетона уточнён."})
-    assert r["warnings"] == ["у ответа правки по томам 6.1, 6.2 — верхнее «стало» в тома не идёт, правьте правки по томам"]
+    assert _volume_warnings(r) == ["у ответа правки по томам 6.1, 6.2 — верхнее «стало» в тома не идёт, правьте правки по томам"]
     assert r["volume_edits"]["6.1"]["edit_shall"].endswith("410 т.")      # правка по тому не тронута
     assert "410" in r["calc_numbers"]                                     # и её флаги остались
     # том не из адресатов ответа — правка не принимается, с предупреждением
@@ -275,7 +284,7 @@ def test_t9fix_4_stale_top_after_all_volume_edits(tmp_path, monkeypatch):
     # эксперт поправил только 6.1 — в 6.2 идёт правка ИИ: верхнее поле ещё проверяется, его «3.827» держит правку
     r1 = edit_answer("Т9st", "70", {"volume_edits": {"6.1": {"edit_shall": "Расход асфальтобетона ПК 1 — 402 т (смета)."}}})
     assert "3.827" in r1["calc_numbers"] and r1["shall_unverified"] is True and ready_state(r1)["incomplete"]
-    assert r1["warnings"] == [] and r1["edit_shall"].startswith("Протяжённость ПК 1")   # верх не «вслед»: не равен 6.1
+    assert _volume_warnings(r1) == [] and r1["edit_shall"].startswith("Протяжённость ПК 1")   # верх не «вслед»: не равен 6.1
     # эксперт поправил и 6.2 — всё, что уходит в тома, его; оставшееся верхнее «стало» ИИ флаги не держит
     r2 = edit_answer("Т9st", "70", {"volume_edits": {"6.2": {"edit_shall": "Расход асфальтобетона ПК 2 — 395 т (смета)."}}})
     assert V.stale_top(r2) and [t for t, _s, _f in V.checked_shalls(r2)] == ["6.1", "6.2"]
@@ -283,7 +292,7 @@ def test_t9fix_4_stale_top_after_all_volume_edits(tmp_path, monkeypatch):
     st = ready_state(r2)
     assert not st["incomplete"] and not st["prefix"] and not r2.get("answer_overclaims"), st
     assert r2["edit_shall"].startswith("Протяжённость ПК 1")                    # верхнее поле не переписано молча
-    assert r2["warnings"] == ["верхнее «стало» осталось текстом ИИ и в тома не идёт (в тома уходят ваши правки по "
+    assert _volume_warnings(r2) == ["верхнее «стало» осталось текстом ИИ и в тома не идёт (в тома уходят ваши правки по "
                               "томам) — сверьте его с правками по томам или очистите"]
     # заглушка в правке по тому ЭКСПЕРТА — по-прежнему причина (это то, что уходит в том)
     r3 = edit_answer("Т9st", "70", {"volume_edits": {"6.2": {"edit_shall": "Уровень шума ПК 2 — <значение, дБА>."}}})

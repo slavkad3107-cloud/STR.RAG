@@ -823,15 +823,12 @@ def api_answers(q, body):
         if citations and (extra := citations["issues"].get(str(a.get("number", "")))):
             a = dict(a, source_issues=[*extra, *(a.get("source_issues") or [])])
         review = card_review(a)
-        from pmoos.output.source_review import already_used, choices_summary
+        from pmoos.output.source_review import already_used, choices_summary, missing_basis
         srcs = [s for s in a.get("sources") or [] if isinstance(s, dict)]
         found = [s for s in a.get("retrieved_sources") or [] if isinstance(s, dict)]
-        unverified = False
-        if not srcs:
-            # ИИ не атрибутировал фрагменты — показываем найденные поиском,
-            # честно помечая, что они не подтверждены ответом
-            srcs = found[:4]
-            unverified = review.warning
+        # Карточка не выдаёт результаты поиска за выбранные источники.
+        absent = missing_basis(raw, q["project"])
+        unverified = not srcs and (review.warning or bool(absent))
         # «правка не завершена» и ПРИЧИНА — по одному правилу с сдаточными (Т9, п. 2: answers_table.ready_info →
         # block1_answers.ready_state); карточка показывает причину вместо устаревшего «ИИ написал «внесено»…»
         not_ready, why = review.incomplete, review.reason
@@ -845,9 +842,10 @@ def api_answers(q, body):
                "unsupported_refs": bool(a.get("unsupported_refs")),
                "low_support": bool(a.get("low_support")),
                "source_issues": review.issues,
+               "basis_missing": absent,
                "source_selection_failed": bool(a.get("source_selection_issues")),
                "sources_unverified": unverified,
-               "source_warning": review.warning,
+               "source_warning": review.warning or bool(absent),
                "was_verified": bool(a.get("was_verified")),
                "staff_request": staff_request(a),
                "diesel_request": diesel_request(a),
@@ -1992,7 +1990,7 @@ def api_decide(q, body):
             from pmoos.output.source_review import current_source_problems
             wanted = {str(n).strip() for n in requested}
             candidates = [a for a in data.get("answers", []) if str(a.get("number", "")) in wanted
-                          and a.get("status", "proposed") == "proposed" and a.get("sources")]
+                          and a.get("status", "proposed") == "proposed"]
             blocked = current_source_problems(project, candidates)
         for n in dict.fromkeys(str(x).strip() for x in requested):
             try:
@@ -2032,7 +2030,11 @@ def api_decide(q, body):
                 if n in blocked:
                     kept.append(n)
                     continue
-                if issues := current_issues(a):
+                from pmoos.output.source_review import missing_basis
+                issues = current_issues(a)
+                if not issues and (why := missing_basis(raw, project)):
+                    issues = [why]
+                if issues:
                     if bulk:
                         kept.append(n)
                         continue
@@ -2504,7 +2506,7 @@ def _corr_write_do(q, body):
         from pmoos.pipeline.block1_answers import load_answers, reverify_answers_locked
         approved = [a for a in load_answers(p).get("answers", []) if a.get("status") in ("accepted", "edited")]
         _require_volume_answers(approved)
-        require_current_sources(p, approved)
+        require_current_sources(p, approved, manual_plan=True)
         source_keys = _source_keys(srcs)
         rv = reverify_answers_locked(p)
         if rv.get("skipped"):

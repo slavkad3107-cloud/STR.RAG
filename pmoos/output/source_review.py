@@ -24,6 +24,53 @@ def _specialist_positions(answer):
             if isinstance(s, dict) and s.get("attribution") == "specialist"}
 
 
+def missing_basis(answer: dict, project: str = "") -> str:
+    """Первичные карточки хранили подборку отдельно от использованных цитат.
+
+    Самостоятельные старые записи и автономные примеры могут вообще
+    не иметь полей поиска. Пустая подборка в ведомости — другой случай.
+    """
+    sources = corpus._sources(answer)
+    if sources and all(isinstance(s, dict) and all(isinstance(v, str) and v.strip() for v in
+                       (s.get("file"), s.get("loc"), s.get("snippet") or s.get("text"))) for s in sources):
+        return ""
+    # Ранние самостоятельные правки томов записывались с sources=[],
+    # без поиска, сведений об ИИ и базы. Отдельная пара для памяти
+    # тоже не является результатом поиска. Их прежний порядок сохраняем.
+    ai = answer.get("ai_text")
+    linked = ("retrieved_sources" in answer or "source_selection_issues" in answer
+              or answer.get("sources_unverified") or answer.get("low_support")
+              or answer.get("ai_model") or answer.get("basis_required")
+              or (isinstance(ai, dict) and ai.get("answer") and not answer.get("user_answer"))
+              or answer.get("category") == "Правка по источникам"
+              or answer.get("manual_start") and any(answer.get(k) for k in (
+                  "edit_shall", "volume_edits", "correction", "user_answer")))
+    if sources:
+        if linked:
+            return ("Неполная ссылка. Проверьте документ, место и текст каждой выбранной выдержки. "
+                    "До проверки сохраните ответ в черновике.")
+        return ""
+    if not linked:
+        # Реестр выбранных томов и список присланных приложений бывают и у
+        # самостоятельной правки без поиска. Следы корпуса указывают на базу.
+        # При переносе могла потеряться вся подборка. Ручная правка поверх
+        # сохранённого текста в базе не восстанавливает выбранную ссылку.
+        prior = (isinstance(ai, dict) and any(ai.values())) or answer.get("ai_shall")
+        if not project or ("sources" not in answer and not prior):
+            return ""
+        try:
+            root = corpus._root(project)
+            if not any(corpus._ordinary(root / k) for k in (corpus._CACHE, corpus._SIGS)):
+                return ""
+        except (OSError, ValueError, RuntimeError):
+            return "Не удалось проверить наличие базы. Проверьте проект и его документы."
+    if answer.get("retrieved_sources"):
+        return ("Источник не выбран. Найденные фрагменты не подтверждают ответ автоматически. "
+                "Сверьте документ, страницу и смысл выдержки, затем добавьте подходящую ссылку.")
+    return ("Источник не выбран. Найдите основание в документах проекта. Если сведений нет, "
+            "сохраните черновик и укажите, какие данные нужны.")
+
+
 def _indexed(project, rows):
     """У старой самостоятельной ведомости может вообще не быть поисковой базы."""
     from ..paths import check_directory, data_root, project_slug
@@ -71,7 +118,7 @@ def citation_report(project, answers):
     return report
 
 
-def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]:
+def current_source_problems(project: str, answers: list[dict], *, manual_plan=False) -> dict[str, str]:
     """Сверить все выбранные выдержки за один проход. Отказ относится к своему номеру."""
     from ..pipeline.source_context import current_issues
     from ..pipeline.source_scope import has_segment
@@ -103,6 +150,11 @@ def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]
         if number in blocked:
             prefix = "Не удалось проверить изменённые ссылки. " if "source_history" in answer else ""
             problems[number] = f"№{number}. {prefix}{blocked[number]}"
+            continue
+        # Для прежних решений без выбора допускается лишь ручное задание
+        # в рабочей копии. Внести этот текст планировщик не может.
+        if not manual_plan and (why := missing_basis(answer, project)):
+            problems[number] = f"№{number}. {why}"
             continue
         explicit = indexed or has_segment(answer) or bool(answer.get("destination_choice"))
         if "source_history" not in answer and not _specialist_positions(answer):
@@ -141,11 +193,11 @@ def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]
     return problems
 
 
-def require_current_sources(project: str, answers: list[dict]) -> None:
+def require_current_sources(project: str, answers: list[dict], *, manual_plan=False) -> None:
     """Вызывающий выбирает согласуемые строки. Наличие иных ссылок с замечаниями
     не отменяет прежний порядок их отдельного рассмотрения специалистом.
     """
-    problems = current_source_problems(project, answers)
+    problems = current_source_problems(project, answers, manual_plan=manual_plan)
     if problems:
         raise ValueError(next(iter(problems.values())))
 

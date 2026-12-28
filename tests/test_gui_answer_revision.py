@@ -166,10 +166,12 @@ def test_leaf_checks_index_and_refuses_substituted_file(monkeypatch):
 def test_no_source_is_not_clean_and_manual_acceptance_keeps_warning():
     save(row(sources=[], retrieved_sources=[SRC], low_support=True, sources_unverified=True))
     a = card()
-    assert a["review_flags"] and a["sources_unverified"] and a["sources"][0]["file"] == SRC["file"]
+    assert a["review_flags"] and a["sources_unverified"] and not a["sources"]
+    assert a["found_sources"][0]["file"] == SRC["file"] and a["basis_missing"]
     assert decision(a["revision"], bulk=True)["count"] == 0
-    assert decision(a["revision"], confirm_flags=True)["count"] == 1
-    assert card()["review_flags"]
+    with pytest.raises(ValueError, match="Источник не выбран"):
+        decision(a["revision"], confirm_flags=True)
+    assert card()["review_flags"] and card()["status"] == "proposed"
     save(row(sources=[SRC] * 8, low_support=True))
     a = card()
     assert a["source_warning"] and not a["sources_unverified"] and len(a["sources"]) == 8

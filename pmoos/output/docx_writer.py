@@ -2533,7 +2533,7 @@ def _check_destination_section(e: dict, ix: "_Index") -> None:
             return
 
 
-def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[list[dict], "_Index"]:
+def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: str = "") -> tuple[list[dict], "_Index"]:
     """ПЛАН правок для одного тома: где и что менять. Общий для preview и записи.
     Элемент: {number, mode: replace|insert|manual|skip, idx, k, score,
     par_text, shall, location, is_table}.
@@ -2546,7 +2546,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         if re.match(r"^\s*(?:продолжение\s+)?табл(?:ица|ицы|\.)\s*", paragraph, re.I):
             local_captions.update("таблица " + n for n in table_labels(paragraph.splitlines()[0]))
     own_pk = _own_pk(vol_token)
-    used: set[int] = set()
+    occupied: set[int] = set()
     plan: list[dict] = []
     insert_on = INSERT_UNDER_HEADING
     if not insert_on:
@@ -2555,8 +2555,19 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             insert_on = bool(load_config().get("corrections.insert_under_heading", False))
         except Exception:  # noqa: BLE001
             insert_on = False
+    from .source_review import missing_basis
+    unconfirmed = {}
     for a in answers:
         num = a.get("number", "?")
+        if why := missing_basis(a, project):
+            unconfirmed[num] = why
+        # Сохраняем подсказки для ручной проверки, но не бронируем абзацы
+        # такой строкой. Порядок карточек не должен менять результат соседа.
+        used = set() if why else occupied
+        if why and a.get("sources"):
+            # Повреждённые ссылки оставляем в исходной карточке для сверки.
+            # Они не дают ни места, ни текста для обоснования правки.
+            a = dict(a, sources=[])
         # ДЕКОДИРУЕМ поля ответа: ИИ мог скопировать «ɢɧɬɟɧɫɢɜɧɨɫɬɶ» из индекса,
         # собранного до фикса кодировки, — иначе мусор уехал бы в том (05.08)
         manual = set(a.get("expert_fields") or [])
@@ -3303,15 +3314,28 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             e["_own"] = sorted(own)
     for e in plan:
         _struct_to_hint(e, demote=True)       # v0.62 (A-03/A-04): до отметок эксперта — по ним строка может встать
-    _more_reasons(plan, ix, own_pk, used)
-    _mark_related(plan, ix)
-    _force_rows(plan, ix, own_pk, used)
+    _more_reasons(plan, ix, own_pk, occupied)
+    eligible = [e for e in plan if e["number"] not in unconfirmed]
+    _mark_related(eligible, ix)
+    _force_rows(eligible, ix, own_pk, occupied)
     for e in plan:
+        # Из прежней отметки берём диагностику (в частности, неподтверждённые
+        # реквизиты), но не разрешение занять абзац или заменить текст.
+        if e["number"] in unconfirmed and e.get("force"):
+            _force_rows([e], ix, own_pk, set())
         _check_destination_section(e, ix)
         _check_manual_destination(e, ix)
         _check_table_room(e, ix)
         if e.get("_formula_problem") and e["mode"] != "manual":
             e.update(mode="manual", forced=False, hint="", extra=[], idx=-1, k=0)
+        # Сначала собираем все прежние причины, включая неподтверждённые
+        # реквизиты. Старая отметка и совпадение «Было» не доказывают «Стало».
+        if why := unconfirmed.get(e["number"]):
+            e.update(mode="manual", idx=-1, k=0, extra=[], place_accepted=False,
+                     force_failed=bool(e.get("force_failed") or e.get("force") or e.get("forced")),
+                     forced=False, force=False, suspect=True, candidate_blocked=why,
+                     hint=" ".join(filter(None, (e.get("hint"), why))))
+            e.pop("candidate", None)
         if e["mode"] == "replace":
             _prepare_replacement(ix, e)
         lw = (e.get("loc_why") or "").split(" — в том автоматически")[0]
@@ -8251,13 +8275,15 @@ def _plan_for(src, mine: list[dict], *, fresh: bool = False):
             for old in [k for k in _PLAN_CACHE if k[0] == str(src)]:
                 _PLAN_CACHE.pop(old, None)
     else:
-        key = (str(src), _file_key(src), _answers_key(mine), _pk_mode_key(), _PLAN_PROJECT.get("name"))
+        from .source_review import missing_basis
+        basis = tuple(missing_basis(a, project) for a in mine)
+        key = (str(src), _file_key(src), _answers_key(mine), _pk_mode_key(), project, basis)
         with _PLAN_CACHE_LOCK:
             hit = _PLAN_CACHE.get(key)
             if hit and _t.time() - hit[3] < _PLAN_TTL:
                 return hit[0], hit[1], hit[2]
     doc = Document(str(src))
-    plan, ix = plan_corrections(doc, mine, _src_volume_token(Path(src)))      # Т13, п.1: ПК тома
+    plan, ix = plan_corrections(doc, mine, _src_volume_token(Path(src)), project=project)      # Т13, п.1: ПК тома
     # держим не больше 3 томов (по 30 МБ каждый)
     if not fresh:
         with _PLAN_CACHE_LOCK:
@@ -8777,7 +8803,7 @@ def write_corrected_volumes(project: str, sources: list, *,
         raise RuntimeError("За время проверки изменились ответы. Повторите запись после проверки.")
     approved = [a for a in data.get("answers", []) if a.get("status") in ("accepted", "edited")]
     _require_volume_answers(approved)
-    require_current_sources(project, approved)
+    require_current_sources(project, approved, manual_plan=True)
     # Сервер перепроверяет ответы перед вызовом. За время сборки (на крупных томах — минуты)
     # эксперт может снять подтверждение или исправить текст в другой вкладке.
     with TemporaryDirectory(prefix=".corr-", dir=dest) as tmp:
@@ -8821,7 +8847,15 @@ def write_corrected_volumes(project: str, sources: list, *,
                 raise RuntimeError("За время формирования изменились исходные тома или решения по замечаниям. "
                                    "Новые файлы не записаны. Проверьте размещение и сформируйте раздел заново.")
             # Файлы индекса могут смениться без изменений в answers.json и в томах.
-            require_current_sources(project, approved)
+            require_current_sources(project, approved, manual_plan=True)
+            # Убеждаемся, что для строк без выбора действительно остались
+            # только ручные задания. За время сборки база могла появиться.
+            from .source_review import missing_basis
+            applied = {str(r["number"]) for v in report["volumes"] for r in v.get("rows", [])
+                       if r.get("mode") in ("replace", "insert")}
+            for a in approved:
+                if str(a.get("number")) in applied and (why := missing_basis(a, project)):
+                    raise RuntimeError(f"№{a['number']}. {why} Новые файлы не записаны. Повторите проверку.")
             previous = last_report(project)
             if not _publish_volumes(dest, publish, report, previous, project, failed):
                 _LAST_WRITTEN[project] = dict(previous, report_error=report["report_error"])

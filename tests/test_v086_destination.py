@@ -135,6 +135,13 @@ def test_verify_every_reviewed_document(books, change, when):
 def test_placement_bound_to_actual_preview(books, delta):
     c = books
     directory = server._corr_dir(c.project)
+    # Для положительного сценария помимо места нужна действительная цитата.
+    # При неверных параметрах запрос должен отклоняться и с такой цитатой.
+    data = block.load_answers(c.project)
+    data["answers"][0]["sources"] = [c.source]
+    data["answers"][0]["volume_edits"]["6.1"]["edit_shall"] = c.source["snippet"]
+    block._save(c.project, data)
+    c.before = c.path.read_bytes()
     (directory/"Том 6.1.docx").write_bytes(b"edition 1")
     c.q = request(c)
     candidate = dict(mode="replace", text="Точный текст найденного в томе абзаца.")
