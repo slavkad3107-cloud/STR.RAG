@@ -6566,6 +6566,45 @@ function uprReconciliation(lines, issues) {
        <div style="white-space:pre-line">${esc(lines.slice(1).join("\n"))}</div></details>`:""}
   </section>`;
 }
+function uprTraffic(lines,groups){
+  if(!Array.isArray(lines)||!lines.length)return "";
+  const rows=Array.isArray(groups)?groups:[];
+  const num=x=>esc(String(x).replace(".",","));
+  const diff=(a,b)=>a!==b?' style="background:#fff0d4;color:#783609;font-weight:600"':"";
+  const vehicles=["Легковые","Легковые дизельные","Грузовые карбюраторные до 3 т","Грузовые карбюраторные от 3 т",
+    "Автобусы карбюраторные","Грузовые дизельные","Автобусы дизельные","Грузовые газобаллонные"];
+  const notices=lines.filter(x=>x.startsWith("Сверка не выполнена."));
+  const summary=rows.map(g=>`<tr>
+    <td>${esc(g.volume)} · №${esc(g.source)}</td>
+    <td>${esc(g.page)}</td><td${diff(g.pk,g.book_pk)}>${esc(g.pk)} / ${esc(g.book_pk)}</td>
+    <td${diff(g.year,g.period)}>${esc(g.year)}</td>
+    <td${diff(g.year,g.period)}>${esc(g.period)}</td>
+    <td>${esc(g.parameter_page)}</td><td>${esc(g.same_codes)} из ${esc(g.matches)}</td>
+    <td>${g.notes.map(esc).join("<br>")||"Различий в проверенных графах нет"}</td></tr>`).join("");
+  const values=rows.map(g=>`<details style="margin-top:7px">
+    <summary>Том ${esc(g.volume)} · PDF ${esc(g.page)} · ${esc(g.year)} г. в 3.2 · числа из отчёта за ${esc(g.period)} г.</summary>
+    <p>${esc(g.file)} · ${esc(g.stamp)} · ${esc(g.city)} ${esc(g.year)} · длина перегона ${num(g.length)} м</p>
+    <p>3.2 — ${esc(g.road)}. 4.3 — предприятие №${esc(g.company_number)} «${esc(g.company)}», ${esc(g.region)}, ${esc(g.district)}.</p>
+    <p>Движение вправо / влево по расчётному листу. ${g.flow.map((a,i)=>`${vehicles[i]} — ${esc(a[0])} / ${esc(a[1])}`).join(" · ")}</p>
+    <p>ВИД ${esc(g.view)} · ВР ${esc(g.variant)} · отметка учёта «${esc(g.sign)}» · площадка/цех ${esc(g.site)}/${esc(g.shop)}.
+    Заголовки отчётов на PDF ${esc(g.title_page)} и ${esc(g.annual_title)}.</p>
+    <div style="overflow:auto"><table style="min-width:685px;font-variant-numeric:tabular-nums">
+      <thead><tr><th>Вещество в 3.2</th><th>Код 3.2</th><th>Код 4.3</th><th>г/с</th><th>т/г</th><th>Лето · PDF</th><th>Среднегодовой · PDF</th></tr></thead>
+      <tbody>${g.rows.map(v=>`<tr><td>${esc(v.substance)}</td><td${diff(v.code,v.report_code)}>${esc(v.code)}</td>
+        <td${diff(v.code,v.report_code)}>${esc(v.report_code)}</td><td>${num(v.rate)}</td><td>${num(v.mass)}</td>
+        <td>${esc(v.summer_page)}</td><td>${esc(v.annual_page)}</td></tr>`).join("")}</tbody>
+    </table></div>
+    <p>В таблице показаны совпавшие значения. ${Object.entries(g.alternatives).map(([year,n])=>
+      `С отчётом за ${esc(year)} год совпало ${esc(n)} из ${esc(g.matches)} пар.`).join(" ")}</p></details>`).join("");
+  return `<section class="nextAction" id="uprTraffic" style="overflow-wrap:anywhere;white-space:normal">
+    <b>Расчёты 3.2 и отчёты эксплуатации 4.3</b><p>${esc(lines[0])}</p>
+    ${rows.length?`<p>${esc(lines[1])}</p><div style="overflow:auto"><table style="min-width:725px">
+      <thead><tr><th>Том · ИЗА</th><th>3.2 · PDF</th><th>ПК в 3.2 / титул</th><th>Год в 3.2</th><th>Год по числам</th>
+      <th>4.3 · PDF</th><th>Совпали коды</th><th>Что проверить</th></tr></thead><tbody>${summary}</tbody></table></div>`:""}
+    ${notices.length?`<p class="warn">Не проверено томов — ${notices.length}. См. подробности задания.</p>`:""}
+    ${values}<details style="margin-top:9px"><summary>Подробности задания по автодороге</summary>
+    <div style="white-space:pre-line">${esc(lines.join("\n"))}</div></details></section>`;
+}
 async function doExport2() {
   const b = $("uprBtn"), m = $("uprMsg");
   if (b) { b.disabled = true; b.textContent = "⏳ Формирую выгрузку… (до минуты)"; }
@@ -6578,6 +6617,7 @@ async function doExport2() {
     if (m) m.innerHTML = (review.length?`<section class="nextAction" role="status"><b>Перенос из расчётных листов в УПРЗА</b>
       <div style="white-space:pre-line;overflow-wrap:anywhere">${esc(review.join("\n"))}</div></section>`:"") +
       uprReconciliation(paths.reconciliation, r.reconciliation_issues) +
+      uprTraffic(paths.traffic,r.traffic_rows) +
       `Подготовлено файлов — ${files.length}. ` + files.map(([k, v]) => esc(v.split(/[\\/]/).pop())).join(", ") +
       (busy.length ? `<div class="warn">⚠ Были открыты в другой программе (Excel) и записаны под новым именем: ${busy.map(x => esc(String(x).split(/[\\/]/).pop())).join(", ")}</div>` : "");
     toast([review[0],paths.reconciliation?.[0]].filter(Boolean).join(" ")||"Выгрузка для УПРЗА готова.");

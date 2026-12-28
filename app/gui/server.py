@@ -1946,8 +1946,9 @@ def _export_do(q, body):
         from pmoos.output.uprza_export import build_uprza_export
         result = build_uprza_export(p)
         issues = result.pop("reconciliation_issues", [])
+        traffic = result.pop("traffic_rows", [])
         return {"paths": {k: ([str(x) for x in v] if isinstance(v, (list, tuple)) else str(v))
-                          for k, v in result.items()}, "reconciliation_issues": issues}
+                          for k, v in result.items()}, "reconciliation_issues": issues, "traffic_rows": traffic}
     else:
         raise ValueError(f"неизвестная выгрузка: {kind}")
     return {"path": str(f(p))}
