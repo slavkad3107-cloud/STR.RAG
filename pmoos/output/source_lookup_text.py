@@ -170,7 +170,8 @@ def _proposal(document, name, cid, quote, pl) -> dict | None:
     return None
 
 
-def text_lookup(project: str, context: tuple, query: str, target_files: Iterable[str] = ()) -> list[dict]:
+def text_lookup(project: str, context: tuple, query: str, target_files: Iterable[str] = (), *,
+                priority=None) -> list[dict]:
     """До 12 самостоятельных проверенных вариантов. Не изменяет карточку или корпус."""
     phrase, words = _query(query)
     pair = source_quantities.parse(query)
@@ -199,7 +200,13 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
     seen = {}
     results = []
     emission_rows = {}
-    for score, name, cid, quote, pl in sorted(ranked, key=lambda x: x[:4]):
+    def order(row):
+        score, name, cid, quote, _ = row
+        # Целая строка и точное совпадение важнее близости слов.
+        # Внутри группы ставим нужный комплекс выше до отсечения выдачи.
+        return score[0], priority(name) if priority else 0, score[1:], name, cid, quote
+
+    for score, name, cid, quote, pl in sorted(ranked, key=order):
         # Несколько близких наборов ключей могут дать вложенные окна одного адреса.
         windows = seen.setdefault((name, cid), [])
         if any(quote in old or old in quote for old in windows):

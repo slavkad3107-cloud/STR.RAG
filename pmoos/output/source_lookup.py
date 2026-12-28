@@ -8,6 +8,7 @@ from threading import Lock
 from time import monotonic
 
 from . import issue_sources as corpus, source_letter_lookup as letters, source_review
+from . import source_complex
 from .common import final_answer_text
 from ..pipeline.source_scope import targets as _targets, reason
 from ..versioning.versions import inactive_files
@@ -73,9 +74,17 @@ def search(answer: dict, body: dict) -> dict:
     if mode == "letters" and not pairs:
         raise ValueError("В ответе и правках не найдены пары номера и даты письма. Попробуйте поиск по тексту.")
     project = body["project"]
-    index = corpus._read_json(corpus._root(project) / "index_state.json")
+    root = corpus._root(project)
+    initial = source_complex.state(root) if mode == "text" else None
+    index = corpus._read_json(root / "index_state.json")
     context = corpus._index(project, index, inactive_files(project))
     targets = _targets(answer, context[1])
+    scope = source_complex.Scope({})
+    files = ()
+    if mode == "text":
+        files = source_complex.originals(root, targets)
+        scope = source_complex.scope(project, answer, context, targets, initial[0])
+    prioritized = bool(scope.pk and body.get("original_order") is not True)
     groups = {name: rows for name, rows in context[2].items() if (name in targets) == (mode == "target")}
     selection = (*context[:2], groups, *context[3:])
     missing = []
@@ -90,7 +99,9 @@ def search(answer: dict, body: dict) -> dict:
             # Порядок файлов, регистрацию и подписи исходного индекса сохраняем.
             if not targets:
                 raise ValueError("Исправляемый том не найден в индексе. Проверьте назначение тома и его загрузку.")
-        options = text_lookup(project, selection, query.strip())
+        options = text_lookup(project, selection, query.strip(), priority=scope.rank if prioritized else None)
+    if initial is not None:
+        source_complex.check(root, initial, files)
     result = []
     for source in options[:12]:
         if (source["file"] in targets) != (mode == "target"):
@@ -99,24 +110,37 @@ def search(answer: dict, body: dict) -> dict:
         with _lock:
             now = monotonic()
             _prune(now)
-            _cache[key] = (now + _TTL, _scope(body), position, deepcopy(source), mode)
+            _cache[key] = (now + _TTL, _scope(body), position, deepcopy(source), mode, initial, files)
             while len(_cache) > _LIMIT:
                 _cache.popitem(last=False)
         result.append(dict(key=key, ordinal=position, used=source_review.already_used(answer, source),
                            warning=reason(answer, source, preliminary=True) if mode != "target" else "",
                            file=source["file"], loc=source["loc"], snippet=source["snippet"]))
         if mode != "letters":
+            kind, note_pk = scope.describe(source["file"])
+            if note_pk:
+                result[-1].update(pk_status=kind, pk_note=note_pk)
             from .source_quantities import notice
             if hint := notice(query, source["snippet"]):
                 result[-1]["quantity_note"] = hint
             from .source_emissions import note
             if hint := note(groups[source["file"]], source, answer, query):
                 result[-1]["emission_note"] = hint
-    return dict(items=result, missing=missing, excluded=len(targets), preview_only=mode == "target")
+    data = dict(items=result, missing=missing, excluded=len(targets), preview_only=mode == "target")
+    if scope.status:
+        info = scope.status
+        if scope.pk:
+            info += (" При равной точности выше документы этого комплекса." if prioritized
+                     else " Порядок без приоритета комплекса.")
+            if result and not any(r.get("pk_status") == "same" for r in result):
+                info += " Среди показанных нет подтверждённого совпадения комплекса."
+        data.update(pk_summary=info, pk_available=bool(scope.pk), pk_prioritized=prioritized)
+    if initial is not None:
+        source_complex.check(root, initial, files)
+    return data
 
 
-def candidate(answer: dict, body: dict, ordinal: int) -> tuple[dict, str]:
-    """Временный результат для штатного просмотра и применения через source_review."""
+def _hit(body, ordinal):
     key = body.get("lookup")
     if not isinstance(key, str) or type(ordinal) is not int:
         raise ValueError(_EXPIRED)
@@ -125,6 +149,19 @@ def candidate(answer: dict, body: dict, ordinal: int) -> tuple[dict, str]:
         hit = _cache.get(key)
     if not hit or hit[1] != _scope(body) or ordinal != hit[2]:
         raise ValueError(_EXPIRED)
+    if hit[5] is not None:
+        source_complex.check(corpus._root(body["project"]), hit[5], hit[6])
+    return hit
+
+
+def recheck(body, ordinal):
+    if "lookup" in body:
+        _hit(body, ordinal)
+
+
+def candidate(answer: dict, body: dict, ordinal: int) -> tuple[dict, str]:
+    """Временный результат для штатного просмотра и применения через source_review."""
+    hit = _hit(body, ordinal)
     rows = _found(answer)
     if len(rows) != ordinal:
         raise ValueError(_EXPIRED)

@@ -1526,6 +1526,7 @@ def api_source_review(q, body):
                 item["key"] = ""
         with _ANSWERS_LOCK:
             _citation_card(body)
+            source_lookup.recheck(body, ordinal)
         return view
     with (_single("corr_write", project, "Идёт запись томов. Дождитесь окончания."),
           _corr_file_lock(project), _ANSWERS_LOCK):
@@ -1550,6 +1551,7 @@ def api_source_review(q, body):
         _citation_card(body)
         source_review.apply(answer, body, view, choices)
         if "lookup" in body:
+            source_lookup.recheck(body, ordinal)
             if stamp != source_lookup.selection_stamp(project, hit):
                 raise ValueError(source_review.STALE)
         _save(project, data)
@@ -1592,6 +1594,7 @@ def api_source_page(q, raw):
                                    mass=review == "mass", tkr=review == "tkr")
     with _ANSWERS_LOCK:
         _citation_card(q)
+        source_lookup.recheck(q, ordinal)
     return result
 
 
