@@ -27,7 +27,9 @@ from typing import Any
 from uuid import uuid4
 
 from ..core.filelock import file_lock
+from ..file_revision import file_revision
 from ..paths import data_root
+from . import current as _current
 
 _STOP = {
     "и", "в", "во", "на", "по", "с", "со", "к", "о", "об", "от", "до", "за", "для",
@@ -59,9 +61,8 @@ _RECORDS_CACHE: dict[str, Any] = {"sig": object(), "records": [], "tokens": []}
 
 def _file_sig(p: Path):
     try:
-        st = p.stat()
-        return (str(p), st.st_ino, st.st_mtime_ns, st.st_size)
-    except OSError:
+        return file_revision(p)
+    except FileNotFoundError:
         return None
 
 
@@ -86,21 +87,97 @@ def _read_raw(*, strict=False) -> list[dict]:
     return out
 
 
-def _snapshot() -> dict:
-    """История для сверки решений и пригодные примеры для обоих видов поиска.
-
-    Фильтруем один раз при чтении очередной редакции, до расчёта эмбеддингов.
-    При этом старый файл не переписываем и не снимаем ручные отзывы.
-    """
+def _history() -> dict:
+    """История и заготовки, без чтения проектов под общим замком."""
     p = _store_path()
     with _RECORDS_LOCK:
         sig = _file_sig(p)
         if _RECORDS_CACHE["sig"] != sig:
             history = _read_raw()
-            records = [_example(r) for r in history if _active(r)]
-            tokens = [_tokens(r.get("remark", "")) for r in records]
-            _RECORDS_CACHE.update(sig=sig, history=history, records=records, tokens=tokens)
+            grouped = defaultdict(list)
+            pairs = []
+            revoked = {(r.get("project"), str(r.get("number", ""))) for r in history
+                       if r.get("retracted") and isinstance(r.get("project"), str)}
+            for r in history:
+                project = r.get("project", "")
+                if not isinstance(project, str) or (project, str(r.get("number", ""))) in revoked:
+                    continue
+                try:
+                    if not _active(r):
+                        continue
+                    pair = (_example(r), _tokens(r.get("remark", "")))
+                except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+                    continue
+                if _current.requires_review(r):
+                    grouped[project].append(len(pairs))
+                pairs.append(pair)
+            _RECORDS_CACHE.update(sig=sig, history=history, pairs=pairs, grouped=grouped,
+                                  hidden=None, checks={}, records=[], tokens=[])
         return _RECORDS_CACHE.copy()
+
+
+def _snapshot() -> dict:
+    """Фильтр до обоих поисков. Неизменные проекты не разбираем повторно."""
+    state = _history()
+    pairs = state["pairs"]
+    hidden, checks = set(), {}
+    for project, indices in state["grouped"].items():
+        review = _current.review(project)
+        last = state["checks"].get(project)
+        if last and last[0] is review:
+            excluded = last[1]
+        else:
+            excluded = {i for i in indices if not _eligible(pairs[i][0], review)}
+        checks[project] = review, excluded
+        hidden.update(excluded)
+    with _RECORDS_LOCK:
+        if (pairs is not _RECORDS_CACHE["pairs"] or state["sig"] != _RECORDS_CACHE["sig"]
+                or state["sig"] != _file_sig(_store_path())):
+            return dict(records=[], tokens=[])
+        _RECORDS_CACHE["checks"] = checks
+        if hidden != _RECORDS_CACHE["hidden"]:
+            visible = [pair for i, pair in enumerate(pairs) if i not in hidden]
+            _RECORDS_CACHE.update(hidden=hidden, records=[p[0] for p in visible],
+                                  tokens=[p[1] for p in visible])
+            _VEC_CACHE["sig"] = object()
+        return _RECORDS_CACHE.copy()
+
+
+def _eligible(row, review):
+    return review.accepts(row) if review is not None else _current.legacy_pair(row)
+
+
+def _confirmed(hits, records=None, *, retry=True):
+    """После долгого ранжирования ещё раз проверяем только отобранные объекты."""
+    if not hits:
+        return []
+    with _RECORDS_LOCK:
+        visible = _RECORDS_CACHE["records"]
+        sig = _RECORDS_CACHE["sig"]
+    if (records is not None and records is not visible) or sig != _file_sig(_store_path()):
+        # Отзыв одной записи мог произойти уже после сортировки. Даём шанс
+        # остальным выбранным примерам, не повторяя расчёт сходства.
+        if not retry:
+            return []
+        _load_cached()
+        return _confirmed(hits, retry=False)
+    result, checks = [], {}
+    for row in hits:
+        if records is None and {k: v for k, v in row.items() if k != "score"} not in visible:
+            continue
+        if _current.requires_review(row):
+            project = row.get("project", "")
+            if project not in checks:
+                checks[project] = _current.review(project)
+            if not _eligible(row, checks[project]):
+                continue
+        result.append(row)
+    changed = {p for p, state in checks.items() if not _current.unchanged(p, state)}
+    if changed:
+        result = [r for r in result if r.get("project") not in changed or not _current.requires_review(r)]
+    if _file_sig(_store_path()) == sig:
+        return result
+    return _confirmed(result, retry=False) if retry else []
 
 
 def _load_cached() -> tuple[list[dict], list[set]]:
@@ -176,7 +253,8 @@ def _semantic_similar(remark_text: str, *, k: int, exclude_project: str | None,
         out.append(rr)
     # Решение могло измениться во время расчёта или сортировки.
     # В этом случае лексический поиск получит новую редакцию.
-    return out if _load_cached()[0] is records else None
+    confirmed = _confirmed(out, records)
+    return confirmed if len(confirmed) == len(out) else None
 
 
 def example_ready(row: dict) -> bool:
@@ -220,7 +298,9 @@ def _active(record: dict) -> bool:
 
 def _example(record: dict) -> dict:
     from ..output.common import final_answer_text
-    return dict(record, answer=final_answer_text(record))
+    result = dict(record, answer=final_answer_text(record))
+    result.pop("score", None)  # Рейтинг выдачи не относится к сохранённому решению.
+    return result
 
 
 def kb_size() -> int:
@@ -260,6 +340,7 @@ def _from_answer(a: dict) -> dict:
                section=first.get("section", ""))
     if _usable(a):
         row["checked_text"] = _reviewed_text(row)
+        row["decision_basis"] = _current.basis(a)
     return row
 
 
@@ -271,7 +352,7 @@ def _by_number(project, records):
     return grouped
 
 
-def _update(project, items, *, decisions=None, add=True):
+def _update(project, items, *, decisions=None, add=True, require_saved=False):
     """При синхронизации невошедшие в items номера из decisions остаются в истории.
     Только проверенное решение вправе снять приостановку, в том числе после перезапуска.
     """
@@ -288,10 +369,32 @@ def _update(project, items, *, decisions=None, add=True):
             prepared[number] = dict(remark=remark, answer=answer,
                                     correction=it.get("correction", ""), section=it.get("section", ""),
                                     checked_text=_reviewed_text(dict(it, answer=answer)))
+            if "decision_basis" in it:
+                prepared[number]["decision_basis"] = it["decision_basis"]
+            elif "sources" in it:
+                prepared[number]["decision_basis"] = _current.basis(it)
     if not prepared and not decisions:
         return 0
     now = datetime.now().isoformat(timespec="seconds")
     with _write_lock():
+        # Повторный вызов после сохранения мог прийти уже от другого снимка.
+        # Ручные пары без файла решений остаются автономными.
+        review = _current.review(project) if project else None
+        if require_saved and review is None:
+            return 0
+        for number, row in list(prepared.items()):
+            if review is None:
+                if decisions is None or add:
+                    row.pop("decision_basis", None)
+                    row["standalone"] = True
+                continue
+            actual = review.allowed.get(number)
+            if not actual or not actual.matches(dict(row, number=number)):
+                del prepared[number]
+                continue
+            row.update(decision_basis=actual.basis, books=actual.books)
+        if not prepared and not decisions:
+            return 0
         records = _read_raw(strict=True)
         changed = learned = 0
         for number, matches in _by_number(project, records).items():
@@ -301,18 +404,34 @@ def _update(project, items, *, decisions=None, add=True):
             # В старой памяти после одновременных записей бывают дубли.
             # Не удаляем историю и не обходим ручной отзыв через другую копию.
             r = next((entry for entry in matches if entry.get("retracted")), matches[0])
+            if row is None and review and any(review.accepts(entry) for entry in matches):
+                # Событие об отказе или старая сверка пришли после нового решения.
+                continue
+            if (row and (decisions is None or not add) and r.get("books") and row.get("books")
+                    and r["books"] != row["books"] and r.get("decision_basis") == row.get("decision_basis")):
+                # Тот же выбор цитаты не доказывает проверку нового файла.
+                # Его можно связать заново только явным обучением по действующим ответам.
+                continue
+            if row is not None and review is None and decisions is not None and not add:
+                # Сверка после исчезновения файла не превращает старый проект в ручную пару.
+                if not (r.get("standalone") or _current.legacy_pair(r)):
+                    continue
+                row.pop("decision_basis", None)
+                row["standalone"] = True
             for entry in matches:
                 if (row is None or entry is not r) and not entry.get("suspended"):
                     entry.update(suspended=True, suspended_ts=now)
                     changed += 1
             if row is None:
                 continue
+            if row.get("standalone") and _current.requires_review(r) and not _current.legacy_pair(r):
+                continue
             if decisions is None:
                 # Поздняя запись старого снимка не должна отменять более новое решение.
                 if r.get("suspended"):
                     continue
                 if r.get("retracted"):
-                    if r.get("answer") == row["answer"]:
+                    if r.get("answer") == row["answer"] or not row.get("standalone"):
                         continue
                     # Прежний порядок ручного внесения исправленного текста.
                     r.pop("retracted", None)
@@ -321,6 +440,7 @@ def _update(project, items, *, decisions=None, add=True):
                 continue
             r.pop("suspended", None)
             r.pop("suspended_ts", None)
+            r.pop("standalone", None)
             r.update(row, ts=now)
             changed += 1
             learned += int(_active(r))
@@ -344,7 +464,8 @@ def record_one(*, remark: str, answer: str, correction: str = "", section: str =
         item = _from_answer(decision)
         if (str(item["number"]) == str(number) and str(item["remark"]).strip() == remark.strip()
                 and item["correction"] == correction):
-            return bool(record_many(project, [dict(item, section=section)]))
+            return bool(_update(project, [dict(item, section=section)], require_saved=True))
+        return False
     return bool(record_many(project, [dict(number=number, remark=remark, answer=answer,
                                            correction=correction, section=section)]))
 
@@ -365,7 +486,7 @@ def sync_decisions(project: str, previous: list[dict], current: list[dict]) -> i
     from ..pipeline.volumes import checks_failed
 
     with _write_lock():
-        existing = _by_number(project, _snapshot()["history"])
+        existing = _by_number(project, _history()["history"])
         if not existing:
             return 0
         prior = {str(a.get("number", "")): a for a in previous}
@@ -398,6 +519,7 @@ def record_accepted(project: str) -> int:
     from ..pipeline.block1_answers import _ANSWERS_LOCK, load_answers
     from ..output.common import checked_answers
     with _ANSWERS_LOCK, _write_lock():
+        stamp = _current.inputs(project)
         data = load_answers(project)
         rows = data.get("answers", [])
         numbers = {str(a.get("number", "")) for a in rows}
@@ -408,7 +530,14 @@ def record_accepted(project: str) -> int:
         except ValueError:
             sync_decisions(project, [], rows)
             raise
-        n = _update(project, map(_from_answer, accepted), decisions=numbers)
+        if stamp != _current.inputs(project):
+            return 0
+        numbers.update(n for n, items in _by_number(project, _history()["history"]).items()
+                       if any(_current.requires_review(item) for item in items))
+        n = _update(project, map(_from_answer, accepted), decisions=numbers,
+                    require_saved=stamp[1])
+        if stamp != _current.inputs(project):
+            return 0
         if accepted:
             try:
                 from ..graph.knowledge import update_from_project
@@ -502,13 +631,17 @@ def similar_past(remark_text: str, *, k: int = 2, exclude_project: str | None = 
         rr["score"] = round(score, 3)
         out.append(rr)
     # После отзыва согласования параллельным запросом пропускаем эту подсказку.
-    return out if _load_cached()[0] is records else []
+    return _confirmed(out, records)
 
 
 def fewshot_block(remark_text: str, *, k: int = 2, exclude_project: str | None = None,
                   max_answer_chars: int = 500, cfg=None) -> str:
     """Сформировать текст few-shot примеров для промпта. Пусто, если нет похожих."""
     ex = similar_past(remark_text, k=k, exclude_project=exclude_project, cfg=cfg)
+    if not ex:
+        return ""
+    # Между ранжированием и включением в запрос решение ещё может быть отозвано.
+    ex = _confirmed(ex)
     if not ex:
         return ""
     lines = ["ПРИМЕРЫ ПРИНЯТЫХ ОТВЕТОВ ПО ПОХОЖИМ ЗАМЕЧАНИЯМ (из прошлых проектов, "
