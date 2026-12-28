@@ -1936,8 +1936,10 @@ def _export_do(q, body):
         return {"path": str(build_section_draft(p, tgt))}
     elif kind == "uprza_out":
         from pmoos.output.uprza_export import build_uprza_export
+        result = build_uprza_export(p)
+        issues = result.pop("reconciliation_issues", [])
         return {"paths": {k: ([str(x) for x in v] if isinstance(v, (list, tuple)) else str(v))
-                          for k, v in build_uprza_export(p).items()}}
+                          for k, v in result.items()}, "reconciliation_issues": issues}
     else:
         raise ValueError(f"неизвестная выгрузка: {kind}")
     return {"path": str(f(p))}

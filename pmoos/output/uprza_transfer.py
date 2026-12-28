@@ -229,7 +229,7 @@ def check_document(units):
 
 
 
-def check_files(chunks, by_file, expected=None):
+def check_files(chunks, by_file, expected=None, *, checker=None):
     """Проверка вторична по отношению к переносу перечней. Не смешиваем редакции."""
     revisions = defaultdict(set)
     for payload in chunks:
@@ -248,7 +248,7 @@ def check_files(chunks, by_file, expected=None):
             reason = "Нет единой редакции документа для проверки."
         else:
             try:
-                reports[name] = check_document(units)
+                reports[name] = (checker or check_document)(units)
                 continue
             except Exception:
                 # Не сообщаем содержимое фрагментов в журнале или сообщении об ошибке.

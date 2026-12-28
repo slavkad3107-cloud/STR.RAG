@@ -496,6 +496,9 @@ def _write_task_txt(path: Path, project: str, rows: list[dict], extra: dict,
         "СВЕРКА ПЕРЕНОСА ИЗ РАСЧЁТНЫХ ЛИСТОВ В ПРИЛОЖЕНИЕ УПРЗА",
         *extra.get("transfer", []),
         "",
+        "ПАРАМЕТРЫ ИСТОЧНИКОВ И ДВЕ СВОДКИ ПО ВЕЩЕСТВАМ",
+        *extra.get("reconciliation", []),
+        "",
         "ВЫГРУЗКА СПРАВОЧНАЯ: это перенос таблиц выбросов тома в Excel для сверки и ручного ввода",
         "в УПРЗА. Полнота переноса проверена по итоговым строкам «Всего веществ» самого тома (см. «Статус»),",
         "отдельные цифры при необходимости сверьте с томом выборочно; правильность расчётов в томе выгрузка",
@@ -694,7 +697,9 @@ def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[
                            + "Сверка приложений показана отдельно"
                            + (f" ({info['error']})" if info.get("error") else ""))
     from .uprza_transfer import notices
+    from . import uprza_reconcile
     extra["transfer"] = notices(info.get("transfer"))
+    extra["reconciliation"] = uprza_reconcile.notices(info.get("reconciliation"))
     extra["tables"] = info.get("tables") or []                       # отдельные таблицы DOCX/XLSX
     extra["sheet_offset"] = _sheet_offset(info.get("rows") or [])   # «Стр» против номера листа
     validation = validate_pollutants(rows)  # запись кодов (М6): code_status
@@ -751,6 +756,8 @@ def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[
     task = _write_task_txt(out / "ЗАДАНИЕ_УПРЗА.txt", project, _summary_for_task(rows), extra, validation, writer=w)
     result["zadanie"] = task
     result["transfer"] = extra["transfer"]
+    result["reconciliation"] = extra["reconciliation"]
+    result["reconciliation_issues"] = uprza_reconcile.conflicts(info.get("reconciliation"))
     result["backups"] = w.backups
     result["busy"] = w.busy
     result["stale"] = stale

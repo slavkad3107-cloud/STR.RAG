@@ -1192,9 +1192,12 @@ def collect_from_chunks(chunks: list[dict], files: list[str] | None = None) -> t
                                            params_by_file.get(f, set()))})
     rows = dedup_rows(rows)
     from .uprza_transfer import check_files
+    from . import uprza_reconcile
     transfer = check_files(chunks, by_file, order)
+    reconciliation = check_files(chunks, by_file, order, checker=uprza_reconcile.check_document)
     return merge_rows(rows), {"per_file": per_file, "raw": len(rows), "rows": rows, "iza": iza_list,
-                              "blocks": blocks, "tables": tables, "transfer": transfer}
+                              "blocks": blocks, "tables": tables, "transfer": transfer,
+                              "reconciliation": reconciliation}
 
 
 def _iza_note(pages_params: list, ranges: list[str], only_range: bool, params: set[str]) -> str:

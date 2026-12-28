@@ -6413,6 +6413,34 @@ function uprFormatHelp(lines) {
   return `<details style="margin:4px 0"><summary>Какой файл результатов можно импортировать (столбцы)</summary>` +
     `<div class="msg">${lines.map(esc).join("\n")}</div></details>`;
 }
+function uprReconciliation(lines, issues) {
+  if (!Array.isArray(lines) || !lines.length) return "";
+  const groups = new Map();
+  for (const row of Array.isArray(issues) ? issues : []) {
+    const key = JSON.stringify([row.document,row.period,row.site,row.shop,row.source,row.source_page]);
+    if (!groups.has(key)) groups.set(key,[]);
+    groups.get(key).push(row);
+  }
+  const num = v => esc(String(v).replace(".",","));
+  const pair = (g,t,page) => `<td>${num(g)} г/с<br>${num(t)} т/г<br><small>PDF ${esc(page)}</small></td>`;
+  const tables = Array.from(groups.values()).map(rows=>{
+    const r=rows[0];
+    return `<h4 style="margin:12px 0 4px">${esc(r.document)} · ${esc(r.period)} · №${esc(r.source)} «${esc(r.name)}»</h4>
+      <div>Площадка/цех ${esc(r.site)}/${esc(r.shop)} · отметка учёта «${esc(r.sign)}» · источник на PDF ${esc(r.source_page)}</div>
+      <div style="overflow:auto;margin:6px 0"><table style="min-width:630px;font-variant-numeric:tabular-nums">
+      <thead><tr><th>Код</th><th>Параметры</th><th>Лето</th><th>Среднегодовой отчёт</th><th>Где ещё такие значения</th></tr></thead>
+      <tbody>${rows.map(x=>`<tr><td>${esc(x.code)}</td>${pair(x.rate,x.mass,x.parameter_page)}
+        <td>${num(x.summer_rate)} г/с<br><small>PDF ${esc(x.summer_page)}</small></td>${pair(x.annual_rate,x.annual_mass,x.annual_page)}
+        <td>${x.other_source?`№${esc(x.other_source)} · ${esc(x.other_name)}<br><small>PDF ${esc(x.other_page)}</small>`:"—"}</td></tr>`).join("")}</tbody></table></div>`;
+  }).join("");
+  return `<section class="nextAction" role="status" style="white-space:normal;overflow-wrap:anywhere;color:var(--ink)">
+    <b>Параметры источников и сводки по веществам</b>
+    <div>${esc(lines[0])}</div>
+    ${tables ? `<p>Сверьте состав работающих источников и отметки учёта в расчётной модели. Совпадение чисел не доказывает замену источника. Значения сохранены.</p>${tables}` : ""}
+    ${lines.length>1 ? `<details${tables?"":" open"}><summary>Подробности сверки и ограничения</summary>
+       <div style="white-space:pre-line">${esc(lines.slice(1).join("\n"))}</div></details>`:""}
+  </section>`;
+}
 async function doExport2() {
   const b = $("uprBtn"), m = $("uprMsg");
   if (b) { b.disabled = true; b.textContent = "⏳ Формирую выгрузку… (до минуты)"; }
@@ -6424,9 +6452,10 @@ async function doExport2() {
     const review=Array.isArray(paths.transfer)?paths.transfer:[];
     if (m) m.innerHTML = (review.length?`<section class="nextAction" role="status"><b>Перенос из расчётных листов в УПРЗА</b>
       <div style="white-space:pre-line;overflow-wrap:anywhere">${esc(review.join("\n"))}</div></section>`:"") +
+      uprReconciliation(paths.reconciliation, r.reconciliation_issues) +
       `Подготовлено файлов — ${files.length}. ` + files.map(([k, v]) => esc(v.split(/[\\/]/).pop())).join(", ") +
       (busy.length ? `<div class="warn">⚠ Были открыты в другой программе (Excel) и записаны под новым именем: ${busy.map(x => esc(String(x).split(/[\\/]/).pop())).join(", ")}</div>` : "");
-    toast(review[0]||"Выгрузка для УПРЗА готова.");
+    toast([review[0],paths.reconciliation?.[0]].filter(Boolean).join(" ")||"Выгрузка для УПРЗА готова.");
     const task = files.find(([k, v]) => /ЗАДАНИЕ/i.test(v));
     if (task) openPath(task[1]); else if (files.length) openPath(files[0][1]);
   } catch (e) { err(e); if (m) m.textContent = "Не удалось: " + (e.message || e); }
