@@ -2645,10 +2645,16 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             plan.append(e)
             continue
         from .answer_changes import unsafe_replacement
+        from .formula_guard import loss as formula_loss
+        if shall and not a.get("no_change") and (why := formula_loss(was, shall)):
+            # Сохраняем и прежнюю причину ручной сверки. Отметка специалиста
+            # о месте вставки не разрешает потерю части выражения.
+            e["_formula_problem"] = why
+            e.update(force=False, force_failed=bool(e["force"]), suspect=True)
         if "=" in shall:
             from .calculation_guard import excerpts
             e["_calculation_sources"] = excerpts(a, vol_token)
-        if shall and (mismatch := unsafe_replacement(a, vol_token, was, shall)):
+        if shall and (mismatch := unsafe_replacement(a, vol_token, was, shall, defer_formula=True)):
             from ..pipeline.legacy_destination import display_location
             e["location"] = display_location(a, e["location"])
             e.update(hint="Сверьте ответ с правкой. Нужно " + mismatch, force=False,
@@ -2656,6 +2662,9 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
             plan.append(e)
             continue
         if not shall or a.get("no_change") or _same_text(was, shall):
+            if e.get("_formula_problem"):
+                plan.append(e)
+                continue
             if not shall and (a.get("_manual_clear") or "edit_shall" in manual):
                 e["hint"] = "Специалист очистил поле «Стало». Проверьте, нужна ли правка в этом томе."
                 plan.append(e)
@@ -3302,6 +3311,8 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
         _check_destination_section(e, ix)
         _check_manual_destination(e, ix)
         _check_table_room(e, ix)
+        if e.get("_formula_problem") and e["mode"] != "manual":
+            e.update(mode="manual", forced=False, hint="", extra=[], idx=-1, k=0)
         if e["mode"] == "replace":
             _prepare_replacement(ix, e)
         lw = (e.get("loc_why") or "").split(" — в том автоматически")[0]
@@ -3331,6 +3342,8 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "") -> tuple[lis
                 e["hint"] = (h0 + "; " if h0 else "") + _kh
         if note := e.get("table_address_note"):
             e["hint"] = " ".join(filter(None, [note, e.get("hint")]))
+        if note := e.pop("_formula_problem", ""):
+            e["hint"] = " ".join(filter(None, [e.get("hint"), "Нужно " + note + "."]))
         e.pop("_rq", None)
         e.pop("_kept", None)
         e.pop("_own", None)
@@ -6413,15 +6426,44 @@ class _TextSpan:
     after: str
 
 
+def _quote_bounds(text: str, phrase: str):
+    """Границы в исходной строке. Перенос в PDF мог стать пробелом в Word.
+    Повтор даже с другим числом пробелов исключает выбор первого места."""
+    words = phrase.replace("œ", "–").split()
+    if not words:
+        return None
+    clean = " ".join(text.replace("œ", "–").split())
+    target = " ".join(words)
+    start = clean.find(target)
+    if start < 0:
+        return None
+    if clean.find(target, start + 1) >= 0:
+        return "multiple"
+    if text == clean:
+        return start, start + len(target)
+    # Считаем пробельную последовательность за один знак, сохраняя
+    # фактические отступы соседей, включая неразрывные пробелы.
+    pos = 0
+    for token in re.finditer(r"\S+", text):
+        stop = pos + len(token[0])
+        if pos <= start < stop:
+            left = token.start() + start - pos
+        if start + len(target) <= stop:
+            return left, token.start() + start + len(target) - pos
+        pos = stop + 1
+    return None
+
+
 def _literal_span(par, was: str) -> _TextSpan | None:
     """Ищем непрерывный участок текста. Нельзя пересекать границы закладки,
     гиперссылки, табуляцию или разрыв даже при склеенном Paragraph.text."""
     from docx.oxml.ns import qn
-    phrase = was.strip()
     visible = par.text
-    if not phrase or visible.count(phrase) != 1:
+    bounds = _quote_bounds(visible, was)
+    if not isinstance(bounds, tuple):
         return None
-    before, _, after = visible.partition(phrase)
+    left, right = bounds
+    before, phrase, after = visible[:left], visible[left:right], visible[right:]
     run, prop, text = qn("w:r"), qn("w:rPr"), qn("w:t")
     groups = [[]]
     for child in par._p:
@@ -6452,7 +6494,19 @@ def _literal_span(par, was: str) -> _TextSpan | None:
 def _shape_reason(ix: "_Index", i: int, k: int, was: str) -> str:
     """Сложный абзац нельзя пересобирать целиком из плоского текста."""
     from docx.oxml.ns import qn
+    from .docx_compare import _cuts_token
     from .word_numbering import numbered
+    visible = "\n".join(par.text for par in ix.pars[i:i+k])
+    def comparable(value):
+        # Дополнительное сравнение служит только для отказа при обрыве.
+        # Один знак на входе соответствует одному знаку в исходном тексте.
+        value = decode_garbled(value).lower().replace("ё", "е")
+        return re.sub(r"(?<=\d)\.(?=\d)", ",", value).translate(str.maketrans("×*·", "ххх"))
+    bounds = _quote_bounds(comparable(visible), comparable(was))
+    if bounds == "multiple":
+        return "цитата повторяется в одном абзаце — уточните границы правки вручную"
+    if isinstance(bounds, tuple) and _cuts_token(visible, *bounds):
+        return "цитата обрывает слово или число, степень или единицу измерения — проверьте границы замены"
     for pos, par in enumerate(ix.pars[i:i+k]):
         if k > 1 and numbered(par):
             return "нельзя объединять пункты с автоматической нумерацией Word — задайте правку каждого абзаца отдельно"
@@ -6462,11 +6516,12 @@ def _shape_reason(ix: "_Index", i: int, k: int, was: str) -> str:
             continue
         if par._p.xpath("./w:r/w:fldChar|./w:r/w:instrText|./w:ins|./w:del|./w:moveFrom|./w:moveTo"):
             return "в месте замены есть поле или исправления Word — внесите правку вручную"
-        if k == 1 and _literal_span(par, was):
+        # У абзацев с разными стилями сохраняем прежнее требование
+        # дословного выделения, в том числе неразрывных пробелов.
+        styled = par._p.xpath("./w:r[2]") and par._p.xpath("./w:r/w:rPr")
+        if k == 1 and (not styled or was.strip() in par.text) and _literal_span(par, was):
             continue
-        if was.strip() and par.text.count(was.strip()) > 1:
-            return "цитата повторяется в одном абзаце — уточните границы правки вручную"
-        if par._p.xpath("./w:r[2]") and par._p.xpath("./w:r/w:rPr"):
+        if styled:
             return ("границы цитаты в абзаце с форматированием не определены дословно"
                     " — внесите правку вручную, чтобы сохранить оформление")
         for child in par._p:
@@ -6585,6 +6640,12 @@ def _span_context(lines: list[str], was: str) -> tuple[str, str]:
     b = decode_garbled(was).lower().replace("ё", "е").strip()
     if len(b) < 8:
         return "", ""
+    bounds = _quote_bounds(a, b)
+    if isinstance(bounds, tuple) and not b.endswith(("-", "‐", "‑")):
+        start, stop = bounds
+        # Не прихватываем окончание соседнего предложения после «где:».
+        # Одиночный знак в месте стыка раньше обрабатывался отдельно.
+        return wt[:start].strip(), wt[stop:].lstrip(".,;: ").strip()
     sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
     blocks = [bl for bl in sm.get_matching_blocks() if bl.size >= 4]
     if not blocks:
@@ -6603,7 +6664,7 @@ def _span_context(lines: list[str], was: str) -> tuple[str, str]:
     while 0 < s1 < len(wt) and (wt[s1 - 1].isalnum() or wt[s1 - 1] == "\n") and wt[s1].isalnum():
         s1 += 1
     # короткий хвост ТОГО ЖЕ предложения (до 25 знаков) уходит вместе с «было»
-    if s1 > 0 and wt[s1 - 1] not in ".!?":
+    if s1 > 0 and wt[s1 - 1] not in ".!?:" and not b.endswith(":"):
         mt = re.match(r"[^.!?]{0,25}[.!?]", wt[s1:])
         if mt:
             s1 += mt.end()
@@ -6616,7 +6677,7 @@ def _span_context(lines: list[str], was: str) -> tuple[str, str]:
     pre = pre.rstrip("(").strip()
     # обрывки короче 3 знаков (знаки препинания) — не тащим; номер в списке
     # («1.», «2)», «–») — сохраняем
-    pre = pre if len(pre) >= 3 or re.fullmatch(r"\d{1,2}[.)]|[-–•]", pre) else ""
+    pre = pre if len(pre) >= 3 or re.fullmatch(r"\d{1,2}[.)]|[-–•]|\w[.:)]", pre) else ""
     post = post if len(post) >= 3 else ""
     return pre, post
 
@@ -6844,6 +6905,12 @@ def _check_table_room(entry, ix):
             break
 
 
+def _doubled_unit(text):
+    """Например, при замене числа на число с единицей перед оставшимся «мг/л»."""
+    return re.search(r"\d\s*(?:мг|кг|т|г|м[³²32]|л)(?:\s*/\s*\w+)?\s+"
+                     r"(?:мг|кг|т|г|м[³²32]|л)\b", text, re.I)
+
+
 def _prepare_replacement(ix, entry):
     """Один и тот же контроль всех мест в предварительном плане и перед записью."""
     from .calculation_guard import window_loss
@@ -6864,6 +6931,8 @@ def _prepare_replacement(ix, entry):
                                   "\n".join(ix.text[idx+count:idx+count+2]), entry.get("_calculation_sources"))
             if problem:
                 reason = "До замены нужно " + problem + "."
+            if _doubled_unit(change[2]) and not _doubled_unit(before):
+                reason = "После замены единица измерения повторяется. Включите её целиком в «Было» и «Стало»."
             if new_marker(ix.pars[idx].text, change[2]) and numbered(ix.pars[idx]):
                 reason = MESSAGE
         if reason:

@@ -237,6 +237,23 @@ def _cuts_token(text: str, start: int, end: int) -> bool:
         return True
     if start and text[start].isdigit() and text[start - 1] in "+-−":
         return True
+    # Граница может попасть и с другой стороны десятичной запятой.
+    for pos in (start, end):
+        if 0 < pos < len(text):
+            if text[pos] in "/^⁺⁻" and text[pos-1].isalnum():
+                return True
+            if text[pos-1] in "/^⁺⁻" and text[pos].isalnum():
+                return True
+            if text[pos-1].isdigit() and re.match(r"[ \t\u00a0\u202f]+\d{3}(?!\d)", text[pos:]):
+                return True
+            if text[pos].isdigit() and re.search(r"\d[ \t\u00a0\u202f]+$", text[:pos]):
+                return True
+        if (0 < pos < len(text) - 1 and text[pos] in ".," and text[pos-1].isdigit()
+                and text[pos+1].isdigit()):
+            return True
+        if (1 < pos < len(text) and text[pos-1] in ".," and text[pos-2].isdigit()
+                and text[pos].isdigit()):
+            return True
     separators = ".,/ \u00a0\u202f"
     return ((text[start].isdigit() and start > 1 and text[start - 1] in separators and text[start - 2].isdigit())
             or (text[end - 1].isdigit() and end + 1 < len(text) and text[end] in separators and text[end + 1].isdigit()))

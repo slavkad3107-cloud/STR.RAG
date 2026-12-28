@@ -114,7 +114,7 @@ def _road_claims(text, edits, remark="", *, only_volume=""):
                        "Внесите подтверждённое изменение в нужный том или уточните ответ")
 
 
-def unsafe_replacement(a, volume, was, shall):
+def unsafe_replacement(a, volume, was, shall, *, defer_formula=False):
     """Проверка непосредственно перед выбором места, в том числе по прежней отметке «внести»."""
     from ..pipeline.block1_answers import _draft_answer
     from ..pipeline.legacy_destination import conflict
@@ -125,7 +125,9 @@ def unsafe_replacement(a, volume, was, shall):
         return boundary
     text = _draft_answer(final_answer_text(a))
     road = next(iter(_road_claims(text, [(volume, was, shall)], a.get("remark") or "", only_volume=volume)), "")
-    calculation = calculation_loss(was, shall, excerpts(a, volume))
+    from .calculation_guard import numeric_loss
+    check = numeric_loss if defer_formula else calculation_loss
+    calculation = check(was, shall, excerpts(a, volume))
     return ". Также нужно ".join(filter(None, (road, calculation)))
 
 

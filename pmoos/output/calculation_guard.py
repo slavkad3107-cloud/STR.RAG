@@ -1,8 +1,10 @@
-"""Сверка числовых подстановок. Отдельно от проверки арифметики и источников."""
+"""Сверка подстановок и формул. Отдельно от проверки арифметики и источников."""
 from __future__ import annotations
 
 from collections import Counter
 import re
+
+from . import formula_guard
 
 # Дефис в словах и разделитель между графами не означают умножение.
 _TIMES = r"[×*·⋅∙хХxX]"
@@ -16,6 +18,7 @@ _COUNT = re.compile(r"(?<!\w)(?<!\d[.,])(\d+|одна|одной|одну)\s+у�
 _DAYS = re.compile(r"(?<!\w)(?<!\d[.,])(\d+)\s+(?:(?:рабочих|календарных)\s+)?"
                    r"(?:день|дня|дней|дн|сутки|суток|сут)\b", re.I)
 _MASS = re.compile(r"\s*т(?:онн(?:а|ы|у)?)?\b", re.I)
+_RATE = re.compile(r"\s*(т|кг|м[3³¹])\s*/\s*(\w+(?:\s*/\s*\w+)*)", re.I)
 # В рабочих копиях из PDF верхняя тройка иногда извлекается как ¹.
 # Не исправляем её. Защищаем сохранность приведённого рядом объёма.
 _VOLUME = re.compile(r"\s*т(?:онн(?:а|ы|у)?)?\b\s*\(\s*\d+(?:[.,]\d+)?\s*[мm]\s*(?:³|¹|\^?3)\b", re.I)
@@ -128,6 +131,10 @@ def _supported(old, remaining, proposed, sources, days):
 
 
 def loss(before, after, sources=()):
+    return numeric_loss(before, after, sources) or formula_guard.loss(before, after)
+
+
+def numeric_loss(before, after, sources=()):
     """Сохраняем исходные числа и повторы, допускаем исправление результата специалистом."""
     if not before or ("=" not in before and "≈" not in before) or before == after:
         return ""
@@ -155,6 +162,10 @@ def loss(before, after, sources=()):
                     "с теми же исходными числами и операциями. Верните ход расчёта и проверьте итог." + tip).rstrip(".")
     old_pos = new_pos = 0
     for a, b in zip(expressions, proposed):
+        if unit := _RATE.match(old, a.end()):
+            other = _RATE.match(new, b.end())
+            if not other or _rate(unit) != _rate(other):
+                return "сохранить единицу и период после подстановки. Сверьте результат с исходным томом"
         if _MASS.match(old, a.end()) and not _MASS.match(new, b.end()):
             return "сохранить единицу массы после подстановки и сверить результат"
         if _VOLUME.match(old, a.end()) and not _VOLUME.match(new, b.end()):
@@ -167,12 +178,24 @@ def loss(before, after, sources=()):
     return _conditions(old, new)
 
 
+def _rate(match):
+    unit, period = match.groups()
+    return unit.lower().replace("³", "3").replace("¹", "3"), "".join(period.lower().split())
+
+
 def window_loss(before, after, left="", right="", sources=()):
     """Часть подстановки может быть в соседнем абзаце после конверсии PDF."""
+    before, after, left, right = before or "", after or "", left or "", right or ""
     if reason := loss(before, after, sources):
         return reason
     if not (left or right):
         return ""
+    # Соседние строки могут содержать начало и конец буквенной формулы.
+    # Перед сравнением нельзя удалять единицы или переворачивать равенство.
+    if "=" in left or "=" in before or "мг" in (before + right).lower() or "Q" in left:
+        original = " ".join((left, before, right))
+        if reason := formula_guard.loss(original, " ".join((left, after, right))):
+            return reason
     # Не приписываем соседнему тексту условия чужой подстановки.
     prefix, suffix = _clean(left), _clean(right)
     middle = _clean(before)
@@ -189,7 +212,7 @@ def window_loss(before, after, left="", right="", sources=()):
     full = prefix + middle + suffix
     if "=" in full and any(m.start() < end and m.end() > len(prefix)
                            and (m.start() < len(prefix) or m.end() > end) for m in _expressions(full)):
-        return loss(full, prefix + _clean(after) + suffix, sources)
+        return numeric_loss(full, prefix + _clean(after) + suffix, sources)
     return ""
 
 
