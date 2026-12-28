@@ -2706,15 +2706,31 @@ function lookupPanel() {
       <button type="button" class="sec" onclick="lookupSources('letters')">Найти письма из ответа</button>
     </div>
     <div class="msg">Для длины и массы в ведомости введите оба значения через косую черту. Допустимы точка и запятая, если рядом указаны единицы. В кавычках — только точное написание.</div>
+    <div class="msg" id="signedOffer" hidden>
+      <button type="button" class="sec" onclick="lookupSources('target',false,'',null,true)">Показать число после знака в томе</button>
+      Только просмотр. Ищет написание после знака с пробелом, например «− 35» или «итого — 35».
+    </div>
     <div id="lookupStatus" role="status"></div>
     <div id="lookupHits" style="max-height:360px;overflow:auto"></div>
   </section>`;
 }
 function clearLookupResults() {
   const hits=$("lookupHits"), status=$("lookupStatus");
-  if(!hits||!status||(!hits.childElementCount&&!status.childElementCount))return;
+  const query=$("lookupText").value.trim();
+  $("signedOffer").hidden=!(query.length<=32&&/^\d+(?:[.,]\d+)?$/.test(query));
+  if(!hits||!status||(!hits.childElementCount&&!status.textContent))return;
   hits.replaceChildren();
-  status.textContent="Запрос изменён. Нажмите «Найти основание» для нового поиска.";
+  status.textContent="Запрос изменён. Выберите, где искать.";
+}
+function lookupExcerpt(source,parts) {
+  const full=source.snippet||"Нет выдержки";
+  if(!Array.isArray(parts)||parts.length!==3||!parts[1]||parts.join("")!==full)return esc(full);
+  return '<span style="white-space:pre-wrap">'+esc(parts[0])+'<mark>'+esc(parts[1])+'</mark>'+esc(parts[2])+'</span>';
+}
+function signedNotice(parts) {
+  if(!Array.isArray(parts))return "";
+  return /[\r\n]/.test(parts[1])?"Знак и число на разных строках. Прочерк может быть в соседней ячейке. Сверьте графы по оригиналу.":
+    "Перед числом может быть знак величины или тире. Сверьте строку и единицу по оригиналу.";
 }
 function lookupDocumentPicker(data,query,current,catalog) {
   const files=catalog.files;
@@ -2755,7 +2771,7 @@ function lookupDocumentPicker(data,query,current,catalog) {
   }
   $("lookupStatus").appendChild(holder);
 }
-async function lookupSources(mode,originalOrder=false,selectedFile="",previous=null) {
+async function lookupSources(mode,originalOrder=false,selectedFile="",previous=null,signed=false) {
   const a=(window._ans||[])[window._ansSel];
   if(!answerCurrent(a)||!answerCanLeave()) return;
   const host=$("sourceLookup"), status=$("lookupStatus"), hits=$("lookupHits"), project=P;
@@ -2771,6 +2787,7 @@ async function lookupSources(mode,originalOrder=false,selectedFile="",previous=n
   try {
     const data=await api("source_review",{action:"lookup",project,number:String(a.number),revision:a.revision,mode,query,
       ...(mode==="text"&&selectedFile?{file:selectedFile}:{}),
+      ...(signed?{signed_context:true}:{}),
       original_order:mode==="text"&&originalOrder===true});
     if(!current())return;
     const note=mode==="letters"?" Заголовок подтверждает реквизиты. Содержание и условия проверьте по самому письму.":"";
@@ -2779,6 +2796,11 @@ async function lookupSources(mode,originalOrder=false,selectedFile="",previous=n
       "Подходящей цитаты не найдено. Проверьте индекс или уточните запрос.")+missing+
       (data.preview_only?" В исправляемом томе можно смотреть место правки. Нужен отдельный источник для подтверждения.":
        data.excluded?" Исправляемые тома исключены из поиска оснований. Сверьте номер тома и участок.":"");
+    if(data.signed_context){
+      status.textContent=(data.items.length?"После знака с пробелом найдено выдержек — "+data.items.length+" (до 12).":
+        "В индексе не найдено точное написание после знака с пробелом. Проверьте разделитель дроби, полную фразу или скан.")+
+        " Только просмотр исправляемого тома. Для обоснования нужен независимый источник.";
+    }
     if(data.excluded_copies){
       const copies=document.createElement("div");
       copies.textContent="Копии исправляемого тома исключены из оснований — "+data.excluded_copies+".";
@@ -2816,7 +2838,8 @@ async function lookupSources(mode,originalOrder=false,selectedFile="",previous=n
         ${s.warning?`<div class="warn">${esc(s.warning)}</div>`:""}
         ${s.quantity_note?`<div class="msg">${esc(s.quantity_note)}</div>`:""}
         ${s.emission_note?`<div class="msg">${esc(s.emission_note)}</div>`:""}
-        <p class="reviewText">${esc(s.snippet)}</p>
+        ${s.signed_parts?`<div class="warn">${esc(signedNotice(s.signed_parts))}</div>`:""}
+        <p class="reviewText">${lookupExcerpt(s,s.signed_parts)}</p>
         <button type="button" class="sec">Сверить с документом · ${i+1}</button>${s.used?" Уже в ответе":""}`;
       el.querySelector("button").onclick=()=>{if(current())inspectSource(a,s.ordinal,true,s,i+1);};
       hits.appendChild(el);
@@ -4307,7 +4330,8 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       <article id="sourceEvidence"><b>${esc(source.file)}</b><h3>${found?"Найдено в проекте":"В карточке"} · ${esc(source.loc||"Место не указано")}</h3>
         ${lookup?.pk_note?`<div class="${["conflict","other"].includes(lookup.pk_status)?"warn":"msg"}">${esc(lookup.pk_note)}</div>`:""}
         ${lookup?.emission_note?`<div class="msg">${esc(lookup.emission_note)}</div>`:""}
-        <p class="reviewText">${esc(source.snippet||"Нет выдержки")}</p>
+        ${lookup?.signed_parts?`<div class="warn">${esc(signedNotice(lookup.signed_parts))}</div>`:""}
+        <p class="reviewText">${lookupExcerpt(source,lookup?.signed_parts)}</p>
         <div id="sourceStatus" role="status">Сверяю с индексом…</div>
         <div id="sourceOptions"></div>
         <div id="sourceChange" hidden>

@@ -8,7 +8,7 @@ from threading import Lock
 from time import monotonic
 
 from . import issue_sources as corpus, source_letter_lookup as letters, source_review
-from . import source_complex
+from . import source_complex, source_signs
 from .common import final_answer_text
 from ..pipeline.source_scope import targets as _targets, reason, target_copies
 from ..versioning.versions import inactive_files
@@ -67,6 +67,9 @@ def search(answer: dict, body: dict) -> dict:
         raise ValueError("Выберите поиск по тексту или реквизитам писем.")
     if not isinstance(query, str) or len(query) > 160 or (mode != "letters" and not query.strip()):
         raise ValueError("Введите фрагмент для поиска длиной до 160 знаков.")
+    signed = body.get("signed_context", False)
+    if type(signed) is not bool or signed and (mode != "target" or not source_signs.valid(query.strip())):
+        raise ValueError("Для просмотра в исправляемом томе введите одно число без знака, до 32 символов.")
     selected = body.get("file", "")
     if "file" in body and (mode != "text" or not isinstance(selected, str) or not selected.strip()):
         raise ValueError("Выберите документ из результатов поиска основания.")
@@ -113,7 +116,7 @@ def search(answer: dict, body: dict) -> dict:
             if not targets:
                 raise ValueError("Исправляемый том не найден в индексе. Проверьте назначение тома и его загрузку.")
         options = text_lookup(project, selection, query.strip(), priority=scope.rank if prioritized else None,
-                              matched_files=matched if mode == "text" else None)
+                              matched_files=matched if mode == "text" else None, signed_context=signed)
         if selected and selected not in matched:
             raise ValueError("В выбранном документе нет проверяемой выдержки. Повторите поиск по всем документам.")
     if initial is not None:
@@ -132,7 +135,11 @@ def search(answer: dict, body: dict) -> dict:
         result.append(dict(key=key, ordinal=position, used=source_review.already_used(answer, source),
                            warning=reason(answer, source, preliminary=True) if mode != "target" else "",
                            file=source["file"], loc=source["loc"], snippet=source["snippet"]))
-        if mode != "letters":
+        if signed:
+            text = source["snippet"]
+            _, a, b = next(source_signs.spans(text, query.strip()))
+            result[-1]["signed_parts"] = [text[:a], text[a:b], text[b:]]
+        elif mode != "letters":
             kind, note_pk = scope.describe(source["file"])
             if note_pk:
                 result[-1].update(pk_status=kind, pk_note=note_pk)
@@ -143,6 +150,8 @@ def search(answer: dict, body: dict) -> dict:
             if hint := note(groups[source["file"]], source, answer, query):
                 result[-1]["emission_note"] = hint
     data = dict(items=result, missing=missing, excluded=len(targets), preview_only=mode == "target")
+    if signed:
+        data["signed_context"] = True
     if mode == "text":
         names = sorted(matched, key=lambda n: (scope.rank(n) if prioritized else 0, n.casefold(), n))
         data.update(files=names, selected_file=selected, excluded_copies=len(copies),

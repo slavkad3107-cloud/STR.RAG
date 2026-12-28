@@ -5,7 +5,7 @@ import re
 from typing import Iterable, Iterator
 
 from . import issue_sources as corpus
-from . import source_review, source_quantities, source_emissions
+from . import source_review, source_quantities, source_emissions, source_signs
 
 
 _HEADER = re.compile(r"(?im)(?:^|(?<=[.!?]))[ \t]*таблица\s*№?\s*\d")
@@ -119,7 +119,7 @@ def _broken_edge(text: str, quote: str, pl: dict, neighbors: dict) -> bool:
     return False
 
 
-def _search(rows, phrase: str, words: tuple[str, ...], pair=None):
+def _search(rows, phrase: str, words: tuple[str, ...], pair=None, *, signed_context=False):
     tokens = phrase.split()
     neighbors = {pl["chunk_index"]: (text, pl.get("loc")) for _, text, pl in rows
                  if type(pl.get("chunk_index")) is int and isinstance(text, str)}
@@ -137,8 +137,13 @@ def _search(rows, phrase: str, words: tuple[str, ...], pair=None):
         full = corpus._plain(text)
         for left, right in zip(cuts, cuts[1:]):
             part = text[left:right]
-            candidates = (pair.matches(part) if pair else
-                          ((mode, a, b, None) for mode, a, b in _spans(part.lower(), phrase, words)))
+            if signed_context:
+                candidates = ((mode, a, b, source_signs.stacked_window(part, a, b))
+                              for mode, a, b in source_signs.spans(part, phrase))
+            elif pair:
+                candidates = pair.matches(part)
+            else:
+                candidates = ((mode, a, b, None) for mode, a, b in _spans(part.lower(), phrase, words))
             for mode, a, b, row in candidates:
                 if mode and not pair and source_emissions.crosses_rows(phrase, part, a, b):
                     continue
@@ -146,6 +151,11 @@ def _search(rows, phrase: str, words: tuple[str, ...], pair=None):
                 if (not quote or len(quote) > 1000 or quote.startswith("…") or quote.endswith("…")
                         or full.count(corpus._plain(quote)) != 1 or _broken_edge(text, quote, pl, neighbors)):
                     continue
+                if signed_context:
+                    match = next(source_signs.spans(quote, phrase), None)
+                    if (not match or part.index(quote) + match[1] != a
+                            or source_signs.cut_at_edge(text, left+a, left+b, pl, neighbors)):
+                        continue
                 score = (mode, "|" not in part[a:b], (b-a)//30, abs(len(quote)-200), b-a)
                 yield score, cid, quote, pl
                 if quote == part.strip():
@@ -171,7 +181,7 @@ def _proposal(document, name, cid, quote, pl) -> dict | None:
 
 
 def text_lookup(project: str, context: tuple, query: str, target_files: Iterable[str] = (), *,
-                priority=None, matched_files: set[str] | None = None) -> list[dict]:
+                priority=None, matched_files: set[str] | None = None, signed_context=False) -> list[dict]:
     """До 12 проверенных выдержек по всему набору или по одному документу.
 
     В matched_files попадают только книги хотя бы с одной пригодной
@@ -179,7 +189,7 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
     корпуса для каждого документа и без изменения порядка общего поиска.
     """
     phrase, words = _query(query)
-    pair = source_quantities.parse(query)
+    pair = None if signed_context else source_quantities.parse(query)
     _, files, groups, inactive, _ = context
     if isinstance(target_files, str):
         target_files = [target_files]
@@ -189,7 +199,7 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
         base = name.rsplit("/", 1)[-1].casefold()
         if name not in files or base in targets or base in inactive or name.casefold() in inactive:
             continue
-        if not pair and base.endswith(".pdf"):
+        if not signed_context and not pair and base.endswith(".pdf"):
             by_position = None
             for score, cid, quote, pl in source_emissions.find(rows, query):
                 if by_position is None:
@@ -199,7 +209,7 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
                 if _broken_edge(text, quote, pl, by_position):
                     continue
                 ranked.append((score, name, cid, quote, pl))
-        for score, cid, quote, pl in _search(rows, phrase, words, pair):
+        for score, cid, quote, pl in _search(rows, phrase, words, pair, signed_context=signed_context):
             ranked.append((score, name, cid, quote, pl))
     verified = {}
     seen = {}
@@ -219,8 +229,11 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
         if not show and (matched_files is None or name in matched):
             continue
         # Несколько близких наборов ключей могут дать вложенные окна одного адреса.
-        windows = seen.setdefault((name, cid), [])
-        if any(quote in old or old in quote for old in windows):
+        # В просмотре числа два пересекающихся фрагмента одного листа часто
+        # несут одну строку. Не скрываем такое же значение на других листах.
+        windows = seen.setdefault((name, pl["loc"] if signed_context else cid), [])
+        comparable = corpus._plain(quote) if signed_context else quote
+        if any(comparable in old or old in comparable for old in windows):
             continue
         # Один ряд нередко попадает в два перекрывающихся фрагмента.
         # Убираем повтор только на том же листе и после проверки целой строки.
@@ -244,7 +257,7 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
                 continue
             if score[0] == -1:
                 emission_rows.setdefault(page_key, []).append(quote)
-            windows.append(quote)
+            windows.append(comparable)
             results.append(candidate)
             if len(results) >= _LIMIT and matched_files is None:
                 break
