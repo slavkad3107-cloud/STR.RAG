@@ -5,7 +5,7 @@ import re
 from typing import Iterable, Iterator
 
 from . import issue_sources as corpus
-from . import source_review, source_quantities
+from . import source_review, source_quantities, source_emissions
 
 
 _HEADER = re.compile(r"(?im)(?:^|(?<=[.!?]))[ \t]*таблица\s*№?\s*\d")
@@ -33,6 +33,7 @@ def _matches(text: str, phrase: str) -> Iterator[tuple[int, int]]:
     for m in re.finditer(r"\s+".join(map(re.escape, phrase.split())), text):
         a, b = m.span()
         if (a and text[a-1].isalnum() and text[a].isalnum()
+                or text[a].isdigit() and re.search(r"±\s*$", text[max(0, a-12):a])
                 or b < len(text) and text[b-1].isalnum() and text[b].isalnum()
                 or text[b-1].isdigit() and re.match(r"-\d", text[b:b+2])
                 or corpus._numeric_break(text, a) or corpus._numeric_break(text, b)):
@@ -139,6 +140,8 @@ def _search(rows, phrase: str, words: tuple[str, ...], pair=None):
             candidates = (pair.matches(part) if pair else
                           ((mode, a, b, None) for mode, a, b in _spans(part.lower(), phrase, words)))
             for mode, a, b, row in candidates:
+                if mode and not pair and source_emissions.crosses_rows(phrase, part, a, b):
+                    continue
                 quote = row or _window(part, a, b)
                 if (not quote or len(quote) > 1000 or quote.startswith("…") or quote.endswith("…")
                         or full.count(corpus._plain(quote)) != 1 or _broken_edge(text, quote, pl, neighbors)):
@@ -180,16 +183,34 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
         base = name.rsplit("/", 1)[-1].casefold()
         if name not in files or base in targets or base in inactive or name.casefold() in inactive:
             continue
+        if not pair and base.endswith(".pdf"):
+            by_position = None
+            for score, cid, quote, pl in source_emissions.find(rows, query):
+                if by_position is None:
+                    by_position = {p["chunk_index"]: (t, p.get("loc")) for _, t, p in rows
+                                   if type(p.get("chunk_index")) is int and isinstance(t, str)}
+                text = by_position[pl["chunk_index"]][0]
+                if _broken_edge(text, quote, pl, by_position):
+                    continue
+                ranked.append((score, name, cid, quote, pl))
         for score, cid, quote, pl in _search(rows, phrase, words, pair):
             ranked.append((score, name, cid, quote, pl))
     verified = {}
     seen = {}
     results = []
-    for _, name, cid, quote, pl in sorted(ranked, key=lambda x: x[:4]):
+    emission_rows = {}
+    for score, name, cid, quote, pl in sorted(ranked, key=lambda x: x[:4]):
         # Несколько близких наборов ключей могут дать вложенные окна одного адреса.
         windows = seen.setdefault((name, cid), [])
         if any(quote in old or old in quote for old in windows):
             continue
+        # Один ряд нередко попадает в два перекрывающихся фрагмента.
+        # Убираем повтор только на том же листе и после проверки целой строки.
+        page_key = (name, pl.get("loc"))
+        if page_key in emission_rows:
+            text = next((t for i, t, _ in groups[name] if i == cid), "")
+            if any(source_emissions.overlaps(text, quote, row) for row in emission_rows[page_key]):
+                continue
         try:
             if name not in verified:
                 verified[name] = None
@@ -200,6 +221,8 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
         except corpus._Unconfirmed:
             continue
         if candidate:
+            if score[0] == -1:
+                emission_rows.setdefault(page_key, []).append(quote)
             windows.append(quote)
             results.append(candidate)
             if len(results) >= _LIMIT:

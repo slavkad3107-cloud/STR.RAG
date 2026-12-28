@@ -2576,6 +2576,7 @@ async function lookupSources(mode) {
       el.innerHTML=`<b>${esc(s.file)} · ${esc(s.loc)}</b>
         ${s.warning?`<div class="warn">${esc(s.warning)}</div>`:""}
         ${s.quantity_note?`<div class="msg">${esc(s.quantity_note)}</div>`:""}
+        ${s.emission_note?`<div class="msg">${esc(s.emission_note)}</div>`:""}
         <p class="reviewText">${esc(s.snippet)}</p>
         <button type="button" class="sec">Сверить с документом · ${i+1}</button>${s.used?" Уже в ответе":""}`;
       el.querySelector("button").onclick=()=>{if(current())inspectSource(a,s.ordinal,true,s,i+1);};
@@ -3149,6 +3150,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     <div id="pinSummary" role="status" hidden></div>
     <div class="reviewContent" id="sourceNormal">
       <article id="sourceEvidence"><b>${esc(source.file)}</b><h3>${found?"Найдено в проекте":"В карточке"} · ${esc(source.loc||"Место не указано")}</h3>
+        ${lookup?.emission_note?`<div class="msg">${esc(lookup.emission_note)}</div>`:""}
         <p class="reviewText">${esc(source.snippet||"Нет выдержки")}</p>
         <div id="sourceStatus" role="status">Сверяю с индексом…</div>
         <div id="sourceOptions"></div>

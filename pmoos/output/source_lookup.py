@@ -109,6 +109,9 @@ def search(answer: dict, body: dict) -> dict:
             from .source_quantities import notice
             if hint := notice(query, source["snippet"]):
                 result[-1]["quantity_note"] = hint
+            from .source_emissions import note
+            if hint := note(groups[source["file"]], source, answer, query):
+                result[-1]["emission_note"] = hint
     return dict(items=result, missing=missing, excluded=len(targets), preview_only=mode == "target")
 
 
