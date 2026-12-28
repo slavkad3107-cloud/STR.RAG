@@ -189,6 +189,25 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .reviewState.blocked{color:#8f4807;background:#fef0da}
 .reviewState.working{color:#13558f;background:#e5f1ff}
 .reviewState.reviewed,.reviewState.verified{color:#14624e;background:#def4e9}
+.feeGrid{display:grid;grid-template-columns:minmax(0,47fr) minmax(0,53fr);gap:18px;align-items:start}
+.feeSheet{position:sticky;top:66px;min-width:0}
+.feeSums{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+.feeSums div{background:#edf4f6;padding:8px 11px;border-radius:6px;color:#42596b}
+.feeSums strong{display:block;color:#193e4e;font-size:18px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.feeRows{overflow:auto;max-height:clamp(210px,37vh,440px)}
+.feeRows th{white-space:nowrap}
+.feeGrid .reviewBtns{gap:5px}
+.feeGrid .reviewBtns button{font-size:13px;padding:7px 9px}
+.feeGrid p,.feeGrid .nextAction{margin:8px 0}
+.feeGrid details{margin:10px 0}
+.feeRows td:nth-child(n+2){font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
+.feeRows td:first-child{padding:0}
+.feeRows .feeDiff{background:#fff1de}
+.feePick{cursor:pointer;display:block;width:100%;text-align:left;background:transparent;color:#174e68;border:0;padding:9px;font:inherit}
+.feePick:hover,.feePick[aria-pressed=true]{background:#e2eef6;box-shadow:inset 4px 0 #1a6187}
+#feeDetail{white-space:pre-line;scroll-margin-top:106px;overflow-wrap:anywhere}
+#feeScroll{max-height:55vh}
+@media(max-width:899px){.feeGrid{grid-template-columns:100%}.feeSheet{position:static}.feeRows{max-height:33vh}}
 .reviewSheet .reviewImageBox{overflow:auto;max-height:72vh}
 .pdfPageScroll{max-height:59vh;overflow:auto;background:#e6edf2;border:1px solid #b8cbd8;border-radius:6px;margin:6px 0}
 .pdfPageCanvas{position:relative;margin:auto;line-height:0}
@@ -2778,6 +2797,131 @@ function staffWasteValid(data,res){
     c.reference_boxes[1][1]>c.reference_boxes[0][1]&&t.rows.length===2&&
     [...t.rows,t.total].every(r=>Array.isArray(r.cell_boxes)&&r.cell_boxes.length&&r.cell_boxes.every(b=>box(b,t.page_size)));
 }
+function feeValid(a,d){
+  if(!d||d.number!==String(a.number)||d.volume!==a.fee_request?.volume||d.title?.token!==d.volume||
+     d.file!==a.oos_volume?.replaceAll("\\","/")||!/^[a-f0-9]{64}$/.test(d.sha256)||
+     !Number.isInteger(d.pages)||!d.source?.units_read||!Array.isArray(d.hits)||d.hits.length!==2||
+     !Array.isArray(d.marks)||!Array.isArray(d.calc?.rows)||!d.calc.rows.length||
+     !Array.isArray(d.review?.issues)||d.review.checked+d.review.dashes!==d.calc.rows.length)return false;
+  const rect=(b,h)=>h&&Array.isArray(b)&&b.length===4&&b.every(Number.isFinite)&&b[0]>=0&&b[0]<b[2]&&
+    b[2]<=h.size[0]&&b[1]>=0&&b[1]<b[3]&&b[3]<=h.size[1];
+  if(!d.hits.every(h=>Number.isInteger(h?.page)&&h.page>0&&h.page<=d.pages&&
+    Number.isInteger(h.sheet)&&h.sheet>0&&Array.isArray(h.size)&&h.size.length===2&&
+    h.size.every(n=>Number.isFinite(n)&&n>0)&&rect(h.rect,h)&&typeof h.image==="string"&&
+    h.image.startsWith("data:image/png;base64,")))return false;
+  const [first,last]=d.hits;
+  return first.page+1===last.page&&first.sheet+1===last.sheet&&
+    d.marks.every((m,j)=>m&&m.index===j&&rect(m.rect,d.hits.find(h=>h.page===m.page)))&&
+    d.marks.at(-1)?.kind==="total"&&d.marks.at(-1).page===last.page&&
+    d.marks.filter(m=>m.kind==="row").length===d.calc.rows.length&&
+    d.calc.rows.every((r,i)=>r&&Number.isInteger(r.index)&&d.marks[r.index]?.page===r.page&&
+      d.marks[r.index].kind==="row"&&d.marks[r.index].number===r.number&&
+      String(r.number)===String(i+1)&&Array.isArray(r.values)&&r.values.length===4);
+}
+function feePanel(d){
+  const c=d.calc,m=d.source,issues=d.review.issues;
+  const year=v=>v?esc(String(v))+" г.":"год не указан";
+  const money=s=>esc(String(s).replace(/\B(?=(\d{3})+(?=[,.]|$))/g,"\u202f"));
+  const different=c.rows.filter(r=>r.different).map(r=>r.number);
+  const warnings=issues.filter(x=>x.kind!=="product").map(x=>`<p class="warn">${esc(x.message)}</p>`).join("");
+  return `<div class="feeGrid"><div>
+    <div class="feeSums">
+      <div>Итог в томе<strong>${money(c.total)} ₽</strong></div>
+      <div>Сумма платежей<strong>${money(c.printed)} ₽</strong></div>
+      <div>Округление по строкам<strong>${money(c.rounded)} ₽</strong></div>
+      <div>Округление в конце<strong>${money(c.at_end)} ₽</strong></div>
+    </div>
+    <p>По шапке 7.5 · ставка — ${year(m.rate_year)} · коэффициент — ${year(m.factor_year)}</p>
+    <div class="nextAction">Проверьте массы и применимость ставок к периоду реконструкции. Ставки не обновлялись.</div>
+    ${different.length?`<p class="warn">Расхождение при округлении · № ${different.map(esc).join(", ")}. Проверьте исходную точность.</p>`:
+      (warnings?"":"<p>Произведения и итоги совпадают в пределах округления до копеек.</p>")}
+    ${warnings}
+    <h3>Выберите строку для подсветки на листе</h3>
+    <div class="feeRows tscroll"><table><thead><tr><th>Строка и вид отхода</th><th>В томе, ₽</th><th>Проверка, ₽</th></tr></thead>
+      <tbody>${c.rows.map((r,i)=>`<tr class="${r.different?"feeDiff":""}">
+        <td><button class="feePick" id="feeRow${i}">${esc(r.number)} · ${esc(r.name)}</button></td>
+        <td>${money(r.values[3])}</td><td>${r.different?'<span class="warn">Отличие<br></span>':""}${money(r.rounded||"—")}</td>
+      </tr>`).join("")}</tbody></table></div>
+    <details><summary>Как сравниваются суммы</summary>
+      <p>Сумма напечатанных платежей сопоставлена с итогом периода в 7.5. Для контроля масса каждой строки умножена на ставку и коэффициент. Суммы показаны с округлением каждой строки и с округлением после сложения. Половина копейки округляется вверх. В исходном расчёте могли сохраниться дополнительные разряды.</p>
+      <p>${esc(m.caption)}</p></details>
+    </div><div class="feeSheet">
+      <div class="reviewBtns">${d.hits.map((h,i)=>`<button class="sec" id="feeTab${i}">PDF ${h.page} · лист ${h.sheet}</button>`).join("")}
+        <button class="sec" id="feeTotal">Итог</button>
+        <button class="sec" id="feeZoom">Увеличить</button>
+        <button class="sec" id="feeFrame">Скрыть рамку</button>
+      </div>
+      <div class="pdfComparison" id="feeDetail" role="status"></div>
+      <div class="pdfPageScroll" id="feeScroll" tabindex="0" aria-label="Просмотр листа">
+        <div class="pdfPageCanvas" id="feeCanvas"><img id="feeImage" alt=""><span id="feeMark" class="pdfPageMark" aria-hidden="true"></span></div>
+      </div>
+      <div class="msg" id="feeAddress"></div>
+    </div></div>`;
+}
+async function inspectFee(a){
+  if(!answerCurrent(a)||!a.fee_request)return;
+  const project=P,revision=a.revision,dlg=document.createElement("dialog");
+  dlg.className="reviewSheet";dlg.setAttribute("aria-label","Плата за размещение отходов");
+  dlg.innerHTML=`<div class="actions"><b>№ ${esc(a.number)} · Плата за отходы · том ${esc(a.fee_request.volume)} · таблица 7.5</b>
+    <button class="sec" id="feeClose">К ответу</button></div>
+    <p id="feeStatus" class="msg" role="status">Ищу оба листа и сверяю графы с исходным PDF…</p>
+    <div id="feeBody" hidden></div>`;
+  document.body.appendChild(dlg);
+  const el=id=>dlg.querySelector("#"+id),body=el("feeBody"),status=el("feeStatus");
+  const live=()=>dlg.open&&project===P&&revision===a.revision&&answerCurrent(a);
+  const close=()=>{dlg.close();dlg.remove();};
+  el("feeClose").onclick=close;dlg.oncancel=e=>{e.preventDefault();close();};dlg.showModal();
+  try{
+    const d=await api("source_review",{project,revision,number:String(a.number),action:"fee"});
+    if(!live()){if(dlg.open)close();return;}
+    if(!feeValid(a,d))throw new Error("Не удалось подтвердить строки и страницы платы. Проверьте оба листа в томе.");
+    status.textContent=`${d.file} · ${d.title.code} · ПК ${d.title.pk} · ${d.origin}. Ответ и том не изменены.`;
+    body.innerHTML=feePanel(d);body.hidden=false;
+    const rows=d.calc.rows,scroll=el("feeScroll"),canvas=el("feeCanvas"),mark=el("feeMark"),img=el("feeImage");
+    let zoom=false,current,sequence=0;
+    function show(i,row=null,summary=false){
+      if(!live()){if(dlg.open)close();return;}
+      const token=++sequence,h=d.hits[i],[w,height]=h.size;
+      current=()=>show(i,row,summary);
+      const box=summary?d.marks.at(-1).rect:row?d.marks[row.index].rect:h.rect;
+      const [x,y,right,bottom]=box;
+      d.hits.forEach((v,j)=>{const t=el("feeTab"+j);t.className=i===j?"act":"sec";t.setAttribute("aria-pressed",String(i===j));});
+      rows.forEach((r,j)=>{const b=el("feeRow"+j);b.setAttribute("aria-pressed",String(r===row));});
+      el("feeTotal").setAttribute("aria-pressed",String(summary));
+      let label=summary?`Напечатанный итог за период реконструкции — ${d.calc.total} руб.`:
+        i?"Продолжение таблицы и итог за период.":"Заголовок, единицы, годы и начало таблицы.";
+      if(row){
+        const [mass,rate,factor,printed]=row.values;
+        label=`Строка ${row.number} · класс ${row.hazard} · ${row.name}\n${mass} т`+
+          (row.exact!==undefined?` × ${rate} руб./т × ${factor} = ${row.exact} руб. До копеек ${row.rounded} руб. В томе ${printed} руб.`:
+           " · в графах ставки, коэффициента и платы стоят прочерки. В контрольную сумму не включено.");
+      }
+      el("feeDetail").textContent=label;
+      el("feeAddress").textContent=`PDF ${h.page} из ${d.pages} · печатный лист ${h.sheet} · ${d.title.code}`;
+      Object.assign(mark.style,{left:x/w*100+"%",top:y/height*100+"%",width:(right-x)/w*100+"%",height:(bottom-y)/height*100+"%"});
+      canvas.style.width=zoom?`max(100%, ${Math.round(w*2.15)}px)`:"100%";canvas.style.aspectRatio=w+" / "+height;
+      const center=()=>{
+        if(sequence!==token||!dlg.open)return;
+        scroll.scrollTop=Math.max(0,canvas.offsetHeight*y/height-scroll.clientHeight*((row||summary) ? 0.34 : 0.08));
+        scroll.scrollLeft=Math.max(0,canvas.offsetWidth*(row||summary?right/w:x/w)-scroll.clientWidth*((row||summary) ? 0.96 : 0.04));
+      };
+      img.alt=`Таблица 7.5 · лист ${h.sheet} · PDF ${h.page}`;
+      img.onload=center;img.onerror=()=>{if(sequence===token&&dlg.open){body.hidden=true;status.className="warn";status.textContent="Не удалось показать лист. Проверьте исходный PDF.";}};img.src=h.image;center();
+    }
+    const select=r=>show(r.page===d.hits[0].page?0:1,r);
+    rows.forEach((r,j)=>{el("feeRow"+j).onclick=()=>{select(r);if(window.innerWidth<900)el("feeDetail").scrollIntoView({block:"start"});};});
+    d.hits.forEach((h,i)=>{el("feeTab"+i).onclick=()=>show(i);});
+    el("feeTotal").onclick=()=>show(1,null,true);
+    el("feeZoom").onclick=e=>{zoom=!zoom;e.currentTarget.textContent=zoom?"По ширине":"Увеличить";current();};
+    el("feeFrame").onclick=e=>{mark.hidden=!mark.hidden;e.currentTarget.textContent=mark.hidden?"Показать рамку":"Скрыть рамку";};
+    const first=rows.find(x=>x.different);
+    if(first){
+      select(first);
+      const btn=el("feeRow"+rows.indexOf(first)),list=body.querySelector(".feeRows");
+      list.scrollTop+=btn.getBoundingClientRect().top-list.getBoundingClientRect().top-list.clientHeight*.27;
+    }else show(0);
+  }catch(e){if(!live()){if(dlg.open)close();return;}body.hidden=true;status.className="warn";status.textContent=e.message;}
+}
 function dieselValid(a,d){
   const q=a.diesel_request,parts=["source","flow","report","header","rows"];
   if(!d||d.number!==String(a.number)||d.volume!==q.volume||d.title?.token!==q.volume||
@@ -4015,6 +4159,8 @@ function showAns(i) {
       a.manual_start && !(a.answer||"").trim() ? "" :
       flagged(a) ? `<div class="nextAction"><b>${a.status==="accepted" ? "Текст принят. Остались вопросы к выпуску." : "Перед согласованием"}</b> Сверьте «${esc(a.review_flags[0])}» с источником. После исправления проверьте размещение правки.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>
+    ${a.fee_request?`<div class="staffSource"><button class="act" id="feeOpen">Сверить плату за отходы</button>
+      Том ${esc(a.fee_request.volume)} · таблица 7.5 · оба листа, массы, ставки и округление</div>`:""}
     ${a.diesel_request?`<div class="staffSource"><button class="act" id="dieselOpen">Сверить расход ДЭС</button>
       Приложения 3.1 и 4.2 · том ${esc(a.diesel_request.volume)} · ИЗА ${a.diesel_request.sources.map(esc).join(", ")}</div>`:""}
     ${a.staff_request?`<div class="staffSource"><button class="act" id="staffOpen">Найти численность в ООС</button>
@@ -4106,6 +4252,7 @@ function showAns(i) {
   window._ansBase = readAnswerFields(a);
   beginInput(a);
   if($("routeOpen"))$("routeOpen").onclick=()=>chooseVolumes(a);
+  if(a.fee_request&&$("feeOpen"))$("feeOpen").onclick=()=>inspectFee(a);
   if(a.diesel_request&&$("dieselOpen"))$("dieselOpen").onclick=()=>inspectDiesel(a);
   if(a.staff_request&&$("staffOpen"))$("staffOpen").onclick=()=>inspectStaff(a);
   // правят верхнее «стало» у ответа с правками по томам — заметное предупреждение сразу (Т9, п. 1)

@@ -8414,7 +8414,9 @@ def _partial_sig(target: str, indicators: str, units: list[dict], *, project: st
         data_version = "0.117.0"  # новая вёрстка, те же проверки платы и тексты
     if previous_layout and __version__ in ("0.117.0", "0.118.0"):
         data_version = "0.114.0"
-    if previous_layout and __version__ == "0.131.0":
+    if __version__ == "0.132.0":  # прямой просмотр листов не меняет содержание глав
+        data_version = "0.131.0"
+    if previous_layout and data_version == "0.131.0":
         data_version = "0.130.0"  # шапку каждой таблицы платы проверяем заново при возобновлении
     raw = "|".join([data_version, _GEN_REV, target, indicators, _SYS, _USER, _USER_PARTIAL]
                    + [f"{u['n']}:{u['title']}" for u in units])
@@ -8464,7 +8466,7 @@ def _resume_units(project, sig, target, indicators, units, *, volumes=None, **in
     cached = _load_partial(project, sig)
     _backup_fee_pause(project, except_sig=sig)
     original = sig
-    if not cached and __version__ in ("0.117.0", "0.118.0", "0.131.0"):
+    if not cached and __version__ in ("0.117.0", "0.118.0", "0.131.0", "0.132.0"):
         original = _partial_sig(target, indicators, units, project=project, previous_layout=True, **inputs)
         cached = _load_partial(project, original)
     backed_up = original != sig

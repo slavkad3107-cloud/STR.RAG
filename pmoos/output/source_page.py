@@ -67,6 +67,27 @@ def _read(root: Path, relative: str, stamp) -> bytes:
     return data
 
 
+def _unchanged(root, relative, stamp, digest):
+    """Повторно сверяем PDF после долгого разбора. Размер и время не определяют редакцию."""
+    if _inspect(root, relative) != stamp:
+        raise ValueError(_CHANGED)
+    remaining = stamp[2]
+    h = hashlib.sha256()
+    with (root / relative).open("rb") as stream:
+        if _signature(os.fstat(stream.fileno())) != stamp:
+            raise ValueError(_CHANGED)
+        while remaining:
+            chunk = stream.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise ValueError(_CHANGED)
+            remaining -= len(chunk)
+            h.update(chunk)
+        if stream.read(1) or _signature(os.fstat(stream.fileno())) != stamp:
+            raise ValueError(_CHANGED)
+    if h.hexdigest() != digest or _inspect(root, relative) != stamp:
+        raise ValueError(_CHANGED)
+
+
 def _unique(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -140,9 +161,9 @@ def _render(data, number):
 def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None = None,
               *, noise: bool = False, waste: bool = False, staff: bool = False,
               staff_pos: bool = False, staff_waste: bool = False, mass: bool = False,
-              tkr: bool = False, diesel: bool = False) -> dict:
+              tkr: bool = False, diesel: bool = False, fee: bool = False) -> dict:
     """Номер физической страницы начинается с 1. Копия из браузера остаётся в памяти."""
-    if sum(map(bool, (noise, waste, mass, tkr, staff, staff_pos, staff_waste, diesel))) > 1:
+    if sum(map(bool, (noise, waste, mass, tkr, staff, staff_pos, staff_waste, diesel, fee))) > 1:
         raise ValueError("Выберите один вид проверки страницы.")
     name = _relative(name)
     if not name.lower().endswith(".pdf"):
@@ -179,8 +200,10 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
         if tkr:
             from .tkr_review import analyze
             result = analyze(raw, page, name)
-        elif noise or waste or mass or staff or staff_pos or staff_waste or diesel:
-            if diesel:
+        elif noise or waste or mass or staff or staff_pos or staff_waste or diesel or fee:
+            if fee:
+                from .fee_review import analyze
+            elif diesel:
                 from .diesel_review import analyze
             elif mass:
                 from .mass_review import analyze
@@ -198,11 +221,11 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
         else:
             pages, image = _render(raw, page)
             result = dict(pages=pages, image=image)
-        if _indexed(project, name, digest) != (root, generation):
-            raise ValueError(_CHANGED)
         try:
-            if local is not None and _inspect(root, relative) != local:
-                raise ValueError(_CHANGED)
+            if local is not None:
+                _unchanged(root, relative, local, digest)
         except OSError as exc:
             raise ValueError(_CHANGED) from exc
+        if _indexed(project, name, digest) != (root, generation):
+            raise ValueError(_CHANGED)
         return dict(file=name, sha256=digest, page=page, origin=origin, **result)

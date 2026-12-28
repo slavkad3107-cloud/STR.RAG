@@ -776,6 +776,7 @@ def api_answers(q, body):
     from pmoos.pipeline.remark_review import manual
     from pmoos.output.staff_review import requested as staff_request
     from pmoos.output.diesel_review import requested as diesel_request
+    from pmoos.output.fee_review import requested as fee_request
     from pmoos.pipeline.legacy_destination import effective, label, inferred
     from pmoos.pipeline.destination_review import summary as destination_summary
     from pmoos.output.answer_pending import response_reason
@@ -825,6 +826,7 @@ def api_answers(q, body):
                "was_verified": bool(a.get("was_verified")),
                "staff_request": staff_request(a),
                "diesel_request": diesel_request(a),
+               "fee_request": fee_request(a),
                "manual_input": manual(raw),
                "manual_start": bool(raw.get("manual_start")),
                "edit_was_unverified": a.get("edit_was_unverified") or "",
@@ -1560,28 +1562,28 @@ def _diesel_protocol(body):
         return dict(log, saved=saved)
 
 
-def api_source_review(q, body):
-    from pmoos.output import source_lookup, source_review
-    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, _save, answers_running
+def _inspect_answer_source(body):
     from pmoos.index.indexer import is_running
-    action = body.get("action")
-    if action in ("diesel_preview", "diesel_record", "diesel_history"):
-        return _diesel_protocol(body)
-    if action not in ("inspect", "apply", "inspect_found", "add_found", "lookup",
-                      "check_set", "exclude", "restore", "staff", "staff_pos", "staff_waste", "diesel"):
-        raise ValueError("Неизвестное действие с источником.")
-    if "lookup" in body and action not in ("inspect_found", "add_found"):
+    from pmoos.output import diesel_review, fee_review, staff_review, source_review
+    from pmoos.paths import existing_project_only
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, answers_running
+
+    action, project = body["action"], body.get("project")
+    if action == "fee" and (set(body) != {"action", "project", "number", "revision"} or
+                            any(not isinstance(s, str) or not s.strip() for s in body.values())):
         raise ValueError(source_review.STALE)
-    with _ANSWERS_LOCK:
-        _, answer = _citation_card(body)
-    project = body["project"]
-    ordinal = body.get("ordinal")
-    if action in ("staff", "staff_pos", "staff_waste", "diesel"):
-        from pmoos.output import staff_review
+
+    def idle():
         if answers_running(project) or is_running(project):
             raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
-        if action == "diesel":
-            from pmoos.output import diesel_review
+
+    with existing_project_only():
+        with _ANSWERS_LOCK:
+            _, answer = _citation_card(body)
+        idle()
+        if action == "fee":
+            result = fee_review.inspect(project, answer)
+        elif action == "diesel":
             result = diesel_review.inspect(project, answer)
         elif action == "staff_waste":
             from pmoos.output import staff_waste_review
@@ -1591,9 +1593,33 @@ def api_source_review(q, body):
             result = staff_pos_review.inspect(project, answer, body.get("shown_sha"))
         else:
             result = staff_review.inspect(project, answer)
+        idle()
         with _ANSWERS_LOCK:
             _citation_card(body)
         return result
+
+
+def api_source_review(q, body):
+    from pmoos.output import source_lookup, source_review
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, _save, answers_running
+    from pmoos.index.indexer import is_running
+    action = body.get("action")
+    if action in ("diesel_preview", "diesel_record", "diesel_history"):
+        return _diesel_protocol(body)
+    if "lookup" in body and action not in ("inspect_found", "add_found"):
+        raise ValueError(source_review.STALE)
+    if action in ("staff", "staff_pos", "staff_waste", "diesel", "fee"):
+        try:
+            return _inspect_answer_source(body)
+        except FileNotFoundError as exc:
+            raise ValueError("Объект или источник больше недоступен. Откройте список объектов заново.") from exc
+    if action not in ("inspect", "apply", "inspect_found", "add_found", "lookup",
+                      "check_set", "exclude", "restore"):
+        raise ValueError("Неизвестное действие с источником.")
+    with _ANSWERS_LOCK:
+        _, answer = _citation_card(body)
+    project = body["project"]
+    ordinal = body.get("ordinal")
     if action == "check_set":
         if answers_running(project) or is_running(project):
             raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
