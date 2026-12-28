@@ -5,8 +5,8 @@ import re
 import unicodedata
 
 _EMPTY = re.compile(r"(?:нет|не требуется|не требуются|не выявлено|отсутствуют|отсутствует|[-–—])\.?")
-_CALC = re.compile(r"^(?:требуется|необходим|нужен)\s*[:—-]?\s*"
-                   r"(?:(?:выполнить|провести) )?(?:пересчет|расчет)\b")
+_CALC = re.compile(r"^(?:для (?:подготовки )?ответа )?(?:требуется|необходим[оа]?|нужен|нужно)\s*[:—-]?\s*"
+                   r"(?:(?:выполнить|провести) )?(?:пересчет|(?:пере)?расчет)\b")
 _NO_DATA = re.compile(
     r"\b(?:не хватает|недостаточно) (?:[а-я]+ ){0,2}данн\w*"
     r"|\b(?:исходны[ех] (?:данны[ех]|сведени[яй])|данны[ех] для (?:ответа|расчета|пересчета)) "
@@ -14,10 +14,11 @@ _NO_DATA = re.compile(
     r"|\b(?:нет|отсутствуют) (?:необходимых |необходимые )?исходны[ех] (?:данны[ех]|сведени[яй])\b"
     r"|\b(?:для (?:подготовки |уточнения )?(?:ответа|расчета|пересчета|корректировки|внесения изменений)"
     r"|чтобы (?:ответить|выполнить расчет)) (?:еще )?(?:требуется|требуются|нужн[аоы]?|необходимо|необходим[аы]?)\b"
-    r"|\b(?:просим|необходимо|нужно|требуется) (?:предоставить|прислать|запросить|получить) "
-    r"(?:исходн|недостающ|дополнительн|расчет|ведомост|материал|сведени|данн|схем|уточнени|график|справк|письм)"
+    r"|(?<!\bне )\b(?:просим|необходимо|нужно|требуется) (?:пред(?:о)?ставить|прислать|запросить|получить) "
+    r"(?:исходн|недостающ|дополнительн|расчет|ведомост|материал|сведени|данн|схем|уточнени|график|справк|письм|протокол)"
     r"|^(?:требуется|требуются|нужн[аоы]?|необходим[аы]?)\s*[:—-]?\s*"
-    r"(?:исходн|недостающ|дополнительн\w* данн|ведомост|сведени|данн|схем|уточнени|график|справк|письм)")
+    r"(?:расчетн\w* )?(?:исходн|недостающ|дополнительн\w* данн|ведомост|сведени|данн|схем|"
+    r"уточнени|график|справк|письм|протокол)")
 _ACK = re.compile(
     r"(?:(?:замечани[ея]|предложени[ея]|требовани[ея]|информация|указани[ея]|ответ|вопрос|корректировки) )?"
     r"(?:принят[оаы]?|учтен[оаы]?|устранен[оаы]?|исправлен[оаы]?|согласны|понятно)"
@@ -50,7 +51,7 @@ _IN_PROGRESS = re.compile(
     r"(?:в работе|в процессе|на согласовании|готовится|готовятся))\b")
 _SUBJECT = re.compile(r"\b(?:состав|перечень|количество|численность|сроки|параметры|виды|объемы|площадь|стоимость)\b")
 _CLAUSE = re.compile(r"(?<!\d)[.!?;]+|[.!?;]+(?!\d)")
-_DOC = re.compile(r"\b(?:график|ведомость|схема|расчет|письмо|справка|перечень|отчет|заключение)\b")
+_DOC = re.compile(r"\b(?:график|ведомость|схема|расчет|письмо|справка|перечень|отчет|заключение|протокол)\b")
 _GIVEN = re.compile(r"^(?:(?:утвержденн|подписанн|согласованн|необходим|указанн)\w+ )?"
                     r"(?P<doc>[а-я]+) (?:уже )?(?:приведен|представлен|приложен|получен|включен)[ао]?\b")
 
@@ -75,13 +76,19 @@ def _text(answer: dict) -> str:
     return _clean(final_answer_text(answer))
 
 
-def _parts(answer: dict) -> list[str]:
-    folded = _fold(_text(answer))
+def _draft_text(answer: dict, *, original=False) -> str:
+    from .common import final_answer_text
+    text = final_answer_text(answer) if original else _text(answer)
+    folded = _fold(text)
     # Оценка самой правки ведётся отдельно. Не рассматриваем служебную
     # инструкцию по её завершению как текст, написанный специалистом.
     if folded.startswith("правка не завершена") and "черновик ответа:" in folded:
-        folded = folded.rsplit("черновик ответа:", 1)[1]
-    return [s.strip() for s in _CLAUSE.split(folded) if s.strip()]
+        text = re.split("черновик ответа:", text, flags=re.I)[-1]
+    return text
+
+
+def _parts(answer: dict) -> list[str]:
+    return [s.strip() for s in _CLAUSE.split(_fold(_draft_text(answer))) if s.strip()]
 
 
 def _answered_requirement(part: str, following: str) -> bool:
@@ -91,7 +98,34 @@ def _answered_requirement(part: str, following: str) -> bool:
         return False
     items = _DOC.findall(part.split(" ", 3)[-1])
     match = _GIVEN.match(following)
-    return bool(match and items == [match["doc"]] and not re.search(r"\bи\b|[,/]", part))
+    if not match or items != [match["doc"]] or re.search(r"\bи\b|[,/]", part):
+        return False
+    # Само слово «получено» бывает и в «получено не было». Если в запросе
+    # есть отдельные реквизиты или уточнение предмета, их сверяет человек.
+    subject = part.split(" ", 3)[-1]
+    if subject not in (match["doc"], "график работ"):
+        return False
+    tail = following[match.end():].strip()
+    if re.search(r"\b(?:не|нет|только|частич\w*|непол\w*|ошибоч\w*|кроме|но|без)\b", tail):
+        return False
+    return not tail or tail.startswith(("в ", "на ", "к ", "полностью"))
+
+
+def requested_text(answer: dict) -> str:
+    """Запрос из окончательного ответа. Сохраняем продолжение с номерами, сокращениями и единицами."""
+    # NFKC меняет «№» на «No», поэтому для подсветки неподтверждённых
+    # реквизитов возвращаем исходный фрагмент, без нормализации текста.
+    text = _draft_text(answer, original=True)
+    starts = [0] + [m.end() for m in _CLAUSE.finditer(text)] + [len(text)]
+    clauses = [(p, _fold(_clean(text[p:q]).rstrip(".!?;"))) for p, q in zip(starts, starts[1:])]
+    clauses = [(p, part) for p, part in clauses if part]
+    for i, (p, part) in enumerate(clauses):
+        calc = _CALC.match(part)
+        if _NO_DATA.search(part, calc.end() if calc else 0):
+            if i+1 < len(clauses) and _answered_requirement(part, clauses[i+1][1]):
+                continue
+            return text[p:].strip()
+    return ""
 
 
 def data_reason(answer: dict) -> str:
@@ -99,12 +133,8 @@ def data_reason(answer: dict) -> str:
     if missing:
         label = missing if len(missing) <= 160 else missing[:157].rsplit(" ", 1)[0] + "…"
         return "получить недостающие данные: " + label
-    parts = _parts(answer)
-    for i, part in enumerate(parts):
-        if _NO_DATA.search(part):
-            if i+1 < len(parts) and _answered_requirement(part, parts[i+1]):
-                continue
-            return "получить недостающие данные и дополнить ответ результатом проверки"
+    if requested_text(answer):
+        return "получить недостающие данные и дополнить ответ результатом проверки"
     return ""
 
 

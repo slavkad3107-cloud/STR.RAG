@@ -69,12 +69,59 @@ def _requisite_needs(a: dict) -> list[str]:
         return []
 
 
+def distinct_needs(lines):
+    """Объединяем только буквальные повторы в пределах одной карточки."""
+    seen = set()
+    for line in lines:
+        key = " ".join(line.split()).casefold().rstrip(".")
+        if key and (key not in seen or "____" in line):
+            seen.add(key)
+            yield line
+
+
+def work_for_answer(a: dict) -> dict[str, Any]:
+    """То же действие в дозагрузке и в ведомости. Наличие задания не доказывает результат."""
+    from ..pipeline.block1_answers import CALC_TASK_TEMPLATE
+    from .answer_pending import missing_text, pending_reason, requested_text
+    from .answers_table import calc_real, mark_text
+
+    # Для старых полей «Нет.» важно проверить и сам итоговый текст.
+    raw = str(a.get("missing_data") or "").strip() if missing_text(a) else ""
+    requests = [mark_text(text, a) for text in distinct_needs((raw, requested_text(a)))]
+    request = "\n".join(requests)
+    if a.get("status") == "rejected":
+        return dict(requests=requests, request=request, action="", calc_task="", check_calculation="", note="")
+    calc = str(a.get("calc_task") or "").strip() if calc_real(a) else ""
+    template = calc.startswith(CALC_TASK_TEMPLATE)
+    if template:
+        calc = ""
+    action = pending_reason(a)
+    if request:
+        # Не копировать в задание необработанное поле с неподтверждённым номером.
+        action = "Проверить запрос по исходным данным и дополнить ответ. " + request
+    elif action:
+        action = mark_text(action, a)
+    note = ""
+    if template:
+        note = "Уточнить необходимость расчёта. В карточке только шаблон по тексту замечания."
+    elif calc:
+        if re.search(r"\b(?:не требу|не нуж|нет\b|без расч[её]т|приложить|предоставить)", calc, re.I):
+            note = "Уточнить объём задания. Проверьте, нужен ли новый расчёт или документ с результатом."
+        elif not action:
+            note = "Сверить результат с заданием и актуальной редакцией исходных данных."
+    if note:
+        action = (action.rstrip(" .") + ". " if action else "") + note
+    return dict(requests=requests, request=request, action=action, calc_task=mark_text(calc, a), note=note,
+                check_calculation="template" if template else ("task" if calc else ""))
+
+
 def collect_gaps(project: str, *, answers: list[dict] | None = None) -> dict[str, Any]:
     """Собрать реестр пробелов из ответов Блока 1."""
     from ..pipeline.block1_answers import load_answers
     from .answers_table import _issue, mark_text, review_flags, ru_sections
     from .answers_table import oos_volume_label as _vol_label     # v0.62 (A-07)
     rows: list[dict] = []
+    tasks: list[dict] = []
     if answers is None:
         answers = (load_answers(project) or {}).get("answers", [])
     for a in answers:
@@ -82,15 +129,14 @@ def collect_gaps(project: str, *, answers: list[dict] | None = None) -> dict[str
         # выдуманные организации/реквизиты в названиях документов — «____ (уточнить)» (приёмка Т7, Б5);
         # Т8, C4: и в «не хватает данных» — там печатались как есть («данные из Протокола № 0456/23-01» при
         # выдуманном протоколе): те же списки ответа, короткие формы «№ … от …» → «№ …», числа без источника
-        md = (a.get("missing_data") or "").strip()
-        if md:
-            need.append(mark_text(md, a))
+        work = work_for_answer(a)
+        need.extend(work["requests"])
         issue = _issue(a)
         if issue and (issue.attachments or issue.sources):
             need.extend(item.line for item in (*issue.attachments, *issue.sources) if not item.verified)
         else:
-            for x in (a.get("attachments") or []):
-                x = mark_text(str(x).strip(), a)
+            for label in distinct_needs(str(x).strip() for x in (a.get("attachments") or [])):
+                x = mark_text(label, a)
                 if x:
                     need.append(x)
         # v0.63, круг 3 (решение по R63-05): реквизит «стало», которого нет в загруженных документах, но который эксперт
@@ -101,27 +147,28 @@ def collect_gaps(project: str, *, answers: list[dict] | None = None) -> dict[str
         if not need and (a.get("low_support") or a.get("sources_unverified")):
             need.append("Нет подтверждающих фрагментов в проектной документации — "
                         "требуется первичный документ/расчёт")
-        for item in need:
+        if not need and not work["action"]:
+            continue
+        info = {
+            "number": str(a.get("number", "")),
+            "volume": _vol_label(a),
+            "location": mark_text(ru_sections(a.get("edit_location", "") or ""), a, numbers=False)
+            + (" [⚠ адрес правки не сходится с томом]" if a.get("location_struct") else ""),
+            "category": a.get("category", "") or "",
+            "remark": (a.get("remark") or "")[:400],
+            "status": a.get("status", "proposed"),
+            "flags": review_flags(a),
+        }
+        for item in distinct_needs(need):
             key, human = _kind(item)
-            rows.append({
-                "number": str(a.get("number", "")),
-                "kind": key,
-                "kind_human": human,
-                "need": item,
-                "volume": _vol_label(a),                     # v0.62 (A-07): у замечания к нескольким томам — все
-                # «раздел OOS» → «раздел ООС» (Т8, приёмка)
-                "location": mark_text(ru_sections(a.get("edit_location", "") or ""), a, numbers=False)
-                + (" [⚠ адрес правки не сходится с томом]" if a.get("location_struct") else ""),   # v0.62 (A-04)
-                "category": a.get("category", "") or "",
-                "remark": (a.get("remark") or "")[:400],
-                "status": a.get("status", "proposed"),
-                "flags": review_flags(a),          # пометки проверки ответа — как в таблице ответов (Т8)
-            })
+            rows.append(dict(info, kind=key, kind_human=human, need=item))
+        if work["action"]:
+            tasks.append(dict(info, **work))
     by_kind: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
         by_kind[r["kind_human"]].append(r)
     remarks_with_gaps = sorted({r["number"] for r in rows}, key=lambda s: (len(s), s))
-    return {"project": project, "rows": rows, "by_kind": dict(by_kind),
+    return {"project": project, "rows": rows, "by_kind": dict(by_kind), "tasks": tasks,
             "remarks_with_gaps": remarks_with_gaps,
             "total_remarks": len(answers)}
 
@@ -129,10 +176,11 @@ def collect_gaps(project: str, *, answers: list[dict] | None = None) -> dict[str
 def summary_text(project: str, gaps: dict | None = None) -> str:
     """Короткая КОНКРЕТНАЯ сводка для итогового заключения (Блок 3)."""
     g = gaps or collect_gaps(project)
-    if not g["rows"]:
-        return "Недостающих исходных данных не выявлено."
-    parts = [f"Пробелы выявлены по {len(g['remarks_with_gaps'])} замечаниям "
-             f"из {g['total_remarks']}. Требуется предоставить:"]
+    if not g.get("total_remarks") and not g["rows"] and not g.get("tasks"):
+        return "В ведомости нет ответов для проверки."
+    parts = ([f"Пробелы выявлены по {len(g['remarks_with_gaps'])} замечаниям "
+              f"из {g['total_remarks']}. Требуется предоставить:"]
+             if g["rows"] else ["В ответах нет отдельных заявок на исходные данные."])
     for human, items in sorted(g["by_kind"].items(), key=lambda kv: -len(kv[1])):
         nums = ", ".join(sorted({i["number"] for i in items},
                                 key=lambda s: (len(s), s))[:14])
@@ -141,6 +189,16 @@ def summary_text(project: str, gaps: dict | None = None) -> str:
         parts.append(f"• {human} — замечания № {nums}"
                      + (f"; тома: {', '.join(vols)}" if vols else "")
                      + f". Например: {example}")
+    tasks = g.get("tasks") or []
+    if tasks:
+        parts.append(f"Проверить ответы по {len(tasks)} замечаниям. Действия указаны на листе «Что проверить».")
+        calc = [r for r in tasks if r["calc_task"]]
+        if calc:
+            parts.append("Задания расчётчику требуют сверки результата по замечаниям № "
+                         + ", ".join(r["number"] for r in calc) + ".")
+        sample = (calc or tasks)[0]
+        parts.append(f"№ {sample['number']} · {sample['volume']} — "
+                     + (sample["calc_task"] or sample["action"])[:240])
     return "\n".join(parts)
 
 
@@ -213,6 +271,47 @@ def build_gaps_xlsx(project: str, *, out_path: str | Path | None = None,
                 c.alignment = Alignment(vertical="top", wrap_text=True)
         refs.freeze_panes = "A2"
         refs.auto_filter.ref = refs.dimensions
+
+    # Отдельная очередь специалиста. Ни расчёты, ни обещания в ответах
+    # не увеличивают число недостающих документов на листе «Сводка».
+    if g["tasks"]:
+        from textwrap import wrap
+        todo = wb.create_sheet("Что проверить")
+        todo.append(["№ замечания", "Том ООС", "Место правки по карточке", "Действие",
+                     "Задание расчётчику для сверки", "Статус ответа и предупреждения",
+                     "Текст замечания (начало)"])
+        widths = (16, 23, 34, 49, 79, 44, 54)
+        for col, width in zip("ABCDEFG", widths):
+            todo.column_dimensions[col].width = width
+        for c in todo[1]:
+            c.font = Font(bold=True, color="FFFFFF", size=10)
+            c.fill = head_fill
+            c.alignment = Alignment(vertical="center", wrap_text=True)
+        todo.row_dimensions[1].height = 34
+        for item in g["tasks"]:
+            status = ST_RU.get(item["status"], item["status"])
+            if status == "draft":
+                status = "черновик"
+            flags = " · ".join([status] + list(item["flags"]))
+            record = [xl_text(x, full="в карточке замечания") for x in (
+                item["number"], item["volume"], item["location"], item["action"],
+                item["calc_task"], flags, item["remark"])]
+            todo.append(record)
+            n = todo.max_row
+            lines = 1
+            for c, width in zip(todo[n], widths):
+                c.alignment = Alignment(vertical="top", wrap_text=True)
+                c.font = Font(size=10, color="16394A")
+                if c.column == 5 and c.value:
+                    c.fill = PatternFill("solid", fgColor="FFF1CF")
+                elif n % 2 == 0:
+                    c.fill = PatternFill("solid", fgColor="F1F6FA")
+                lines = max(lines, sum(max(1, len(wrap(line, width=int(width*.83))))
+                                       for line in (c.value or "").splitlines()))
+            todo.row_dimensions[n].height = min(405, 14*lines + 6)
+        todo.freeze_panes = "B2"
+        todo.auto_filter.ref = todo.dimensions
+        todo.sheet_view.showGridLines = False
 
     out = Path(out_path) if out_path else (
         project_paths(project)["out"] / "ВЕДОМОСТЬ_недостающих_данных.xlsx")

@@ -781,8 +781,8 @@ function renderUpload() {
     <button class="act" onclick="saveOrg()">💾 Сохранить</button>
   </div>
   <div class="card"><h3>📎 Дозагрузка документов по результатам ответов</h3>
-    <div class="msg">Замечания, по которым ответам не хватило документов или данных (ИИ написал «Требуется:»,
-      указал «приложить» или «не хватает данных»). Загрузите недостающие документы к нужному замечанию —
+    <div class="msg">В списке есть запросы данных, задания расчётчику и проверки текста. Файлы нужны только там, где их не хватает.
+      Загрузите документы к нужному замечанию,
       затем нажмите «Индексировать добавленное». Отметьте номера и нажмите «Найти варианты по выбранным».
       Новый ответ можно сравнить с текущим. Замена возможна только по вашему решению.</div>
     <div id="missBox" class="msg">…</div>
@@ -815,7 +815,7 @@ async function loadMissingDocs() {
   catch(e) { if(current()) box.textContent="Не удалось обновить список. "+e.message; return; }
   if(!current()) return;
   if(!d.items.length) {
-    box.textContent=[...(d.warnings||[]),"По текущим ответам недостающих документов не отмечено."].join(" ");
+    box.textContent=[...(d.warnings||[]),"В текущих ответах нет запросов на дозагрузку или заданий на проверку."].join(" ");
     return;
   }
   window._missView={project,seq,items:d.items,current};
@@ -830,17 +830,42 @@ async function loadMissingDocs() {
       (compare?`<button class="sec" type="button" data-compare="${i}">${p.state==="chosen"?"Прежний ответ":"Сравнить ответы"}</button>`:"")+
       (it.previous_job && it.previous_job!==p.job?`<button class="sec" type="button" data-previous="${i}">Прежний ответ</button>`:"");
   };
+  const filters=[
+    ["Все замечания",()=>true],
+    ["Запрос данных или приложение",it=>it.work?.request||it.attachments?.length],
+    ["Задание расчётчику",it=>it.work?.calc_task],
+    ["Другие проверки",it=>it.work?.action&&!it.work.request&&!it.work.calc_task]
+  ];
+  const describe=it=>{
+    const w=it.work||{};
+    const docs=it.attachment_labels||it.attachments||[];
+    const request=w.request||(!it.work&&it.missing_data);
+    const action=w.action||(!it.work&&it.pending_reason);
+    const lines=[
+      it.status==="rejected"?"<b>Ответ отклонён. Сверьте необходимость запроса.</b>":"",
+      docs.length?`<b>Приложения</b><br>${docs.map(esc).join("<br>")}`:"",
+      request?`<b>Запрос данных</b><br>${esc(request)}`:"",
+      action&&!request?`<b>Проверить</b><br>${esc(action)}`:esc(w.note||""),
+      w.calc_task?`<details><summary>Задание расчётчику</summary>${esc(w.calc_task)}</details>`:""
+    ];
+    return lines.filter(Boolean).join("<br>")||(it.requires?"См. текст ответа":"—");
+  };
   box.innerHTML=`<div class="issueStats"><b>Замечаний · ${d.total}</b><span>Добавлено файлов · ${d.loaded_total}</span>
       <button class="sec" type="button" id="missReload">Обновить список</button></div>
+    <label>Показать <select id="missFilter">${filters.map(([label,fn],i)=>
+      `<option value="${i}">${label} (${d.items.filter(fn).length})</option>`).join("")}</select></label>
+    <small> К одному замечанию могут относиться и запрос, и расчёт. Смена фильтра снимает выбор скрытых строк.</small>
     ${(d.warnings||[]).map(t=>`<div class="warn">${esc(t)}</div>`).join("")}
     <table><thead><tr><th>Для поиска</th><th>Замечание</th><th>Что нужно</th><th>Документы</th><th>Повторный поиск</th></tr></thead>
-    <tbody>${d.items.map((it,i)=>`<tr>
-      <td class="nowrap"><label><input type="checkbox" data-repeat="${i}" ${!it.loaded.length||d.running?"disabled":""}> №${esc(it.number)}</label>${it.requires?' <span class="badge w">Требуется</span>':""}</td>
-      <td class="msg">${esc(it.remark)}</td>
-      <td class="msg">${esc([...it.attachments,it.missing_data||it.pending_reason].filter(Boolean).join("; ") || (it.requires?"См. текст ответа":"—"))}</td>
+    <tbody>${d.items.map((it,i)=>`<tr data-miss-row="${i}">
+      <td class="nowrap"><label><input type="checkbox" data-repeat="${i}" ${!it.loaded.length||d.running?"disabled":""}> №${esc(it.number)}</label>${it.requires&&it.status!=="rejected"?' <span class="badge w">Требуется проверка</span>':""}</td>
+      <td class="msg" style="overflow-wrap:anywhere">${it.full_remark&&it.full_remark!==it.remark?
+        `<details><summary>${esc(it.remark)}…</summary>${esc(it.full_remark)}</details>`:esc(it.remark)}
+        ${it.volume||it.location?`<details><summary>Том и место правки</summary>${esc([it.volume,it.location].filter(Boolean).join(" · "))}</details>`:""}</td>
+      <td class="msg" style="overflow-wrap:anywhere">${describe(it)}</td>
       <td class="msg" style="overflow-wrap:anywhere">${it.loaded.map(esc).join("<br>")}
         <input type="file" data-missn="${esc(it.number)}" multiple hidden>
-        <button class="sec" type="button" data-pick="${i}" ${d.running?"disabled":""}>Загрузить…</button></td>
+        <button class="sec nowrap" type="button" data-pick="${i}" ${d.running?"disabled":""}>Загрузить…</button></td>
       <td>${result(it,i)}</td></tr>`).join("")}</tbody></table>
     <div class="issueStats" style="margin-top:10px">
       <button class="sec" type="button" id="missIndex" ${d.running?"disabled":""}>Индексировать добавленное</button>
@@ -860,11 +885,22 @@ async function loadMissingDocs() {
     b.onclick=()=>{if(current())f.click();};
     f.onchange=()=>{if(current())upMissing(f,seq);};
   });
-  box.querySelectorAll("[data-repeat]").forEach(el=>el.onchange=()=>{
+  const updateCount=()=>{
     const count=box.querySelectorAll("[data-repeat]:checked").length;
     box.querySelector("#missRepeat").disabled=!count;
     box.querySelector("#missCount").textContent=count?"Выбрано замечаний · "+count:"Отметьте замечания для повторного поиска.";
-  });
+  };
+  box.querySelectorAll("[data-repeat]").forEach(el=>el.onchange=updateCount);
+  const filter=box.querySelector("#missFilter");
+  filter.onchange=()=>{
+    if(!current())return;
+    const show=filters[+filter.value][1];
+    box.querySelectorAll("[data-miss-row]").forEach(row=>{
+      row.hidden=!show(d.items[+row.dataset.missRow]);
+      if(row.hidden)row.querySelector("[data-repeat]").checked=false;
+    });
+    updateCount();
+  };
   if(d.running) setTimeout(()=>{if(current() && $("tab0").classList.contains("on") && !document.querySelector("dialog[open]")) loadMissingDocs();},4000);
 }
 
@@ -933,7 +969,9 @@ function reaskText(a) {
     `<div class="issuePart"><b>Том ${esc(v)}</b><p>${esc(e.edit_location||"")}</p>${field("Было",e.edit_was)}${field("Стало",e.edit_shall)}</div>`).join("");
   const sources=(a.sources||[]).map(s=>`<li>${esc([s.file,s.loc].filter(Boolean).join(" · "))}<p>${esc(s.snippet||s.text||"")}</p></li>`);
   return `${field("Ответ",a.answer||"Нет текста")}${field("Место правки",a.edit_location)}${field("Было",a.edit_was)}${field("Стало",a.edit_shall||a.correction)}
-    ${places}${field("Недостающие данные",a.missing_data)}${field("Приложения",(a.attachments||[]).join("\n"))}
+    ${places}${field("Недостающие данные",a.work?a.work.request:a.missing_data)}${field("Приложения",(a.attachment_labels||a.attachments||[]).join("\n"))}
+    ${field("Задание расчётчику",a.work?.calc_task||"Отдельного задания нет")}
+    ${field("Проверить",a.work?.action)}
     ${[...(a.context_gaps||[]),...(a.source_issues||[])].map(t=>`<p class="warn">${esc(t)}</p>`).join("")}
     <details><summary>Источники · ${sources.length}</summary><ol>${sources.join("")}</ol></details>`;
 }
@@ -4675,7 +4713,8 @@ async function renderExport() {
     <button class="act" onclick="doExport('answers_docx')">📋 Таблица ответов (docx)</button>
     <button class="act" onclick="doExport('answers_xlsx')">📋 Таблица ответов (xlsx)</button>
     <button class="act" onclick="doExport('changes')">📋 Таблица изменений «что на что» (xlsx)</button>
-    <button class="act" onclick="doExport('gaps')">📋 Ведомость недостающих данных (xlsx)</button>
+    <button class="act" onclick="doExport('gaps')">📋 Ведомость недостающих данных и действий (xlsx)</button>
+    <p class="msg">Откройте лист «Что проверить», если есть незавершённые действия и задания расчётчику. Один номер может быть на нескольких листах. Статус относится к ответу, результат расчёта сверяется отдельно.</p>
     <button class="act" onclick="doExport('deliverables')" title="Таблица ответов (docx и xlsx), таблица изменений и ведомость по текущим ответам и пометкам">📋 Обновить все таблицы и ведомость</button>
     <button class="act" onclick="doExport('draft')">🏗 Каркас раздела из базы (docx)</button>
     <div class="msg" id="expMsg"></div>

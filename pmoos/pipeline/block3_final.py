@@ -127,7 +127,7 @@ def run_block3(project: str, cfg: Config | None = None, *, object_type: str | No
     # что необходимо дать»). Считается детерминированно из ответов, не из ИИ.
     try:
         from ..output.gaps import collect_gaps, summary_text
-        gaps = collect_gaps(project)
+        gaps = collect_gaps(project, answers=data.get("answers", []))
         gaps_summary = summary_text(project, gaps)
     except Exception as e:  # noqa: BLE001
         gaps, gaps_summary = {"rows": [], "by_kind": {}}, f"(ведомость не собрана: {e})"
@@ -157,6 +157,7 @@ def run_block3(project: str, cfg: Config | None = None, *, object_type: str | No
                                    key=lambda s: (len(s), s))
                          for k, v in (gaps.get("by_kind") or {}).items()},
         "gaps_rows": gaps.get("rows", []),
+        "gaps_tasks": gaps.get("tasks", []),
     }
     _save(project, out)
     return out

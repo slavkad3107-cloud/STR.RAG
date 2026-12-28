@@ -931,6 +931,8 @@ def api_missing_docs(q, body):
     from pmoos.pipeline import block1_answers as B, reask
     from pmoos.pipeline.supplement_index import inventory
     from pmoos.output.answer_pending import missing_text, pending_reason
+    from pmoos.output.gaps import distinct_needs, work_for_answer
+    from pmoos.output.answers_table import mark_text, oos_volume_label, ru_sections
     p = q["project"]
     with B._ANSWERS_LOCK:
         data = B.load_answers(p) or {}
@@ -948,12 +950,17 @@ def api_missing_docs(q, body):
         task = pending_reason(a)
         ans = str(a.get("user_answer") or a.get("answer") or "")
         need = ans.lstrip().lower().startswith("требуется") or bool(not miss and task)
-        if not (selection or att or miss or need or n in loaded or n in jobs):
+        work = work_for_answer(a) if not selection else {}
+        if not (selection or att or miss or need or work.get("action") or n in loaded or n in jobs):
             continue
         files = sorted(loaded.get(n, []))
         remark = a.get("remark") or ""
         items.append({"number": n, "remark": remark if selection else remark[:160], "status": a.get("status"),
                       "attachments": att, "missing_data": miss, "requires": need, "pending_reason": task,
+                      "work": work, "attachment_labels": [mark_text(x, a) for x in distinct_needs(att)] if work else att,
+                      "full_remark": remark, "volume": oos_volume_label(a),
+                      "location": mark_text(ru_sections(a.get("edit_location") or ""), a, numbers=False)
+                      + (" [⚠ адрес правки не сходится с томом]" if a.get("location_struct") else ""),
                       "loaded": files, "revision": reask.revision(a, files), "proposal": jobs.get(n),
                       "previous_job": a.get("reask_from") if a.get("status") == "draft" else None})
     return {"items": items, "total": len(items), "warnings": warnings, "running": B.answers_running(p),
