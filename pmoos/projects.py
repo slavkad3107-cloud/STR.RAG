@@ -357,12 +357,19 @@ def export_project(name: str, out_dir=None):
 def _export_project(name: str, out_dir):
     from datetime import datetime
     from .paths import project_dir
+    from .ingest.remark_files import versions
     d = project_dir(name)
     out_dir = Path(out_dir) if out_dir else (data_root() / "exports")
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"ОБЪЕКТ_{slugify(name)}_{datetime.now():%Y%m%d_%H%M%S_%f}.zip"
+    # ZIP хранит время с шагом в две секунды. За это время могли смениться
+    # несколько ведомостей, в том числе с разными именами.
+    meta = {"project": name}
+    forms = versions(d / "remarks")
+    if forms:
+        meta["remarks_order"] = [[f.name, f.stat().st_mtime_ns] for f in forms]
     with zipfile.ZipFile(out, "x", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("_project.json", json.dumps({"project": name}, ensure_ascii=False))
+        zf.writestr("_project.json", json.dumps(meta, ensure_ascii=False))
         for p in sorted(d.rglob("*")):
             if p.is_dir() or any(part in _SKIP_DIRS for part in p.relative_to(d).parts):
                 continue
@@ -370,9 +377,76 @@ def _export_project(name: str, out_dir):
     return out
 
 
-def _unpack_project(zip_path, stage: Path, name: str | None) -> tuple[str, dict | None]:
+class RemarkChoiceRequired(ValueError):
+    """Двухсекундная дата старого ZIP не различает последние ведомости."""
+
+    def __init__(self, choices):
+        super().__init__("Выберите действующую ведомость из архива.")
+        self.choices = choices
+
+
+def _restore_remarks(stage, order, zip_dates, choice):
+    """Вернуть порядок выбора файла, не используя имена из метаданных как пути."""
+    from datetime import datetime
+    from .ingest.remark_files import versions
+    folder = stage / "remarks"
+    files = versions(folder)
+    if order is None:
+        # У старого архива нет подтверждения, какая из последних ведомостей
+        # действовала. Привязка старых ответов тоже не доказывает её приоритет.
+        dates = {}
+        for path in files:
+            stamp = zip_dates.get(path.name)
+            if stamp:
+                try:
+                    dates[path] = datetime(*stamp).timestamp()
+                except (ValueError, OSError, OverflowError):
+                    continue
+        if len(files) > 1:
+            latest = max(dates.values(), default=0)
+            ties = [f for f in files if dates.get(f) == latest] if len(dates) == len(files) else files
+            if len(ties) > 1:
+                options = sorted(f.name for f in ties)
+                if choice not in options:
+                    raise RemarkChoiceRequired(options)
+                chosen = next(f for f in ties if f.name == choice)
+                # Не ставим время в будущем относительно архива.
+                for f in ties:
+                    dates[f] = latest if f == chosen else latest-2
+        for path, seconds in dates.items():
+            os.utime(path, (seconds, seconds))
+        if len(files) > 1 and versions(folder)[0] != max(dates, key=dates.get):
+            raise ValueError("Не удалось восстановить текущую ведомость из архива.")
+        return
+    error = "Не удалось восстановить порядок ведомостей. Проверьте архив объекта."
+    if not isinstance(order, list) or not all(
+            isinstance(row, list) and len(row) == 2 and isinstance(row[0], str)
+            and type(row[1]) is int and 0 <= row[1] < 2**63 for row in order):
+        raise ValueError(error)
+    names = [row[0] for row in order]
+    times = dict(order)
+    if len(times) != len(names) or set(times) != {p.name for p in files}:
+        raise ValueError(error)
+    for path in files:
+        os.utime(path, ns=(path.stat().st_atime_ns, times[path.name]))
+    if [p.name for p in versions(folder)] != names:
+        # Например, перенос с наносекундной ФС на NTFS. Сохраняем приоритет
+        # исходной редакции даже при округлении времени в новом хранилище.
+        latest = max(times.values())
+        by_name = {p.name: p for p in files}
+        for i, name in enumerate(names):
+            path = by_name[name]
+            latest = min(latest, times[name])
+            os.utime(path, ns=(path.stat().st_atime_ns, latest))
+            latest -= 2_000_000_000
+        if [p.name for p in versions(folder)] != names:
+            raise ValueError(error)
+
+
+def _unpack_project(zip_path, stage: Path, name: str | None, remark_choice=None) -> tuple[str, dict | None]:
     """Распаковка в отдельную пустую папку. Ни один файл существующего объекта не открывается для записи."""
     seen = set()
+    zip_dates = {}
     with zipfile.ZipFile(zip_path) as zf:
         for member in zf.infolist():
             path = member.filename.replace("\\", "/")
@@ -383,6 +457,8 @@ def _unpack_project(zip_path, stage: Path, name: str | None) -> tuple[str, dict 
             if member.is_dir():
                 continue
             dest = stage.joinpath(*parts)
+            if len(parts) == 2 and parts[0] == "remarks":
+                zip_dates[parts[1]] = member.date_time
             dest.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(member) as src, dest.open("xb") as dst:
                 shutil.copyfileobj(src, dst)
@@ -404,6 +480,7 @@ def _unpack_project(zip_path, stage: Path, name: str | None) -> tuple[str, dict 
     if meta is None and inventory is None:
         raise ValueError("в архиве нет описания объекта — выберите ZIP, сохранённый кнопкой «Экспорт»")
     base = name or (meta or {}).get("project") or (inventory or {}).get("project")
+    _restore_remarks(stage, (meta or {}).get("remarks_order"), zip_dates, remark_choice)
     project_slug(base)  # проверяем исходное название до подбора свободного имени
     (stage / "_project.json").unlink(missing_ok=True)
     return base.strip(), inventory
@@ -430,13 +507,13 @@ def _import_name(base: str, data: dict[str, str]) -> str:
     raise ValueError("не удалось подобрать свободное название для импортируемого объекта")
 
 
-def import_project(zip_path, *, name: str | None = None) -> str:
+def import_project(zip_path, *, name: str | None = None, remark_choice=None) -> str:
     """Импорт нового объекта. Долгая распаковка идёт вне замка, выбор имени и регистрация — под замком."""
     with tempfile.TemporaryDirectory(dir=data_root(), prefix="_import-") as work:
         stage = Path(work) / "data"
         stage.mkdir()
         try:
-            base, inventory = _unpack_project(zip_path, stage, name)
+            base, inventory = _unpack_project(zip_path, stage, name, remark_choice)
         except zipfile.BadZipFile as e:
             raise ValueError("архив объекта повреждён — проверьте ZIP и повторите импорт") from e
         with _projects_lock():

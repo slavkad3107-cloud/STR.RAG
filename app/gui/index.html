@@ -734,19 +734,45 @@ async function exportProject() {
     openPath(r.path);
   } catch (e) { err(e); }
 }
+function pickArchivedForm(choices){
+  return new Promise(resolve=>{
+    const dlg=document.createElement("dialog");
+    dlg.className="reviewSheet routeSheet";
+    dlg.setAttribute("aria-label","Какую ведомость использовать");
+    dlg.innerHTML=`<h3>Какую ведомость использовать</h3>
+      <p>В старом архиве совпало время нескольких файлов. Укажите действующую ведомость. Все версии останутся в проекте.</p>
+      <label>Файл замечаний <select style="max-width:100%"><option value="">Выберите файл…</option>
+        ${choices.map((name,i)=>`<option value="${i}">${esc(name)}</option>`).join("")}</select></label>
+      <p class="reviewBtns"><button class="act" disabled>Импортировать объект</button><button class="sec">Отмена</button></p>`;
+    document.body.appendChild(dlg);
+    const list=dlg.querySelector("select"),submit=dlg.querySelector(".act");
+    list.onchange=()=>{submit.disabled=list.value==="";};
+    submit.onclick=()=>dlg.close("selected");
+    dlg.querySelector(".sec").onclick=()=>dlg.close();
+    dlg.onclose=()=>{resolve(dlg.returnValue==="selected"?choices[Number(list.value)]:null);dlg.remove();};
+    dlg.showModal();
+  });
+}
 async function importProject(f) {
   if (!answerCanLeave()) return;
   if (!f) return;
   const origin=P;
   try {
-    const qs = new URLSearchParams({name: encodeURIComponent(f.name)}).toString();
-    const resp = await fetch(`/api/project_import?${qs}`, {method: "POST", body: f});
-    const d = await resp.json();
+    const qs = new URLSearchParams({name: encodeURIComponent(f.name)});
+    const send=async()=> (await fetch(`/api/project_import?${qs}`, {method:"POST",body:f})).json();
+    let d=await send();
+    if(d?.choices){
+      const selected=await pickArchivedForm(d.choices);
+      if(!selected||origin!==P||!answerCanLeave())return;
+      qs.set("remark_choice",selected);qs.set("archive_sha",d.archive_sha);
+      d=await send();
+      if(d?.choices)throw new Error("Список ведомостей изменился. Выберите архив заново.");
+    }
     if (d && d.error) throw new Error(d.error);
     toast("Объект загружен: " + d.project + (d.warning ? ". ⚠ " + d.warning : ""), !!d.warning);   // v0.63: базы поиска в zip нет
     await reloadProjects(d.project,origin);
   } catch (e) { err(e); }
-  $("impInp").value = "";
+  finally { $("impInp").value = ""; }
 }
 
 /* ── ЗАГРУЗКА ── */
@@ -1830,6 +1856,7 @@ async function renderAnswers(number, preview) {
     ${d.correction_warning ? `<div class="warn">${esc(d.correction_warning)}</div>` : ""}
     <button class="sec" onclick="$('remInp').click()">📄 Файл замечаний…</button>
     <button class="sec" onclick="openAnswerArchive()">Архив ответов</button>
+    ${d.diesel_history||d.answers.some(a=>a.diesel_request)?'<button class="sec" onclick="dieselHistory()">Протоколы ДЭС</button>':""}
     <input type="file" id="remInp" hidden onchange="upRemarks(this.files[0])">
     <span class="msg" id="remName">${remarksPath ? "файл: " + esc(remarksPath.split(/[\\/]/).pop()) :
       remarksPath === null ? "Дождитесь загрузки или выберите файл заново." :
@@ -2793,28 +2820,112 @@ function dieselPanel(d){
     <div class="pdfPageCanvas" id="dieselCanvas"><img id="dieselImage" alt=""><div id="dieselMarks"></div></div></div>
     <div class="msg" id="dieselAddress" role="status"></div>`;
 }
+function dieselLedger(log){
+  const fmt=x=>esc(String(x).replace(".",","));
+  const when=x=>new Date(x).toLocaleString("ru-RU");
+  return (log.warning?`<p class="warn">${esc(log.warning)}</p>`:"")+log.history.map(item=>{
+    const b=item.basis,r=b.report,c=r.calc,p=r.sheets.map(h=>esc(h.page));
+    const label=item.current?"Совпадает с открытой сверкой":item.reason;
+    return `<details style="overflow-wrap:anywhere;margin:10px 0;padding:10px;border:1px solid var(--line);border-radius:8px">
+      <summary><b>№ ${esc(item.number)} · том ${esc(r.volume)} · ${esc(when(item.time))}</b> · ${esc(label)}</summary>
+      <p>${esc(b.remark)}</p>
+      <p><b>Заметка специалиста</b></p><div style="white-space:pre-wrap">${esc(item.note||"Без заметки")}</div>
+      <p>${esc(r.file)} · ${esc(r.title.code)} · ПК ${esc(r.title.pk||"не указан")} · ${esc(r.pages)} стр.</p>
+      <p><b>Приложение 3.1</b> · расчёт PDF ${p[0]}, формула PDF ${p[1]} · ${esc(c.model)} · ИЗА ${esc(c.source)}<br>
+      Qог ${fmt(c.flow)} м³/с, по формуле ${fmt(c.computed)} м³/с · ${fmt(c.power)} кВт · ${fmt(c.fuel)} г/(кВт·ч) · ${fmt(c.temperature)} К · H ${fmt(c.height)} м</p>
+      <p><b>Приложение 4.2</b> · вид расчёта PDF ${p[2]}, заголовок PDF ${p[3]}, строки PDF ${p[4]}<br>
+      ${r.stamp.map(esc).join(" · ")}</p>
+      ${r.rows.map(x=>`<p>ИЗА ${esc(x.source)} (${esc(x.sign)}) · объём ГВС <b>${fmt(x.flow)} м³/с</b> · диаметр ${fmt(x.diameter)} м · скорость ${fmt(x.speed)} м/с · температура ${fmt(x.temperature)} °C · ${x.coverage==="none"?"нет привязки":(x.different?"расхождение":"числа равны")+(x.coverage==="range"?" по диапазону":"")}</p>`).join("")}
+      <div class="nextAction">${r.notes.map(esc).join("<br>")}</div>
+      <p class="msg">Объект при записи — ${esc(item.project)} · СтройРАГ ${esc(item.version)}<br>
+      SHA-256 тома · ${esc(r.sha256)}<br>Ведомость · ${esc(b.form.name)} · SHA-256 ${esc(b.form.sha256)}</p>
+    </details>`;
+  }).join("");
+}
+async function dieselHistory(number){
+  const dlg=document.createElement("dialog"),project=P;
+  dlg.className="reviewSheet";dlg.setAttribute("aria-label","Протоколы ДЭС");
+  dlg.innerHTML=`<div class="actions"><b>Протоколы ДЭС · ${esc(project)}${number?" · № "+esc(number):""}</b>
+    <button class="sec">Закрыть</button></div><p>История хранится отдельно от решений. Для сравнения с действующим томом откройте «Сверить расход ДЭС» в карточке.</p>
+    <div role="status">Читаю записи…</div><div class="reviewBtns"></div>`;
+  document.body.appendChild(dlg);
+  dlg.onclose=()=>dlg.remove();dlg.querySelector("button").onclick=()=>dlg.close();
+  dlg.showModal();
+  const panel=dlg.querySelector('[role="status"]'),nav=dlg.querySelector(".reviewBtns");
+  async function page(offset){
+    nav.innerHTML="";
+    try{
+      const log=await api("source_review",{action:"diesel_history",project,number,offset});
+      if(!dlg.open||P!==project){dlg.close();return;}
+      panel.innerHTML=log.total||log.warning?`Доступно записей · ${esc(log.total)}${dieselLedger(log)}`:"Сохранённых протоколов пока нет.";
+      function turn(label,value){
+        const btn=document.createElement("button");
+        btn.className="sec";btn.textContent=label;btn.onclick=()=>page(value);nav.appendChild(btn);
+      }
+      if(offset)turn("Назад",Math.max(0,offset-log.limit));
+      if(log.more)turn("Дальше",offset+log.limit);
+      dlg.scrollTop=0;
+    }catch(e){panel.textContent=e.message;}
+  }
+  await page(0);
+}
 async function inspectDiesel(a){
   // Просмотр не уходит из карточки. Набранный, но не сохранённый текст остаётся в полях.
   if(!answerCurrent(a)||!a.diesel_request)return;
   const dlg=document.createElement("dialog"),project=P,revision=a.revision;
   dlg.className="reviewSheet";dlg.setAttribute("aria-label","Проверка расхода ДЭС");
   dlg.innerHTML=`<div class="actions"><b>№ ${esc(a.number)} · Расход ДЭС · том ${esc(a.diesel_request.volume)}</b>
+    <button class="sec" id="dieselHistory">История № ${esc(a.number)}</button>
     <button class="sec" id="dieselClose">К ответу</button></div>
     <p id="dieselStatus" role="status" class="msg">Ищу расчёт, формулу и графы на листах исходного PDF…</p>
     <div id="dieselContent" hidden></div>`;
   document.body.appendChild(dlg);
   const el=id=>dlg.querySelector("#"+id),content=el("dieselContent"),status=el("dieselStatus");
-  const close=()=>{dlg.close();dlg.remove();};
+  let busy=false;
+  const unsaved=()=>Boolean(el("dieselNote")?.value.trim());
+  const leaving=e=>{if(busy||unsaved()){e.preventDefault();e.returnValue="";}};
+  const close=()=>{
+    if(busy||(unsaved()&&!confirm("Закрыть сверку без сохранения заметки?")))return;
+    window.removeEventListener("beforeunload",leaving);dlg.close();dlg.remove();
+  };
   const active=()=>dlg.open&&project===P&&revision===a.revision&&answerCurrent(a);
   el("dieselClose").onclick=close;
+  el("dieselHistory").onclick=()=>dieselHistory(String(a.number));
+  window.addEventListener("beforeunload",leaving);
   dlg.oncancel=e=>{e.preventDefault();close();};
   dlg.showModal();
   try{
-    const d=await api("source_review",{project,revision,number:String(a.number),action:"diesel"});
+    const card={project,revision,number:String(a.number)};
+    const d=await api("source_review",{...card,action:"diesel_preview"});
     if(!active()){if(dlg.open)close();return;}
     if(!dieselValid(a,d))throw new Error("Не удалось подтвердить страницы и графы ДЭС. Сверьте оригинал.");
-    status.textContent=`${d.file} · ${d.title.code} · ${d.origin}. Только просмотр. Ответ и том не изменены.`;
+    status.textContent=`${d.file} · ${d.title.code} · ${d.origin}. Ответ и том не изменены.`;
     content.innerHTML=dieselPanel(d);content.hidden=false;
+    const log=d.protocol,dirty=answerDirty();
+    const journal=document.createElement("div");
+    journal.innerHTML=`<div id="dieselLog">${dieselLedger(log)}</div>
+      <p class="msg">Протокол фиксирует результат сверки программы по пяти страницам. Задание расчётчику остаётся открытым. Решение специалиста не меняется.</p>
+      ${dirty?'<p class="warn">Есть несохранённый ввод. Вернитесь к ответу и сохраните правку перед записью протокола.</p>':
+        log.token?`<label>Заметка специалиста (необязательно, до 1000 знаков)
+          <textarea id="dieselNote" rows="2" maxlength="1000" style="width:100%;min-height:54px"></textarea></label>
+          <button class="act" id="dieselSave">Сохранить протокол</button>
+          <span id="dieselSaved" class="msg" role="status"></span>`:""}`;
+    content.querySelector(".reviewBtns").before(journal);
+    const save=el("dieselSave"),note=el("dieselNote"),msg=el("dieselSaved");
+    if(save)save.onclick=async()=>{
+      if(busy||!active()||answerDirty())return;
+      busy=save.disabled=note.readOnly=el("dieselClose").disabled=true;
+      msg.className="msg";msg.textContent="Повторно сверяю ведомость и исходный PDF…";
+      try{
+        const r=await api("source_review",{...card,action:"diesel_record",token:log.token,note:note.value});
+        if(!active())throw new Error("Карточка сменилась. Проверьте запись в истории.");
+        el("dieselLog").innerHTML=dieselLedger(r);
+        msg.textContent=r.saved?"Протокол сохранён.":"Такой протокол уже есть в истории.";
+        if(r.offset)msg.textContent+=" Показана страница "+(1+Math.floor(r.offset/r.limit))+".";
+        note.value="";
+      }catch(e){msg.className="warn";msg.textContent=e.message;}
+      finally{busy=save.disabled=note.readOnly=el("dieselClose").disabled=false;}
+    };
     const canvas=el("dieselCanvas"),img=el("dieselImage"),marks=el("dieselMarks"),scroll=el("dieselScroll");
     let at=4,zoom=false;
     function show(i){

@@ -921,6 +921,7 @@ def api_answers(q, body):
                            for s in srcs]})
     meta = context[3]
     return {"answers": out, "project": q["project"],
+            "diesel_history": (context[4].parent / "diesel_checks").exists(),
             "recovery": recovery,
             "manual_review": bool(stored.get("manual_review")),
             "correction_warning": (meta.get("note") or "Перечень корректировки не прочитан.") if meta.get("broken") else ""}
@@ -1474,11 +1475,98 @@ def api_destination(q, body):
         return result
 
 
+def _diesel_protocol(body):
+    from pmoos.index.indexer import is_running
+    from pmoos.output import diesel_protocol as journal, diesel_review
+    from pmoos.paths import existing_project_only
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, answer_write_lock, answers_running
+
+    project, action = body.get("project"), body["action"]
+    allowed = {"project", "number", "revision", "action"}
+    if action == "diesel_history":
+        allowed.add("offset")
+    elif action == "diesel_record":
+        allowed.update(("token", "note"))
+    if not isinstance(project, str) or not project.strip() or set(body) - allowed:
+        raise ValueError("Откройте сверку ДЭС заново.")
+
+    def idle():
+        if answers_running(project) or is_running(project):
+            raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
+
+    with existing_project_only():
+        number = body.get("number")
+        if action == "diesel_history":
+            return journal.history(project, number, offset=body.get("offset", 0))
+        record = action == "diesel_record"
+        if not isinstance(number, str) or not number.strip() or not isinstance(body.get("revision"), str):
+            raise ValueError(journal.STALE)
+        if record:
+            note = journal.note_text(body.get("note", ""))
+            if not isinstance(body.get("token"), str) or len(body["token"]) != 64:
+                raise ValueError(journal.STALE)
+        idle()
+        with _ANSWERS_LOCK:
+            _, answer = _citation_card(body)
+        # Для записи заново читаем PDF и проверяем сами числа вне замка ответов.
+        result = diesel_review.inspect(project, answer)
+        if not record:
+            with _ANSWERS_LOCK:
+                data, answer = _citation_card(body)
+            current, token, warning = None, "", ""
+            try:
+                current = journal.basis(project, data, answer, result)
+                token = journal.token(body["revision"], current)
+            except (OSError, ValueError) as exc:
+                warning = str(exc) if isinstance(exc, ValueError) else "Проверьте доступ к ведомости."
+            try:
+                log = journal.history(project, number, current=current)
+            except (OSError, ValueError):
+                log = dict(history=[], warning="Журнал сверок недоступен.")
+                token = ""
+            log["warning"] = " ".join(filter(None, (warning, log["warning"])))
+            return dict(result, protocol=dict(log, token=token))
+
+        with (_corr_file_lock(project, timeout=4), _ANSWERS_LOCK, answer_write_lock(project)):
+            idle()
+            data, answer = _citation_card(body)
+            current = journal.basis(project, data, answer, result)
+            if journal.token(body["revision"], current) != body["token"]:
+                raise ValueError(journal.STALE)
+            stamp = journal.input_stamp(project, current)
+
+            def recheck():
+                from pmoos.pipeline.remark_review import _file_id
+                from pmoos.paths import project_paths
+
+                _citation_card(body)
+                journal.verify_pdf(project, current)
+                form = project_paths(project)["remarks_dir"] / current["form"]["name"]
+                if (_file_id(form) != current["form"]
+                        or journal.input_stamp(project, current, check_bytes=True) != stamp):
+                    raise ValueError(journal.STALE)
+                idle()
+
+            try:
+                saved = journal.save(project, current, note, before_publish=recheck)
+            except OSError as exc:
+                raise ValueError("Не удалось записать протокол. Проверьте свободное место и доступ к проекту.") from exc
+        try:
+            log = journal.history(project, number, current=current, focus_note=None if saved else note)
+            if journal.input_stamp(project, current) != stamp:
+                raise ValueError(journal.STALE)
+        except (OSError, ValueError):
+            log = dict(history=[], warning="После записи не удалось подтвердить актуальность. Откройте сверку заново.")
+        return dict(log, saved=saved)
+
+
 def api_source_review(q, body):
     from pmoos.output import source_lookup, source_review
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, _save, answers_running
     from pmoos.index.indexer import is_running
     action = body.get("action")
+    if action in ("diesel_preview", "diesel_record", "diesel_history"):
+        return _diesel_protocol(body)
     if action not in ("inspect", "apply", "inspect_found", "add_found", "lookup",
                       "check_set", "exclude", "restore", "staff", "staff_pos", "staff_waste", "diesel"):
         raise ValueError("Неизвестное действие с источником.")
@@ -1973,7 +2061,7 @@ def _corr_dir(project: str, *, create=True) -> Path:
     return d
 
 
-def _corr_file_lock(project: str):
+def _corr_file_lock(project: str, *, timeout=0):
     """Та же защита для второго процесса программы с общей папкой данных."""
     import hashlib
     from pmoos.core.filelock import file_lock
@@ -1982,7 +2070,7 @@ def _corr_file_lock(project: str):
     locks = data_root() / "locks"
     check_directory(locks)
     key = hashlib.sha256(project_slug(project).casefold().encode("utf-8")).hexdigest()
-    return file_lock(locks / f"corr_{key}.lock", timeout=0, what="Исходные тома этого объекта")
+    return file_lock(locks / f"corr_{key}.lock", timeout=timeout, what="Исходные тома этого объекта")
 
 
 def _corr_revision(cdir: Path) -> str:
@@ -2538,13 +2626,20 @@ def api_project_export(q, body):
 
 def api_project_import(q, body_bytes):
     """RAW: zip экспорта объекта → новый объект (без затирания существующих)."""
+    import hashlib
     import io
-    from pmoos.projects import import_project
+    from pmoos.projects import RemarkChoiceRequired, import_project
     name = Path(urllib.parse.unquote(q.get("name", "объект.zip"))).name
     if not name.lower().endswith(".zip"):
         raise ValueError("нужен zip экспорта объекта")
+    choice = q.get("remark_choice")
+    if choice and q.get("archive_sha") != hashlib.sha256(body_bytes).hexdigest():
+        raise ValueError("Архив изменился. Выберите его заново.")
     with io.BytesIO(body_bytes) as archive:
-        created = import_project(archive)
+        try:
+            created = import_project(archive, remark_choice=choice)
+        except RemarkChoiceRequired as exc:
+            return dict(ok=False, choices=exc.choices, archive_sha=hashlib.sha256(body_bytes).hexdigest())
     warn = _import_base_note(created)           # v0.63 (круг 2): базы поиска в zip нет — сказать и не врать «готово»
     return {"ok": True, "project": created} | ({"warning": warn} if warn else {})
 
