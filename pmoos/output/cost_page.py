@@ -53,6 +53,7 @@ def _records(page):
 def _hit(page, records, prefix, selected, bands):
     require(selected)
     wp._legible(page, records, prefix)
+    _printed_numbers(page, prefix + selected)
     grid._label_background(page, prefix + ([] if bands else selected))
     # У примечания первая звёздочка касается контура страницы.
     sr._visible(page, [(s, [b[0]+1.5, *b[1:]] if _NOTE.fullmatch(s) else b, ok)
@@ -63,6 +64,18 @@ def _hit(page, records, prefix, selected, bands):
     rows = prefix+selected
     return dict(page=page.number+1, sheet=int(prefix[2][0]), size=list(page.rect)[2:],
                 lines=[r[0] for r in rows], boxes=[r[1] for r in rows], bands=bands, horizontal=True)
+
+
+def _printed_numbers(page, rows):
+    """Светлое число внутри тёмной фразы не различимо по контрасту фразы целиком."""
+    areas = [b for s, b, _ in rows if any(c.isdigit() for c in s)]
+    for span in page.get_texttrace():
+        color = span.get("color")
+        if color and len(color) in (1, 3) and max(color) < .55 and span["opacity"] == 1 and span["type"] == 0:
+            continue
+        for code, _, _, (x, y, right, bottom) in span["chars"]:
+            if chr(code).isdigit() or chr(code) in ",.":
+                require(not any(l < (x+right)/2 < r and t < (y+bottom)/2 < b for l, t, r, b in areas))
 
 
 def extract(doc, fee):
@@ -256,6 +269,6 @@ def unpack_air(hit, fee, summary):
     amount = _sum(values)
     return dict(head=_loc(hit, _box(intro[j+1:] + _line(rows, bands[0]))),
                 intro=_loc(hit, _box(intro[:j]), text=_INTRO), year=year[1], values=values,
-                factor=_one(factors), rows=payments, total=total, sum=amount,
+                factor=factors[0] if len(factors) == 1 else None, rows=payments, total=total, sum=amount,
                 sum_match=arithmetic._value(total["value"]) == arithmetic._value(amount),
                 match=arithmetic._value(total["value"]) == arithmetic._value(summary["air"]["value"]))

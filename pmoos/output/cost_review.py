@@ -7,7 +7,7 @@ import re
 import sys
 
 from . import cost_page as cp, fee_page as grid, fee_review as fee, page_review
-from . import source_page, staff_review, table_image, wash_fee, wash_review
+from . import air_payment_page, source_page, staff_review, table_image, wash_fee, wash_review
 from ..pipeline import fee_review as arithmetic
 
 
@@ -22,12 +22,16 @@ def _review(raw):
             air = cp.extract_air(doc, result)
         except (ValueError, TypeError, AttributeError, RuntimeError, KeyError, IndexError, ArithmeticError):
             air = None
-    return dict(fee=result, hits=hits, air=air)
+        try:
+            note = air_payment_page.extract_note(doc, air) if air else None
+        except (ValueError, TypeError, AttributeError, RuntimeError, KeyError, IndexError, ArithmeticError):
+            note = None
+    return dict(fee=result, hits=hits, air=air, note=note)
 
 
 def validate(result, raw):
     charge = fee.validate(result["fee"], raw)
-    cp.require(set(result) == {"fee", "hits", "air"})
+    cp.require(set(result) == {"fee", "hits", "air", "note"})
     hits = result["hits"]
     summary = cp.unpack(hits, charge)
     cp.require(hits[0]["size"] == charge["hits"][1]["size"])
@@ -87,6 +91,9 @@ def analyze(raw, page=1):
         except Exception:
             # При неподтверждённом листе 7.4 сохраняется перенос из 7.5 и сумма двух строк 7.6.
             summary["source_air"] = None
+        else:
+            air_payment_page.attach(raw, charge, report["air"], report["note"], summary["source_air"],
+                                    summary["hits"][-1]["image"], _same_text)
     return dict(view, summary=summary)
 
 

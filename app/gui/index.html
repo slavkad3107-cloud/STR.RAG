@@ -223,6 +223,8 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .transferList .attention small{color:#7a400c}
 .transferList .feePick{font-size:13px;font-weight:bold;overflow-wrap:anywhere;padding:10px 6px}
 .transfer summary{cursor:pointer;font-weight:600}
+.transfer .reviewBtns .feePick{width:auto;padding:6px 9px;border:1px solid #c1d9e3;border-radius:6px}
+.transferList.airRows td:not(:first-child){padding:6px;font-weight:600}
 #pairDetail,#costDetail{scroll-margin-top:106px;overflow-wrap:anywhere}
 .washWater .feePick{padding:5px 8px}
 .washWater .diff td{background:#fff0d9;color:#7e3a08;font-weight:bold}
@@ -3109,6 +3111,80 @@ function costCents(s){
   const [whole,fraction=""]=s.replace(/\s/g,"").split(/[,.]/);
   return BigInt(whole+fraction.padEnd(2,"0"));
 }
+function airProductsValid(air,start,at){
+  const c=air.products,n=air.note;
+  if(n!==null&&(!at(n,start)||typeof n?.text!=="string"||!n.text.includes("при размещении отходов")||
+    !/^20\d\d$/.test(n.year)||!n.text.includes(" "+n.year+" г.")||!n.text.endsWith("коэффициент "+n.value+".")))return false;
+  if(c===null)return true;
+  if(!c||!at(c.common,start)||c.common.value!==air.factor||c.printed!==air.sum||
+     c.common.rect[1]!==air.rows[0].rect[1]||c.common.rect[3]!==air.rows.at(-1).rect[3]||
+     !Array.isArray(c.rows)||c.rows.length!==air.rows.length)return false;
+  const dec=s=>{
+    if(typeof s!=="string"||s.length>150||!/^(?:\d+|\d{1,3}(?:[ \u00a0\u202f]\d{3})+)(?:[.,]\d+)?$/.test(s))throw Error();
+    const [whole,fraction=""]=s.replace(/\s/g,"").split(/[.,]/);
+    return [BigInt(whole+fraction),10n**BigInt(fraction.length)];
+  };
+  const same=(s,v,base)=>{const [i,j]=dec(s);return i*base===j*v};
+  const round=(v,base)=>(200n*v+base)/(2n*base);
+  const last=(v,base)=>v?(200n*v+base-1n)/(2n*base):0n;
+  try{
+    const [factor,unit]=dec(air.factor);
+    if(!factor)return false;
+    let low=0n,high=0n,total=0n,base=1n,exact=0n,lo=0n,hi=0n;
+    for(const [i,r] of air.rows.entries()){
+      const z=c.rows[i],paid=costCents(r.value),[m,u]=dec(r.mass),[rate,v]=dec(r.rate);
+      const p=rate*factor,q=m*p*2n,h=q+p,l=m?q-p:0n,b=u*v*unit*2n;
+      const rounded=round(q,b),min=round(l,b),max=last(h,b);
+      if(!same(z.exact,q,b)||!same(z.lo,l,b)||!same(z.hi,h,b)||costCents(z.rounded)!==rounded||
+         costCents(z.low)!==min||costCents(z.high)!==max||z.different!==(rounded!==paid)||
+         z.possible!==(min<=paid&&paid<=max))return false;
+      if(base<b){exact*=b/base;lo*=b/base;hi*=b/base;base=b}
+      exact+=q*(base/b);lo+=l*(base/b);hi+=h*(base/b);
+      total+=rounded;low+=min;high+=max;
+    }
+    return costCents(c.rounded)===total&&costCents(c.maximum)===high&&costCents(c.minimum)===low&&
+      same(c.exact,exact,base)&&costCents(c.at_end)===round(exact,base)&&
+      costCents(c.lo_end)===round(lo,base)&&costCents(c.hi_end)===last(hi,base);
+  }catch{return false}
+}
+function airPaymentDetail(air,i){
+  const r=air.rows[i],z=air.products?.rows[i];
+  if(!z)return r.name+" · напечатано "+r.value+" руб./год. Проверьте множители в подлиннике.";
+  const amount=`${r.name} · ${r.mass} т/год × ${r.rate} руб./т × ${air.factor} = ${z.exact} руб./год. До копеек ${z.rounded}, напечатано ${r.value}.`;
+  if(!z.different)return amount;
+  const range=z.low===z.high?"только "+z.low:"от "+z.low+" до "+z.high;
+  return amount+" При округлении массы до указанного разряда возможно "+range+" руб./год.";
+}
+function airPaymentPanel(a,pick){
+  const c=a.products,n=a.note;
+  const note=n?`<p>В абзаце перед 7.4 коэффициент ${esc(n.value)} относится к размещению отходов. Год документа в тексте — ${esc(n.year)}. Для проверки выбросов используется только графа таблицы.</p>
+    ${pick("basis","Абзац перед 7.4")}`:`<p class="warn">Не удалось подтвердить пояснение перед 7.4. Сверьте его по листу.</p>`;
+  if(!c)return `<p class="warn">Единый положительный коэффициент для всех строк не подтверждён. Умножение не выполнено. Сверьте графу на листе.</p>
+    <details><summary>Напечатанные платежи (${a.rows.length})</summary>
+    ${a.rows.map((r,i)=>pick("p"+i,r.name+" · "+r.value+" ₽")).join("")}</details>${note}`;
+  const diff=c.rows.filter(z=>z.different),explain=diff.filter(z=>z.possible).length;
+  return `<h3>Условная проверка произведений</h3>
+    <p>Если для всех веществ взять коэффициент ${esc(a.factor)} из общей графы, расхождений до копейки <b>${diff.length} из ${a.rows.length}</b>.</p>
+    <div class="feeSums">
+      <div>Платежи в строках<strong>${esc(c.printed)} ₽</strong></div>
+      <div>Итог в 7.4<strong>${esc(a.total.value)} ₽</strong></div>
+      <div>Округлять строки<strong>${esc(c.rounded)} ₽</strong></div>
+      <div>Округлять итог<strong>${esc(c.at_end)} ₽</strong></div>
+    </div>
+    ${diff.length?`<p class="warn">Округление одной лишь массы может объяснить ${explain} из ${diff.length} расхождений. Для остальных проверьте исходные расчёты и применённые множители.</p>`:""}
+    <div class="reviewBtns">${pick("common","Общая графа · "+a.factor)}</div>
+    <div class="tscroll transferList airRows"><table><thead><tr><th>Вещество</th><th>В 7.4, ₽</th><th>Проверка, ₽</th></tr></thead>
+    <tbody>${a.rows.map((r,i)=>{
+      const z=c.rows[i];
+      return `<tr class="${z.different?"attention":""}"><td>${pick("p"+i,r.name)}
+        <small>${z.different?(z.possible?"Возможно округление массы":"Одной точности массы недостаточно"):"Совпадает до копеек"}</small></td>
+        <td>${esc(r.value)}</td><td>${esc(z.rounded)}</td></tr>`;
+    }).join("")}</tbody></table></div>
+    <details><summary>Как влияет точность массы</summary>
+      <p>Нажмите вещество, чтобы увидеть расчёт. Предполагаем, что каждую массу округлили до последнего указанного знака. Нижняя граница включена, верхняя исключена. Учитываем только неотрицательные массы. Ставка и коэффициент остаются напечатанными. Половину копейки округляем вверх.</p>
+      <p>При округлении каждой строки границы суммы составят ${esc(c.minimum)}–${esc(c.maximum)} руб., при единственном округлении итога — ${esc(c.lo_end)}–${esc(c.hi_end)} руб. Порядок вычисления в исходном расчёте неизвестен.</p>
+    </details>${note}`;
+}
 function costValid(a,w,d){
   if(!feeValid({...a,fee_request:a.fee_request||a.wash_request},d)||d.sha256!==w.sha256||
      d.pages!==w.pages||d.volume!==w.volume||d.file!==w.file||d.title.code!==w.title.code||
@@ -3138,7 +3214,8 @@ function costValid(a,w,d){
     Array.isArray(air.values)&&air.rows.length===air.values.length&&air.rows.every((r,i)=>
       amount(r,start)&&!!r.name&&r.value===air.values[i]&&r.rect[1]>=(i?air.rows[i-1].rect[3]:air.head.rect[3]))&&
     costCents(air.sum)===air.rows.reduce((v,r)=>v+cents(r),0n)&&
-    air.sum_match===(costCents(air.sum)===cents(air.total))&&air.match===(cents(air.total)===cents(f.air));
+    air.sum_match===(costCents(air.sum)===cents(air.total))&&air.match===(cents(air.total)===cents(f.air))&&
+    airProductsValid(air,start,at);
 }
 function costPanel(d){
   const f=d.summary,a=f.source_air;
@@ -3163,8 +3240,7 @@ function costPanel(d){
       <p class="${a.sum_match?"":"warn"}">По напечатанным платежам <b>${esc(rub(a.sum))} ₽</b>. ${a.sum_match?"Сумма совпадает с итогом 7.4.":"Сумма расходится с итогом 7.4."}</p>
       <p class="warn">Вводный абзац говорит об эксплуатации, а таблица и итог относятся к реконструкции. Единицы в шапке — т/год и руб./год. Проверьте период и коэффициент за ${esc(a.year)} г.</p>
       <div class="reviewBtns">${pick("intro","Вводный абзац")}${pick("columns","Шапка и единицы 7.4")}</div>
-      <details><summary>Платежи по веществам (${a.rows.length})</summary>
-      ${a.rows.map((r,i)=>pick("p"+i,r.name+" · "+rub(r.value)+" ₽")).join("")}</details>`:
+      ${airPaymentPanel(a,pick)}`:
       `<p class="warn">Не удалось подтвердить таблицу 7.4. Сверьте плату за выбросы, период и единицы в подлиннике. В сложении использована строка 7.6.</p>`}
     <p class="msg">Проверены перенос сумм и сложение. Исходные массы, ставки и коэффициенты требуют отдельного обоснования.</p>
   </div><div class="feeSheet">
@@ -3202,13 +3278,16 @@ async function inspectCost(a,w,owner){
       if(!live()){if(dlg.open)close();return}
       current=key;
       const token=++seq,payment=key.startsWith("p");
-      const item=payment?air.rows[Number(key.slice(1))]:({intro:air?.intro,columns:air?.head,emission:air?.total}[key]||f[key]);
+      const item=payment?air.rows[Number(key.slice(1))]:({intro:air?.intro,columns:air?.head,
+        emission:air?.total,common:air?.products?.common,basis:air?.note}[key]||f[key]);
       const h=[...d.hits,...f.hits].find(x=>x.page===item.page),[width,height]=h.size,[x,y,r,b]=item.rect;
       const title=key==="waste_source"?"7.5":h===f.hits[1]?"7.4":"7.6";
       const names={waste:"Размещение отходов без ТКО",air:"Выбросы при реконструкции",total:"Итого по таблице",
         head:"Номер таблицы перед перечнем затрат.",caption:"Ориентировочная стоимость на период реконструкции.",
         emission:"Итог платы за выбросы",columns:"Ставка в руб./т, коэффициент за "+air?.year+" г."};
-      const details=(item.text||item.name||names[key])+(item.value?" · "+item.value+" руб.":"");
+      const details=payment?airPaymentDetail(air,Number(key.slice(1))):
+        key==="basis"?item.text:key==="common"?"Общая графа 7.4 · коэффициент "+item.value+" · "+air.year+" г.":
+        (item.text||item.name||names[key])+(item.value?" · "+item.value+" руб.":"");
       buttons.forEach(t=>t.setAttribute("aria-pressed",String(t.dataset.pick===key)));
       el("costAddress").textContent=`Табл. ${title} · PDF ${h.page} · лист ${h.sheet}`;
       el("costDetail").textContent=details;

@@ -52,7 +52,7 @@ def _visible_numbers(pdf, hit, ink, gray):
     from pypdfium2.raw import FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_SHADING
     sx, sy = ink.width/hit["size"][0], ink.height/hit["size"][1]
     numeric = [(s.replace(" ", ""), box) for s, box in zip(hit["lines"][4:], hit["boxes"][4:])
-               if re.fullmatch(r"\d[\d ,]*", s)]
+               if re.fullmatch(r"\d[\d ,.]*", s)]
     with closing(pdf[hit["page"]-1]) as page, closing(page.get_textpage()) as text:
         height = page.get_height()
         count = text.count_chars()
