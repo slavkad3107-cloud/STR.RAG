@@ -1868,7 +1868,18 @@ async function resetAnsEdit() {
   window._ansBase = readAnswerFields(a);
   await renderAnswers(a.number);
 }
-async function renderAnswers(number, preview) {
+async function checkCitations(button) {
+  const label=button.textContent;
+  button.disabled=true;
+  button.textContent="Сверяю цитаты с документами…";
+  try {
+    await renderAnswers(window._ans?.[window._ansSel]?.number, null, true);
+  } finally {
+    button.textContent=label;
+    button.disabled=false;
+  }
+}
+async function renderAnswers(number, preview, citations=false) {
   if (!answerCanLeave()) return;
   const project = P, epoch = window._ansEpoch = (window._ansEpoch || 0) + 1;
   const current = () => project === P && epoch === window._ansEpoch && !answerDirty();
@@ -1880,8 +1891,9 @@ async function renderAnswers(number, preview) {
   }
   let d;
   // v0.62, D-18: ошибка (например, повреждён answers.json) остаётся на вкладке, а не только во всплывающем
-  try { d = await api("answers"); } catch (e) {
+  try { d = citations ? await api("answers",undefined,{citations:"1"}) : await api("answers"); } catch (e) {
     if (!current()) return;
+    if(citations) {err(e);return;}
     resetAnswerView(); err(e);
     $("tab3").innerHTML = '<div class="card warn">⚠ '+esc(e.message)+'</div><div id="ansRestore"></div>';
     answersRestoreBox(); return;
@@ -1927,8 +1939,17 @@ async function renderAnswers(number, preview) {
     <button class="sec" onclick="openProjectSearch()">Поиск по выбранным</button>
     <button class="sec" onclick="ansCtl('stop')" title="после текущего пакета, всё готовое сохранится">⏹ Стоп</button>
     <button class="sec" onclick="ansCtl('stop', true)" title="немедленно: текущий пакет не сохранится">✋ Прервать</button>
+    ${d.answers.length?'<button class="sec" id="checkCitations" onclick="checkCitations(this)" title="Проверить выбранные выдержки по адресу и тексту в локальной базе">Проверить цитаты</button>':""}
     <button class="sec" onclick="decideAll('accepted')" title="принимаются только ответы без пометок проверки; ответы с пометками — по одному, после просмотра">Принять все без пометок</button>
     <button class="sec" onclick="checkPlacement()" title="куда встанет каждая правка в загруженных томах (ВЫГРУЗКА)">🔎 Проверить размещение правок</button>
+    ${d.citations?`<div class="nextAction" role="status" id="citationResult">
+      ${!d.citations.total?"Нет выбранных цитат для проверки. Предложения поиска и отклонённые ответы пропущены.":
+        !d.citations.available?"В этом архиве нет поисковой базы. Подтвердить текст цитат нельзя. Проверьте документы на вкладке «База».":
+        `<b>Цитаты с подтверждённым текстом и местом — ${d.citations.matched} из ${d.citations.total}.</b>
+        ${d.citations.affected?`Требуют сверки — ${d.citations.affected} из ${d.answers.length} карточек.
+          <button class="sec" onclick="if(answerCanLeave()){$('ansQuery').value='';$('ansFilter').value='sources';filterAnswers()}">Показать замечания к источникам</button>`:""}
+        <div class="msg">Проверены выбранные ссылки в неотклонённых ответах. Смысл ответа и расчёты проверьте отдельно.</div>`}
+    </div>`:""}
     ${unwritten.length ? `<div class="nextAction">Ответ не написан для ${unwritten.length} из ${d.answers.length} замечаний.
       Выберите строку, введите ответ и нажмите «Сохранить правку». После загрузки документов можно запустить поиск.
       ${unwritten.some(a=>a.manual_input)?"Карточки с ручными правками поиск пропустит.":""}</div>` : ""}
@@ -2039,7 +2060,7 @@ async function reopenSources(){
     const r=await api("decide",{project,numbers,revisions,status:"proposed",
       ...(filter==="changes"?{reopen_changes:true}:{reopen_sources:true})});
     if(P!==project) return;
-    toast(r.message); await renderAnswers();
+    toast(r.message); await renderAnswers(null, null, filter==="sources");
     if(P!==project||!$("ansFilter")) return;
     $("ansQuery").value=query; $("ansFilter").value=filter; filterAnswers();
   } catch(e) {err(e);}

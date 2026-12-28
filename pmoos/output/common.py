@@ -42,10 +42,9 @@ def checked_answers(project: str, data: dict, *, examples: bool = False) -> list
                 read(a)
         # Один неподтверждённый фрагмент исключаем до выбора положительных
         # и отрицательных примеров. Не удаляем другие пригодные решения.
-        from ..pipeline.source_context import current_issues
-        from ..versioning.selection import problems
-        blocked = problems(project, answers)
-        answers = [a for a in answers if str(a.get("number", "")) not in blocked and not current_issues(a)]
+        from .source_review import current_source_problems
+        blocked = current_source_problems(project, answers)
+        return [a for a in answers if str(a.get("number", "")) not in blocked]
     require_current_sources(project, answers)
     return answers
 

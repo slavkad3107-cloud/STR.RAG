@@ -678,27 +678,39 @@ def _location_struct_text(a: dict) -> str:
 def _answer_context(project, answers):
     """Единый снимок для списка и последующей записи решения под _ANSWERS_LOCK."""
     from pmoos.output.answers_table import _delivery_statuses
+    from pmoos.file_revision import file_revision
+    from pmoos.output.issue_sources import _ordinary
     from pmoos.paths import project_paths
     root = project_paths(project)["root"]
     sources = []
     basis = [root / "content_sigs.json", root / "bm25_corpus.pkl"] if any(
-        "source_history" in a or a.get("retrieved_sources") for a in answers) else []
+        "source_history" in a or a.get("retrieved_sources") or a.get("sources") for a in answers) else []
     for path in [root / "index_state.json", root / "versions.json", *basis,
                  *sorted((root / "corr_sources").glob("*.docx"))]:
         try:
-            info = path.stat()
+            if not _ordinary(path):
+                continue
+            info = file_revision(path)
         except FileNotFoundError:
             continue
-        sources.append((path.name, info.st_size, info.st_mtime_ns, info.st_ino))
+        except (OSError, ValueError):
+            sources.append((path.name, "недоступен"))
+            continue
+        sources.append((path.name, *map(str, info[1:])))
     _, fresh, meta = _delivery_statuses(project, answers)
-    return project, fresh, sources, meta, root / "tmp_uploads", {}
+    from pmoos.output.issue_sources import _read_json, citation_paths
+    try:
+        aliases = citation_paths(_read_json(root / "index_state.json")) if basis else {}
+    except (OSError, ValueError, RuntimeError):
+        aliases = {}
+    return project, fresh, sources, meta, root / "tmp_uploads", {}, aliases
 
 
 def _answer_card(raw, context):
     """Редакция учитывает и текст, и источники, и решения по корректировке."""
     import hashlib
     from pmoos.output.answers_table import _with_corr
-    project, volumes, sources, meta, uploads, stats = context
+    project, volumes, sources, meta, uploads, stats, aliases = context
     number = str(raw.get("number", ""))
     a = _with_corr(raw, volumes, meta=meta)
     # При замене исходника с прежним именем до переиндексации нельзя
@@ -717,6 +729,9 @@ def _answer_card(raw, context):
         candidates = [rel.name] if valid_component(rel.name) else []
         if (len(rel.parts) > 1 and not rel.anchor and all(valid_component(p) for p in rel.parts)):
             candidates.append(rel.as_posix())
+        if len(rel.parts) == 1 and (alias := aliases.get(rel.name)):
+            if all(valid_component(p) for p in alias.split("/")):
+                candidates.append(alias)
         for filename in candidates:
             if filename in stats:
                 stamps[filename] = stats[filename]
@@ -727,8 +742,9 @@ def _answer_card(raw, context):
                     file = file / part
                     if is_link_like(file.lstat()):
                         raise ValueError("Недоступный источник")
-                info = file.stat()
-                stats[filename] = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                from pmoos.file_revision import file_revision
+                from pmoos.output.issue_sources import _ordinary
+                stats[filename] = tuple(map(str, file_revision(file)[1:])) if _ordinary(file) else None
             except (OSError, ValueError):
                 stats[filename] = None
             stamps[filename] = stats[filename]
@@ -798,8 +814,14 @@ def api_answers(q, body):
     # v0.59c (ревизия R, apply): тексты томов для заглушек карточки — один раз на запрос и только если есть ответы без
     # списка перепроверки (у перепроверенных сущности берутся из unsupported_entities_shall)
     texts = _card_texts(q["project"]) if any("unsupported_entities_shall" not in a for a in answers) else None
+    citations = None
+    if q.get("citations") == "1":
+        from pmoos.output.source_review import citation_report
+        citations = citation_report(q["project"], answers)
     for raw in answers:
         a, revision = _answer_card(raw, context)
+        if citations and (extra := citations["issues"].get(str(a.get("number", "")))):
+            a = dict(a, source_issues=[*extra, *(a.get("source_issues") or [])])
         review = card_review(a)
         from pmoos.output.source_review import already_used, choices_summary
         srcs = [s for s in a.get("sources") or [] if isinstance(s, dict)]
@@ -930,6 +952,8 @@ def api_answers(q, body):
                            for s in srcs]})
     meta = context[3]
     return {"answers": out, "project": q["project"],
+            **({"citations": {k: v for k, v in citations.items() if k != "issues"}
+                | {"affected": len(citations["issues"])}} if citations is not None else {}),
             "diesel_history": (context[4].parent / "diesel_checks").exists(),
             "recovery": recovery,
             "manual_review": bool(stored.get("manual_review")),
@@ -1963,6 +1987,13 @@ def api_decide(q, body):
         data = load_answers(project) or {}
         context = _answer_context(project, data.get("answers", []))
         decisions = []
+        blocked = {}
+        if bulk and st == "accepted":
+            from pmoos.output.source_review import current_source_problems
+            wanted = {str(n).strip() for n in requested}
+            candidates = [a for a in data.get("answers", []) if str(a.get("number", "")) in wanted
+                          and a.get("status", "proposed") == "proposed" and a.get("sources")]
+            blocked = current_source_problems(project, candidates)
         for n in dict.fromkeys(str(x).strip() for x in requested):
             try:
                 raw = answer_by_number(data, n)
@@ -1998,6 +2029,9 @@ def api_decide(q, body):
                 raise ValueError(f"№{n}. До согласования нужно {reason.rstrip('.')}.")
             if st == "accepted" and (not bulk or status == "proposed"):
                 from pmoos.pipeline.source_context import current_issues
+                if n in blocked:
+                    kept.append(n)
+                    continue
                 if issues := current_issues(a):
                     if bulk:
                         kept.append(n)

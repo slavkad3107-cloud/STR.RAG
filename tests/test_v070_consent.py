@@ -74,7 +74,9 @@ def test_current_approval_rechecks_real_source_even_for_fresh_card(case):
     before = saved(case)
     assert before["status"] == "draft" and not before.get("flags_stale")
     invalidate(case)
-    assert args(case)["revision"] == card["revision"]
+    assert args(case)["revision"] != card["revision"]
+    with pytest.raises(ValueError, match="изменил"):
+        accept(case, revision=card["revision"])
     with pytest.raises(ValueError, match="ссылка не подтверждена"):
         accept(case)
     with pytest.raises(ValueError, match="ссылка не подтверждена"):
@@ -169,7 +171,7 @@ def test_failed_combined_edit_never_commits_partial_approval(case, changes):
 
 @pytest.mark.parametrize("on", [True, False])
 def test_legacy_text_and_mark_change_are_one_write(case, monkeypatch, on):
-    review["start"](case, status="accepted", target_volumes=["6.1"],
+    review["start"](case, location="стр. 1", status="accepted", target_volumes=["6.1"],
                     force_apply={"6.1": True} if not on else {})
     before = saved(case)
     calls = []
@@ -202,7 +204,7 @@ def test_replacement_does_not_spread_a_volume_placement(case):
 
 def test_real_manual_replacement_archives_generation_error_and_requires_consent(case):
     correct(case)
-    review["start"](case, status="proposed", answer="", needs_ai=True, error="Ошибка ИИ",
+    review["start"](case, location="стр. 1", status="proposed", answer="", needs_ai=True, error="Ошибка ИИ",
                     target_volumes=["6.1"], edit_was=WAS, edit_shall=SHALL,
                     edit_location="Том 6.1, раздел 1.", was_verified=True)
     server.api_answer_edit({}, dict(args(case), fields=dict(missing_data="Только справка")))
@@ -243,7 +245,7 @@ def test_old_failed_answer_never_replaces_text_in_volume(case, invalid):
 
 
 def test_force_must_name_one_of_the_assigned_volumes(case):
-    card = review["start"](case, status="accepted", target_volumes=["6.1"])
+    card = review["start"](case, location="стр. 1", status="accepted", target_volumes=["6.1"])
     before = saved(case)
     for action in (lambda: server.api_corr_force({}, dict(card, on=True, volume="6.3")),
                    lambda: server.api_answer_edit({}, dict(card, fields={"force_apply": {"6.1": True, "6.3": True}})),

@@ -489,13 +489,43 @@ def _verify(source, item, document):
     raise _Unconfirmed("Выдержка не подтверждена в указанном месте этой редакции документа.")
 
 
+def citation_paths(index):
+    """Только однозначные сокращённые имена старых книг. Явные папки не заменяем."""
+    files = index.get("files") if isinstance(index, dict) else None
+    by_name = defaultdict(list)
+    if isinstance(files, dict):
+        for path in files:
+            if isinstance(path, str):
+                path = path.replace("\\", "/")
+                by_name[path.rsplit("/", 1)[-1].casefold()].append(path)
+    return {v[0].rsplit("/", 1)[-1]: v[0] for v in by_name.values() if len(v) == 1 and "/" in v[0]}
+
+
+def _stamp(path):
+    from ..file_revision import file_revision
+    return file_revision(path) if _ordinary(path) else None
+
+
+def _basis(project):
+    root = _root(project)
+    return (root, _stamp(root.parent.parent / "projects.json"),
+            *(_stamp(root / name) for name in (
+                "index_state.json", "inventory.json", "versions.json", _CACHE, _SIGS)))
+
+
+def _upload_stamp(root, name):
+    return _stamp(_upload(root, name))
+
+
 def inspect_sources(project: str, answers: list[dict], index: dict, excluded: set[str]) -> dict[str, list[dict]]:
     """По одному результату на использованный источник. Обычная выдача поиска сюда не входит."""
     result = {str(a.get("number", "")): [] for a in answers}
     if not any(_sources(a) for a in answers):
         return result
     unavailable = ""
+    before = None
     try:
+        before = _basis(project)
         context = _index(project, index, excluded)
     except _Unconfirmed as exc:
         unavailable = str(exc)
@@ -504,23 +534,28 @@ def inspect_sources(project: str, answers: list[dict], index: dict, excluded: se
     files = index.get("files") if isinstance(index, dict) else {}
     names = {f.replace("\\", "/"): v for f, v in files.items()
              if isinstance(f, str) and isinstance(v, dict)} if isinstance(files, dict) else {}
-    documents = {}
+    aliases = citation_paths(index)
+    documents, uploads = {}, {}
+    confirmed = []
     for answer in answers:
         for value in _sources(answer):
             source = value if isinstance(value, dict) else {}
             snippet = source.get("snippet") or source.get("text")
             name = source.get("file") if isinstance(source.get("file"), str) else ""
             loc = source.get("loc") if isinstance(source.get("loc"), str) else ""
-            info = names.get(name.replace("\\", "/"), {})
+            path = name.replace("\\", "/")
+            path = aliases.get(path, path)
+            info = names.get(path, {})
             item = dict(file=name, loc=loc, text=snippet if isinstance(snippet, str) else "",
                         verified=False, reason=unavailable, sha256=_sha(info.get("raw_sha")), proof="")
             result[str(answer.get("number", ""))].append(item)
             if unavailable:
                 continue
             try:
-                rel = _relative(name)
+                rel = _relative(path)
                 if rel not in documents:
                     try:
+                        uploads[rel] = _upload_stamp(before[0], rel)
                         documents[rel] = _document(project, rel, context)
                     except _Unconfirmed as exc:
                         documents[rel] = str(exc)
@@ -537,8 +572,28 @@ def inspect_sources(project: str, answers: list[dict], index: dict, excluded: se
                 if source.get("attribution") == "specialist" or has_segment(answer):
                     if issue := with_context(answer, source, document):
                         item.update(verified=False, proof="", reason=issue)
+                if item["verified"]:
+                    confirmed.append((rel, item))
             except _Unconfirmed as exc:
                 item["reason"] = str(exc)
             except Exception:
-                item["reason"] = "Не удалось сверить источник. Проверьте его данные."
+                item.update(verified=False, proof="", reason="Не удалось сверить источник. Проверьте его данные.")
+    if confirmed:
+        # Согласование может идти одновременно с индексацией или заменой тома.
+        # При изменении одной книги остальные проверенные книги сохраняют свой результат.
+        changed = set()
+        for rel, stamp in uploads.items():
+            try:
+                if stamp != _upload_stamp(before[0], rel):
+                    changed.add(rel)
+            except (OSError, ValueError, RuntimeError):
+                changed.add(rel)
+        try:
+            stable = before == _basis(project)
+        except (OSError, ValueError, RuntimeError):
+            stable = False
+        for rel, item in confirmed:
+            if not stable or rel in changed:
+                item.update(verified=False, proof="", reason=(
+                    "База или исходный документ изменились во время сверки. Повторите проверку."))
     return result

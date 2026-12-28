@@ -24,12 +24,60 @@ def _specialist_positions(answer):
             if isinstance(s, dict) and s.get("attribution") == "specialist"}
 
 
+def _indexed(project, rows):
+    """У старой самостоятельной ведомости может вообще не быть поисковой базы."""
+    from ..paths import check_directory, data_root, project_slug
+    try:
+        root = data_root() / "projects" / project_slug(project)
+        check_directory(root.parent)
+        check_directory(root)
+        if any(corpus._ordinary(root / name) for name in (
+                "index_state.json", "versions.json", corpus._CACHE, corpus._SIGS)):
+            return True
+        # После неполного переноса проекта могут остаться только сами ссылки.
+        return any(isinstance(s, dict) and any(s.get(k) not in (None, "") for k in (
+            "chunk_id", "chunk_index", "doc_sha", "raw_sha", "sha256"))
+            for row in rows for s in corpus._sources(row))
+    except (OSError, ValueError):
+        return True
+
+
+def citation_report(project, answers):
+    """По запросу специалиста сверить все выбранные цитаты, в том числе у старых решений."""
+    rows = [a for a in answers if a.get("sources") and a.get("status") != "rejected"]
+    total = sum(len(corpus._sources(a)) for a in rows)
+    report = dict(available=_indexed(project, rows), total=total, matched=0, issues={})
+    if not rows or not report["available"]:
+        return report
+    try:
+        index = corpus._read_json(corpus._root(project) / "index_state.json")
+        observed = corpus.inspect_sources(project, rows, index, inactive_files(project))
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
+        raise ValueError("Не удалось сверить цитаты. Проверьте индекс и выбранные редакции.") from exc
+    for row in rows:
+        number = str(row.get("number", ""))
+        items = observed.get(number, [])
+        if len(items) != len(corpus._sources(row)):
+            raise ValueError(f"№{number}. Неоднозначный номер или состав ссылок. Сверьте ведомость.")
+        for i, item in enumerate(items, 1):
+            if item.get("verified") is True:
+                report["matched"] += 1
+                continue
+            address = ", ".join(filter(None, (item.get("file"), item.get("loc"))))
+            label = f"Источник {i}" + (f" · {address}" if address else "")
+            message = item.get("reason") or "Сверьте источник заново."
+            hint = item.get("hint") or ""
+            report["issues"].setdefault(number, []).append(f"{label}. {message} {hint}".strip())
+    return report
+
+
 def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]:
-    """Сверить последние замены за один проход по индексу. Проблемы относятся к своим номерам."""
+    """Сверить все выбранные выдержки за один проход. Отказ относится к своему номеру."""
     from ..pipeline.source_context import current_issues
     from ..pipeline.source_scope import has_segment
     from ..versioning.selection import problems as edition_problems
     blocked = edition_problems(project, answers)
+    indexed = any(a.get("sources") for a in answers) and _indexed(project, answers)
     rows, problems, catalog = [], {}, {}
     for answer in answers:
         from .source_ledger import read
@@ -56,9 +104,9 @@ def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]
             prefix = "Не удалось проверить изменённые ссылки. " if "source_history" in answer else ""
             problems[number] = f"№{number}. {prefix}{blocked[number]}"
             continue
-        explicit = has_segment(answer) or bool(answer.get("destination_choice"))
+        explicit = indexed or has_segment(answer) or bool(answer.get("destination_choice"))
         if "source_history" not in answer and not _specialist_positions(answer):
-            if explicit:
+            if explicit and answer.get("sources"):
                 rows.append(dict(answer, number=str(answer.get("number", ""))))
             continue
         try:
@@ -83,10 +131,12 @@ def current_source_problems(project: str, answers: list[dict]) -> dict[str, str]
         if len(checked) != len(row["sources"]):
             problems.setdefault(number, f"№{number}. Не все изменённые ссылки проверены. Сверьте источники.")
             continue
-        for item in checked:
+        for i, item in enumerate(checked, 1):
             if item.get("verified") is not True:
                 reason = item.get("reason") or "Сверьте источник заново."
-                problems.setdefault(number, f"№{number}. Изменённая ссылка не подтверждена. {reason}")
+                title = ("Изменённая ссылка не подтверждена." if "source_history" in row
+                         else f"Не подтверждена ссылка {i}.")
+                problems.setdefault(number, f"№{number}. {title} {reason}")
                 break
     return problems
 
@@ -223,8 +273,19 @@ def _same_reference(left, right):
 
 
 def already_used(answer, source, *, skip=None):
-    return any(i != skip and isinstance(s, dict) and _same_reference(s, source)
-               for i, s in enumerate(answer.get("sources") or []))
+    from ..versioning.selection import unusable
+    for i, s in enumerate(answer.get("sources") or []):
+        if i == skip or not isinstance(s, dict) or not _same_reference(s, source):
+            continue
+        # Разрешаем сначала добавить перепроверенный вариант, затем снять
+        # старую ошибочную ссылку. Обе операции остаются в журнале специалиста.
+        if unusable(s) and not unusable(source):
+            continue
+        if any(s.get(k) not in (None, "") and source.get(k) not in (None, "")
+               and str(s[k]) != str(source[k]) for k in ("version", "section", "page_number")):
+            continue
+        return True
+    return False
 
 
 def _excluded(log, candidate):
@@ -245,6 +306,7 @@ def inspect(project, answer, ordinal, *, found=False):
         if isinstance(ev, dict) and ev.get("position") == slot and not fallback:
             view["history"].append({k: ev.get(k) for k in ("old_loc", "new_loc", "note", "at", "old_text", "action")})
     name = corpus._relative(result["file"])
+    name = corpus.citation_paths(index).get(name, name)
     choices = {}
     if not view["verified"] and not view.get("hint"):
         view["warning"] = view["reason"]

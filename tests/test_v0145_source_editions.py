@@ -33,7 +33,23 @@ def save(path, data):
 
 
 def index(pp, names=(A, B)):
-    save(pp["index_state"], dict(status="done", files={n: INFO for n in names}))
+    # С 0.147 согласование требует и самих текстов по указанным страницам.
+    from pmoos.ingest.chunking import deterministic_id
+    from pmoos.retrieval.hybrid import _Corpus
+    corpus = _Corpus(tokens=[])
+    files = {}
+    for name in names:
+        pages = [(1, TEXT), (94, TEXT)] if name.endswith(A) else [(2, TEXT.replace("5,92", "6,01"))]
+        files[name] = dict(INFO, chunks=len(pages))
+        for i, (page, text) in enumerate(pages):
+            loc = f"стр. {page}"
+            corpus.ids.append(deterministic_id(name, loc, str(i), text))
+            corpus.texts.append(text)
+            corpus.payloads.append(dict(file=name, project=P, loc=loc, page_number=page,
+                                        doc_sha=INFO["doc_sha"], chunk_index=i))
+            corpus.tokens.append(text.split())
+    HybridRetriever._write_corpus(pp["root"] / "bm25_corpus.pkl", corpus)
+    save(pp["index_state"], dict(status="done", files=files))
 
 
 def store(*rows):

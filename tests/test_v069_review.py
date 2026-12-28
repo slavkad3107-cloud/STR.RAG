@@ -12,8 +12,8 @@ from pmoos.pipeline import block1_answers as answers
 case = runpy.run_path(str(Path(__file__).with_name("test_v067_issue_sources.py")))["case"]
 
 
-def start(case, **kw):
-    case.source.update(loc="стр. 2")
+def start(case, *, location="стр. 2", **kw):
+    case.source.update(loc=location)
     row = case.answers[0]
     row.update(status="accepted", remark="Сверьте высоту", answer="Высота 12,5 м.")
     row.update(kw)

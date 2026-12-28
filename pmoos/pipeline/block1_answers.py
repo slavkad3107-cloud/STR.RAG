@@ -3649,8 +3649,8 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     source_context.refresh(a)
     if source_context.current_issues(a):
         a["status"] = "draft"
-    from ..versioning.selection import problems as edition_problems
-    if blocked := edition_problems(project, [a]):
+    from ..output.source_review import current_source_problems
+    if blocked := current_source_problems(project, [a]):
         reason = next(iter(blocked.values()))
         if force_changes and any(force_changes.values()):
             raise ValueError(reason)
@@ -3775,8 +3775,13 @@ def _require_answer(a: dict) -> None:
 
 
 def _set_decisions(project: str, decisions: list[dict]) -> dict:
-    from ..output.source_review import require_current_sources
+    from ..output.source_review import current_source_problems, require_current_sources
     data = load_answers(project)
+    reopen = {str(d.get("number", "")).strip() for d in decisions
+              if d.get("status") == "draft" and d.get("reopen_sources") is True}
+    problems = current_source_problems(project, [
+        row for row in data.get("answers", []) if str(row.get("number", "")) in reopen
+    ]) if reopen else {}
     applied: list[tuple[str, str, str | None]] = []
     accepting = []
     seen = set()
@@ -3798,6 +3803,8 @@ def _set_decisions(project: str, decisions: list[dict]) -> dict:
             if changes and d.get("reopen_sources") is True:
                 raise ValueError("Укажите одну причину возврата ответа в черновики.")
             issues = change_issues(a) if changes else current_issues(a)
+            if not changes and not issues and number in problems:
+                issues = [problems[number]]
             if (not issues or a.get("status") not in ("edited", "accepted")
                     or "expected" not in d or user_answer is not None):
                 raise ValueError(f"№{number}. Данные изменились. Обновите список перед возвратом на сверку.")

@@ -100,8 +100,7 @@ def _inspect(project, folder, before):
     from . import _from_answer, _usable
     from ..output.issue_sources import _root
     from ..output.source_ledger import read
-    from ..output.source_review import current_source_problems, _specialist_positions
-    from ..pipeline.source_scope import has_segment
+    from ..output.source_review import current_source_problems
     from ..pipeline.volumes import checks_failed
     from ..versioning.recovery import _json
     from ..versioning.selection import read as selection, EditionError
@@ -123,13 +122,19 @@ def _inspect(project, folder, before):
                 continue
             if a.get("sources") or "source_history" in a or "source_journal" in a:
                 read(a)
-            if ("source_history" in a or _specialist_positions(a)
-                    or has_segment(a) or a.get("destination_choice")):
-                uploads.update(s["file"] for s in a.get("sources") or () if s.get("file"))
+            uploads.update(s["file"] for s in a.get("sources") or () if isinstance(s.get("file"), str))
             candidates.append(a)
         except _ERRORS:
             continue
     files = tuple(sorted(uploads))
+    if files:
+        # У ранней карточки могло быть только имя, а в индексе указан путь.
+        index = _json(folder / "index_state.json", {})
+        catalog = index.get("files") or {}
+        if isinstance(catalog, dict):
+            aliases = {name.casefold() for name in files if "/" not in name and "\\" not in name}
+            uploads.update(n for n in catalog if n.replace("\\", "/").rsplit("/", 1)[-1].casefold() in aliases)
+            files = tuple(sorted(uploads))
     stamp = _revision(folder, files) if files else before
     if stamp[:len(before)] != before:
         return _UNAVAILABLE

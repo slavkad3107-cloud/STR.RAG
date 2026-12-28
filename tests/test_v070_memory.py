@@ -39,9 +39,15 @@ def examples(query=QUERY):
 
 
 def test_source_review_apply_removes_example_from_other_projects(case):
-    body = review["start"](case, remark="Проверить площадь застройки участка")
+    # Изначально решение действительно. Прежняя заготовка начинала со
+    # страницы 2 вместо 1, такую запись запрещено использовать уже до правки.
+    case.answers[0].update(status="accepted", remark="Проверить площадь застройки участка",
+                           answer="Высота 12,5 м.")
+    answers._save(case.project, dict(answers=case.answers[:1]))
     assert memory.record_accepted(case.project) == 1
     assert "Высота 12,5 м." in examples()
+    body = review["start"](case, remark="Проверить площадь застройки участка")
+    assert not examples()
     server.api_source_review({}, review["choice"](body))
     assert review["saved"](case)["status"] == "draft"
     assert not examples()  # Ещё до нового запуска обучения.

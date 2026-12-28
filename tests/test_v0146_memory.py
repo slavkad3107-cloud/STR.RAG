@@ -39,10 +39,21 @@ def index(code="a"):
 
 
 def setup(name=P, text=MAIN):
+    from pmoos.ingest.chunking import deterministic_id
+    from pmoos.retrieval.hybrid import _Corpus, HybridRetriever
     pp = project_paths(name)
     save(pp["versions"], editions(name))
     save(pp["index_state"], index())
     save(pp["answers"], dict(project=name, answers=[card(text)]))
+    # У обеих редакций одинаковый фрагмент, история связывается с выбранной книгой.
+    corpus = _Corpus(tokens=[])
+    for file in (A, B):
+        corpus.ids.append(deterministic_id(file, "стр. 1", "0", text))
+        corpus.texts.append(text)
+        corpus.payloads.append(dict(file=file, loc="стр. 1", project=name, section="POS",
+                                    raw_sha="a"*64, doc_sha="c"*64, page_number=1, chunk_index=0))
+        corpus.tokens.append(text.split())
+    HybridRetriever._write_corpus(pp["root"] / "bm25_corpus.pkl", corpus)
     return pp
 
 
@@ -167,6 +178,15 @@ def test_new_source_same_text_requires_new_approval(pair):
     assert MAIN not in prompt() and not remember(card()) and not memory.record_many(P, [card()])
     assert MAIN not in prompt() and remember(card(book=B)) and MAIN in prompt()
     save(pair["index_state"], index("b"))
+    # С новым отпечатком нужен соответствующий ему корпус.
+    from pmoos.retrieval.hybrid import HybridRetriever
+    from pmoos.output.issue_sources import _records
+    from pmoos.retrieval.hybrid import _Corpus
+    cache = pair["root"] / "bm25_corpus.pkl"
+    saved = _records(cache.read_bytes())
+    for payload in saved["payloads"]:
+        payload.update(raw_sha="b"*64)
+    HybridRetriever._write_corpus(cache, _Corpus(**{k: saved[k] for k in ("texts", "ids", "tokens", "payloads")}))
     block._memorize(P, dict(answers=[card(book=B)]), "27")
     assert not memory.sync_decisions(P, [], [card(book=B)])
     assert MAIN not in prompt()
