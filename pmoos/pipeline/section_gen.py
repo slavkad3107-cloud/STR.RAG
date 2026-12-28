@@ -5799,8 +5799,7 @@ def _vt_place_rest(text: str, plan: dict, kind: str, rest: list[tuple[str, str]]
 
 
 def _fee_note(vt, pks: list[str]) -> str:
-    """Пометка над таблицей платы ИИ, когда таблица тома не разобрана (v0.58): верный итог тома — итоги ищутся и без
-    разбора таблицы (volume_tables.fee_totals), иначе «итог тома не найден»."""
+    """Пометка над таблицей ИИ. Суммы приводим только по таблицам с проверенными графами."""
     from .volumes import volume_token
     parts = []
     for pk in pks:
@@ -5931,10 +5930,11 @@ def _vt_fill(text: str, plan: dict | None, vt, n: str, info: dict | None = None)
                 for t in vt.tables(p["kind"], pk, per):
                     k += 1
                     num = f"{n}.{k}"
-                    if t.get("address_issue") or t.get("read_error"):
+                    blocked = t.get("fee_source") and t.get("fee_parse_issue")
+                    if not blocked and (t.get("address_issue") or t.get("read_error")):
                         parts.append(f"◈ ПРОВЕРИТЬ: плата за отходы [{t['file']}]. "
                                      f"{t['status'].removeprefix('проверить: ').capitalize()}.")
-                    elif not t.get("ok") and (not t.get("fee_review") or t.get("fee_parse_issue")):
+                    elif not blocked and not t.get("ok") and (not t.get("fee_review") or t.get("fee_parse_issue")):
                         why = "; ".join(t.get("problems") or []) or t.get("status", "")
                         pg = ", ".join(str(x) for x in (t.get("pages") or []))
                         # v0.62 (аудит, C-04): таблица без итогов в томе — разобрана, но полноту проверить нечем
@@ -5948,6 +5948,10 @@ def _vt_fill(text: str, plan: dict | None, vt, n: str, info: dict | None = None)
                                    "pages": t.get("pages") or [], "year": t.get("year", ""), "ok": bool(t.get("ok"))})
                     if t.get("fee_review"):
                         placed[-1].update(fee_review=t["fee_review"], status=t.get("status", ""))
+                    if t.get("fee_source"):
+                        placed[-1]["fee_source"] = t["fee_source"]
+                        if blocked:
+                            placed[-1]["fee_parse_issue"] = blocked
             ms = _vt_missing(p, vt, pk, pers, pk in ai_pks)
             parts += ms
             missing.extend(ms)
@@ -8410,6 +8414,8 @@ def _partial_sig(target: str, indicators: str, units: list[dict], *, project: st
         data_version = "0.117.0"  # новая вёрстка, те же проверки платы и тексты
     if previous_layout and __version__ in ("0.117.0", "0.118.0"):
         data_version = "0.114.0"
+    if previous_layout and __version__ == "0.131.0":
+        data_version = "0.130.0"  # шапку каждой таблицы платы проверяем заново при возобновлении
     raw = "|".join([data_version, _GEN_REV, target, indicators, _SYS, _USER, _USER_PARTIAL]
                    + [f"{u['n']}:{u['title']}" for u in units])
     digest = hashlib.sha256(raw.encode("utf-8"))
@@ -8458,7 +8464,7 @@ def _resume_units(project, sig, target, indicators, units, *, volumes=None, **in
     cached = _load_partial(project, sig)
     _backup_fee_pause(project, except_sig=sig)
     original = sig
-    if not cached and __version__ in ("0.117.0", "0.118.0"):
+    if not cached and __version__ in ("0.117.0", "0.118.0", "0.131.0"):
         original = _partial_sig(target, indicators, units, project=project, previous_layout=True, **inputs)
         cached = _load_partial(project, original)
     backed_up = original != sig
@@ -8472,7 +8478,8 @@ def _resume_units(project, sig, target, indicators, units, *, volumes=None, **in
         possible_fee = (key == "10.2" or _VT_FEE_CH_RX.search(unit.get("title") or ""))
         actual_fee = (not isinstance(tables, list) or
                       any(isinstance(t, dict) and t.get("kind") == "fee" for t in tables)
-                      or "— Плата за размещение отходов," in str(saved.get("text") or ""))
+                      or "— Плата за размещение отходов," in str(saved.get("text") or "")
+                      or "по шапке таблицы" in str(saved.get("text") or "").casefold())
         if not actual_fee and not (prior and possible_fee):
             continue
         checked = refresh_saved(saved, volumes)

@@ -11,7 +11,7 @@ _NUM = re.compile(r"[0-9]+(?:[.,][0-9]+)?")
 _PERIOD = re.compile(r"за\s+период\b", re.I)
 _DASH = {"-", "–", "—"}
 _TKO = re.compile(r"\bТКО\b|тв[её]рд\w*\s+коммунальн\w*", re.I)
-_EXCEPT = re.compile(r"за\s+исключением|кроме|не\s+относящ", re.I)
+_EXCEPT = re.compile(r"за\s+исключением|кроме|не\s+(?:относящ|являющ)|не\s+ТКО\b", re.I)
 
 
 def _value(s) -> Decimal | None:
@@ -140,6 +140,13 @@ def refresh_saved(unit: dict, volumes) -> dict | None:
     expected = re.findall(r"(?m)^Таблица ([0-9.]+) — Плата за размещение отходов,", text)
     if not expected or len(expected) != len(set(expected)):
         return None
+    # Не дописывать новые сведения к несогласованной паре текст/метаданные.
+    # Саму подпись и её место сверяем ниже вместе с каждой таблицей.
+    described = [t for t in tables if isinstance(t, dict) and t.get("kind") == "fee" and "fee_source" in t]
+    if len(re.findall(r"По\s+шапке\s+таблицы\b", text, re.I)) != len(described):
+        return None
+    if any(not t.get("fee_review") for t in described):
+        return None
     remaining = set(expected)
     for saved in tables:
         if not isinstance(saved, dict):
@@ -164,18 +171,29 @@ def refresh_saved(unit: dict, volumes) -> dict | None:
             return None
         table = candidates[0]
         checked = fee_md(table, number)
-        body = fee_md(dict(table, fee_review={}), number)
+        source = table.get("fee_source")
+        # У прежнего формата не было годов в тексте. Разрешаем только
+        # точное совпадение всех старых строк, адреса и имеющихся предупреждений.
+        if "fee_source" in saved and saved["fee_source"] != source:
+            return None
+        prior = bool(source and "fee_source" not in saved)
+        body = fee_md(dict(table, fee_review={}), number, source_details=False)
         # Отдельная строка после последней границы таблицы не должна быть её продолжением.
         match = re.compile(r"(?m)^" + re.escape(body) + r"$(?!\n[ \t]*\|)")
         if len(match.findall(text)) != 1:
             return None
+        previous = body
         if saved.get("fee_review") is not None:
-            if (saved["fee_review"] != table["fee_review"] or checked not in text or
+            previous = fee_md(table, number, source_details=not prior)
+            if (saved["fee_review"] != table["fee_review"] or previous not in text or
                     saved.get("ok") != table["ok"]):
                 return None
-        else:
-            text = match.sub(lambda _m: checked, text)
-        renewed.append(dict(saved, fee_review=table["fee_review"], ok=table["ok"], status=table["status"]))
+        if previous != checked:
+            text = text.replace(previous, checked, 1)
+        row = dict(saved, fee_review=table["fee_review"], ok=table["ok"], status=table["status"])
+        if source:
+            row["fee_source"] = source
+        renewed.append(row)
     if remaining:
         return None
     return dict(unit, text=text, vtables=renewed)
