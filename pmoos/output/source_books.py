@@ -122,13 +122,16 @@ def read(body, answer, raw):
     book, root, index, initial = _select(body, answer)
     name = book["file"]
 
-    def navigation(count):
+    def navigation(count, data):
+        from .source_outline import outline
         try:
             context = corpus._index(project, index, set())
             corpus._document(project, name, context)
-            return _navigation(context[2][name], count)
+            info = _navigation(context[2][name], count)
         except (ValueError, OSError, TypeError, KeyError):
-            return dict(hints=[], status=_NO_HINTS)
+            info = dict(hints=[], status=_NO_HINTS)
+        info.update(outline(data, count))
+        return info
 
     result = source_page.read_page(project, name, book["sha256"], int(page), raw=raw or None,
                                    navigation=navigation if body.get("nav") != "0" else None)

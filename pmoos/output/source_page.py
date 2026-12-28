@@ -242,7 +242,7 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
             # Составление списка листов может занять время. Перепроверяем
             # подлинник и редакцию только после завершения этой работы.
             if navigation is not None:
-                result["navigation"] = navigation(pages)
+                result["navigation"] = navigation(pages, raw)
         try:
             if local is not None:
                 _unchanged(root, relative, local, digest)

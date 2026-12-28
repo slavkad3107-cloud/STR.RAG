@@ -177,7 +177,7 @@ button.sec:hover:not(:disabled){background:#dce7ed}
   .bookLayout{height:calc(92vh - 106px)}
   .bookLayout aside,.bookLayout article{display:flex;flex-direction:column;min-height:0;overflow:auto}
   .bookLayout aside{padding-right:3px}
-  .bookLayout #bookNav:not([hidden]){display:flex;flex-direction:column;min-height:152px;flex:auto}
+  .bookLayout #bookNav:not([hidden]){display:flex;flex-direction:column;min-height:195px;flex:auto}
   .bookHints{max-height:none;min-height:74px;grid-auto-rows:max-content;overscroll-behavior:contain}
   .bookLayout .bookImage{height:auto;min-height:145px;flex:1}
 }
@@ -2727,11 +2727,16 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
       <div id="bookScope" class="msg"></div>
       <div id="bookRole" class="msg"></div>
       <div id="bookNav" hidden>
-        <label>Листы с малым количеством текста<input type="search" id="hintFilter" placeholder="Например, приложение 3.2"></label>
+        <label>Поиск по листам<input type="search" id="hintFilter" placeholder="График, приложение 3.2, PDF 98"></label>
+        <select id="bookType" aria-label="Что показывать в списке листов">
+          <option value="all">Закладки и подсказки</option>
+          <option value="bookmarks">Закладки PDF</option>
+          <option value="hints">Листы с малым количеством текста</option>
+        </select>
         <div id="bookHintCount" class="msg" role="status"></div>
         <div id="bookHints" class="bookHints"></div>
       </div>
-      <p class="msg">Подсказки составлены по индексу. Сверьте номер в штампе и соседние страницы. Просмотр не добавляет основание к ответу.</p>
+      <p class="msg">Закладки берутся из PDF, подсказки — из индекса. Сверьте штамп и соседние листы. Просмотр не добавляет основание к ответу.</p>
     </aside><article>
       <b id="bookTitle"></b>
       <div class="reviewBtns" style="margin:8px 0">
@@ -2759,18 +2764,53 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
     for(const b of hints.children)b.setAttribute("aria-current",String(Number(b.dataset.page)===at));
   }
   function showHints() {
-    hints.replaceChildren();
+    hints.replaceChildren();hints.scrollTop=0;
     el("bookNav").hidden=!nav;
     if(!nav)return;
-    const query=el("hintFilter").value.trim().toLowerCase();
-    const rows=nav.hints.filter(h=>("pdf "+h.page+" "+h.title).toLowerCase().includes(query));
-    el("bookHintCount").textContent=nav.status||(!rows.length?(query?"Совпадений нет. Измените фильтр.":"Подсказок нет. Откройте страницу по номеру."):"Листов в списке · "+rows.length);
+    const clean=t=>String(t).toLowerCase().replaceAll("ё","е").replace(/[_\s]+/g," ").replace(/лист +(?=\d)/g,"лист").trim();
+    const query=clean(el("hintFilter").value), group=el("bookType").value||"all";
+    const refs=nav.bookmarks||[], sparse=nav.hints||[], byPage=new Map();
+    const address=query.match(/^pdf\s*(\d+)$/);
+    const matches=text=>{
+      if(!query)return true;
+      const s=clean(text);
+      let i=s.indexOf(query);
+      // Число 98 не означает 198. Для неполного слова оставляем поиск по подстроке.
+      while(i!==-1){
+        if(!(/^\d/.test(query)&&/\d/.test(s[i-1]||""))&&
+           !(/\d$/.test(query)&&/\d/.test(s[i+query.length]||"")))return true;
+        i=s.indexOf(query,i+1);
+      }
+      return false;
+    };
+    function collect(item,bookmark){
+      const n=item.page;
+      if(!Number.isInteger(n)||n<1||n>total||!item.title)return;
+      const path=bookmark&&item.parent?item.parent+" / "+item.title:item.title;
+      if(address?Number(address[1])!==n:!matches("PDF "+n+" "+path))return;
+      if(!byPage.has(n))byPage.set(n,{page:n,names:new Set(),note:""});
+      const row=byPage.get(n);
+      if(!bookmark){row.note=item.title;return;}
+      row.names.add(path);
+    }
+    if(group!=="hints")for(const item of refs)collect(item,true);
+    if(group!=="bookmarks")for(const item of sparse)collect(item,false);
+    const rows=[...byPage.values()].sort((a,b)=>a.page-b.page);
+    const note=[group!=="bookmarks"&&nav.status,group!=="hints"&&nav.bookmark_status].filter(Boolean).join(" ");
+    el("bookHintCount").textContent=[rows.length?"Листов в списке · "+rows.length:
+      (query?"Совпадений нет. Измените фильтр.":group==="bookmarks"?"В PDF нет доступных закладок.":"Подсказок нет. Откройте страницу по номеру."),note].filter(Boolean).join(" ");
     let shown=0;
     function more() {
       for(const h of rows.slice(shown,shown+80)){
         const b=document.createElement("button");
         b.type="button";b.className="sec";b.dataset.page=h.page;
-        b.innerHTML="<strong>PDF "+esc(h.page)+"</strong>"+esc(h.title);
+        // Скрываем повтор CAD-ветки, только если уже показываем её название на том же листе.
+        const names=[...h.names], texts=names.filter(name=>{
+          const base=name.replace(/ \/ (?:листы и виды|sheets and views)(?: \/ (?:лист\s*\d+|layout\s*\d+))?$/i,"");
+          return name===base||!h.names.has(base);
+        });
+        b.innerHTML="<strong>PDF "+esc(h.page)+(names.length?" · закладка":"")+"</strong>"+
+          [...texts,h.note].filter(Boolean).map(t=>esc(t)).join("<br>");
         b.onclick=()=>load(h.page);hints.appendChild(b);
       }
       shown+=80;
@@ -2789,7 +2829,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
   function selectBook(n=1,copy=null){
     seq++;clearPage();page.disabled=back.disabled=false;at=total=0;history=[];file=copy;nav=null;wide=false;
     page.value=n;page.removeAttribute("max");el("bookPages").textContent="";back.hidden=true;
-    el("hintFilter").value="";showHints();
+    el("hintFilter").value="";el("bookType").value="all";showHints();
     active=list.find(b=>b.book===choices.value);go.disabled=!active;
     el("bookTitle").textContent=active?.file||"";
     const role=el("bookRole");role.className=active&&["other","conflict"].includes(active.relation)?"warn":"msg";
@@ -2846,6 +2886,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
   }
   el("bookFilter").oninput=()=>filter(active?.book);
   el("hintFilter").oninput=showHints;
+  el("bookType").onchange=showHints;
   choices.onchange=()=>selectBook();
   el("bookPrev").onclick=()=>load(at-1);el("bookNext").onclick=()=>load(at+1);
   go.onclick=()=>load(Number(page.value));back.onclick=()=>load(history.at(-1),true);
