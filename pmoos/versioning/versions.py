@@ -201,6 +201,13 @@ def _date_from_name(filename: str) -> str | None:
 _versions_lock = threading.RLock()
 
 
+def registry_revision(path):
+    """Запись и чтение признака смены редакции не должны мешать друг другу на Windows."""
+    from ..file_revision import file_revision
+    with _versions_lock:
+        return file_revision(path)
+
+
 def _read_versions(path):
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -221,7 +228,27 @@ def _save_versions(path, data):
         temp = Path(stream.name)
     try:
         temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        temp.replace(path)
+        # Пока другой процесс завершает чтение, Windows может отказать
+        # в замене. При изменении самого реестра чужой выбор не затираем.
+        import time
+        try:
+            original = path.read_bytes()
+        except FileNotFoundError:
+            original = None
+        for attempt in range(5):
+            try:
+                temp.replace(path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+                try:
+                    current = path.read_bytes()
+                except FileNotFoundError:
+                    current = None
+                if current != original:
+                    raise ValueError("Редакции изменились. Обновите список версий.") from None
     finally:
         temp.unlink(missing_ok=True)
 
@@ -461,7 +488,8 @@ def inactive_files(project: str) -> set[str]:
     if not p.exists():
         return set()
     try:
-        data = json.loads(p.read_text(encoding="utf-8-sig"))
+        with _versions_lock:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
     except Exception:  # noqa: BLE001
         return set()
     out: set[str] = set()

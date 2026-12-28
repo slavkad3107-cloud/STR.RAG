@@ -66,6 +66,7 @@ def detect(project, a, index=None):
     """
     from . import volumes as v
     out = {}
+    snapshot = None
     old = _stored(a)
     for tok, segment, was in _pairs(a):
         refs = v.address_refs(segment)
@@ -76,6 +77,9 @@ def detect(project, a, index=None):
         if (_REFERENCE.search(segment) or table in v.address_refs(was)["tables"]
                 or table in v.address_refs(str(a.get("remark") or ""))["tables"]):
             continue
+        if project and snapshot is None:
+            snapshot = v._project_corpus(project)
+            index = v.current_address_index(project, index, snapshot)
         if index is None:
             index = v.volume_address_index(project) if project else {}
         idx = index.get(tok) or {}
@@ -101,6 +105,13 @@ def detect(project, a, index=None):
                         f"В замечании нет ссылки на эту таблицу. {_ADVICE}")
         else:
             out.pop(tok, None)
+    if snapshot is not None:
+        # Нельзя сравнить заголовок из одной редакции с цитатой из другой.
+        current = v._project_corpus(project)
+        if snapshot.get("corpus_error") or current.get("corpus_error"):
+            out["*"] = "Не удалось прочитать данные тома. Повторите проверку адреса и цитаты."
+        elif getattr(snapshot, "inputs", None) != getattr(current, "inputs", None):
+            out["*"] = "Во время проверки сменилась редакция тома. Откройте ответы и повторите сверку."
     return out
 
 

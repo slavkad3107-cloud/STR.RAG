@@ -811,9 +811,9 @@ class HybridRetriever:
 
     @staticmethod
     def _corpus_stamp(fp):
+        from ..file_revision import file_revision
         try:
-            st = fp.stat()
-            return str(fp), st.st_ino, st.st_mtime_ns, st.st_size
+            return file_revision(fp)
         except OSError:
             return None
 
@@ -848,7 +848,8 @@ class HybridRetriever:
             count = -1
 
         corp: _Corpus | None = None
-        if count > 0 and fp.exists():
+        stamp = self._corpus_stamp(fp)
+        if count > 0 and stamp is not None:
             try:
                 import pickle
                 import sys as _sys
@@ -875,6 +876,7 @@ class HybridRetriever:
                     tmp = fp.with_suffix(".pkl.tmp")
                     self._write_corpus(tmp, corp)
                     tmp.replace(fp)
+                    stamp = self._corpus_stamp(fp)
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -883,7 +885,7 @@ class HybridRetriever:
         # токены после сборки BM25 больше нигде не нужны (запрос токенизируется
         # заново) — освобождаем десятки-сотни МБ на большой базе. pkl уже записан.
         corp.tokens = None
-        self._corpus_stamps[project] = self._corpus_stamp(fp)
+        self._corpus_stamps[project] = stamp
         self._corpus_cache[project] = corp
         return corp
 

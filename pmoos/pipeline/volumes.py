@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import re
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 from .value_units import SCALED_UNITS
@@ -65,7 +66,8 @@ def _state_files(project: str) -> dict[str, dict]:
     if not p.exists():
         return {}
     try:
-        return json.loads(p.read_text(encoding="utf-8")).get("files") or {}
+        with p.open("rb") as stream:
+            return json.load(stream).get("files") or {}
     except Exception:  # noqa: BLE001
         return {}
 
@@ -511,28 +513,77 @@ def tok_norm(t: str) -> str:
     return " " + t.strip() + " "
 
 
+@lru_cache(maxsize=4)
+def _index_sections(path, stamp):
+    """Метка нужна для быстрого повторного чтения. Служебное время
+    переиндексации само по себе не меняет ни один адрес."""
+    with path.open("rb") as stream:
+        state = json.load(stream)
+    if not isinstance(state, dict) or not isinstance(state.get("files", {}), dict):
+        raise ValueError("Нарушена структура состава проекта")
+    return tuple((name, (info or {}).get("section")) for name, info in state.get("files", {}).items())
+
+
+def _corpus_inputs(paths, fp):
+    """Без индекса и реестра редакций допустимы проекты старого формата."""
+    from ..file_revision import file_revision
+    from ..versioning.versions import registry_revision
+
+    def optional(name):
+        if name not in paths:
+            return None
+        try:
+            return (registry_revision if name == "versions" else file_revision)(paths[name])
+        except FileNotFoundError:
+            return None
+
+    index = optional("index_state")
+    return (file_revision(fp), optional("versions"),
+            _index_sections(paths["index_state"], index) if index is not None else None)
+
+
+class _CorpusData(dict):
+    """Идентификатор входов не является полем текста, страниц или ответа."""
+    inputs = None
+
+
+class _AddressIndex(dict):
+    inputs = None
+
+
 def _project_corpus(project: str) -> dict:
     """Текст проекта БЕЗ томов самого раздела (ООС) из кэша поиска bm25_corpus.pkl (база не
     открывается): ключ без пробелов, слова по границам и (лениво) числа с единицами."""
     from ..paths import project_paths
+    empty = {"key": "", "tokens": "", "text": ""}
+    for _ in range(2):
+        paths = project_paths(project)
+        fp = paths["root"] / "bm25_corpus.pkl"
+        try:
+            mt = _corpus_inputs(paths, fp)
+            hit = _PROJECT_KEYS.get(project)
+            if hit and hit[0] == mt:
+                return hit[1]
+            rec = _read_project_corpus(project, fp)
+            # Состав или редакция могли смениться за время разбора страниц.
+            if mt != _corpus_inputs(paths, fp):
+                continue
+        except FileNotFoundError:
+            return {**empty, "missing": True}
+        except (OSError, ValueError, AttributeError) as exc:
+            return {**empty, "corpus_error": type(exc).__name__}
+        if not rec.get("corpus_error"):
+            rec = _CorpusData(rec)
+            rec.inputs = mt
+            _PROJECT_KEYS.clear()
+            _PROJECT_KEYS[project] = (mt, rec)
+        return rec
+    return {**empty, "corpus_error": "CorpusChanged"}
+
+
+def _read_project_corpus(project: str, fp: Path) -> dict:
     from ..output.docx_writer import decode_garbled
     from ..versioning.versions import inactive_files
-    paths = project_paths(project)
-    fp = paths["root"] / "bm25_corpus.pkl"
-    try:
-        st = fp.stat()
-        versions = paths["versions"]
-        vs = versions.stat() if versions.exists() else None
-        mt = (str(fp), st.st_mtime_ns, st.st_size, st.st_ino,
-              (vs.st_mtime_ns, vs.st_size, vs.st_ino) if vs else None)
-    except FileNotFoundError:
-        # Проекты старого формата и работа по фрагментам без индекса допустимы.
-        return {"key": "", "tokens": "", "text": "", "missing": True}
-    except OSError as exc:
-        return {"key": "", "tokens": "", "text": "", "corpus_error": type(exc).__name__}
-    hit = _PROJECT_KEYS.get(project)
-    if hit and hit[0] == mt:
-        return hit[1]
     try:
         import pickle
         with fp.open("rb") as f:
@@ -546,7 +597,16 @@ def _project_corpus(project: str) -> dict:
         # тома самого раздела (неисправленные ООС) — НЕ источник подтверждения: в них могут
         # быть те же ошибки, что и в «стало» (аудит Opus 25.09: «ст. 87» подтверждалась томом)
         inactive = inactive_files(project)
-        oos_files = set(oos_volumes(project, "OOS").values()) | inactive
+        oos = oos_volumes(project, "OOS")
+        oos_files = set(oos.values())
+        sections: dict[str, list[dict]] = {}
+        # Отсутствие тома в составе проекта не превращает неисправленный
+        # ООС в независимый источник. Для проверки адреса всё равно нужен
+        # именно активный том из реестра, а не догадка по имени.
+        unlisted = set()
+        named = set()
+        excluded = {str(f).replace("\\", "/").casefold() for f in inactive}
+        disabled = set()
         # v0.63: таблица по линиям сетки (table_src = «grid») повторяет текст своей страницы — в текст проекта и
         # страниц не входит: после переиндексации тома он тот же, что был
         texts, files, starts, words = [], [], [], []
@@ -559,12 +619,28 @@ def _project_corpus(project: str) -> dict:
         grid_tables: dict[str, dict[tuple[int, str], dict[int, list[str]]]] = {}
         for t, pl in zip(data.get("texts") or [], data.get("payloads") or []):
             pl = pl or {}
-            if pl.get("file") in inactive:
+            name = pl.get("file") or ""
+            if name not in named:
+                named.add(name)
+                rel = name.replace("\\", "/").casefold()
+                base = rel.rsplit("/", 1)[-1]
+                if rel in excluded or base in excluded:
+                    disabled.add(name)
+                if name not in oos_files and "оос" in base and volume_token(base):
+                    unlisted.add(name)
+            if name in disabled:
                 continue
+            if pl.get("file") in oos_files:
+                # Для границ нужны исходные тексты, включая табличные части.
+                page = str(pl.get("page_number") or "")
+                ci = str(pl.get("chunk_index") or "")
+                sections.setdefault(pl["file"], []).append({
+                    "ci": int(ci) if ci.isdecimal() else 0, "text": t or "",
+                    "page": int(page) if page.isdecimal() else None})
             grid = pl.get("table_src") == "grid"
             if not grid:
                 decoded = decode_garbled(t or "")
-                if pl.get("file") not in oos_files:
+                if name not in oos_files and name not in unlisted:
                     # Смещение и ПК нужны даже для пустого фрагмента (Т8, B5).
                     starts.append(offset)
                     files.append(pl.get("file") or "")
@@ -589,14 +665,14 @@ def _project_corpus(project: str) -> dict:
                 title = (head[mm.end():].lstrip(" :") if mm else head).removeprefix("Над таблицей: ")
                 key = root, " ".join(title.casefold().split())
                 grid_tables.setdefault(pl["file"], {}).setdefault(key, {}).setdefault(pg, []).append(body)
+        ranges = {token: appendix_ranges(sorted(sections[name], key=lambda c: c["ci"]))
+                  for token, name in oos.items() if name in sections}
         tokens = " " + " ".join(words) + " "
         rec = {"key": tokens.replace(" ", ""), "tokens": tokens, "text": " ".join(texts),
                "starts": starts, "files": files, "inactive_files": inactive,
-               "pages": pages, "grid_tables": grid_tables}
+               "pages": pages, "grid_tables": grid_tables, "_oos": oos, "_appendices": ranges}
     except Exception as exc:  # noqa: BLE001 — сигнал проверяющему, а не «источников нет»
         rec = {"key": "", "tokens": "", "text": "", "corpus_error": type(exc).__name__}
-    _PROJECT_KEYS.clear()
-    _PROJECT_KEYS[project] = (mt, rec)
     return rec
 
 
@@ -630,15 +706,25 @@ def source_texts(project: str | None, a: dict, *, max_pages: int = 24,
     (bm25_corpus.pkl, и тома ООС тоже: приложение тома — источник значений), без кэша — snippet. → [(подпись, текст)],
     подпись — «том 6.1, стр. 183» / «ТКР.НО_том 3.4.2, стр. 49». skip_tags — без фрагментов с такими метками
     («ТОМ-АДРЕСАТ» — окрестность самого «было»: его значения — не «данные из источников»)."""
+    from ..output.source_ledger import evidence
+    from ..versioning.versions import inactive_files, inactive_sources
     corpus = _project_corpus(project) if project else {}
     pages = corpus.get("pages") or {}
     out: list[tuple[str, str]] = []
     seen: set = set()
-    from ..output.source_ledger import evidence
-    for s in evidence(a):
+    sources = evidence(a)
+    inactive = corpus.get("inactive_files")
+    if inactive is None and project:
+        inactive = inactive_files(project)
+    # Старая выдержка нужна для истории. Не подставлять её вместо
+    # отсутствующей страницы отключённой редакции в проверку расчёта.
+    disabled = set(inactive_sources({"sources": sources}, inactive)) if inactive else set()
+    for s in sources:
         if not isinstance(s, dict) or (skip_tags and str(s.get("tag") or "").startswith(skip_tags)):
             continue
         f = str(s.get("file") or "")
+        if f in disabled:
+            continue
         mm = re.search(r"\d+", str(s.get("loc") or ""))
         key = (f, int(mm.group(0)) if mm else None)
         if key in seen:
@@ -4652,41 +4738,9 @@ def appendix_ranges(chunks: list[dict]) -> dict[str, tuple[int, int]]:
     return out
 
 
-_APP_RANGES: dict[str, tuple[float, dict]] = {}
-
-
 def volume_appendix_ranges(project: str) -> dict[str, dict[str, tuple[int, int]]]:
-    """{том ООС: appendix_ranges} по кэшу поиска bm25_corpus.pkl (база не открывается); кэш на процесс."""
-    from ..paths import project_paths
-    fp = project_paths(project)["root"] / "bm25_corpus.pkl"
-    try:
-        mt = fp.stat().st_mtime
-    except OSError:
-        return {}
-    hit = _APP_RANGES.get(project)
-    if hit and hit[0] == mt:
-        return hit[1]
-    out: dict[str, dict] = {}
-    try:
-        import pickle
-        oos = {f: volume_token(f) for f in oos_volumes(project, "OOS").values()}
-        with fp.open("rb") as f:
-            data = pickle.load(f)
-        by: dict[str, list[dict]] = {}
-        for t, pl in zip(data.get("texts") or [], data.get("payloads") or []):
-            fn = (pl or {}).get("file") or ""
-            if fn in oos:
-                pg = str((pl or {}).get("page_number") or "")
-                by.setdefault(fn, []).append({"ci": (pl or {}).get("chunk_index") or 0,
-                                              "page": int(pg) if pg.isdigit() else None, "text": t or ""})
-        for fn, ch in by.items():
-            ch.sort(key=lambda c: c["ci"])
-            out[oos[fn]] = appendix_ranges(ch)
-    except Exception:  # noqa: BLE001 — без диапазонов страницы просто не сверяются
-        out = {}
-    _APP_RANGES.clear()
-    _APP_RANGES[project] = (mt, out)
-    return out
+    """Диапазоны из того же снимка, что и страницы, таблицы и текст для проверки."""
+    return _project_corpus(project).get("_appendices") or {}
 
 
 def remark_appendices(remark: str, toks) -> list[tuple[str, str]]:
@@ -5144,25 +5198,22 @@ def address_index(page_texts: dict[int, str], app_ranges: dict | None = None) ->
 
 
 def volume_address_index(project: str | None) -> dict[str, dict]:
-    """{том ООС: address_index} по кэшу страниц проекта; кэш на процесс (пока не изменился bm25_corpus.pkl).
+    """{том ООС: address_index} для одного состава томов, редакций и страниц.
     Нет проекта / кэша / страниц тома — {} (сверять нечем)."""
     if not project:
         return {}
     rec = _project_corpus(project)
     pages = rec.get("pages") or {}
     if not pages:
-        return {}
+        return _AddressIndex()
     hit = rec.get("_addr_index")
     if isinstance(hit, dict):
         return hit
     out: dict[str, dict] = {}
     try:
-        try:
-            apps_all = volume_appendix_ranges(project)
-        except Exception:  # noqa: BLE001
-            apps_all = {}
+        apps_all = rec["_appendices"] if "_appendices" in rec else volume_appendix_ranges(project)
         by_file: dict[str, dict[int, str]] = {}
-        oos = oos_volumes(project, "OOS")
+        oos = rec["_oos"] if "_oos" in rec else oos_volumes(project, "OOS")
         names = set(oos.values())
         for (f, pg), chunks in pages.items():
             if f in names:
@@ -5175,8 +5226,20 @@ def volume_address_index(project: str | None) -> dict[str, dict]:
         # R-F-08: один раз на объект (итог кэшируется) — иначе сверка «адрес не сходится с томом» молча не выполняется
         print(f"[адрес] указатель пунктов и таблиц томов не построен — сверка адреса правки с томом не выполняется: "
               f"{str(e)[:200]}", flush=True)
+    out = _AddressIndex(out)
+    out.inputs = getattr(rec, "inputs", None)
     rec["_addr_index"] = out
     return out
+
+
+def current_address_index(project, index, snapshot=None):
+    """При пакетной проверке указатель мог быть построен до смены тома."""
+    if isinstance(index, _AddressIndex) and project:
+        if snapshot is None:
+            snapshot = _project_corpus(project)
+        if index.inputs != getattr(snapshot, "inputs", None):
+            return volume_address_index(project)
+    return index
 
 
 def _struct_pairs(a: dict, tv: list[str]) -> list[tuple[str, str, str]]:
@@ -5219,7 +5282,7 @@ def location_struct_check(project: str | None, a: dict, index: dict | None = Non
     б) таблица стоит вне названных пунктов (пара «пункт + таблица», взятая из адреса замечания, не оспаривается);
     в) цитата «было» стоит на странице вне названных пунктов.
     Адрес, который правил эксперт (expert_fields), не сверяется — это его решение."""
-    idx_all = index if index is not None else volume_address_index(project)
+    idx_all = current_address_index(project, index) if index is not None else volume_address_index(project)
     tv = [str(t) for t in (a.get("target_volumes") or [])]
     if not idx_all:
         tv = []  # ниже сохраняется ранее установленное противоречие таблицы и цитаты
