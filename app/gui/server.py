@@ -785,8 +785,7 @@ def api_answers(q, body):
     from pmoos.output.answer_pending import response_reason
     from pmoos.output.answer_changes import issues as change_issues
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers
-    from pmoos.output.answers_table import review_flags, ready_info, source_warning
-    from pmoos.pipeline.source_context import current_issues
+    from pmoos.output.answers_table import card_review
     out = []
     with _ANSWERS_LOCK:
         stored = load_answers(q["project"]) or {}
@@ -801,6 +800,7 @@ def api_answers(q, body):
     texts = _card_texts(q["project"]) if any("unsupported_entities_shall" not in a for a in answers) else None
     for raw in answers:
         a, revision = _answer_card(raw, context)
+        review = card_review(a)
         from pmoos.output.source_review import already_used, choices_summary
         srcs = [s for s in a.get("sources") or [] if isinstance(s, dict)]
         found = [s for s in a.get("retrieved_sources") or [] if isinstance(s, dict)]
@@ -808,11 +808,11 @@ def api_answers(q, body):
         if not srcs:
             # ИИ не атрибутировал фрагменты — показываем найденные поиском,
             # честно помечая, что они не подтверждены ответом
-            srcs = [s for s in a.get("retrieved_sources") or [] if isinstance(s, dict)][:4]
-            unverified = source_warning(a)
+            srcs = found[:4]
+            unverified = review.warning
         # «правка не завершена» и ПРИЧИНА — по одному правилу с сдаточными (Т9, п. 2: answers_table.ready_info →
         # block1_answers.ready_state); карточка показывает причину вместо устаревшего «ИИ написал «внесено»…»
-        not_ready, why = ready_info(a)
+        not_ready, why = review.incomplete, review.reason
         changes = change_issues(a)
         task = response_reason(a)
         out.append({k: a.get(k, "") for k in (
@@ -822,10 +822,10 @@ def api_answers(q, body):
             | {"revision": revision, "needs_ai": bool(a.get("needs_ai")),
                "unsupported_refs": bool(a.get("unsupported_refs")),
                "low_support": bool(a.get("low_support")),
-               "source_issues": current_issues(a),
+               "source_issues": review.issues,
                "source_selection_failed": bool(a.get("source_selection_issues")),
                "sources_unverified": unverified,
-               "source_warning": source_warning(a),
+               "source_warning": review.warning,
                "was_verified": bool(a.get("was_verified")),
                "staff_request": staff_request(a),
                "diesel_request": diesel_request(a),
@@ -879,7 +879,7 @@ def api_answers(q, body):
                # пометки проверки — те же, что в сдаточных документах (Т8, C3): бейджи и «Принять все» от них.
                # У отклонённого — тоже (any_status): бейдж их не показывает, но «✅ Принять» отклонённого ответа
                # с пометками спрашивает подтверждение (перекрёстная проверка Т8)
-               "review_flags": review_flags(a, any_status=True),
+               "review_flags": review.flags,
                "correction_warning": a.get("_corr_unapplied") or "",
                "pending_reason": task or next(iter(changes), ""),
                "change_issues": changes, "response_reason": task,

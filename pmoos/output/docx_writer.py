@@ -383,6 +383,11 @@ def _match_volume(a: dict, src: Path) -> bool:
 
 _GARBLE_SHIFT = 0x1D6
 _GARBLE_EXTRA = {"ʋ": "№", "ɺ": "ё", "ʌ": "/", "Ɫ": "Л"}
+_GARBLE_FIRST = 0x0410 - _GARBLE_SHIFT
+_GARBLE_LAST = 0x044F - _GARBLE_SHIFT
+_GARBLE_RX = re.compile(f"[{chr(_GARBLE_FIRST)}-{chr(_GARBLE_LAST)}{''.join(_GARBLE_EXTRA)}]")
+_GARBLE_MAP = {i: i + _GARBLE_SHIFT for i in range(_GARBLE_FIRST, _GARBLE_LAST + 1)}
+_GARBLE_MAP.update(str.maketrans(_GARBLE_EXTRA))
 
 
 def clip_phrases(s: str, n: int = 600) -> str:
@@ -398,17 +403,11 @@ def clip_phrases(s: str, n: int = 600) -> str:
 
 def decode_garbled(text: str) -> str:
     """Восстановить кириллицу из «ɡɚɤɚɡɱɢɤ»-кодировки PDF→DOCX конверсий."""
-    out = []
-    for ch in text or "":
-        o = ord(ch)
-        if ch in _GARBLE_EXTRA:
-            out.append(_GARBLE_EXTRA[ch])
-        elif 0x0230 <= o <= 0x02AF:
-            d = o + _GARBLE_SHIFT
-            out.append(chr(d) if 0x0410 <= d <= 0x044F else ch)
-        else:
-            out.append(ch)
-    return "".join(out)
+    if not text:
+        return ""
+    # По одному знаку на входе и на выходе. Не создаём список из миллионов
+    # односимвольных строк при открытии проекта с нормальной кириллицей.
+    return text.translate(_GARBLE_MAP) if _GARBLE_RX.search(text) else text
 
 
 def garble_ratio(text: str) -> float:

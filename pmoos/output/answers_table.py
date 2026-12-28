@@ -1380,6 +1380,25 @@ def edit_incomplete(a: dict, *, any_status: bool = False) -> bool:
     return ready_info(a)[0]
 
 
+@dataclass(frozen=True)
+class CardReview:
+    incomplete: bool
+    reason: str
+    issues: list[str]
+    warning: bool
+    flags: list[str]
+
+
+def card_review(a: dict) -> CardReview:
+    """Одна карточка на экране. Не запоминаем результат для следующего чтения или выдачи."""
+    from ..pipeline.source_context import current_issues
+    issues = current_issues(a)
+    warning = _source_warning(a, issues)
+    incomplete, why = ready_info(a)
+    flags = _review_flags(a, incomplete=incomplete, warning=warning)
+    return CardReview(incomplete, why, issues, warning, flags)
+
+
 def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
     """Пометки ответа для сдаточных документов, бейджей интерфейса и «Принять все» (Т8, C3): считаются ОТ
     ФЛАГОВ проверки, а не от статуса — «принято» их не снимает (после «Принять все» из таблицы пропадал
@@ -1391,6 +1410,10 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
     (перекрёстная проверка Т8: отклонённый ответ с флагами проходил «Принять все» как «без пометок»)."""
     if a.get("status") == "rejected" and not any_status:
         return []
+    return _review_flags(a, incomplete=edit_incomplete(a, any_status=True), warning=source_warning(a))
+
+
+def _review_flags(a: dict, *, incomplete: bool, warning: bool) -> list[str]:
     out: list[str] = []
     from ..pipeline.legacy_destination import conflict
     if route := conflict(a):
@@ -1406,7 +1429,7 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
         # v0.63, круг 7: защитная проверка не выполнена из-за сбоя программы — ответ не «чистый»: бейдж в списке, строка
         # в сдаточных, «Принять все» его не принимает
         out.append("проверка не выполнена (сбой программы): " + ", ".join(_cf))
-    if edit_incomplete(a, any_status=True):
+    if incomplete:
         out.append("правка не завершена")
         if data_reason(a):
             out.append("нужны данные")
@@ -1467,7 +1490,7 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
         out.append("пометки не перепроверены")
     # Найденные поиском выдержки сами по себе не доказывают, что на них
     # основан ответ. Старые ручные записи без полей поиска читаем как прежде.
-    if source_warning(a):
+    if warning:
         out.append("источники ответа не подтверждены")
     if a.get("unsupported_refs"):
         out.append("есть ссылки, не прошедшие сверку")
@@ -1491,7 +1514,13 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
 
 def source_warning(a: dict) -> bool:
     from ..pipeline.source_context import current_issues
-    if a.get("low_support") or a.get("sources_unverified") or current_issues(a):
+    if a.get("low_support") or a.get("sources_unverified"):
+        return True
+    return _source_warning(a, current_issues(a))
+
+
+def _source_warning(a: dict, issues: list[str]) -> bool:
+    if a.get("low_support") or a.get("sources_unverified") or issues:
         return True
     if "sources" not in a and "retrieved_sources" not in a:
         return False

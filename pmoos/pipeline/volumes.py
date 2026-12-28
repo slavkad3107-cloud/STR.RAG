@@ -515,7 +515,7 @@ def _project_corpus(project: str) -> dict:
     """Текст проекта БЕЗ томов самого раздела (ООС) из кэша поиска bm25_corpus.pkl (база не
     открывается): ключ без пробелов, слова по границам и (лениво) числа с единицами."""
     from ..paths import project_paths
-    from ..output.docx_writer import _alnum_key, decode_garbled
+    from ..output.docx_writer import decode_garbled
     from ..versioning.versions import inactive_files
     paths = project_paths(project)
     fp = paths["root"] / "bm25_corpus.pkl"
@@ -549,18 +549,8 @@ def _project_corpus(project: str) -> dict:
         oos_files = set(oos_volumes(project, "OOS").values()) | inactive
         # v0.63: таблица по линиям сетки (table_src = «grid») повторяет текст своей страницы — в текст проекта и
         # страниц не входит: после переиндексации тома он тот же, что был
-        kept_ = [(t or "", (pl or {}).get("file") or "") for t, pl in zip(data.get("texts") or [], data.get("payloads") or [])
-                 if (pl or {}).get("file") not in oos_files and (pl or {}).get("table_src") != "grid"]
-        texts_ = [t for t, _f in kept_]
-        text = decode_garbled(" ".join(texts_))           # декодер посимвольный — смещения сохраняются
-        # начало каждого фрагмента и его пусковой комплекс — чтобы число подтверждалось документами
-        # своего ПК (Т8, B5: ПОС ПК 1 не подтверждает число тома ПК 2)
-        starts, pos_ = [], 0
-        for t in texts_:
-            starts.append(pos_)
-            pos_ += len(t) + 1
-        rec = {"key": _alnum_key(text), "tokens": tok_norm(text), "text": text, "starts": starts,
-               "files": [f for _t, f in kept_]}     # v0.62 (A-10): ПК фрагментов — _corpus_pks (по титулам томов)
+        texts, files, starts, words = [], [], [], []
+        offset = 0
         # v0.58b (Т13, п. 3): ВСЕ фрагменты базы (и тома ООС) по (файл, страница) — полный текст страниц, которые
         # ушли ИИ в контекст ответа (в answers.json от них остаётся 300 знаков snippet): «данные есть в источниках»
         pages: dict[tuple[str, int], list[str]] = {}
@@ -571,12 +561,25 @@ def _project_corpus(project: str) -> dict:
             pl = pl or {}
             if pl.get("file") in inactive:
                 continue
+            grid = pl.get("table_src") == "grid"
+            if not grid:
+                decoded = decode_garbled(t or "")
+                if pl.get("file") not in oos_files:
+                    # Смещение и ПК нужны даже для пустого фрагмента (Т8, B5).
+                    starts.append(offset)
+                    files.append(pl.get("file") or "")
+                    texts.append(decoded)
+                    offset += len(decoded) + 1
+                    # Между частями всегда пробел. Нормализация по частям
+                    # не создаёт промежуточный список слов всего проекта.
+                    if normalized := tok_norm(decoded).strip():
+                        words.append(normalized)
             pg = pl.get("page_number")
             if pg is None:
                 mm = re.search(r"\d+", str(pl.get("loc") or ""))
                 pg = int(mm.group(0)) if mm else None
-            if pl.get("file") and isinstance(pg, int) and pl.get("table_src") != "grid":
-                pages.setdefault((pl["file"], pg), []).append(decode_garbled(t or ""))
+            if pl.get("file") and isinstance(pg, int) and not grid:
+                pages.setdefault((pl["file"], pg), []).append(decoded)
             elif pl.get("file") and isinstance(pg, int):
                 head, _, body = (t or "").partition("\n")
                 mm = _GRID_CONT_RX.match(head)
@@ -586,9 +589,10 @@ def _project_corpus(project: str) -> dict:
                 title = (head[mm.end():].lstrip(" :") if mm else head).removeprefix("Над таблицей: ")
                 key = root, " ".join(title.casefold().split())
                 grid_tables.setdefault(pl["file"], {}).setdefault(key, {}).setdefault(pg, []).append(body)
-        rec["inactive_files"] = inactive
-        rec["pages"] = pages
-        rec["grid_tables"] = grid_tables
+        tokens = " " + " ".join(words) + " "
+        rec = {"key": tokens.replace(" ", ""), "tokens": tokens, "text": " ".join(texts),
+               "starts": starts, "files": files, "inactive_files": inactive,
+               "pages": pages, "grid_tables": grid_tables}
     except Exception as exc:  # noqa: BLE001 — сигнал проверяющему, а не «источников нет»
         rec = {"key": "", "tokens": "", "text": "", "corpus_error": type(exc).__name__}
     _PROJECT_KEYS.clear()

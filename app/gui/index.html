@@ -1866,6 +1866,12 @@ async function renderAnswers(number, preview) {
   if (!answerCanLeave()) return;
   const project = P, epoch = window._ansEpoch = (window._ansEpoch || 0) + 1;
   const current = () => project === P && epoch === window._ansEpoch && !answerDirty();
+  // Не меняем открытую карточку во время обновления. Специалист может
+  // продолжить ввод до прихода ответа, ниже это проверяет current().
+  const pane = $("tab3");
+  if (pane && !(pane.innerHTML || "").trim()) {
+    pane.innerHTML = '<div id="answerLoading" class="card" role="status">Открываю ответы и сверяю источники…</div>';
+  }
   let d;
   // v0.62, D-18: ошибка (например, повреждён answers.json) остаётся на вкладке, а не только во всплывающем
   try { d = await api("answers"); } catch (e) {
@@ -1874,7 +1880,14 @@ async function renderAnswers(number, preview) {
     $("tab3").innerHTML = '<div class="card warn">⚠ '+esc(e.message)+'</div><div id="ansRestore"></div>';
     answersRestoreBox(); return;
   }
-  if (!current() || (d.project && d.project !== P)) return;
+  if (!current()) return;
+  if (d.project && d.project !== P) {
+    if (pane && pane.querySelector?.("#answerLoading")) {
+      pane.innerHTML = '<div class="card warn" role="alert">Получены данные другого объекта. ' +
+        '<button class="sec" onclick="renderAnswers()">Открыть ответы заново</button></div>';
+    }
+    return;
+  }
   const stRu = {proposed:"⚠ новый", draft:"черновик", accepted:"принят", edited:"правка", rejected:"отклонён"};
   const task = await api("ai_task").catch(() => ({value: ""}));
   if (!current()) return;
