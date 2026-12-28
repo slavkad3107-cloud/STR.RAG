@@ -26,6 +26,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .value_units import SCALED_UNITS
+from .calc_text import display as calc_display
 from ..organization_names import (
     _REQ_FORMS, _REQ_FORM_BEFORE_RX, _REQ_GAP, named_organization, quoted_organizations,
 )
@@ -3323,7 +3324,7 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             # обходился — «0,2 м» уходило в calc_task и correction, где не проверялось): помечаем, не блокируем
             _side = {}
             for _k in ("calc_task", "correction"):
-                _t = (a.get(_k) or "").strip()
+                _t = (calc_display(a.get(_k) or "") if _k == "calc_task" else str(a.get(_k) or "")).strip()
                 if _t:
                     _u = unsupported_numbers(_t, ctx, project=project)
                     if _u:
@@ -3453,7 +3454,7 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             # и «Задание расчётчику»: оно уходит расчётчику как исходные данные (приёмка Т7, №14:
             # «Том 8, стр. 38» — такого тома нет; №59/№66: выдуманные исходные числа)
             ents = ents_shall + [x for x in _ne(re.sub(r"^ПРАВКА НЕ ЗАВЕРШЕНА[^\n]*\n", "", a.get("answer") or "")
-                                               + "\n" + (a.get("correction") or "") + "\n" + (a.get("calc_task") or ""))
+                                               + "\n" + str(a.get("correction") or "") + "\n" + calc_display(a.get("calc_task") or ""))
                                  if x not in ents_shall]
             # «что приложить» печатается в таблице ответов (приёмка Т7, №20/24/42/65: «ЭкоПолигон»,
             # «№ 12345», «Полигон‑IV» в перечне приложений без единой пометки)
@@ -4186,11 +4187,14 @@ _LABEL_NOT_RX = re.compile(r"(?<![А-Яа-яЁёA-Za-z])(?:класс|катег
                            r"вариант|тип|разряд|уровн|позици|номер|пункт|раздел|прил|табл|рис|стр|лист|том|итог|всег|"
                            r"ПК(?![А-Яа-яЁё]))", re.I)
 _LABELLED_TAG = re.compile(r"^(\d) \(([А-Яа-яЁёA-Za-z]{3,}) — \1\)$")
+_NEXT_TRIPLET = re.compile(r"[ \u00a0\u202f\u2009]\d{3}(?!\d)")
 
 
 def _num_label(text: str, start: int, end: int) -> str:
     """Подпись однозначного числа без единицы («служащих» у «служащих — 2») или «»."""
     nxt = text[end: end + 1]
+    if _NEXT_TRIPLET.match(text, end):
+        return ""                                # вся величина «1 200,50 м³» проверяется через _NUM_TOK_RX
     if nxt == "+":
         return ""                                # «2+3» — не значение с подписью
     win = text[max(0, start - 40): start]
@@ -4216,7 +4220,10 @@ def _labelled_hits(c: str, word: str, low: str):
     stem = word.lower().replace("ё", "е")[:4]
     nrx = re.compile(r"(?<![\d.,])" + re.escape(c) + r"(?!\d|[.,]\d)")
     for sm in re.finditer(r"(?<![а-яa-z])" + re.escape(stem) + r"[а-яa-z]*", low):
-        if nrx.search(low[max(0, sm.start() - 12): sm.start()]) or nrx.search(low[sm.end(): sm.end() + 15]):
+        spans = ((max(0, sm.start() - 12), sm.start()), (sm.end(), sm.end() + 15))
+        # У границы окна оставшаяся часть числа может быть уже за окном.
+        if any(nrx.match(low, m.start()) and not _NEXT_TRIPLET.match(low, m.end())
+               for start, stop in spans for m in nrx.finditer(low, start, stop)):
             yield sm.start()
 
 
@@ -5319,6 +5326,8 @@ def _fvol_texts(a: dict) -> list[tuple[str, str]]:
         t = str(a.get(f) or "")
         if f == "answer":
             t = _draft_answer(t)
+        elif f == "calc_task":
+            t = calc_display(t)
         if t.strip():
             out.append((f, t))
     for tok, ed in (a.get("volume_edits") or {}).items():

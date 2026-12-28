@@ -24,6 +24,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.section import WD_ORIENT
 
 from ..paths import project_paths
+from ..pipeline.calc_text import display as calc_display
 from .answer_pending import data_reason, missing_text, pending_reason, response_reason
 from .common import (
     final_answer_text, source_ref, source_ref_lines, set_default_font,
@@ -1223,7 +1224,7 @@ def _answer_texts(a: dict) -> str:
     """Все тексты ответа одной строкой (для пометок в колонке «Статус» и бейджей интерфейса). Из ответа — без
     причины в приставке программы (там пометок нет — см. _mark_answer)."""
     parts = [_split_prefix(final_answer_text(a))[1], a.get("correction"), a.get("edit_location"), a.get("edit_shall"),
-             a.get("calc_task"), a.get("missing_data")] + [str(x) for x in a.get("attachments") or []]
+             calc_display(a.get("calc_task") or ""), a.get("missing_data")] + [str(x) for x in a.get("attachments") or []]
     for ed in (a.get("volume_edits") or {}).values():
         if isinstance(ed, dict):
             parts += [ed.get("edit_shall"), ed.get("edit_location")]
@@ -2532,7 +2533,8 @@ def stale_notes(a: dict) -> list[str]:
         from .docx_writer import stale_normatives
     except Exception:  # noqa: BLE001
         return []
-    texts = [str(a.get(k) or "") for k in ("answer", "correction", "edit_shall", "calc_task")]
+    texts = [str(a.get(k) or "") for k in ("answer", "correction", "edit_shall")]
+    texts.append(calc_display(a.get("calc_task") or ""))
     texts += [str((ed or {}).get("edit_shall") or "") for ed in (a.get("volume_edits") or {}).values() if isinstance(ed, dict)]
     seen: list[str] = []
     for t in texts:
@@ -2623,7 +2625,8 @@ def foreign_notes(a: dict) -> list[str]:
         from .docx_writer import foreign_script
     except Exception:  # noqa: BLE001
         return []
-    texts = [str(a.get(k) or "") for k in ("answer", "correction", "edit_shall", "calc_task", "missing_data")]
+    texts = [str(a.get(k) or "") for k in ("answer", "correction", "edit_shall")]
+    texts.extend((calc_display(a.get("calc_task") or ""), str(a.get("missing_data") or "")))
     texts += [str(x) for x in (a.get("attachments") or [])]
     texts += [str((ed or {}).get("edit_shall") or "") for ed in (a.get("volume_edits") or {}).values() if isinstance(ed, dict)]
     found: list[str] = []

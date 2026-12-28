@@ -34,6 +34,7 @@ from docx.shared import Pt, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 
 from ..paths import project_paths
+from ..pipeline.calc_text import display as calc_display
 from ..organization_names import _QNAME_RX, _QNAME_STR_RX, named_organization
 from .common import clean_ctrl  # v0.62 (аудит, C-07)
 from .common import (
@@ -1998,7 +1999,18 @@ def _req_ai_texts(a: dict, field: str = "") -> list:
     if not isinstance(a, dict):
         return out
 
-    def add(v) -> None:
+    def add(v, name="") -> None:
+        # Задание может быть вложенным объектом или строкой с экранированными
+        # символами. При переносе реквизита в «стало» учитывать и то, что видел
+        # специалист, и исходную запись, включая неизвестные поля.
+        if name == "calc_task" and v:
+            raw = str(v)
+            shown = calc_display(raw)
+            if shown != raw:
+                out.append(shown)
+            if not isinstance(v, str):
+                out.append(raw)
+                return
         if isinstance(v, str):
             if v.strip():
                 out.append(v)
@@ -2016,7 +2028,7 @@ def _req_ai_texts(a: dict, field: str = "") -> list:
         d = a.get(key) if isinstance(a.get(key), dict) else {}
         for k, v in d.items():
             base.add(str(k))
-            add(v)
+            add(v, k)
     exp = {str(x) for x in a.get("expert_fields")} if isinstance(a.get("expert_fields"), (list, tuple)) else set()
 
     ve = a.get("volume_edits") if isinstance(a.get("volume_edits"), dict) else {}
@@ -2030,7 +2042,7 @@ def _req_ai_texts(a: dict, field: str = "") -> list:
     def cur(name: str, v) -> None:
         if name == field or (name in exp and name in base):
             return                             # проверяемое поле; поле эксперта с сохранённым текстом ИИ — уже учтён он
-        add(v)
+        add(v, name)
     for f in _REQ_AI_FIELDS:
         cur(f, a.get(f))
     cur("attachments", a.get("attachments"))
@@ -7083,7 +7095,7 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
             _std_run(r3)
             _yellow(r3)
             if e.get("calc_task"):
-                r4 = p.add_run(f" ЗАДАНИЕ РАСЧЁТЧИКУ: {_marked(e['calc_task'], e)}")   # v0.62, C-02: без обрезки
+                r4 = p.add_run(f" ЗАДАНИЕ РАСЧЁТЧИКУ: {_marked(calc_display(e['calc_task']), e)}")
                 _std_run(r4)
                 r4.italic = True
             if md_rows:
@@ -7595,7 +7607,7 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                      # ревью v0.59b (F2): пропуск после подстановки (п.4) — отдельным признаком, чтобы ТАБЛИЦА
                      # показывала причину только у него, а обычный пропуск — как раньше («в томе: пропуск»)
                      "filled_skip": bool(e.get("filled_skip")),
-                     "calc_task": _marked(e.get("calc_task") or "", e),
+                     "calc_task": _marked(calc_display(e.get("calc_task") or ""), e),
                      "sources": list(e.get("sources") or []),
                      "attachments": [_marked(_defuse_requisites(x, e.get("att_ents") or [])[0] if e.get("att_ents") else x,
                                              e, numbers=False)

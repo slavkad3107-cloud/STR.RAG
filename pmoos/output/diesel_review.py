@@ -395,7 +395,8 @@ def _compare(result, query, answer):
                      "Сверьте соответствие этапа и пускового комплекса отдельно.")
     if calc.get("standard"):
         standard = calc["standard"].replace("–", "-")
-        cited = re.findall(r"ГОСТ Р \d{5}[-–]\d{4}", _flat(str(answer.get("calc_task") or "")), re.I)
+        from ..pipeline.calc_text import display
+        cited = re.findall(r"ГОСТ Р \d{5}[-–]\d{4}", _flat(display(answer.get("calc_task") or "")), re.I)
         for ref in dict.fromkeys(cited):
             other = ref.upper().replace("–", "-")
             if standard[:-4] == other[:-4] and standard != other:

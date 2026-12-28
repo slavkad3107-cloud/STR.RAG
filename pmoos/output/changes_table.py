@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 from ..paths import project_paths
+from ..pipeline.calc_text import display as calc_display
 
 
 def _loc_for_volume(loc: str, tok: str) -> str:
@@ -170,7 +171,7 @@ def changes_rows(project: str) -> list[dict]:
                 "flags": review_flags(a),
                 # «стало» расчётного ответа — шаблон с полями: что считать, видно только из задания расчётчику;
                 # числа в нём — с пометками (Т8, C2: «… в задании расчётчику»)
-                "calc_task": mark_text(str(a.get("calc_task") or "").strip(), a),
+                "calc_task": mark_text(calc_display(a.get("calc_task") or "").strip(), a),
                 # что сделать, чтобы правку можно было внести (выдумки в причине — «____ (уточнить)», как везде)
                 "reason": _mark_unconfirmed(fkko_not_number(why), a) if why else "",
             })
@@ -234,7 +235,7 @@ def _write_issue_changes(answers: list[dict], out_path: Path, warning: str) -> P
                 plan_after=part["plan_after"], sources=_sources_ru(a),
                 attachments=files, status=a.get("status", "proposed"), flags=review_flags(a),
                 issue_status=_status_ru(a) + "\n" + part["label"],
-                calc_task=mark_text(str(a.get("calc_task") or "").strip(), a), reason=reason,
+                calc_task=mark_text(calc_display(a.get("calc_task") or "").strip(), a), reason=reason,
             ))
     rows.sort(key=lambda r: (len(r["number"]), r["number"]))
     return _write_changes_xlsx(rows, out_path, warning, issue=True)
@@ -249,6 +250,7 @@ def _write_changes_xlsx(rows: list[dict], out: Path, sw: str, *, issue: bool = F
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from .answers_table import save_xlsx, xl_text
+    from .calc_sheet import TITLE, add_details
     wb = Workbook()
     ws = wb.active
     ws.title = "Таблица изменений"
@@ -271,6 +273,7 @@ def _write_changes_xlsx(rows: list[dict], out: Path, sw: str, *, issue: bool = F
         # v0.59b, Т14а, п.6: перечень старше ответов, изменённые ответы не определить — предупреждение первой строкой
         ws.append(["⚠", "", "", "", "", sw, "", ""])
         ws.cell(row=ws.max_row, column=6).fill = warn_fill
+    tasks = []
     for r in rows:
         # статус и пометки проверки — те же, что в таблице ответов (Т8, C5); Т13, п.7: и статус строки перечня тома
         # («в томе: ⚠ заменено — …», «в томе: вручную — причина») — тот же, что в перечне, PDF и примечании Word
@@ -281,7 +284,9 @@ def _write_changes_xlsx(rows: list[dict], out: Path, sw: str, *, issue: bool = F
                   r.get("calc_task") or "", r.get("reason") or ""]
         if issue:
             values += [r["plan_before"], r["plan_after"], r["sources"]]
-        ws.append([xl_text(x) for x in values])
+        ws.append([xl_text(x, full=f"на листе «{TITLE}»") if i == 6 else xl_text(x)
+                   for i, x in enumerate(values)])
+        tasks.append((ws.max_row, values[6]))
         if r.get("flags") or r["status"] not in ("accepted", "edited") or str(r.get("vol_status") or "").startswith(
                 ("в томе: ⚠", "в томе: ✗")):
             ws.cell(row=ws.max_row, column=6).fill = warn_fill
@@ -294,5 +299,6 @@ def _write_changes_xlsx(rows: list[dict], out: Path, sw: str, *, issue: bool = F
         for c in row:
             c.alignment = Alignment(vertical="top", wrap_text=True)
     ws.freeze_panes = "A2"
+    add_details(ws, 7, tasks)
     out.parent.mkdir(parents=True, exist_ok=True)
     return save_xlsx(wb, out)                  # строки — в sharedStrings (Excel 2003, Т9-А)

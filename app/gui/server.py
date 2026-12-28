@@ -772,6 +772,7 @@ def api_answer_input(q, body):
 
 
 def api_answers(q, body):
+    from pmoos.pipeline.calc_text import display as calc_display
     from pmoos.pipeline.input_recovery import overview
     from pmoos.pipeline.remark_review import manual
     from pmoos.output.staff_review import requested as staff_request
@@ -889,7 +890,7 @@ def api_answers(q, body):
                # v0.62, D-16: какая модель фактически ответила (запасная — с причиной), сбои прицельного поиска
                "ai_model": a.get("ai_model") or "", "ai_fallback": a.get("ai_fallback") or "",
                "context_gaps": [str(x) for x in (a.get("context_gaps") or [])],
-               "calc_task": a.get("calc_task") or "",
+               "calc_task": calc_display(a.get("calc_task") or ""),
                "calc_numbers": a.get("calc_numbers") or [],
                "was_kept_from_previous": bool(a.get("was_kept_from_previous")),
                "edit_was_candidates": a.get("edit_was_candidates") or [],

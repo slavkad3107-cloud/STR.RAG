@@ -46,6 +46,7 @@ tr:hover td{background:#f7fafd}
 .bar i{display:block;height:100%;background:var(--ok);width:0;transition:width .5s}
 .msg{font-size:13.5px;color:var(--mut);white-space:pre-wrap}
 .warn{color:var(--warn);font-weight:600}
+.calcTask{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;font-weight:400}
 .ok{color:var(--ok)}
 .badge{display:inline-block;font-size:12px;border-radius:9px;padding:1px 8px;background:#e7ecf3}
 .badge.w{background:#fde3d6;color:var(--warn)}
@@ -898,7 +899,7 @@ async function loadMissingDocs() {
       docs.length?`<b>Приложения</b><br>${docs.map(esc).join("<br>")}`:"",
       request?`<b>Запрос данных</b><br>${esc(request)}`:"",
       action&&!request?`<b>Проверить</b><br>${esc(action)}`:esc(w.note||""),
-      w.calc_task?`<details><summary>Задание расчётчику</summary>${esc(w.calc_task)}</details>`:""
+      w.calc_task?`<details><summary>Задание расчётчику</summary><div class="calcTask">${esc(w.calc_task)}</div></details>`:""
     ];
     return lines.filter(Boolean).join("<br>")||(it.requires?"См. текст ответа":"—");
   };
@@ -1016,7 +1017,7 @@ async function reaskLoaded(seq) {
   } catch(e){if(view.current()){button.disabled=false;err(e);}}
 }
 function reaskText(a) {
-  const field=(title,text)=>text?`<b>${esc(title)}</b><p>${esc(String(text))}</p>`:"";
+  const field=(title,text)=>text?`<b>${esc(title)}</b><p class="calcTask">${esc(String(text))}</p>`:"";
   const places=Object.entries(a.volume_edits||{}).map(([v,e])=>
     `<div class="issuePart"><b>Том ${esc(v)}</b><p>${esc(e.edit_location||"")}</p>${field("Было",e.edit_was)}${field("Стало",e.edit_shall)}</div>`).join("");
   const sources=(a.sources||[]).map(s=>`<li>${esc([s.file,s.loc].filter(Boolean).join(" · "))}<p>${esc(s.snippet||s.text||"")}</p></li>`);
@@ -4387,7 +4388,7 @@ function showAns(i) {
     ${checkFailNote(a)}
     ${a.unchecked_reqs ? `<div class="warn">⚠ Реквизиты проверены не полностью: в тексте слишком много номеров и записей — программа сверила с источниками не все. Проверьте по источникам${a.unchecked_shall ? "; «стало» с таким текстом в том вносится только вручную («Проверено — внести» не сработает)" : ""}.</div>` : ""}
     ${Object.keys(a.unsupported_numbers_side||{}).length ? `<div class="warn">⚠ Числа без источника ${a.unsupported_numbers_side.calc_task ? "в задании расчётчику: " + esc(a.unsupported_numbers_side.calc_task.join("; ")) : ""}${a.unsupported_numbers_side.correction ? " в описании правки: " + esc(a.unsupported_numbers_side.correction.join("; ")) : ""} — проверить по тому/изысканиям.</div>` : ""}
-    ${a.calc_task ? `<div class="warn">📐 Задание расчётчику (ИИ расчёт не выполняет, числа в «стало» заменены полями): ${longText(a.calc_task, 600)}</div>` : ""}
+    ${a.calc_task ? `<div class="warn">📐 Задание расчётчику · проверьте исходные данные и расчёт<div class="calcTask">${longText(a.calc_task, 600)}</div></div>` : ""}
     ${(a.calc_numbers||[]).length ? `<div class="warn">⚠ В расчётном ответе ИИ подставил числа без расчёта: ${esc(a.calc_numbers.join("; "))} — правка в том не вносится.</div>` : ""}
     ${a.no_change ? `<div class="warn">⚠ «Стало» совпадает с «было» — менять нечего, проверьте ответ.</div>` : ""}
     ${notReadyWarn(a)}
@@ -5733,7 +5734,7 @@ function inspectChange(vi,ri) {
       </div></div></section>`:""}
     <h3>Источники</h3><p>${esc((r.sources||[]).join("\n")||"Нет привязанных источников")}</p>
     ${r.attachments?.length?`<p><b>Приложить</b> · ${esc(r.attachments.join("; "))}</p>`:""}
-    ${r.calc_task?`<p><b>Расчёты</b> · ${esc(r.calc_task)}</p>`:""}
+    ${r.calc_task?`<p><b>Расчёты</b></p><div class="calcTask">${esc(r.calc_task)}</div>`:""}
     </article>
     <aside class="reviewAside">
     ${c?`<div class="reviewForm returnCheck">

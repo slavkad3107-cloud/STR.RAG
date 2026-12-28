@@ -82,6 +82,7 @@ def distinct_needs(lines):
 def work_for_answer(a: dict) -> dict[str, Any]:
     """То же действие в дозагрузке и в ведомости. Наличие задания не доказывает результат."""
     from ..pipeline.block1_answers import CALC_TASK_TEMPLATE
+    from ..pipeline.calc_text import display
     from .answer_pending import missing_text, pending_reason, requested_text
     from .answers_table import calc_real, mark_text
 
@@ -111,7 +112,7 @@ def work_for_answer(a: dict) -> dict[str, Any]:
             note = "Сверить результат с заданием и актуальной редакцией исходных данных."
     if note:
         action = (action.rstrip(" .") + ". " if action else "") + note
-    return dict(requests=requests, request=request, action=action, calc_task=mark_text(calc, a), note=note,
+    return dict(requests=requests, request=request, action=action, calc_task=mark_text(display(calc), a), note=note,
                 check_calculation="template" if template else ("task" if calc else ""))
 
 
@@ -276,6 +277,7 @@ def build_gaps_xlsx(project: str, *, out_path: str | Path | None = None,
     # не увеличивают число недостающих документов на листе «Сводка».
     if g["tasks"]:
         from textwrap import wrap
+        from .calc_sheet import add_details
         todo = wb.create_sheet("Что проверить")
         todo.append(["№ замечания", "Том ООС", "Место правки по карточке", "Действие",
                      "Задание расчётчику для сверки", "Статус ответа и предупреждения",
@@ -312,6 +314,7 @@ def build_gaps_xlsx(project: str, *, out_path: str | Path | None = None,
         todo.freeze_panes = "B2"
         todo.auto_filter.ref = todo.dimensions
         todo.sheet_view.showGridLines = False
+        add_details(todo, 5, ((i, t["calc_task"]) for i, t in enumerate(g["tasks"], 2)))
 
     out = Path(out_path) if out_path else (
         project_paths(project)["out"] / "ВЕДОМОСТЬ_недостающих_данных.xlsx")
