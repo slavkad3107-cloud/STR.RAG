@@ -162,6 +162,26 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 @media(max-width:550px){.routeSheet .routeTable{grid-template-columns:minmax(0,1fr) 67px 67px}.routeTable>*{padding:7px 4px}}
 .reviewSheet .actions{position:sticky;top:0;background:#fff;margin:0;padding:14px 0;align-items:center;z-index:2;border-bottom:1px solid var(--line)}
 .reviewSheet .actions b{margin-right:auto}
+.bookLayout{display:grid;grid-template-columns:clamp(250px,25%,345px) minmax(0,1fr);gap:18px;margin-top:12px}
+.bookLayout input:not([type=file]),.bookLayout select{font:inherit;max-width:100%;padding:7px;border:1px solid #aec5ce;border-radius:6px}
+.bookLayout aside input,.bookLayout aside select{width:100%;margin:5px 0}
+.bookLayout aside,.bookLayout article{min-width:0;overflow-wrap:anywhere}
+.bookLayout aside label{font-size:13px;font-weight:600;color:#23475b}
+.bookHints{max-height:43vh;overflow:auto;display:grid;gap:4px;padding-right:2px}
+.bookHints button{font-size:13px;text-align:left;white-space:normal;overflow-wrap:anywhere;line-height:1.35;padding:9px}
+.bookHints button[aria-current=true]{background:#d9efef;color:#11465b;box-shadow:inset 4px 0 #14766c}
+.bookHints strong{display:block;color:#115e77}
+.bookImage{overflow:auto;height:64vh;background:#ecf0f3;border:1px solid var(--line);border-radius:8px}
+.bookImage img{display:block;width:100%;max-width:none;margin:0 auto}
+@media(min-width:781px) and (min-height:500px){
+  .bookLayout{height:calc(92vh - 106px)}
+  .bookLayout aside,.bookLayout article{display:flex;flex-direction:column;min-height:0;overflow:auto}
+  .bookLayout aside{padding-right:3px}
+  .bookLayout #bookNav:not([hidden]){display:flex;flex-direction:column;min-height:152px;flex:auto}
+  .bookHints{max-height:none;min-height:74px;grid-auto-rows:max-content;overscroll-behavior:contain}
+  .bookLayout .bookImage{height:auto;min-height:145px;flex:1}
+}
+@media(max-width:780px){.bookLayout{grid-template-columns:minmax(0,1fr)}.bookHints{max-height:17vh}.bookImage{height:56vh}}
 .reviewContent{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:20px;margin-top:14px}
 .reviewContent p{white-space:pre-wrap;overflow-wrap:anywhere}
 .reviewContent img{width:100%;border:1px solid var(--line)}
@@ -2694,9 +2714,163 @@ function noiseReport(tables) {
     <details><summary>Запросить исходные данные</summary><label>Текст для специалиста<textarea id="noiseText" rows="6" readonly></textarea></label>
       <button class="sec" type="button" id="noiseCopy">Скопировать запрос</button> <span id="noiseNotice" role="status"></span></details>`;
 }
+async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
+  // Чтение поверх открытой карточки. Несохранённые поля и окно цитаты остаются на месте.
+  if(!answerCurrent(a))return;
+  const args={project:P,number:String(a.number),revision:a.revision}, dlg=document.createElement("dialog");
+  dlg.className="reviewSheet";dlg.setAttribute("aria-label","Тома проекта");
+  dlg.innerHTML=`<div class="actions"><b>Тома проекта · замечание № ${esc(a.number)}</b>
+    <button class="sec" type="button" id="bookClose">${start?"К исходной странице":"К ответу"}</button></div>
+    <div class="bookLayout"><aside>
+      <label>Документы PDF<input id="bookFilter" type="search" placeholder="Название или номер тома"></label>
+      <select id="bookChoices" aria-label="Выберите том" disabled></select>
+      <div id="bookScope" class="msg"></div>
+      <div id="bookRole" class="msg"></div>
+      <div id="bookNav" hidden>
+        <label>Листы с малым количеством текста<input type="search" id="hintFilter" placeholder="Например, приложение 3.2"></label>
+        <div id="bookHintCount" class="msg" role="status"></div>
+        <div id="bookHints" class="bookHints"></div>
+      </div>
+      <p class="msg">Подсказки составлены по индексу. Сверьте номер в штампе и соседние страницы. Просмотр не добавляет основание к ответу.</p>
+    </aside><article>
+      <b id="bookTitle"></b>
+      <div class="reviewBtns" style="margin:8px 0">
+        <button type="button" class="sec" id="bookPrev" aria-label="Предыдущая страница" disabled>←</button>
+        <label>PDF <input type="number" min="1" step="1" id="bookPage" value="1" style="width:82px" aria-label="Страница PDF"></label>
+        <span id="bookPages"></span>
+        <button type="button" class="sec" id="bookNext" aria-label="Следующая страница" disabled>→</button>
+        <button type="button" class="act" id="bookGo" disabled>Открыть</button>
+        <button type="button" class="sec" id="bookZoom" disabled>Увеличить</button>
+        <button type="button" class="sec" id="bookBack" hidden>Назад</button>
+      </div>
+      <div id="bookMessage" role="status" class="msg">Сверяю состав томов…</div>
+      <label id="bookPick" hidden>Укажите ту же редакцию PDF для просмотра без сохранения.
+        <input type="file" id="bookInput" accept="application/pdf,.pdf" style="max-width:100%"></label>
+      <div id="bookImage" class="bookImage" tabindex="0" aria-label="Изображение страницы" hidden></div>
+    </article></div>`;
+  document.body.appendChild(dlg);
+  const el=id=>dlg.querySelector("#"+id), choices=el("bookChoices"), page=el("bookPage"), message=el("bookMessage"),
+    box=el("bookImage"), zoom=el("bookZoom"), go=el("bookGo"), back=el("bookBack"), hints=el("bookHints");
+  let list=[],active=null,seq=0,file=null,at=0,total=0,nav=null,wide=false,history=[];
+  const current=()=>dlg.open&&P===args.project&&(window._ans||[])[window._ansSel]===a&&a.revision===args.revision&&String(a.number)===args.number;
+  const close=()=>{seq++;file=null;dlg.close();dlg.remove();};
+  el("bookClose").onclick=close;dlg.oncancel=e=>{e.preventDefault();close();};dlg.showModal();
+  function mark() {
+    for(const b of hints.children)b.setAttribute("aria-current",String(Number(b.dataset.page)===at));
+  }
+  function showHints() {
+    hints.replaceChildren();
+    el("bookNav").hidden=!nav;
+    if(!nav)return;
+    const query=el("hintFilter").value.trim().toLowerCase();
+    const rows=nav.hints.filter(h=>("pdf "+h.page+" "+h.title).toLowerCase().includes(query));
+    el("bookHintCount").textContent=nav.status||(!rows.length?(query?"Совпадений нет. Измените фильтр.":"Подсказок нет. Откройте страницу по номеру."):"Листов в списке · "+rows.length);
+    let shown=0;
+    function more() {
+      for(const h of rows.slice(shown,shown+80)){
+        const b=document.createElement("button");
+        b.type="button";b.className="sec";b.dataset.page=h.page;
+        b.innerHTML="<strong>PDF "+esc(h.page)+"</strong>"+esc(h.title);
+        b.onclick=()=>load(h.page);hints.appendChild(b);
+      }
+      shown+=80;
+      if(rows.length>shown){
+        const next=document.createElement("button");next.type="button";next.className="sec";
+        next.textContent="Ещё листы";next.onclick=()=>{next.remove();more();};hints.appendChild(next);
+      }
+      mark();
+    }
+    more();
+  }
+  function clearPage(){
+    box.hidden=true;box.replaceChildren();el("bookPick").hidden=true;
+    el("bookPrev").disabled=el("bookNext").disabled=zoom.disabled=true;
+  }
+  function selectBook(n=1,copy=null){
+    seq++;clearPage();page.disabled=back.disabled=false;at=total=0;history=[];file=copy;nav=null;wide=false;
+    page.value=n;page.removeAttribute("max");el("bookPages").textContent="";back.hidden=true;
+    el("hintFilter").value="";showHints();
+    active=list.find(b=>b.book===choices.value);go.disabled=!active;
+    el("bookTitle").textContent=active?.file||"";
+    const role=el("bookRole");role.className=active&&["other","conflict"].includes(active.relation)?"warn":"msg";
+    role.textContent=active?[active.target?"Исправляемый том":active.copy?"Копия исправляемого тома":"Документ проекта",active.description].filter(Boolean).join(" · "):"";
+    message.textContent=active?"Укажите страницу или откройте том с первой страницы.":"Нет подходящих томов. Измените фильтр.";
+    zoom.textContent="Увеличить";
+  }
+  function filter(keep){
+    const text=el("bookFilter").value.trim().toLowerCase();
+    const rows=list.filter(b=>b.file.toLowerCase().includes(text));
+    choices.replaceChildren();choices.disabled=!rows.length;
+    for(const b of rows){
+      const o=document.createElement("option");o.value=b.book;o.textContent=(b.target?"Исправляемый · ":"")+b.file;
+      o.selected=b.book===keep;choices.appendChild(o);
+    }
+    selectBook();
+  }
+  async function load(n,returning=false) {
+    if(!current()||!active||go.disabled)return;
+    if(!Number.isInteger(n)||n<1||(total&&n>total)){
+      page.value=at||1;message.textContent="Проверьте номер физической страницы PDF.";return;
+    }
+    const request=++seq, chosen=active, valid=()=>current()&&request===seq&&chosen===active;
+    clearPage();page.value=n;go.disabled=true;page.disabled=true;back.disabled=true;
+    message.textContent="Проверяю редакцию PDF…";
+    try{
+      const data=await apiRaw("source_page",{...args,book:chosen.book,page:n,...(nav?{nav:"0"}:{})},file||new Blob([]));
+      if(!valid())return;
+      if(data.missing){message.textContent=data.reason;el("bookPick").hidden=false;return;}
+      if(data.file!==chosen.file||data.sha256!==chosen.sha256||data.page!==n||!Number.isInteger(data.pages)||
+        n>data.pages||(total&&total!==data.pages)||!data.image?.startsWith("data:image/png;base64,"))
+        throw new Error("Не удалось подтвердить страницу. Откройте список томов заново.");
+      if(returning)history.pop();
+      else if(at&&at!==n)history.push(at);
+      if(history.length>60)history.shift();
+      at=n;total=data.pages;page.max=total;page.value=n;
+      el("bookPages").textContent="из "+total;
+      back.hidden=!history.length;back.textContent="Назад к PDF "+history.at(-1);
+      el("bookPrev").disabled=n===1;el("bookNext").disabled=n===total;
+      if(!nav){nav=data.navigation;showHints();}else mark();
+      const image=document.createElement("img");
+      image.alt=chosen.file+" · страница PDF "+n;
+      image.onerror=()=>{if(valid()){clearPage();message.textContent="Не удалось показать PDF. Повторите открытие.";}};
+      const resize=()=>{image.style.width=wide?"200%":"100%";zoom.textContent=wide?"По ширине":"Увеличить";};
+      resize();zoom.disabled=false;zoom.onclick=()=>{wide=!wide;resize();};
+      image.src=data.image;box.replaceChildren(image);box.hidden=false;box.scrollLeft=box.scrollTop=0;
+      message.textContent=data.origin+" · PDF "+n+" · редакция совпала с индексом.";
+    }catch(e){
+      if(valid()){
+        file=null;message.textContent=e.message;el("bookPick").hidden=false;
+        nav=null;showHints();at=0;history=[];back.hidden=true;
+      }
+    }finally{if(valid()){go.disabled=false;page.disabled=false;back.disabled=false;}}
+  }
+  el("bookFilter").oninput=()=>filter(active?.book);
+  el("hintFilter").oninput=showHints;
+  choices.onchange=()=>selectBook();
+  el("bookPrev").onclick=()=>load(at-1);el("bookNext").onclick=()=>load(at+1);
+  go.onclick=()=>load(Number(page.value));back.onclick=()=>load(history.at(-1),true);
+  page.onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();go.onclick();}};
+  el("bookInput").onchange=e=>{
+    const f=e.target.files[0];e.target.value="";if(!f)return;
+    if(!f.size||f.size>256*1024*1024){message.textContent="Выберите непустой PDF размером до 256 МБ.";return;}
+    file=f;load(Number(page.value));
+  };
+  try{
+    const result=await api("source_review",{...args,action:"books"});
+    if(!current())return;
+    list=result.books;el("bookScope").textContent=result.status;
+    el("bookFilter").value="";
+    const from=start&&list.find(b=>b.file===start.file&&b.sha256===start.sha256);
+    filter(from?.book);
+    if(start&&!from){message.textContent="Прежней редакции нет в списке. Проверьте выбор тома.";return;}
+    if(from){selectBook(start.page,start.copy);await load(start.page);}
+    else if(active?.target)await load(1);
+  }catch(e){if(current())message.textContent=e.message;}
+}
 function lookupPanel() {
   return `<section class="nextAction" id="sourceLookup">
-    <b>Поиск в документах проекта</b>
+    <div class="reviewBtns"><b>Поиск в документах проекта</b>
+      <button type="button" class="sec" onclick="openProjectBook()">Открыть том</button></div>
     <div class="msg">Если в выдержках нет нужной строки, поищите её во всём индексе. Запрос не отправляется ИИ.</div>
     <div class="actions">
       <input id="lookupText" aria-label="Фраза или число из источника" maxlength="160" style="flex:1;min-width:145px"
@@ -4355,6 +4529,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
           <button class="sec" id="sourceNext" aria-label="Следующая страница">→</button>
           <button class="sec" id="sourceGo">Открыть</button>
           <button class="sec" id="sourceZoom" disabled>Увеличить</button>
+          <button type="button" class="sec" id="sourceBook" disabled>Листы тома</button>
           <button type="button" class="sec" id="tkrCheck" disabled>Сверить разборку бортового камня</button>
           <button type="button" class="sec" id="noiseCheck" disabled>Проверить суммы шума</button>
           <button type="button" class="sec" id="wasteCheck" disabled>Проверить расчёт ТКО</button>
@@ -4390,6 +4565,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   tkr.hidden=!/ТКР|бортов(?:ого|ых)\s+кам/i.test([source.file,source.snippet,a.remark].join(" "));
   let returnTo=check;
   let shown=null,canvas=null,marker=null,marked=null,task=0,alignStart=false,view;
+  el("sourceBook").onclick=()=>{if(current()&&shown)openProjectBook(a,{...shown,copy:file});};
   const pair=sourcePairUI(a,el,current,()=>{
     if(!current()||!pdf||!shown||saving||check.disabled||at!==Number(pages.value))return null;
     const frame=marker?{alignStart,css:{left:marker.style.left,top:marker.style.top,width:marker.style.width,height:marker.style.height}}:null;
@@ -4536,7 +4712,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     pages.value=n;
     imageBox.replaceChildren();
     message.textContent="Проверяю редакцию PDF…";
-    el("sourcePrev").disabled=el("sourceNext").disabled=zoom.disabled=true;
+    el("sourcePrev").disabled=el("sourceNext").disabled=el("sourceBook").disabled=zoom.disabled=true;
     try{
       const data=await apiRaw("source_page",{...args,page:n},file||new Blob([]));
       if(!current()||seq!==request) return;
@@ -4556,7 +4732,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       image.onerror=()=>{
         if(!current()||seq!==request)return;
         if(pair.open())pair.back();
-        shown=null;back();zoom.disabled=true;message.textContent="Не удалось показать PDF. Откройте страницу ещё раз.";
+        shown=null;back();el("sourceBook").disabled=zoom.disabled=true;message.textContent="Не удалось показать PDF. Откройте страницу ещё раз.";
       };
       image.alt=source.file+" · страница PDF "+n;
       image.src=data.image;
@@ -4564,7 +4740,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       canvas.appendChild(image);imageBox.replaceChildren(canvas);imageBox.scrollTop=imageBox.scrollLeft=0;
       shown={sha256:data.sha256,page:n,file:data.file,origin:data.origin};disableChecks(false);
       if(hit)highlight(hit);
-      zoom.disabled=false;zoom.textContent="Увеличить";
+      el("sourceBook").disabled=zoom.disabled=false;zoom.textContent="Увеличить";
       zoom.onclick=()=>{const wide=canvas.style.width==="185%";canvas.style.width=wide?"100%":"185%";zoom.textContent=wide?"Увеличить":"По ширине";centerMark();};
     }catch(e){
       if(current()&&seq===request){shown=null;back();message.textContent=e.message;el("sourcePick").hidden=false;file=null;}

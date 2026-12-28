@@ -1659,13 +1659,22 @@ def api_source_review(q, body):
             return _inspect_answer_source(body)
         except FileNotFoundError as exc:
             raise ValueError("Объект или источник больше недоступен. Откройте список объектов заново.") from exc
-    if action not in ("inspect", "apply", "inspect_found", "add_found", "lookup",
+    if action not in ("inspect", "apply", "inspect_found", "add_found", "lookup", "books",
                       "check_set", "exclude", "restore"):
         raise ValueError("Неизвестное действие с источником.")
     with _ANSWERS_LOCK:
         _, answer = _citation_card(body)
     project = body["project"]
     ordinal = body.get("ordinal")
+    if action == "books":
+        from pmoos.output import source_books
+        if answers_running(project) or is_running(project):
+            raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
+        with _single("source_lookup", project, "Идёт поиск в документах проекта. Дождитесь окончания."):
+            result = source_books.catalog(body, answer)
+        with _ANSWERS_LOCK:
+            _citation_card(body)
+        return result
     if action == "check_set":
         if answers_running(project) or is_running(project):
             raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
@@ -1727,6 +1736,18 @@ def api_source_review(q, body):
 
 def api_source_page(q, raw):
     from pmoos.output import source_lookup, source_page, source_review, issue_sources
+    if "book" in q:
+        from pmoos.output import source_books
+        from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, answers_running
+        from pmoos.index.indexer import is_running
+        with _ANSWERS_LOCK:
+            _, answer = _citation_card(q)
+        if answers_running(q["project"]) or is_running(q["project"]):
+            raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
+        result = source_books.read(q, answer, raw)
+        with _ANSWERS_LOCK:
+            _citation_card(q)
+        return result
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK
     with _ANSWERS_LOCK:
         _, answer = _citation_card(q)

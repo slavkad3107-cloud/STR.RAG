@@ -95,7 +95,7 @@ def _unique(pairs):
     return result
 
 
-def _index_entry(project, name, *, registered=False):
+def _index_state(project):
     try:
         # _root проверяет владельца по реестру либо описи. До их открытия
         # исключаем перенаправление метаданных за пределы профиля.
@@ -113,6 +113,16 @@ def _index_entry(project, name, *, registered=False):
         state = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_unique)
         if state.get("status") != "done" or state.get("error"):
             raise ValueError(_BAD_INDEX)
+        if not isinstance(state.get("files"), dict) or not state["files"]:
+            raise ValueError(_BAD_INDEX)
+        return root, state
+    except Exception as exc:
+        raise ValueError(_BAD_INDEX) from exc
+
+
+def _index_entry(project, name, *, registered=False):
+    root, state = _index_state(project)
+    try:
         matches = [(_relative(k), v) for k, v in state["files"].items()
                    if k.replace("\\", "/").casefold() == name.casefold()]
         if len(matches) != 1 or matches[0][0] != name:
@@ -162,10 +172,10 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
               *, noise: bool = False, waste: bool = False, staff: bool = False,
               staff_pos: bool = False, staff_waste: bool = False, mass: bool = False,
               tkr: bool = False, diesel: bool = False, fee: bool = False, wash: bool = False,
-              wash_fee: bool = False, fee_summary: bool = False) -> dict:
+              wash_fee: bool = False, fee_summary: bool = False, navigation=None) -> dict:
     """Номер физической страницы начинается с 1. Копия из браузера остаётся в памяти."""
     if sum(map(bool, (noise, waste, mass, tkr, staff, staff_pos, staff_waste, diesel,
-                      fee, wash, wash_fee, fee_summary))) > 1:
+                      fee, wash, wash_fee, fee_summary, navigation))) > 1:
         raise ValueError("Выберите один вид проверки страницы.")
     name = _relative(name)
     if not name.lower().endswith(".pdf"):
@@ -229,6 +239,10 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
         else:
             pages, image = _render(raw, page)
             result = dict(pages=pages, image=image)
+            # Составление списка листов может занять время. Перепроверяем
+            # подлинник и редакцию только после завершения этой работы.
+            if navigation is not None:
+                result["navigation"] = navigation(pages)
         try:
             if local is not None:
                 _unchanged(root, relative, local, digest)
