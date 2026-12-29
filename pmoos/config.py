@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -417,14 +418,43 @@ class Config:
         return provider in ("ollama", "ollama_cloud", "ovh") or bool(self.api_key(provider))
 
     def save(self, path: Path | None = None) -> None:
-        if path is None and getattr(self, "unread", ""):
+        default = config_path()
+        if path is not None and path.resolve() != default.resolve():
+            return self._write(path)
+        if getattr(self, "unread", ""):
             # v0.63 (круг 2, R-D63-03): файл не прочитан — в памяти настройки по умолчанию; записать их значило бы
             # молча стереть всё, что настроил пользователь (раздел, хранение исходников, модели)
             raise ConfigUnreadable(
                 f"настройки не сохранены: файл config.yaml не прочитан ({self.unread}), и запись поверх него стёрла бы "
-                f"остальные настройки. Повторите через несколько секунд; если повторяется — исправьте или удалите файл "
-                f"{data_root() / 'config.yaml'} (без него программа создаст новый с настройками по умолчанию)")
-        path = path or (data_root() / "config.yaml")
+                f"остальные настройки. Повторите через несколько секунд. Если ошибка повторяется, сохраните "
+                f"резервную копию и проверьте файл {data_root() / 'config.yaml'}.")
+        # У служебных проб моделей и у разных окон свои снимки. Атомарное
+        # переименование само по себе не защищает от записи старого режима.
+        from .core.filelock import LockBusy, file_lock
+        try:
+            with file_lock(default.with_suffix(".yaml.lock"), timeout=4, what="Настройки"):
+                self.verify_current()
+                self._write(default)
+        except LockBusy as e:
+            raise ConfigSaveError("Настройки сейчас сохраняются. Повторите через несколько секунд.") from e
+
+    def verify_current(self) -> None:
+        """Проверка перед записью и перед подтверждением неизменённого значения."""
+        default = config_path()
+        if getattr(self, "policy_path", default) != default:
+            raise ConfigSaveError("Изменился профиль. Откройте настройки заново.")
+        if hasattr(self, "_save_signature"):
+            try:
+                current = sha256(default.read_text(encoding="utf-8").encode("utf-8")).digest()
+            except FileNotFoundError:
+                current = None
+            except (OSError, UnicodeError) as e:
+                raise ConfigSaveError("Не удалось сверить настройки. Повторите после проверки файла.") from e
+            if current != self._save_signature:
+                raise ConfigSaveError("Настройки изменились в другом окне или во время проверки моделей. "
+                                      "Обновите данные и повторите изменение.")
+
+    def _write(self, path: Path) -> None:
         # ключи в config.yaml не сохраняем (они в .env) — чистим перед записью
         clean = deepcopy(self.data)
         for prov in clean.get("ai", {}).get("providers", {}).values():
@@ -435,16 +465,16 @@ class Config:
         import threading
         tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
         try:
-            tmp.write_text(
-                yaml.safe_dump(clean, allow_unicode=True, sort_keys=False),
-                encoding="utf-8",
-            )
+            text = yaml.safe_dump(clean, allow_unicode=True, sort_keys=False)
+            tmp.write_text(text, encoding="utf-8")
             # круг 2 (R-D63-06): config.yaml в этот миг читает другой поток или процесс — Windows не даёт заменить
             # открытый файл; повторы, как у registry.json и answers.json, и понятный отказ вместо «[WinError 5]»
             import time as _time
             for _i in range(10):
                 try:
                     os.replace(tmp, path)
+                    if path == config_path():
+                        self._save_signature = sha256(text.encode("utf-8")).digest()
                     break
                 except PermissionError as e:
                     if _i == 9:
@@ -498,7 +528,11 @@ def load_config() -> Config:
                 last = e
                 time.sleep(0.1)
         if last is not None:
-            unread = f"{type(last).__name__}: {' '.join(str(last).split())[:120]}"
+            # Текст исключения YAML может содержать целую строку конфигурации.
+            mark = getattr(last, "problem_mark", None)
+            unread = type(last).__name__
+            if mark is not None:
+                unread += f" (строка {mark.line + 1}, столбец {mark.column + 1})"
             _warn_unread(path, unread)
             if _sig is not None:
                 _UNREAD_SIG[str(path)] = _sig
@@ -508,8 +542,10 @@ def load_config() -> Config:
     cfg.unread = unread
     cfg.policy_path = path  # фоновые задачи сверяют смену режима перед отправкой
     if not unread and "content" in locals():
-        from hashlib import sha256
         cfg.policy_signature = sha256(content.encode("utf-8")).digest()
+    # Не менять policy_signature при записи. Она относится к исходному
+    # решению о доступе в сеть, которое фоновая задача проверяет отдельно.
+    cfg._save_signature = getattr(cfg, "policy_signature", None)
     return cfg
 
 

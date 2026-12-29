@@ -170,13 +170,34 @@ const start=deferred(), box=element("missBox");
 globalThis.confirm=()=>true;
 box.querySelectorAll=k=>k==="[data-repeat]:checked"?[{dataset:{repeat:"1"}}]:[];
 replies.missing_docs=()=>({items:[item,{...item,number:"31.2",revision:"revision2"}]});
+replies.ai_task=()=>({project:"А",revision:"task1",value:""});
 replies.reask=()=>start.promise;
 await loadMissingDocs();
 const task=reaskLoaded(window._missView.seq);
+await new Promise(r=>setImmediate(r));
+assert.deepEqual(requests.map(r=>r.name),["missing_docs","ai_task","reask"]);
+assert.deepEqual(requests[1].data,{project:"А"});
 P="Б";resetAnswerView();
 start.resolve({pid:42,marked:1});await task;
-assert.deepEqual(requests.map(r=>r.name),["missing_docs","reask"]);
-assert.deepEqual(requests[1].data,{project:"А",action:"start",numbers:["31.2"],revisions:{"31.2":"revision2"}});
+assert.deepEqual(requests.map(r=>r.name),["missing_docs","ai_task","reask"]);
+assert.deepEqual(requests[2].data,{project:"А",action:"start",numbers:["31.2"],revisions:{"31.2":"revision2"},task_revision:"task1"});
+assert.deepEqual(notices,[]);
+assert.equal(window._missView,null);
+""")
+
+
+def test_project_switch_while_checking_task_does_not_start_repeat(tmp_path):
+    _run(tmp_path, """
+const pending=deferred(), box=element("missBox");
+globalThis.confirm=()=>true;
+box.querySelectorAll=k=>k==="[data-repeat]:checked"?[{dataset:{repeat:"1"}}]:[];
+replies.missing_docs=()=>({items:[item,{...item,number:"31.2",revision:"revision2"}]});
+replies.ai_task=()=>pending.promise;
+await loadMissingDocs();
+const task=reaskLoaded(window._missView.seq);
+P="Б";resetAnswerView();
+pending.resolve({project:"А",revision:"task1",value:""});await task;
+assert.deepEqual(requests.map(r=>r.name),["missing_docs","ai_task"]);
 assert.deepEqual(notices,[]);
 assert.equal(window._missView,null);
 """)

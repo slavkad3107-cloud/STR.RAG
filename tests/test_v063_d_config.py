@@ -84,7 +84,8 @@ def test_r3_unreadable_file_is_never_overwritten(monkeypatch, capsys):
         with pytest.raises(ConfigUnreadable) as ei:
             call()
         msg = str(ei.value)
-        assert "настройки не сохранены" in msg and "config.yaml не прочитан" in msg and "удалите файл" in msg
+        assert "настройки не сохранены" in msg and "config.yaml не прочитан" in msg
+        assert "резервную копию" in msg and "удалите файл" not in msg
     assert path.read_bytes() == before
     got = load_config()
     assert got.unread and got.get("target_section", "OOS") == "OOS"       # работа идёт с настройками по умолчанию

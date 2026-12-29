@@ -142,7 +142,8 @@ def start(project, body, object_type):
         project_search.Corpus(project, data, job["selection"])
     _save(project, job)
     try:
-        pid = B.start_answers_background(project, object_type=object_type, reask=job["id"])
+        task = {"task_revision": body["task_revision"]} if "task_revision" in body else {}
+        pid = B.start_answers_background(project, object_type=object_type, reask=job["id"], **task)
         if not pid:
             raise RuntimeError("Поиск не запущен. Проверьте состояние на вкладке «Ответы».")
     except Exception:

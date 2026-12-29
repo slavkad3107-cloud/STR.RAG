@@ -375,8 +375,9 @@ def chat(cfg: Config, messages: list[Message], *, module: str | None = None,
         raise LLMError("Облачные запросы отключены. Выберите Ollama в Сервисе.")
     # ДОП. ЗАДАНИЕ ПОЛЬЗОВАТЕЛЯ для этого модуля (ТЗ 27.07: «окно в каждом
     # разделе для доп. задания ИИ — переформатируй так-то, добавь то-то»).
-    # Подмешивается в системное сообщение, поэтому работает во ВСЕХ модулях.
-    if module:
+    # Через module4 также идут поиск, проверка и генерация разделов.
+    # Задание для ответов теперь добавляет блок 1 по конкретному объекту.
+    if module and module != "module4":
         extra = str(cfg.get(f"ai.modules.{module}.instruction", "") or "").strip()
         if extra:
             messages = list(messages)

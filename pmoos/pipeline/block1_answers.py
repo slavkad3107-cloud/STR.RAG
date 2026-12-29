@@ -2345,6 +2345,8 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
     use_mem = bool(cfg.get("memory.enabled", True))
     from ..retrieval.hybrid import _num_setting
     mem_k = _num_setting(cfg, "memory.k", 2, int)
+    from .answer_task import answer_suffix
+    task = answer_suffix(cfg, project)
     jobs, ctx_sources = [], []
     for r, hits in zip(remarks, hits_per):
         if checked_corpus is not None:
@@ -2434,7 +2436,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         jobs.append([
             {"role": "system",
              "content": _sys_for(str(cfg.get("target_section", "OOS") or "OOS"),
-                                 scope_text=(r.text or "") + "\n" + (ctx or ""))},
+                                 scope_text=(r.text or "") + "\n" + (ctx or "")) + task},
             {"role": "user", "content": user_msg},
         ])
 
@@ -4071,7 +4073,7 @@ def answers_log_path(project: str) -> Path:
 
 def start_answers_background(project: str, *, object_type: str | None = None,
                              remarks_path: str | None = None, reask: str | None = None,
-                             reviewed: str | None = None) -> int:
+                             reviewed: str | None = None, task_revision: str | None = None) -> int:
     """Запустить генерацию ответов ОТДЕЛЬНЫМ процессом (переживает перерисовки
     интерфейса и закрытие вкладки). Возвращает pid (0 = не удалось/уже идёт)."""
     import os
@@ -4104,6 +4106,8 @@ def start_answers_background(project: str, *, object_type: str | None = None,
         args += ["--remarks", str(remarks_path)]
     if reviewed:
         args += ["--reviewed", reviewed]
+    if task_revision:
+        args += ["--task-revision", task_revision]
     if reask:
         args += ["--reask", reask]
     kwargs: dict[str, Any] = {"env": env, "cwd": str(APP_ROOT),
@@ -4164,6 +4168,7 @@ def _main() -> None:
     ap.add_argument("--object-type", default=None)
     ap.add_argument("--remarks", default=None)
     ap.add_argument("--reviewed", help=argparse.SUPPRESS)
+    ap.add_argument("--task-revision", help=argparse.SUPPRESS)
     ap.add_argument("--reask", help=argparse.SUPPRESS)
     ap.add_argument("--prepared", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
@@ -4188,18 +4193,25 @@ def _main() -> None:
     _start_ans_heartbeat(a.project)
     previous_bg, _ANS_BG = _ANS_BG, True
     try:
+        prepared = {}
+        if a.task_revision:
+            from .answer_task import check_launch
+            cfg = load_config()
+            check_launch(cfg, a.project, a.task_revision)
+            prepared["cfg"] = cfg
         if a.reask:
             import sys
             from .reask import run
-            run(a.project, a.reask, engine=sys.modules[__name__])
+            run(a.project, a.reask, engine=sys.modules[__name__], **prepared)
         else:
-            run_block1(a.project, object_type=a.object_type, remarks_path=a.remarks, reviewed=a.reviewed)
+            run_block1(a.project, object_type=a.object_type, remarks_path=a.remarks, reviewed=a.reviewed, **prepared)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         st = read_answers_state(a.project)
         # v0.62, D-18: файл ответов повреждён — не обещать «готовые сохранены»; кнопка — настоящая («⏯ Продолжить» нет)
         st.update({"status": "error", "pid": 0,
-                   "message": (f"Повторный поиск прерван. Откройте «Загрузка». Текущие ответы не изменились. {e}"
+                   "message": (f"Поиск не запущен. {e}" if a.task_revision and not prepared else
+                               f"Повторный поиск прерван. Откройте «Загрузка». Текущие ответы не изменились. {e}"
                                if a.reask else f"Ошибка: {e}" if isinstance(e, AnswersFileBroken) else
                                f"Ошибка: {e}. Готовые ответы сохранены — повторное нажатие "
                                f"«① Сверить и найти ответы» доделает остальные.")})

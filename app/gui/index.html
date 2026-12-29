@@ -61,6 +61,19 @@ tr:hover td{background:#f7fafd}
 .split{display:flex;gap:12px;align-items:flex-start}
 .split>.l{flex:1;min-width:340px}.split>.r{flex:1.4}
 #answerList{position:relative}
+#answerColumn{display:flex;flex-direction:column;align-self:stretch;max-height:78vh}
+#answerColumn #answerList{flex:0 1 auto!important;min-height:110px}
+#answerNotice:not([hidden]){background:#e2f4ef;color:#075744;border-left:4px solid currentColor;
+  border-radius:6px;padding:8px 12px;margin:0 0 6px;max-height:22vh;overflow:auto;overflow-wrap:anywhere}
+#answerNotice.warn:not([hidden]){background:#fff0df;color:#803700}
+body:has(#tab3.on #answerNotice) #toast{display:none}
+#taskEditor{margin-top:10px;padding:9px 12px;background:#f3f7fa;border-radius:6px}
+#taskEditor summary{cursor:pointer;font-weight:600;overflow-wrap:anywhere}
+#taskEditor textarea,#taskEditor pre{box-sizing:border-box;width:100%;max-height:36vh;resize:vertical;
+  line-height:1.45;overflow-wrap:anywhere;white-space:pre-wrap;overflow:auto}
+#taskEditor pre{font:inherit;background:white;padding:8px;max-height:22vh}
+#taskEditor p{margin:8px 0}
+#nb3[data-draft="yes"]::after{content:" •";color:#b3470c}
 #ansDetail{white-space:normal;background:#fff;border:1px solid var(--line);
            border-radius:8px;padding:12px;font-size:14px;max-height:70vh;overflow:auto}
 #toast{position:fixed;right:16px;bottom:16px;background:#223;color:#fff;padding:10px 16px;
@@ -592,11 +605,28 @@ async function apiRaw(name, q, blob) {   // загрузка файлов сыр
 }
 function toast(t, isErr) {
   const el = $("toast");
+  el._forAnswer=null;
+  el._warning=!!isErr;
   el.textContent = t;
   el.style.background = isErr ? "#8c2f00" : "#223";
   el.style.opacity = 1;
   clearTimeout(el._t);
-  el._t = setTimeout(() => el.style.opacity = 0, isErr ? 7000 : 3500);
+  answerNotice();
+  el._t = setTimeout(() => {el.style.opacity = 0;answerNotice();}, isErr ? 7000 : 3500);
+}
+function answerNotice(){
+  const el=$("toast"), note=$("answerNotice");
+  if(!el || !note)return;
+  const saved=el._forAnswer;
+  if(saved && (saved.project!==P || saved.number!==window._ans?.[window._ansSel]?.number)){
+    el.style.opacity=0;
+    el._forAnswer=null;
+  }
+  note.hidden=Number(el.style.opacity)!==1;
+  if(!note.hidden){
+    note.textContent=el.textContent;
+    note.className=el._warning?"warn":"";
+  }
 }
 const err = e => toast("Ошибка: " + e.message, true);
 /* D-17: кнопка долгого действия выключена на время запроса и включается в finally (двойное
@@ -663,6 +693,7 @@ function showTab(i) {
     toast("В этой копии используются сохранённые документы. Для смены объекта или модели запустите рабочую сборку.");
     return;
   }
+  window._tabChoice=(window._tabChoice||0)+1;
   TABS.forEach((_,k) => {
     $("nb"+k).classList.toggle("on", k===i);
     $("tab"+k).classList.toggle("on", k===i);
@@ -710,8 +741,9 @@ async function boot() {
   $("tgt").innerHTML = META.targets.map(t =>
     `<option value="${t.code}"${t.code===META.target?" selected":""}>${esc(t.label)}</option>`).join("");
   buildTabs();
+  const choice=window._tabChoice;
   await refreshHeader();
-  showTab(META.review_project ? 3 : 0);
+  if(choice===window._tabChoice)showTab(META.review_project ? 3 : 0);
   setInterval(pollStates, 2500);
   setInterval(pollGen, 3000);
 }
@@ -750,22 +782,23 @@ async function refreshHeader() {
 async function switchProject() {
   const next = $("prj").value, old = P;
   if (next === P) return;
-  if (!answerCanLeave()) { $("prj").value = P; return; }
+  if (!answerCanLeave(true)) { $("prj").value = P; return; }
   if (await askEntry(`Перейти к объекту «${next}»?`,null,"Данные во всех вкладках сменятся.","Перейти") === null) {
     $("prj").value = P; return;
   }
-  if (old !== P || $("prj").value !== next || !answerCanLeave()) { $("prj").value=P; return; }
+  if (old !== P || $("prj").value !== next || !answerCanLeave(true)) { $("prj").value=P; return; }
   P = next; localStorage.setItem("strrag_prj", P);
   resetAnswerView();
   remarksPath = "";
   upRemarks.latest = null; upRemarks.busy="";
   window._placeWarn = ""; window._placeMissing = {};                    // проверка R_D, R-D-06: предупреждения размещения — от прежнего объекта
   window._reidx = null;                                                  // v0.63: отказ переиндексации — тоже от прежнего объекта
+  const choice=window._tabChoice;
   await refreshHeader();
-  if (P === next) showTab(0);
+  if (P === next && choice===window._tabChoice) showTab(0);
 }
 async function newProject() {
-  if (!answerCanLeave()) return;
+  if (!answerCanLeave(true)) return;
   const pr = await askEntry("Новый объект", "", "Укажите название, по которому вы узнаете проект в списке.", "Создать", async name => {
     if (!name) throw new Error("Введите название объекта.");
     if (META.projects.includes(name)) throw new Error("Такой объект уже есть. Выберите его в списке или измените название.");
@@ -829,7 +862,7 @@ async function reloadProjects(selectName, origin=P) {
   if (request !== window._projectRequest) return;
   META = meta;
   $("prj").innerHTML = META.projects.map(p => `<option>${esc(p)}</option>`).join("");
-  if (P !== origin || !answerCanLeave()) {
+  if (P !== origin || !answerCanLeave(true)) {
     $("prj").value = P;
     return;
   }
@@ -840,10 +873,12 @@ async function reloadProjects(selectName, origin=P) {
   upRemarks.latest = null; upRemarks.busy="";
   window._ans=[]; window._placement={}; window._upReport=""; window._reidx=null; window._info=null;
   window._placeWarn = ""; window._placeMissing = {};                    // проверка R_D, R-D-06
-  await refreshHeader(); showTab(0);
+  const choice=window._tabChoice;
+  await refreshHeader();
+  if(choice===window._tabChoice)showTab(0);
 }
 async function delProject() {
-  if (!answerCanLeave()) return;
+  if (!answerCanLeave(true)) return;
   if (!P) return toast("Объект не выбран.", true);
   if (!confirm(`Удалить объект «${P}»?\n\nПапка объекта уйдёт в _trash (её можно вернуть вручную).\n` +
       `Данные поиска (база объекта) удаляются НАСОВСЕМ: если вернуть папку из _trash, документы придётся загрузить и ` +
@@ -888,7 +923,7 @@ function pickArchivedForm(choices){
   });
 }
 async function importProject(f) {
-  if (!answerCanLeave()) return;
+  if (!answerCanLeave(true)) return;
   if (!f) return;
   const origin=P;
   try {
@@ -1104,6 +1139,7 @@ async function upMissing(inp,seq) {
   if(view.current()) loadMissingDocs();
 }
 async function reaskLoaded(seq) {
+  if(!taskCanLeave(true))return;
   const view=window._missView;
   if(!view || view.seq!==seq || !view.current()) return;
   const box=$("missBox");
@@ -1116,7 +1152,9 @@ async function reaskLoaded(seq) {
   const button=box.querySelector("#missRepeat");
   button.disabled=true;
   try {
-    const r=await api("reask",{project:view.project,action:"start",numbers,revisions});
+    const task=await taskForLaunch(view.project);
+    if(!view.current() || !task)return;
+    const r=await api("reask",{project:view.project,action:"start",numbers,revisions,...task});
     if(!view.current()) return;
     if(!r.pid || r.marked!==numbers.length) throw new Error("Запуск не подтверждён. Обновите список.");
     toast("Повторный поиск запущен. Варианты появятся здесь.");
@@ -1188,6 +1226,7 @@ async function showReask(it,project,parent) {
 
 
 async function openProjectSearch(){
+  if(!taskCanLeave(true))return;
   if(!P || !answerCanLeave())return;
   const project=P, epoch=window._ansEpoch, dlg=document.createElement("dialog");
   dlg.className="remReview";
@@ -1269,7 +1308,7 @@ async function openProjectSearch(){
       note.textContent="Проверяю редакции документов и фрагменты индекса…";
       try{
         const revisions=Object.fromEntries(sel.map(it=>[it.number,it.revision]));
-        const r=await api("reask",{project,action:"start",mode:"project",numbers,revisions,selection:data.selection});
+        const r=await api("reask",{project,action:"start",mode:"project",numbers,revisions,selection:data.selection,...taskStamp()});
         if(!r.pid || r.marked!==numbers.length)throw new Error("Запуск не подтверждён. Обновите список.");
         if(!current())return;
         dlg.close();
@@ -1993,6 +2032,8 @@ function clearAnswerPreview() {
   window._placeMissing = {}; window._placeWarn = "";
 }
 function resetAnswerView() {
+  if(window._answerTask?.project!==P)window._answerTask=null;
+  if($("toast")?._forAnswer)$("toast").style.opacity=0;
   window._inputMeta=null;window._inputSession=null;
   ++missingSeq;
   window._missView=null;
@@ -2024,7 +2065,8 @@ function answerDirty() {
   const a=window._ans?.[window._ansSel];
   return !!a?._uncertain || Object.keys(answerChanges(a)).length > 0;
 }
-function answerCanLeave() {
+function answerCanLeave(changingProject=false) {
+  if(changingProject && window._answerTask && !taskCanLeave())return false;
   if(window._answerPosting){
     toast("Дождитесь подтверждения записи карточки. Можно продолжать ввод.",true);
     return false;
@@ -2050,10 +2092,14 @@ function answerCanLeave() {
   const notice=$("ansLeaveNote");
   if(notice){notice.hidden=false;notice.textContent=message;}
   const rect=notice?.getBoundingClientRect?.();
-  if(!rect || rect.bottom<0 || rect.top>window.innerHeight)toast(message,true);
+  const bar=$("nav")?.getBoundingClientRect?.().bottom||0;
+  if(rect && (rect.top<bar || rect.bottom>window.innerHeight)){
+    notice.scrollIntoView({block:"center"});
+  }else if(!rect)toast(message,true);
   return false;
 }
 window.addEventListener?.("beforeunload", e => {
+  if(taskDirty()){e.preventDefault();e.returnValue="";}
   if (window._volume?.dirty || window._volume?.busy) { e.preventDefault(); e.returnValue = ""; }
   if (window._cover?.dirty || window._cover?.busy) { e.preventDefault(); e.returnValue = ""; }
   if (answerDirty() || window._answerPosting) {
@@ -2213,8 +2259,11 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
     return;
   }
   const stRu = {proposed:"⚠ новый", draft:"черновик", accepted:"принят", edited:"правка", rejected:"отклонён"};
-  const task = await api("ai_task").catch(() => ({value: ""}));
+  const taskEpoch=window._taskEpoch;
+  const task = META.review_project ? null : await api("ai_task",undefined,{project}).catch(()=>null);
   if (!current()) return;
+  const taskFocus=readTaskFocus();
+  if(!META.review_project && taskEpoch===window._taskEpoch)receiveTask(task);
   const view=answerViewState(d);
   clearAnswerPreview();
   if (preview) {
@@ -2278,10 +2327,7 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
     ${recoveryPanel(d)}
     <button class="sec" onclick="showLog('answers', 'ansLog')" title="журнал поиска ответов: ход и причина сбоя">📄 Журнал</button>
     <div id="ansLog"></div>
-    <details style="margin-top:6px"><summary>📝 Доп. задание ИИ (необязательно)</summary>
-      <textarea id="aiTask" rows="2" placeholder="Например: «всегда указывай пункт норматива»">${esc(task.value)}</textarea>
-      <button class="sec" onclick="saveTask()">Сохранить задание</button>
-    </details>
+    ${META.review_project?"":taskEditor()}
   </div>
   <div class="card filters">
     <input type="text" id="ansQuery" aria-label="Поиск по замечаниям и ответам" placeholder="Номер, замечание или ответ" oninput="filterAnswers()">
@@ -2300,6 +2346,8 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
     <div class="msg">Принятие текста и внесение правки в том проверяются отдельно. Фильтр влияет только на отображение.</div>
   </div>
   <div class="split" id="answerPanels">
+    <div class="l" id="answerColumn">
+    <div id="answerNotice" role="status" hidden></div>
     <div class="l card tscroll" style="max-height:78vh;overflow:auto;flex:1;padding-top:0" id="answerList">
       <table><thead><tr><th>№</th><th>Замечание</th><th>Ответ</th><th style="width:104px">Статус</th><th style="width:110px">Правка</th></tr></thead>
       <tbody>${d.answers.map((a,i) => `
@@ -2310,6 +2358,7 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
           <td class="msg" id="ansPl${i}">${a.edit_shall ? (a.edit_location ? esc(ruSec(a.edit_location).slice(0,40)) : "есть") : "—"}</td>
         </tr>`).join("") || "<tr><td colspan=5>Выберите «Файл замечаний…». Сверьте номера и создайте черновики без ИИ или запустите поиск ответов.</td></tr>"}
       </tbody></table>
+    </div>
     </div>
     <div class="r card" style="max-height:78vh;overflow:auto;flex:1.5">
       <div id="ansDetail">выберите замечание слева</div>
@@ -2322,6 +2371,8 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
     if (pl && $("ansPl"+i)) $("ansPl"+i).textContent = pl.slice(0, 60);
   });
   restoreAnswerView(view,choice===window._ansChoice?target:null,reopening);
+  answerNotice();
+  paintTask(taskFocus);
   if (!d.answers.length) answersRestoreBox();            // круг 2 (R-D63-07): ответов нет, а в резервной копии они есть
   pollStates();
 }
@@ -2361,6 +2412,7 @@ function filterAnswers(){
     $("ansRow"+window._ansSel).classList.remove("sel");
     window._inputSession=null;
     window._ansSel=-1; window._ansBase=null; $("ansDetail").textContent="Выберите замечание из отфильтрованного списка.";
+    answerNotice();
   }
 }
 function flagged(a) { return (a.review_flags || []).length > 0 && a.status !== "rejected"; }
@@ -5702,6 +5754,7 @@ function showAns(i) {
     $("ansRow"+window._ansSel)?.classList.remove("sel");
     window._ansSel=-1; window._ansBase=null; window._inputSession=null;
     $("ansDetail").textContent="Открываю последнюю редакцию замечания №"+pending.number+"…";
+    answerNotice();
     return renderAnswers(pending.number,null,false,pending);
   }
   if(i!==window._ansSel){
@@ -5710,6 +5763,7 @@ function showAns(i) {
   }
   const a = window._ans[i];
   window._ansSel = i;
+  answerNotice();
   document.querySelectorAll("[id^=ansRow]").forEach(r => r.classList.remove("sel"));
   $("ansRow"+i).classList.add("sel");
   const pl = (window._placement||{})[String(a.number)];
@@ -6063,6 +6117,7 @@ async function saveAnsEdit() {
     if (r.unchanged) toast(w[0] || "Нет изменений. Решение осталось прежним.", w.length > 0);
     else if (r.status==="draft") toast("Сохранён черновик. Проверьте ответ и размещение правки, затем примите ответ отдельно.", true);
     else toast(w.length ? `Правка сохранена. ${w[0]}${w.length > 1 ? ` (+${w.length - 1})` : ""}` : "Правка сохранена.", w.length > 0);
+    $("toast")._forAnswer={project:P,number:a.number};
     await renderAnswers(a.number);
   } catch (e) { err(e); } finally { unlock(); }
 }
@@ -6452,6 +6507,7 @@ async function upRemarks(f, existing=false) {
     if (!active() || !["save","start","drafts"].includes(how) || !answerCanLeave()) return;
     label("Проверяю редакцию…");
     const drafts=how==="drafts";
+    if(how==="start" && !taskCanLeave(true))return;
     const r=await apiRaw("remarks_review",{...args,step:drafts?"drafts":"commit",stamp:drafts?d.draft_stamp:d.stamp,
       archive:d.archive?"1":"0",extract:d.needs_ai?"1":"0"},blob);
     if(!active()) return;
@@ -6464,7 +6520,8 @@ async function upRemarks(f, existing=false) {
       return await renderAnswers(r.created[0]);
     }
     if (!answerCanLeave()) return;
-    const result=await api("answers_ctl",{project,action:"start",remarks_path:r.path,launch:r.launch});
+    if(!taskCanLeave(true))return;
+    const result=await api("answers_ctl",{project,action:"start",remarks_path:r.path,launch:r.launch,...taskStamp()});
     if(!active()) return;
     toast(result.pid?"Обработка ведомости запущена.":"Обработка уже идёт.");
     pollStates();
@@ -6476,6 +6533,7 @@ async function upRemarks(f, existing=false) {
   }
 }
 async function ansCtl(action, hard) {
+  if(action==="start" && !taskCanLeave(true))return;
   if(action==="start") return upRemarks(null,true);
   if (hard && !confirm("Прервать немедленно? Текущий пакет ответов не сохранится.")) return;
   try {
@@ -6484,9 +6542,170 @@ async function ansCtl(action, hard) {
     pollStates();
   } catch (e) { err(e); }
 }
+// Несохранённое задание остаётся в памяти вкладки, даже если список ответов
+// перестраивается. Каждый объект имеет свою редакцию, запись всегда явная.
+function taskDirty(s=window._answerTask){
+  return !!s && (s.pending || s.draft!==s.base || !!s.conflict || !!s.uncertain);
+}
+function taskStamp(){
+  const s=window._answerTask;
+  return s?.project===P && s.revision?{task_revision:s.revision}:{};
+}
+async function taskForLaunch(project){
+  if(P!==project || !taskCanLeave(true))return null;
+  const known=taskStamp();
+  if(known.task_revision || META.review_project)return known;
+  // Из «Загрузки» можно запустить повтор до первого открытия «Ответов».
+  const d=await api("ai_task",undefined,{project});
+  if(P!==project || !taskCanLeave(true))return null;
+  if(!taskData(d))throw Error("Откройте «Ответы» для сверки задания ИИ.");
+  if(d.value && !confirm("Для повторного поиска применяется задание этого объекта.\n\n"+d.value+"\n\nПродолжить?"))return null;
+  return {task_revision:d.revision};
+}
+function taskCanLeave(run=false){
+  const s=window._answerTask;
+  if(!s || s.project!==P || (!taskDirty(s) && !(run && s.error)))return true;
+  const panel=$("taskEditor");
+  if(panel && $("tab3")?.classList.contains("on")){
+    panel.open=true;panel.scrollIntoView({block:"center"});
+  }
+  toast("Откройте «Ответы» и проверьте дополнительное задание ИИ. Сохраните изменения или верните сохранённый текст.",true);
+  return false;
+}
+function taskEditor(){
+  return `<details id="taskEditor">
+    <summary id="taskTitle">Дополнительное задание ИИ для ответов</summary>
+    <p class="msg">Только для новых ответов по объекту <b>${esc(P)}</b> и повторного поиска по замечаниям.
+      Задание не меняет начатую обработку, проверку ответов или формирование разделов.</p>
+    <div id="taskLegacy" hidden><details><summary>Прежнее общее задание · отключено</summary>
+      <p>Проверьте, подходит ли текст этому объекту. Для применения перенесите его и сохраните.</p>
+      <pre id="legacyText"></pre><button class="sec" type="button" onclick="copyLegacyTask()">Перенести в редактор</button>
+    </details></div>
+    <label for="aiTask">Что учесть при составлении ответа</label>
+    <textarea id="aiTask" rows="3" oninput="editTask(this)" placeholder="Например, указывай пункт документа и номер страницы"></textarea>
+    <div id="taskComparison" hidden><b>Сохранено в другом окне</b><pre id="taskOther"></pre>
+      <button class="sec" type="button" onclick="resolveTask(true)">Оставить мой текст для правки</button></div>
+    <p id="taskNote" class="msg" role="status"></p>
+    <button class="sec" id="taskSave" onclick="saveTask()">Сохранить задание</button>
+    <button class="sec" id="taskCancel" onclick="resolveTask(false)">Вернуть сохранённый текст</button>
+    <button class="sec" id="taskRefresh" onclick="refreshTask()">Сверить сохранённое</button>
+  </details>`;
+}
+function taskData(d){
+  return d && d.project===P && typeof d.value==="string" && typeof d.revision==="string" && d.revision;
+}
+function receiveTask(d){
+  let s=window._answerTask;
+  if(!s || s.project!==P)s=window._answerTask={project:P,base:"",draft:"",revision:""};
+  if(s.pending)return;
+  if(!taskData(d)){
+    s.error="Не удалось прочитать задание. Проверьте настройки и нажмите «Сверить сохранённое».";
+    return;
+  }
+  const dirty=taskDirty(s);
+  s.error="";s.legacy=d.legacy||"";
+  if(dirty && s.revision!==d.revision && s.draft!==d.value){
+    s.conflict=d;
+  }else{
+    if(!dirty)s.draft=d.value;
+    s.base=d.value;s.revision=d.revision;s.conflict=null;
+  }
+  s.uncertain=false;
+}
+function readTaskFocus(){
+  const el=$("aiTask"), panel=$("taskEditor");
+  if(!el || !panel || window._answerTask?.project!==P)return null;
+  return {open:panel.open,top:el.scrollTop,focus:document.activeElement===el,
+          cursor:[el.selectionStart,el.selectionEnd,el.selectionDirection]};
+}
+function paintTask(focus){
+  const s=window._answerTask, el=$("aiTask"), panel=$("taskEditor");
+  if(!s || s.project!==P || !el || !panel || META.review_project)return;
+  const dirty=taskDirty(s);
+  const title=s.pending?"Сохраняю…":s.error?"Не удалось сверить":s.conflict?"Есть другая редакция":
+    dirty?"Не сохранено":s.base?"Применяется":s.legacy?"Прежнее задание отключено":"Не задано";
+  $("taskTitle").textContent="Дополнительное задание ИИ для ответов · "+title;
+  if($("nb3")?.dataset)$("nb3").dataset.draft=dirty?"yes":"no";
+  if(el.value!==s.draft)el.value=s.draft;
+  el.readOnly=!s.revision;
+  $("taskLegacy").hidden=!s.legacy;
+  $("legacyText").textContent=s.legacy||"";
+  $("taskComparison").hidden=!s.conflict;
+  $("taskOther").textContent=s.conflict?.value||"Задание снято";
+  $("taskSave").disabled=!!(s.pending||s.conflict||s.error||!s.revision||!dirty);
+  $("taskCancel").disabled=!!s.pending||!dirty;
+  $("taskRefresh").disabled=!!s.pending;
+  const note=$("taskNote");
+  note.className=dirty||s.error?"warn":"msg";
+  note.textContent=s.error || (s.pending?"Дождитесь подтверждения записи. Можно продолжать ввод.":
+    s.conflict?"Сравните оба текста. Сохранённое задание не изменилось от ваших действий.":
+    dirty?"Изменения пока только в этой вкладке. Для применения нажмите «Сохранить задание».":
+    s.base?"Задание сохранено. Чтобы снять его, очистите поле и сохраните.":
+    "Сохранённого задания для этого объекта нет.");
+  if(focus){
+    panel.open=focus.open;
+    if(focus.focus){el.focus({preventScroll:true});el.setSelectionRange?.(...focus.cursor);}
+    el.scrollTop=focus.top;
+  }
+}
+function editTask(el){
+  const s=window._answerTask;
+  if(!s || s.project!==P || el!==$("aiTask"))return;
+  s.draft=el.value;
+  paintTask();
+}
+function copyLegacyTask(){
+  const s=window._answerTask;
+  if(!s?.legacy || s.project!==P || s.pending || !s.revision)return;
+  if(s.draft && !confirm("Заменить текст в редакторе прежним общим заданием?"))return;
+  s.draft=s.legacy;paintTask();$("aiTask").focus();
+}
+function resolveTask(keep){
+  const s=window._answerTask;
+  if(!s || s.project!==P || s.pending)return;
+  if(!keep && !confirm("Отменить ввод в поле задания ИИ и вернуть сохранённый текст?"))return;
+  if(s.conflict){
+    s.base=s.conflict.value;s.revision=s.conflict.revision;s.conflict=null;
+  }
+  if(!keep){s.draft=s.base;s.uncertain=false;}
+  paintTask();
+  if(!keep && s.error)refreshTask();
+}
+async function refreshTask(){
+  const s=window._answerTask;
+  if(!s || s.project!==P || s.pending)return;
+  const epoch=window._taskEpoch=(window._taskEpoch||0)+1;
+  const d=await api("ai_task",undefined,{project:P}).catch(()=>null);
+  if(s!==window._answerTask || s.project!==P || epoch!==window._taskEpoch)return;
+  receiveTask(d);paintTask();
+}
 async function saveTask() {
-  try { await api("ai_task", {value: $("aiTask").value}); toast("Задание сохранено."); }
-  catch (e) { err(e); }
+  const s=window._answerTask;
+  if(!s || s.project!==P || s.pending || s.conflict || s.error || !s.revision || !taskDirty(s))return;
+  const submitted=s.draft;
+  if(Array.from(submitted.trim()).length>4000){
+    $("taskNote").textContent="Сократите задание до 4000 знаков. Текст пока не сохранён.";
+    $("taskNote").className="warn";
+    return;
+  }
+  if(!submitted.trim() && s.base && !confirm("Снять задание для новых ответов по этому объекту?"))return;
+  window._taskEpoch=(window._taskEpoch||0)+1;
+  s.pending=true;paintTask();
+  try{
+    const d=await api("ai_task",{project:P,value:submitted,revision:s.revision});
+    if(s!==window._answerTask || s.project!==P)return;
+    if(!taskData(d) || d.ok!==true || d.value!==submitted.trim())throw Error("Не удалось подтвердить текст задания.");
+    s.base=d.value;s.revision=d.revision;
+    if(submitted===s.draft)s.draft=d.value;
+    s.legacy=d.legacy||"";
+  }catch(e){
+    s.error="Запись не подтверждена. "+e.message+" Нажмите «Сверить сохранённое».";
+    s.uncertain=true;
+  }finally{
+    s.pending=false;
+    window._taskEpoch++;
+    if(s===window._answerTask && s.project===P)paintTask();
+  }
 }
 async function decideSel(status) {
   if (window._ansSel < 0) return toast("Сначала выберите замечание.", true);

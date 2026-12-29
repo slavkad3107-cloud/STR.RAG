@@ -278,13 +278,9 @@ def api_target(q, body):
 
 
 def api_ai_task(q, body):
-    """Доп. задание ИИ (ТЗ 27.07) — одно на модуль ответов."""
-    cfg = _cfg()
-    if "value" in body:
-        cfg.set("ai.modules.module4.instruction", str(body.get("value", "")).strip())
-        cfg.save()
-        return {"ok": True}
-    return {"value": str(cfg.get("ai.modules.module4.instruction", "") or "")}
+    """Дополнительное задание для ответов по выбранному объекту."""
+    from pmoos.pipeline.answer_task import handle
+    return handle(_cfg(), q, body)
 
 
 def api_upload(q, body_bytes):
@@ -554,7 +550,8 @@ def api_answers_ctl(q, body):
         launch = body.get("launch")
         if not rp or not launch:
             raise ValueError("Перед поиском откройте сверку ведомости в «Ответах».")
-        pid = B.start_answers_background(p, object_type=_ot(p), remarks_path=rp, reviewed=launch)
+        task = _checked_task(p, body)
+        pid = B.start_answers_background(p, object_type=_ot(p), remarks_path=rp, reviewed=launch, **task)
         if not pid:   # D-08: процесс не запустился — причина, а не «Уже идёт.»
             st0 = B.read_answers_state(p)
             if st0.get("status") == "error":
@@ -1071,6 +1068,14 @@ def api_missing_docs(q, body):
             "loaded_total": sum(len(it["loaded"]) for it in items), "selection": selection}
 
 
+def _checked_task(project, body):
+    if "task_revision" not in body:
+        return {}
+    from pmoos.pipeline.answer_task import check_launch
+    check_launch(_cfg(), project, body["task_revision"])
+    return {"task_revision": body["task_revision"]}
+
+
 def api_reask(q, body):
     from pmoos.pipeline import block1_answers as B, reask
     project, action = body["project"], body.get("action")
@@ -1080,6 +1085,7 @@ def api_reask(q, body):
     with (_single("corr_write", project, "Идёт запись томов. Дождитесь окончания."),
           _corr_file_lock(project), B._ANSWERS_LOCK, B.answer_write_lock(project)):
         if action == "start":
+            _checked_task(project, body)
             return reask.start(project, body, _ot(project))
         if action in ("choose", "restore"):
             return reask.review(project, body)
