@@ -25,8 +25,10 @@ from typing import Any, Callable, Iterable
 
 from ..config import Config, ENV_KEYS
 from ..paths import data_root
+from . import local_ai
 from . import freellm
 from .json_utils import extract_json
+from .local_ai import auto_pick, before_send, model_access, provider_allowed
 
 Message = dict[str, str]
 _LOCK = threading.Lock()
@@ -40,10 +42,17 @@ _LOCK = threading.Lock()
 _CACHE_CON: sqlite3.Connection | None = None
 
 
+_CACHE_PATH = None
+
+
 def _cache_db() -> sqlite3.Connection:
-    global _CACHE_CON
+    global _CACHE_CON, _CACHE_PATH
+    p = data_root() / "llm_cache.sqlite"
+    if _CACHE_CON is not None and _CACHE_PATH != p:
+        _CACHE_CON.close()
+        _CACHE_CON = None
     if _CACHE_CON is None:
-        p = data_root() / "llm_cache.sqlite"
+        _CACHE_PATH = p
         con = sqlite3.connect(str(p), check_same_thread=False)
         try:
             con.execute("PRAGMA journal_mode=WAL")
@@ -111,10 +120,9 @@ def _ovh(base_url: str, model: str, messages: list[Message], temperature: float,
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
             headers={"Content-Type": "application/json", "User-Agent": USER_AGENT})
         # Режим мог измениться и во время ожидания свободного окна OVH.
-        if getattr(_CALL_INFO, "ovh_guard", None):
-            _CALL_INFO.ovh_guard()
+        before_send()
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with local_ai.open_request(req, timeout=timeout) as r:
                 data = json.load(r)
             break
         except urllib.error.HTTPError as e:
@@ -136,11 +144,19 @@ def _ovh(base_url: str, model: str, messages: list[Message], temperature: float,
 
 
 # --- вызовы провайдеров -----------------------------------------------------
+def _http_client(sdk):
+    client = getattr(sdk, "DefaultHttpxClient", None)
+    if client is None:  # ранние версии SDK принимали обычный клиент httpx
+        from httpx import Client as client
+    return client(follow_redirects=False)
+
+
 def _openai_like(base_url: str, api_key: str, model: str, messages: list[Message],
                  temperature: float, max_tokens: int, json_mode: bool,
                  extra_body: dict | None = None) -> str:
     """DeepSeek и OpenAI используют один и тот же протокол (openai SDK)."""
     try:
+        import openai
         from openai import OpenAI
     except Exception as e:  # pragma: no cover
         raise LLMError("Не установлен пакет openai (pip install openai)") from e
@@ -148,7 +164,7 @@ def _openai_like(base_url: str, api_key: str, model: str, messages: list[Message
     # на десятки минут без единого признака жизни (находка аудита)
     client = OpenAI(api_key=api_key, base_url=base_url or None,
                     timeout=float(os.environ.get("PMOOS_LLM_TIMEOUT", "180")),
-                    max_retries=1)
+                    max_retries=0, http_client=_http_client(openai))
     kwargs: dict[str, Any] = {
         "model": model, "messages": messages,
         "temperature": temperature, "max_tokens": max_tokens,
@@ -164,6 +180,7 @@ def _openai_like(base_url: str, api_key: str, model: str, messages: list[Message
         kwargs["response_format"] = {"type": "json_object"}
     if extra_body:
         kwargs["extra_body"] = extra_body
+    before_send()
     resp = client.chat.completions.create(**kwargs)
     out = resp.choices[0].message.content or ""
     if not out.strip():
@@ -202,15 +219,20 @@ def _anthropic(api_key: str, model: str, messages: list[Message],
         import anthropic
     except Exception as e:  # pragma: no cover
         raise LLMError("Не установлен пакет anthropic") from e
-    client = anthropic.Anthropic(api_key=api_key)
+    client = anthropic.Anthropic(api_key=api_key, max_retries=0,
+                                 http_client=_http_client(anthropic),
+                                 timeout=float(os.environ.get("PMOOS_LLM_TIMEOUT", "180")))
     sys_txt = "\n".join(m["content"] for m in messages if m["role"] == "system")
     conv = [{"role": m["role"], "content": m["content"]}
             for m in messages if m["role"] in ("user", "assistant")]
     if json_mode:
         sys_txt = (sys_txt + "\nОтвечай СТРОГО валидным JSON без пояснений.").strip()
-    resp = client.messages.create(model=model, system=sys_txt or None,
-                                  messages=conv, temperature=temperature,
-                                  max_tokens=max_tokens)
+    import inspect
+    options = {"system": sys_txt} if sys_txt else {}
+    if "temperature" in inspect.signature(client.messages.create).parameters:
+        options["temperature"] = temperature
+    before_send()
+    resp = client.messages.create(model=model, messages=conv, max_tokens=max_tokens, **options)
     return "".join(getattr(b, "text", "") for b in resp.content) or ""
 
 
@@ -225,7 +247,10 @@ def _ollama(base_url: str, model: str, messages: list[Message],
     }
     if json_mode:
         payload["format"] = "json"
-    r = requests.post(url, json=payload, timeout=600)
+    before_send()
+    r = requests.post(url, json=payload, timeout=600, allow_redirects=False)
+    if 300 <= r.status_code < 400:
+        raise LLMError("Ollama вернула перенаправление. Проверьте адрес модели.")
     r.raise_for_status()
     data = r.json()
     return (data.get("message") or {}).get("content", "") or ""
@@ -249,20 +274,13 @@ def _ollama_cloud(base_url: str, model: str, messages: list[Message],
             raise LLMError(_SIGNIN) from e
         if code != 404:
             raise
+    before_send()
     r = requests.post(base + "/api/pull", json={"model": model, "stream": False},
-                      timeout=120)
+                      timeout=120, allow_redirects=False)
     if r.status_code in (401, 403):
         raise LLMError(_SIGNIN)
     r.raise_for_status()
     return _ollama(base, model, messages, temperature, max_tokens, json_mode)
-
-
-# DeepSeek переименовал модели (июль 2026): API принимает ТОЛЬКО
-# deepseek-v4-pro / deepseek-v4-flash. Старые имена из конфига мапим тихо —
-# иначе каждый запрос падал бы 400 invalid_request_error («поиск ответов
-# висит»), а непрограммисту не понять почему.
-_DEEPSEEK_RENAMES = {"deepseek-chat": "deepseek-v4-flash",
-                     "deepseek-reasoner": "deepseek-v4-pro"}
 
 
 # --- публичный API ----------------------------------------------------------
@@ -275,14 +293,9 @@ def _chat_once(cfg: Config, messages: list[Message], *, provider: str, role: str
     private = local_only(cfg)
     if private and (provider != "ollama" or not local_name(model)):
         raise LLMError("Разрешён только локальный ИИ. Выберите модель Ollama в Сервисе.")
-    from .local_ai import provider_allowed
     if not provider_allowed(cfg, provider, model):
         raise LLMError("Модель исключена текущим режимом обработки. Выберите другую в Сервисе.")
-    if provider == "deepseek" and model in _DEEPSEEK_RENAMES:
-        new_model = _DEEPSEEK_RENAMES[model]
-        print(f"[ai] DeepSeek переименовал модели: {model} → {new_model} "
-              f"(обновите выбор в настройках ИИ)", flush=True)
-        model = new_model
+    model = local_ai.canonical_model(provider, model)
     want_json = json_mode       # просили JSON, даже если провайдер без json-режима
     json_mode = json_mode and cfg.supports_json_mode(provider)
     if not model:
@@ -293,13 +306,6 @@ def _chat_once(cfg: Config, messages: list[Message], *, provider: str, role: str
             f"Нет ключа API для провайдера '{provider}'. "
             f"Задайте переменную окружения ({envs}) в .env или в настройках ИИ."
         )
-
-    key = _cache_key(provider, model, messages, t=temperature, mt=max_tokens, j=json_mode)
-    _CALL_INFO.info = {"provider": provider, "model": model}   # v0.62, D-16: кто отвечает на самом деле
-    if use_cache:
-        cached = _cache_get(key)
-        if cached is not None:
-            return cached
 
     from .local_ai import check_current_policy
     try:
@@ -321,32 +327,37 @@ def _chat_once(cfg: Config, messages: list[Message], *, provider: str, role: str
         if not base:
             raise LLMError("Cloudflare: не задан ID аккаунта (CLOUDFLARE_ACCOUNT_ID "
                            "или ключ вида «ID_аккаунта:токен»)")
-    if provider in ("deepseek", "openai", "kimi", "mistral", "gemini",
-                    "groq", "cerebras", "openrouter", "cohere", "zai", "cloudflare"):
-        # у GLM «размышления» включены по умолчанию — выключаем: 2,7 с вместо
-        # 11,4 с при том же качестве (замер в ЭКО.DOC 10.09.2026)
-        extra = {"thinking": {"type": "disabled"}} if provider == "zai" else None
-        out = _openai_like(base, api_key, model, messages, temperature, max_tokens,
-                           json_mode, extra_body=extra)
-    elif provider == "gemini_sdk_legacy":  # прежний путь через SDK — не используется
-        out = _gemini(api_key, model, messages, temperature, max_tokens, json_mode)
-    elif provider == "anthropic":
-        out = _anthropic(api_key, model, messages, temperature, max_tokens, json_mode)
-    elif provider == "ollama" and private:
-        from .local_ai import generate
-        out = generate(cfg, model, messages, temperature, max_tokens, json_mode)
-    elif provider == "ollama":
-        out = _ollama(base, model, messages, temperature, max_tokens, json_mode)
-    elif provider == "ollama_cloud":
-        out = _ollama_cloud(base, model, messages, temperature, max_tokens, json_mode)
-    elif provider == "ovh":
-        _CALL_INFO.ovh_guard = lambda: check_current_policy(cfg, provider, model)
-        try:
+    key = _cache_key(provider, model, messages, t=temperature, mt=max_tokens, j=json_mode,
+                     endpoint=base, local_only=private)
+    _CALL_INFO.info = {"provider": provider, "model": model}   # v0.62, D-16: кто отвечает на самом деле
+    if use_cache:
+        cached = _cache_get(key)
+        if cached is not None:
+            return cached
+
+    with model_access(cfg, provider, model):
+        if provider in ("deepseek", "openai", "kimi", "mistral", "gemini",
+                        "groq", "cerebras", "openrouter", "cohere", "zai", "cloudflare"):
+            # у GLM «размышления» включены по умолчанию — выключаем: 2,7 с вместо
+            # 11,4 с при том же качестве (замер в ЭКО.DOC 10.09.2026)
+            extra = {"thinking": {"type": "disabled"}} if provider == "zai" else None
+            out = _openai_like(base, api_key, model, messages, temperature, max_tokens,
+                               json_mode, extra_body=extra)
+        elif provider == "gemini_sdk_legacy":  # прежний путь через SDK — не используется
+            out = _gemini(api_key, model, messages, temperature, max_tokens, json_mode)
+        elif provider == "anthropic":
+            out = _anthropic(api_key, model, messages, temperature, max_tokens, json_mode)
+        elif provider == "ollama" and private:
+            from .local_ai import generate
+            out = generate(cfg, model, messages, temperature, max_tokens, json_mode)
+        elif provider == "ollama":
+            out = _ollama(base, model, messages, temperature, max_tokens, json_mode)
+        elif provider == "ollama_cloud":
+            out = _ollama_cloud(base, model, messages, temperature, max_tokens, json_mode)
+        elif provider == "ovh":
             out = _ovh(base or freellm.OVH_BASE, model, messages, temperature, max_tokens)
-        finally:
-            _CALL_INFO.ovh_guard = None
-    else:
-        raise LLMError(f"Неизвестный провайдер: {provider}")
+        else:
+            raise LLMError(f"Неизвестный провайдер: {provider}")
 
     if want_json and out:
         # Llama/Mistral/Gemini любят оборачивать JSON в ```json … ``` — снимаем
@@ -364,11 +375,8 @@ def chat(cfg: Config, messages: list[Message], *, module: str | None = None,
     """Главная точка вызова ИИ. Провайдер/модель определяются автоматически
     под модуль (model_for/resolve_provider), если не заданы явно.
 
-    Fallback-цепочка (v0.21): если основной провайдер упал (сеть/лимиты/API),
-    ОДИН повтор через резервный из ai.fallback_provider (пусто = выключено).
-    Модель резервного берётся его же настройкой той же роли. Явно заданный
-    аргументом provider тоже страхуется (fallback — не для случая «нет ключа
-    у самого fallback» и не когда fallback совпадает с основным)."""
+    При отказе используем разрешённые модели того же сервиса и резерв по
+    категориям. Для установленной вручную модели резерв действует разово."""
     from .local_ai import local_only
     provider = provider or cfg.resolve_provider(module)
     if local_only(cfg) and provider != "ollama":
@@ -394,106 +402,67 @@ def chat(cfg: Config, messages: list[Message], *, module: str | None = None,
     use_cache = cfg.get("ai.use_cache", True) if use_cache is None else use_cache
 
     _CALL_INFO.info = None
+    requested = model or cfg.model_for(provider, role)
+    blocked = not provider_allowed(cfg, provider, requested)
+    if blocked and (not auto_pick(cfg) or model or local_only(cfg)):
+        raise LLMError("Выбранная модель исключена режимом. Выберите доступную модель в Сервисе.")
     try:
+        if blocked:
+            raise LLMError("Основная модель исключена режимом обработки.")
         return _chat_once(cfg, messages, provider=provider, role=role, model=model,
                           temperature=temperature, max_tokens=max_tokens,
                           json_mode=json_mode, use_cache=use_cache)
     except Exception as e:  # noqa: BLE001
         if local_only(cfg):
             raise LLMError(f"Локальный ИИ не ответил. Облачный повтор отключён. {str(e)[:160]}") from e
-        # ЦЕПОЧКА ЗАПАСНЫХ (v0.34): раньше был ОДИН резервный из конфига — если
-        # у основного кончился лимит/умер ключ, все 75 ответов падали (реальный
-        # случай: 401 у DeepSeek → пустые ответы). Теперь идём по проверенным
-        # провайдерам в порядке ранжирования: локальные → бесплатные → платные.
-        chain: list[str] = []
-        fb = str(cfg.get("ai.fallback_provider", "") or "").strip()
-        from .local_ai import provider_allowed
-        if fb and provider_allowed(cfg, fb):
-            chain.append(fb)
-        try:
-            from .health import fallback_order
-            chain += fallback_order(cfg)
-        except Exception:  # noqa: BLE001
-            pass
-        seen = {provider}
-        first_err = e          # причина падения ОСНОВНОГО провайдера — важнее
-        last_err = e
-        # ПРОВЕРЕННАЯ МОДЕЛЬ ИЗ HEALTH (06.09.2026): у запасного провайдера в
-        # конфиге могла остаться устаревшая модель (openrouter: free-слаг снят →
-        # 404), хотя проверка знает рабочую (minimax). Пробуем свою модель роли,
-        # затем best_model из health — иначе вся цепочка «падала» впустую.
-        try:
-            from .health import read_health
-            _health = read_health() or {}
-        except Exception:  # noqa: BLE001
-            _health = {}
-
-        def _models_for(p: str) -> list[str | None]:
-            out: list[str | None] = [None] if p != provider else []
-            bm = str((_health.get(p) or {}).get("best_model") or "").strip()
-            if bm and bm != cfg.model_for(p, role) and bm != (model or ""):
-                out.append(bm)
-            if p == "ovh" and "лимит" in str(first_err).lower():
-                # Список получен с сервера при опросе. При квоте допустим один
-                # другой кандидат того же сервиса до перехода к резерву.
-                current = model or cfg.model_for(p, role)
-                known = (_health.get(p) or {}).get("models") or []
-                extra = next((name for name in known if name in freellm.OVH_MODELS
-                              and name != current and name not in out), "")
-                if extra and len(out) < 2:
-                    out.append(extra)
-            return out
-
-        for fbp in dict.fromkeys([provider] + list(chain)):
-            alts = _models_for(fbp)
-            if not alts or (fbp != provider and (
-                    fbp in seen or not (cfg.has_key(fbp) or fbp == "ollama"))):
+        from .health import backup_models
+        first_err = last_err = e
+        candidates = backup_models(cfg, role, primary=provider, requested=requested,
+                                   quota="лимит" in str(e).lower(), legacy=blocked)
+        for fbp, selected in candidates:
+            alt = selected if selected != cfg.model_for(fbp, role) else None
+            # v0.62, D-16: причина основного — его ошибка (раньше печаталась ошибка предыдущего запасного)
+            print(f"[ai] провайдер '{provider}' недоступен ({first_err}) — "
+                  f"повтор через '{fbp}'" + (f" ({alt})" if alt else "")
+                  + (f"; предыдущий запасной: {last_err}" if last_err is not first_err else ""), flush=True)
+            try:
+                # модель основного к резервному неприменима — берёт свою (role)
+                out = _chat_once(cfg, messages, provider=fbp, role=role, model=selected,
+                                 temperature=temperature, max_tokens=max_tokens,
+                                 json_mode=json_mode, use_cache=use_cache)
+            except Exception as e2:  # noqa: BLE001
+                last_err = e2
                 continue
-            seen.add(fbp)
-            for alt in alts:
-                if not provider_allowed(cfg, fbp, alt or cfg.model_for(fbp, role)):
-                    continue
-                # v0.62, D-16: причина основного — его ошибка (раньше печаталась ошибка предыдущего запасного)
-                print(f"[ai] провайдер '{provider}' недоступен ({first_err}) — "
-                      f"повтор через '{fbp}'" + (f" ({alt})" if alt else "")
-                      + (f"; предыдущий запасной: {last_err}" if last_err is not first_err else ""), flush=True)
+            if fbp == provider and alt and not model and auto_pick(cfg):
+                # проверенная модель сработала у ОСНОВНОГО провайдера —
+                # запоминаем в конфиге, чтобы не ловить 404 на каждом вызове
                 try:
-                    # модель основного к резервному неприменима — берёт свою (role)
-                    out = _chat_once(cfg, messages, provider=fbp, role=role, model=alt,
-                                     temperature=temperature, max_tokens=max_tokens,
-                                     json_mode=json_mode, use_cache=use_cache)
-                except Exception as e2:  # noqa: BLE001
-                    last_err = e2
-                    continue
-                if fbp == provider and alt and not model:
-                    # проверенная модель сработала у ОСНОВНОГО провайдера —
-                    # запоминаем в конфиге, чтобы не ловить 404 на каждом вызове
-                    try:
-                        _key = f"ai.providers.{provider}.{role}"
-                        _old = cfg.get(_key)
-                        cfg.set(_key, alt)
-                        # v0.63, D-16: в файл — поверх СВЕЖЕГО config.yaml и только если эту модель не сменили в
-                        # СЕРВИСЕ. Раньше фоновый процесс записывал всю свою копию настроек часовой давности и молча
-                        # затирал то, что пользователь изменил за время работы (раздел, провайдер, модели)
-                        from ..config import load_config as _load_config
-                        _fresh = _load_config()
-                        # круг 2 (R-D63-03): файл в этот миг не прочитался — в _fresh настройки по умолчанию; не
-                        # записывать (save() сам откажет), находка останется в памяти этого процесса
-                        if _fresh.unread:
-                            print(f"[ai] модель роли {role} у '{provider}': {alt} — в config.yaml не записана "
-                                  f"(файл сейчас не читается: {_fresh.unread})", flush=True)
-                        elif _fresh.get(_key) == _old:
-                            _fresh.set(_key, alt)
-                            _fresh.save()
-                            print(f"[ai] модель роли {role} у '{provider}' обновлена: {alt}",
-                                  flush=True)
-                    except Exception as _e:  # noqa: BLE001
-                        print(f"[ai] модель роли {role} у '{provider}': {alt} — в config.yaml не записана ({_e})",
+                    _key = f"ai.providers.{provider}.{role}"
+                    _old = cfg.get(_key)
+                    cfg.set(_key, alt)
+                    # v0.63, D-16: в файл — поверх СВЕЖЕГО config.yaml и только если эту модель не сменили в
+                    # СЕРВИСЕ. Раньше фоновый процесс записывал всю свою копию настроек часовой давности и молча
+                    # затирал то, что пользователь изменил за время работы (раздел, провайдер, модели)
+                    from ..config import load_config as _load_config
+                    _fresh = _load_config()
+                    # круг 2 (R-D63-03): файл в этот миг не прочитался — в _fresh настройки по умолчанию; не
+                    # записывать (save() сам откажет), находка останется в памяти этого процесса
+                    if _fresh.unread:
+                        print(f"[ai] модель роли {role} у '{provider}': {alt} — в config.yaml не записана "
+                              f"(файл сейчас не читается: {_fresh.unread})", flush=True)
+                    elif (_fresh.get(_key) == _old and auto_pick(_fresh)
+                          and provider_allowed(_fresh, provider, alt)):
+                        _fresh.set(_key, alt)
+                        _fresh.save()
+                        print(f"[ai] модель роли {role} у '{provider}' обновлена: {alt}",
                               flush=True)
-                # v0.62, D-16: ответил запасной — это видно в ответе (ai_model, ai_fallback)
-                _CALL_INFO.info = dict(last_call_info(), fallback=True, primary=provider,
-                                       reason=str(first_err)[:200])
-                return out
+                except Exception as _e:  # noqa: BLE001
+                    print(f"[ai] модель роли {role} у '{provider}': {alt} — в config.yaml не записана ({_e})",
+                          flush=True)
+            # v0.62, D-16: ответил запасной — это видно в ответе (ai_model, ai_fallback)
+            _CALL_INFO.info = dict(last_call_info(), fallback=True, primary=provider,
+                                   reason=str(first_err)[:200])
+            return out
         # в сообщении СНАЧАЛА причина основного провайдера (аудит: раньше
         # пользователь видел только ошибку последнего запасного)
         raise LLMError(f"{provider}: {first_err} | последний запасной: {last_err}")

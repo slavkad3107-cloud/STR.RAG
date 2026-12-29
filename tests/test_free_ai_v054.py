@@ -29,9 +29,11 @@ def test_health_requests_carry_own_user_agent(monkeypatch):
 
     def fake(req, timeout=None):
         seen.append(req.get_header("User-agent"))
+        if req.get_method() == "POST":
+            return _Resp(b'{"choices":[{"message":{"content":"OK"}}]}')
         return _Resp(b'{"data": [{"id": "openai/gpt-oss-120b"}]}')
 
-    monkeypatch.setattr(health.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(health.local_ai, "open_request", fake)
     health._get_json("https://api.groq.com/openai/v1/models", {"Authorization": "Bearer x"})
     ok, _ = health._try_generate("groq", "https://api.groq.com/openai/v1", "k",
                                  "openai/gpt-oss-120b")
@@ -168,7 +170,8 @@ def test_ollama_cloud_pulls_missing_model_then_retries(monkeypatch):
         def json(self):
             return self._d
 
-    def fake_post(url, json=None, timeout=None):
+    def fake_post(url, json=None, timeout=None, allow_redirects=True):
+        assert allow_redirects is False
         calls.append(url.rsplit("/", 1)[-1])
         if url.endswith("/api/chat") and calls.count("chat") == 1:
             return R(404)

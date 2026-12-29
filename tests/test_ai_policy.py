@@ -64,9 +64,9 @@ def test_switch_requires_consent_and_no_paid_fallback(monkeypatch):
     assert not local_ai.provider_allowed(c,"deepseek")
     assert not local_ai.provider_allowed(c,"openrouter","model:paid")
     assert local_ai.provider_allowed(c,"openrouter","model:free")
-    h={p:dict(ok=True,best_model="A") for p in ["ollama","ovh","deepseek"]}
+    h={p:dict(ok=True,best_model="gpt-oss-120b") for p in ["ollama","ovh","deepseek"]}
     assert health.fallback_order(c,h) == ["ovh","ollama"]
-    assert health.auto_select(c,h,force=True)==("ovh","A")
+    assert health.auto_select(c,h,force=True)==("ovh","gpt-oss-120b")
     with pytest.raises(ValueError):
         server.api_ai_select({}, {"mode":"manual","provider":"deepseek"})
 
@@ -80,7 +80,7 @@ def test_old_worker_obeys_new_mode(monkeypatch):
     c.save()
     monkeypatch.setattr(ai,"_ovh",lambda *a:pytest.fail("external request"))
     with pytest.raises(ai.LLMError,match="режим"):
-        ai._chat_once(old,[],provider="ovh",role="answer",model="A",
+        ai._chat_once(old,[],provider="ovh",role="answer",model="gpt-oss-120b",
                       temperature=0,max_tokens=5,json_mode=False,use_cache=False)
 
 
@@ -111,7 +111,7 @@ def test_pin_toggle_cannot_enable_cloud():
 def test_instruction_survives_provider_change():
     c=load_config()
     c.set("ai.modules.module4", {"provider":"unused","instruction":"Нужна таблица"})
-    health.auto_select(c, {"ovh":dict(ok=True,best_model="A")}, force=True)
+    health.auto_select(c, {"ovh":dict(ok=True,best_model="gpt-oss-120b")}, force=True)
     assert load_config().get("ai.modules.module4") == {"instruction":"Нужна таблица"}
 
 
@@ -125,9 +125,9 @@ def test_gate_rechecks_policy(monkeypatch):
         cfg.save()
         return True
     monkeypatch.setattr(ai.freellm,"ovh_gate",change)
-    monkeypatch.setattr("urllib.request.urlopen",lambda *a,**kw:pytest.fail("remote"))
+    monkeypatch.setattr("pmoos.core.local_ai.open_request",lambda *a,**kw:pytest.fail("remote"))
     with pytest.raises(ValueError,match="режим"):
-        ai._chat_once(c,[],provider="ovh",role="answer",model="A",
+        ai._chat_once(c,[],provider="ovh",role="answer",model="gpt-oss-120b",
                       temperature=0,max_tokens=5,json_mode=False,use_cache=False)
 
 

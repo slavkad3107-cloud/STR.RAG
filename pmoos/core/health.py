@@ -12,11 +12,9 @@
   • auto_select() ставит лучшего рабочего провайдера/модель в конфиг.
 
 Ранжирование (tier, меньше = раньше):
-  0 — ollama: локально, бесплатно, приватно;
-  1 — cerebras / groq: бесплатные и очень быстрые;
-  2 — gemini / openrouter / cohere / mistral: бесплатные с лимитами;
-  3 — deepseek: платный, но дешёвый и проверенный на этом домене;
-  4 — openai / anthropic: платные дорогие — только если больше нечем.
+  0 — облачные модели из списка бесплатных;
+  0.5 и 1 — локальные Ollama;
+  2 — DeepSeek, 3 — прочие с возможной оплатой. Только с разрешения.
 """
 from __future__ import annotations
 
@@ -31,6 +29,8 @@ from typing import Any
 
 from .. import __version__
 from ..paths import data_root
+from . import local_ai
+from .local_ai import before_send, model_access, provider_allowed, free_model
 from . import freellm   # общий с ЭКО.DOC справочник бесплатных ИИ (v0.60)
 
 # Groq и Cerebras стоят за Cloudflare, который отбивает подпись urllib по
@@ -45,7 +45,7 @@ USER_AGENT = f"StroyRAG/{__version__}"
 # mistral-large отвечает на замечание экспертизы заметно лучше локальной 7B.
 TIERS: dict[str, int] = {
     "mistral": 0, "cohere": 0, "gemini": 0, "openrouter": 0,
-    "cerebras": 0, "groq": 0,
+    "cerebras": 3, "groq": 0,
     # v0.54: облако ollama.com через локальную Ollama, Z.ai GLM, Cloudflare
     # Workers AI — тоже бесплатные облачные
     "ollama_cloud": 0, "zai": 0, "cloudflare": 0,
@@ -59,10 +59,7 @@ TIERS: dict[str, int] = {
 TIER_RU = {0: "большой бесплатный", 1: "локальный (бесплатно)",
            2: "платный (дешёвый)", 3: "платный дорогой"}
 
-# Локальная модель идёт ПЕРВОЙ только если она достаточно крупная: qwen2.5:7b
-# на замечаниях госэкспертизы заметно слабее облачных 70B+/flash-моделей, а
-# ответы эксперта важнее экономии. Мелкая локальная остаётся в цепочке, но
-# ПОСЛЕ бесплатных облачных (tier 2.5).
+# Оба размера локальной модели идут после бесплатного облака и до платных.
 MIN_LOCAL_B = 13.0
 
 # Качество внутри одного tier (меньше = лучше): латентность — плохой критерий,
@@ -183,13 +180,14 @@ def explain_http(code: int, body: str, headers: Any = None, provider: str = "") 
 
 def _get_json(url: str, headers: dict[str, str], timeout: float = 12.0) -> Any:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **headers})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    before_send()
+    with local_ai.open_request(req, timeout=timeout) as r:
         return json.load(r)
 
 
 def _try_generate(provider: str, base: str, api_key: str, model: str,
                   timeout: float = 12.0, _retry: bool = True) -> tuple[bool, str]:
-    """РЕАЛЬНАЯ мини-генерация (1-5 токенов): единственная честная проверка.
+    """РЕАЛЬНАЯ мини-генерация с проверкой текста: единственная честная проверка.
 
     Список моделей врёт: реальный случай — gemini-2.5-flash есть в /models, но
     отдаёт 404 «no longer available to new users», а gemini-2.0-flash — 429
@@ -214,8 +212,9 @@ def _try_generate(provider: str, base: str, api_key: str, model: str,
             # на модель — ждём место в окне, но недолго
             if not freellm.ovh_gate(model, max_wait=20):
                 return False, "лимит или квота исчерпана (OVH: 2 запроса в минуту на модель)"
-            body = json.dumps({"model": model, "max_tokens": 5,
-                               "messages": [{"role": "user", "content": "ок"}]}).encode()
+            body = json.dumps({"model": model, "max_tokens": freellm.OVH_MIN_MAX_TOKENS,
+                               **freellm.ovh_payload_extra(model),
+                               "messages": [{"role": "user", "content": "Ответь одним словом ОК"}]}).encode()
             req = urllib.request.Request(
                 f"{base.rstrip('/')}/chat/completions", data=body,
                 headers={"Content-Type": "application/json"})
@@ -227,8 +226,20 @@ def _try_generate(provider: str, base: str, api_key: str, model: str,
                 headers={"Authorization": f"Bearer {api_key}",
                          "Content-Type": "application/json"})
         req.add_header("User-Agent", USER_AGENT)
-        with urllib.request.urlopen(req, timeout=timeout):
-            return True, ""
+        before_send()
+        with local_ai.open_request(req, timeout=timeout) as response:
+            payload = json.load(response)
+        if not isinstance(payload, dict) or payload.get("error"):
+            return False, "провайдер вернул ошибку вместо результата"
+        if provider == "anthropic":
+            text = "".join(str(b.get("text") or "") for b in payload.get("content") or [] if isinstance(b, dict))
+        elif provider in ("ollama", "ollama_cloud"):
+            text = (payload.get("message") or {}).get("content")
+        else:
+            text = ((payload.get("choices") or [{}])[0].get("message") or {}).get("content")
+        if not isinstance(text, str) or not text.strip():
+            return False, "пробный ответ не содержит текста"
+        return True, ""
     except urllib.error.HTTPError as e:
         try:  # тело ответа объясняет причину точнее кода (баланс, квота, регион)
             body = e.read()[:400].decode("utf-8", "replace")
@@ -241,7 +252,8 @@ def _try_generate(provider: str, base: str, api_key: str, model: str,
                     f"{base.rstrip('/')}/api/pull",
                     data=json.dumps({"model": model, "stream": False}).encode(),
                     headers={"Content-Type": "application/json", "User-Agent": USER_AGENT})
-                with urllib.request.urlopen(pull, timeout=60):
+                before_send()
+                with local_ai.open_request(pull, timeout=60):
                     pass
             except Exception as pe:  # noqa: BLE001
                 code = getattr(pe, "code", 0)
@@ -427,7 +439,9 @@ def read_health(max_age_h: float = 0.0) -> dict:
                 return {}
         except OSError:
             return {}
-    return data
+    if not isinstance(data, dict):
+        return {}
+    return {p: r for p, r in data.items() if isinstance(r, dict)}
 
 
 _PROBE_LOCK = __import__("threading").Lock()
@@ -457,15 +471,20 @@ def probe_all_async(cfg, providers: list[str] | None = None) -> bool:
 
 def probe_all(cfg, providers: list[str] | None = None) -> dict:
     """Опросить всех параллельно. Возвращает {провайдер: результат} + сохраняет."""
-    from ..config import ENV_KEYS  # локальный импорт: избегаем цикла
     import os
-    from .local_ai import provider_allowed
-    provs = [p for p in (providers or list(TIERS)) if provider_allowed(cfg, p)]
+    provs = [p for p in (TIERS if providers is None else providers) if provider_allowed(cfg, p)]
     hosts = [h for h in (os.environ.get("OLLAMA_HOSTS")
                          or os.environ.get("OLLAMA_HOST")
                          or "http://localhost:11434").split(",") if h.strip()]
 
     def one(p: str) -> tuple[str, dict]:
+        try:
+            with model_access(cfg, p):
+                return run_probe(p)
+        except ValueError as exc:
+            return p, {"ok": False, "error": str(exc), "best_model": ""}
+
+    def run_probe(p: str) -> tuple[str, dict]:
         key = ""
         try:
             key = cfg.api_key(p) or ""
@@ -477,6 +496,7 @@ def probe_all(cfg, providers: list[str] | None = None) -> dict:
         except Exception:  # noqa: BLE001
             base = ""
         res = probe_provider(p, key, base, hosts)
+        res["models"] = [m for m in res.get("models") or [] if m and provider_allowed(cfg, p, m)]
         res["tier"] = TIERS.get(p, 9)
         res["checked_at"] = datetime.now().isoformat(timespec="seconds")
         res["best_model"] = ""
@@ -490,6 +510,7 @@ def probe_all(cfg, providers: list[str] | None = None) -> dict:
             cands = rank_models(p, res.get("models") or [], top=4)
             bad = ""
             for cand in cands:
+                before_send()
                 ok_m, why = freellm.ollama_model_ok(host, cand)
                 if ok_m:
                     res["best_model"] = cand
@@ -513,9 +534,8 @@ def probe_all(cfg, providers: list[str] | None = None) -> dict:
             # top=2: каждый лишний кандидат — ещё один таймаут в бюджете старта
             for cand in rank_models(p, res.get("models") or [],
                                     top=3 if p in ("gemini", "openrouter") else 2):
-                if not provider_allowed(cfg, p, cand):
-                    continue
-                ok_gen, err = _try_generate(p, gen_base or "", gen_key, cand)
+                with model_access(cfg, p, cand):
+                    ok_gen, err = _try_generate(p, gen_base or "", gen_key, cand)
                 if ok_gen:
                     res["best_model"] = cand
                     break
@@ -550,9 +570,19 @@ def effective_tier(provider: str, res: dict) -> float:
     Берём tier из ТЕКУЩЕЙ таблицы, а не из кэша: после смены приоритетов
     старый provider_health.json давал перевёрнутый порядок."""
     tier = float(TIERS.get(provider, res.get("tier", 9)))
+    if tier == 0 and not free_model(provider, res.get("best_model")):
+        return 3.0
     if provider == "ollama" and _model_size_b(res.get("best_model", "")) >= MIN_LOCAL_B:
         return 0.5      # сразу после облачных бесплатных
     return tier
+
+
+def model_label(provider, model):
+    if provider == "ollama":
+        return "Ollama"
+    if free_model(provider, model):
+        return "из бесплатного списка"
+    return "возможна оплата" if model else "модель не выбрана"
 
 
 def rank_working(health: dict) -> list[tuple[str, dict]]:
@@ -573,17 +603,13 @@ def auto_select(cfg, health: dict | None = None, *, force: bool = False) -> tupl
       • меняем только answer/review (extract/expand — лишь если пусты);
       • переопределение модуля снимаем ТОЛЬКО если его провайдер не работает.
     force=True — явное действие пользователя (кнопка «Выбрать лучший»)."""
-    health = health or read_health() or probe_all(cfg)
-    from .local_ai import local_only, local_name
-    if local_only(cfg):
-        rec = health.get("ollama") or {}
-        health = {"ollama": rec} if local_name(rec.get("best_model", "")) else {}
-    from .local_ai import provider_allowed
-    ranked = [(p, r) for p, r in rank_working(health) if provider_allowed(cfg, p, r.get("best_model", ""))]
+    if health is None:
+        health = read_health() or probe_all(cfg)
+    ranked = allowed_working(cfg, health)
     if not ranked:
         return "", ""
     cur = cfg.default_provider()
-    cur_ok = bool((health.get(cur) or {}).get("ok"))
+    cur_ok = (cur in dict(ranked) and provider_allowed(cfg, cur, cfg.model_for(cur)))
     provider, res = ranked[0]
     model = res.get("best_model", "")
 
@@ -606,7 +632,7 @@ def auto_select(cfg, health: dict | None = None, *, force: bool = False) -> tupl
 
     if cur_ok and not force:
         # текущий жив — остальное не трогаем (уважаем выбор пользователя)
-        return cur, cfg.model_for(cur, "answer") or model
+        return cur, cfg.model_for(cur, "answer") or health[cur]["best_model"]
     cfg.set("ai.default_provider", provider)
     for role in ("answer", "review"):
         cfg.set(f"ai.providers.{provider}.{role}", model)
@@ -614,7 +640,7 @@ def auto_select(cfg, health: dict | None = None, *, force: bool = False) -> tupl
         # force (кнопка «Выбрать лучшую») — ставим проверенную модель и сюда:
         # снятый провайдером слаг во вспомогательной роли давал 404 на каждом
         # расширении запроса (07.09.2026, openrouter qwen3-32b:free)
-        if force or not cfg.model_for(provider, role):
+        if force or not cfg.model_for(provider, role) or not provider_allowed(cfg, provider, cfg.model_for(provider, role)):
             cfg.set(f"ai.providers.{provider}.{role}", model)
     if provider == "ollama":  # генерация должна идти на ТОТ ЖЕ адрес, где нашли
         host = res.get("host")
@@ -624,10 +650,48 @@ def auto_select(cfg, health: dict | None = None, *, force: bool = False) -> tupl
     return provider, model
 
 
+def allowed_working(cfg, health):
+    return rank_working({p: r for p, r in health.items() if isinstance(r, dict)
+                         and provider_allowed(cfg, p, r.get("best_model", ""))})
+
+
 def fallback_order(cfg, health: dict | None = None) -> list[str]:
     """Порядок запасных провайдеров для ai_providers.fallback."""
     from .local_ai import local_only
     if local_only(cfg):
         return []
-    from .local_ai import provider_allowed
-    return [p for p, r in rank_working(health or read_health()) if provider_allowed(cfg, p, r.get("best_model", ""))]
+    return [p for p, r in allowed_working(cfg, read_health() if health is None else health)]
+
+
+def backup_models(cfg, role, *, primary="", requested="", quota=False, legacy=False):
+    """Единый порядок пар для ответа, старого профиля и пустого подраздела."""
+    from .local_ai import local_only
+    if local_only(cfg):
+        return []
+    h = read_health()
+    fb = str(cfg.get("ai.fallback_provider", "") or "").strip()
+    requested = local_ai.canonical_model(primary, requested)
+    order = [primary, fb] + [p for p, r in allowed_working(cfg, h)]
+    candidates = []
+    for p in dict.fromkeys(order):
+        if not p or not provider_allowed(cfg, p) or not cfg.has_key(p):
+            continue
+        configured = cfg.model_for(p, role)
+        best = (h.get(p) or {}).get("best_model")
+        options = [configured, best] if p != primary else [best]
+        if quota and p == "ovh":
+            current = requested if p == primary else configured
+            models = (h.get(p) or {}).get("models") or []
+            options.append(next((m for m in models if m in freellm.OVH_MODELS
+                                 and m != current and m != best), ""))
+        for model in options:
+            model = local_ai.canonical_model(p, model)
+            if not model or (p == primary and model == requested):
+                continue
+            if (p, model) not in candidates and provider_allowed(cfg, p, model):
+                candidates.append((p, model))
+    if legacy and not candidates:
+        model = cfg.model_for("ovh", role)
+        if model and provider_allowed(cfg, "ovh", model):
+            candidates.append(("ovh", model))
+    return sorted(candidates, key=lambda pair: effective_tier(pair[0], {"best_model": pair[1]}))

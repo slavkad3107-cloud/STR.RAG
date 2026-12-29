@@ -43,7 +43,7 @@ def _env(monkeypatch, project: str, remarks: list):
     monkeypatch.setattr(B, "load_remarks", lambda path, cfg=None: list(remarks))
     cfg = load_config()
     cfg.set("ai.default_provider", "groq")
-    cfg.set("ai.providers.groq.answer", "model-x")
+    cfg.set("ai.providers.groq.answer", "qwen/qwen3.8-27b")
     cfg.set("ai.fallback_provider", "")
     cfg.set("memory.enabled", False)
     cfg.set("retrieval.use_query_expansion", False)
@@ -96,10 +96,10 @@ def test_d16_refill_path_records_model_and_names_answers_without_ai(monkeypatch)
     by = {str(a["number"]): a for a in out["answers"]}
     assert by["1"]["answer"] == "Принятый ответ." and by["1"]["status"] == "accepted" and "ai_model" not in by["1"]
     assert by["2"]["answer"].startswith("Численность — 45") and not by["2"].get("needs_ai")
-    assert by["2"]["ai_model"] == "groq · model-x"                    # модель записана и в пути дозаполнения
+    assert by["2"]["ai_model"] == "groq · qwen/qwen3.8-27b"                    # модель записана и в пути дозаполнения
     assert seen["2"] == 2
     assert by["3"].get("needs_ai") is True
-    assert out["provenance"]["answer_models"].get("groq · model-x", 0) >= 1
+    assert out["provenance"]["answer_models"].get("groq · qwen/qwen3.8-27b", 0) >= 1
     st = B.read_answers_state("Д16доз")
     assert st["status"] == "done" and st["message"].startswith("Готово: 3 ответов.")
     assert "без ответа ИИ: 1" in st["message"] and "Дозаполнить" in st["message"]   # раньше — просто «Готово: 3 ответов.»
@@ -107,7 +107,7 @@ def test_d16_refill_path_records_model_and_names_answers_without_ai(monkeypatch)
     monkeypatch.setattr(AI, "_openai_like", lambda *a, **k: _answer_json("Режим работы — односменный."))
     out2 = B.run_block1("Д16доз", cfg, remarks_path=rp, object_type="линейный")
     by2 = {str(a["number"]): a for a in out2["answers"]}
-    assert by2["3"]["ai_model"] == "groq · model-x" and not by2["3"].get("needs_ai")
+    assert by2["3"]["ai_model"] == "groq · qwen/qwen3.8-27b" and not by2["3"].get("needs_ai")
     assert by2["2"]["answer"] == by["2"]["answer"]                    # готовый ответ не переспрашивается
     assert B.read_answers_state("Д16доз")["message"] == "Готово: 3 ответов."
 
@@ -165,18 +165,18 @@ def test_d16_background_model_update_keeps_settings_changed_meanwhile(monkeypatc
     monkeypatch.setenv("GROQ_API_KEY", "FAKE-NOT-REAL")
     base = load_config()
     base.set("target_section", "OOS")
-    base.set("ai.providers.groq.answer", "osnovnaya-model")
+    base.set("ai.providers.groq.answer", "openai/gpt-oss-120b")
     base.set("ai.fallback_provider", "")
     base.save()
     cfg = load_config()                              # копия фонового процесса
     user = load_config()                             # пользователь в СЕРВИСЕ сменил раздел, пока процесс работал
     user.set("target_section", "IEI")
     user.save()
-    monkeypatch.setattr(H, "read_health", lambda: {"groq": {"best_model": "zapasnaya-model"}})
+    monkeypatch.setattr(H, "read_health", lambda: {"groq": {"best_model": "openai/gpt-oss-20b"}})
     monkeypatch.setattr(H, "fallback_order", lambda cfg: [])
 
     def fake(base_url, key, model, *a, **k):
-        if model == "osnovnaya-model":
+        if model == "openai/gpt-oss-120b":
             raise AI.LLMError("404 model not found")
         return '{"answer": "ok"}'
     monkeypatch.setattr(AI, "_openai_like", fake)
@@ -184,14 +184,14 @@ def test_d16_background_model_update_keeps_settings_changed_meanwhile(monkeypatc
                   use_cache=False)
     disk = load_config()
     assert disk.get("target_section") == "IEI"                        # на v0.62: снова «OOS»
-    assert disk.get("ai.providers.groq.answer") == "zapasnaya-model"  # сама находка записана
-    assert cfg.get("ai.providers.groq.answer") == "zapasnaya-model"
+    assert disk.get("ai.providers.groq.answer") == "openai/gpt-oss-20b"  # сама находка записана
+    assert cfg.get("ai.providers.groq.answer") == "openai/gpt-oss-20b"
     # модель этой роли за это время сменил сам пользователь — его выбор не затирается
     user = load_config()
     user.set("ai.providers.groq.answer", "vybor-polzovatelya")
     user.save()
     cfg2 = load_config()
-    cfg2.set("ai.providers.groq.answer", "osnovnaya-model")           # копия процесса — ещё со старой моделью
+    cfg2.set("ai.providers.groq.answer", "openai/gpt-oss-120b")           # копия процесса — ещё со старой моделью
     AI.batch_chat(cfg2, [[{"role": "user", "content": "вопрос 2"}]], provider="groq", role="answer", json_mode=True,
                   use_cache=False)
     assert load_config().get("ai.providers.groq.answer") == "vybor-polzovatelya"

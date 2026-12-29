@@ -93,7 +93,8 @@ ENV_KEYS: dict[str, tuple[str, ...]] = {
 #   answer/review — максимальное качество (главное требование пользователя),
 #   extract/expand — дешёвые/быстрые операции (парсинг, классификация, перефраз).
 DEFAULT_AI: dict[str, Any] = {
-    "default_provider": "deepseek",
+    "default_provider": "ovh",
+    "allow_paid": False,
     "providers": {
         "deepseek": {
             "base_url": "https://api.deepseek.com",
@@ -190,8 +191,8 @@ DEFAULT_AI: dict[str, Any] = {
             "base_url": "https://api.cohere.ai/compatibility/v1",
             "answer": "command-a-03-2025",
             "review": "command-a-03-2025",
-            "extract": "command-r7b-12-2024",
-            "expand": "command-r7b-12-2024",
+            "extract": "command-a-03-2025",
+            "expand": "command-a-03-2025",
             "supports_json_mode": True,
         },
         # ── v0.54: ещё бесплатные облачные ──
@@ -379,9 +380,12 @@ class Config:
     # --- ИИ: маршрутизация провайдер/модель --------------------------------
     def default_provider(self) -> str:
         from .core.local_ai import local_only
-        return "ollama" if local_only(self) else self.get("ai.default_provider", "deepseek")
+        return "ollama" if local_only(self) else self.get("ai.default_provider", "ovh")
 
     def resolve_provider(self, module: str | None = None) -> str:
+        from .core.local_ai import local_only
+        if local_only(self):
+            return "ollama"
         # ТЗ 31.07: «использовать 1 модель во всех местах, а то путаница и
         # зависалово» — по умолчанию модульные переопределения игнорируются.
         # Отключить единый режим: ai.single_model: false в config.yaml.

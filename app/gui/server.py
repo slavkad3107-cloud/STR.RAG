@@ -141,9 +141,23 @@ def _ot(project: str) -> str:
 # ─────────────────────────── API-обработчики ────────────────────────────────
 def _ai_mode(cfg):
     import os
-    from pmoos.core.local_ai import local_only
-    return {"local_only": local_only(cfg), "allow_paid": cfg.get("ai.allow_paid", True) is not False,
+    from pmoos.core.local_ai import local_only, paid_allowed
+    return {"local_only": local_only(cfg), "allow_paid": paid_allowed(cfg),
             "locked": os.getenv("STRRAG_LOCAL_ONLY") == "1" or bool(getattr(cfg, "unread", ""))}
+
+
+def _expect_mode(cfg, body):
+    if "expected_mode" in body and body["expected_mode"] != _ai_mode(cfg):
+        raise ValueError("Режим обработки изменился в другом окне. Сверьте его в Сервисе.")
+
+
+def _model_label(cfg):
+    from pmoos.core.local_ai import provider_allowed
+    p = cfg.default_provider()
+    model = cfg.model_for(p)
+    if not model or not provider_allowed(cfg, p, model):
+        return "Выберите доступную модель в Сервисе"
+    return f"{p} · {model}"
 
 
 def _readiness():
@@ -222,7 +236,6 @@ def api_meta(q, body):
     from pmoos.projects import list_projects
     from pmoos.ingest.sections import target_sections
     cfg = _cfg()
-    prov = cfg.default_provider()
     return {
         "version": VERSION,
         "profile_id": _profile_id(),
@@ -233,7 +246,7 @@ def api_meta(q, body):
         "targets": [{"code": t["code"], "label": f"{t['short']} — {t['name']}"}
                     for t in target_sections()],
         "target": str(cfg.get("target_section", "OOS") or "OOS"),
-        "model": f"{prov} · {cfg.model_for(prov, 'answer') or '—'}",
+        "model": _model_label(cfg),
     }
 
 
@@ -258,10 +271,9 @@ def api_info(q, body):
     # текущая единая модель — свежая при каждом обновлении шапки (health может
     # автоматически переключить провайдера при исчерпанном лимите)
     cfg = _cfg()
-    prov = cfg.default_provider()
     return {"organization": org, "object_type": ot, "header_revision": header_revision,
             "uploads": list_uploads(p), "remarks": remarks,
-            "model": f"{prov} · {cfg.model_for(prov, 'answer') or '—'}"}
+            "model": _model_label(cfg)}
 
 
 def api_org(q, body):
@@ -2975,12 +2987,13 @@ def api_version_set(q, body):
 
 # ───────────── СЕРВИС: модели ИИ (как в ЭКО.DOC) ─────────────
 def api_ai_options(q, body):
-    from pmoos.core.health import read_health, rank_working, rank_models, TIERS, TIER_RU
-    from pmoos.config import ENV_KEYS
+    from pmoos.core.health import read_health, rank_working, rank_models, TIERS, model_label
+    from pmoos.core.local_ai import auto_pick, provider_allowed
     cfg = _cfg()
     h = read_health()
     cur = cfg.default_provider()
-    from pmoos.core.local_ai import provider_allowed
+    model = cfg.model_for(cur)
+    blocked = not model or not provider_allowed(cfg, cur, model)
     h = {p: r for p, r in h.items() if provider_allowed(cfg, p, r.get("best_model", ""))}
     provs = []
     for p in TIERS:
@@ -2988,20 +3001,23 @@ def api_ai_options(q, body):
             continue
         r = h.get(p) or {}
         models = [m for m in r.get("models") or [] if provider_allowed(cfg, p, m)]
+        current = cfg.model_for(p) if provider_allowed(cfg, p, cfg.model_for(p)) else ""
         provs.append({
-            "name": p, "tier": TIER_RU.get(TIERS.get(p, 9), "?"),
+            "name": p, "tier": model_label(p, r.get("best_model") or current),
             "has_key": bool(cfg.has_key(p)) or p in ("ollama", "ollama_cloud", "ovh"),
             "ok": bool(r.get("ok")), "error": r.get("error", ""),
             "ms": r.get("ms"), "best_model": r.get("best_model", ""),
             "models": rank_models(p, models, top=12) if models else [],
-            "current_model": cfg.model_for(p, "answer"),
+            "current_model": current,
         })
     ranked = [p for p, _ in rank_working(h)]
     with _JOBS_LOCK:
         job = dict(_JOBS.get("__probe__") or {})
-    return {"mode": _ai_mode(cfg), "providers": provs, "current": cur, "current_model": cfg.model_for(cur, "answer"),
+    return {"mode": _ai_mode(cfg), "providers": provs, "current": "" if blocked else cur,
+            "current_model": "" if blocked else model, "blocked": blocked,
+            "current_tier": "" if blocked else model_label(cur, model),
             "ranked": ranked, "single_model": bool(cfg.get("ai.single_model", True)),
-            "auto_pick": bool(cfg.get("ai.auto_pick", True)), "startup": dict(_STARTUP),
+            "auto_pick": auto_pick(cfg), "startup": dict(_STARTUP),
             "probe": job,
             # время проверки хранится у каждого провайдера — берём самое свежее
             "checked_at": max((str(v.get("checked_at") or "") for v in h.values()
@@ -3009,7 +3025,9 @@ def api_ai_options(q, body):
 
 
 def api_ai_probe(q, body):
-    """Проверить ВСЕ модели (работа/лимит) в фоне сервера; итог — в ai_options."""
+    """Проверить только модели режима, который пользователь видел в момент запуска."""
+    cfg = _cfg()
+    _expect_mode(cfg, body or {})
     with _JOBS_LOCK:
         if (_JOBS.get("__probe__") or {}).get("running"):
             return {"ok": False, "error": "проверка уже идёт"}
@@ -3020,9 +3038,9 @@ def api_ai_probe(q, body):
         try:
             from pmoos.core.health import probe_all
             if (body or {}).get("apply_profile") is True:
-                startup_pick(_cfg())
+                startup_pick(cfg)
             else:
-                probe_all(_cfg())
+                probe_all(cfg)
         except Exception as e:  # noqa: BLE001
             err = str(e)[:200]
         with _JOBS_LOCK:
@@ -3036,8 +3054,14 @@ def api_ai_select(q, body):
     бесплатные → локальные → DeepSeek); mode=manual — провайдер и модель вручную."""
     from pmoos.core.health import auto_select, read_health
     cfg = _cfg()
-    from pmoos.core.local_ai import provider_allowed, local_only
+    from pmoos.core.local_ai import provider_allowed, local_only, auto_pick
     mode = body.get("mode", "auto")
+    _expect_mode(cfg, body)
+    if mode not in ("auto", "auto_pick", "privacy", "manual"):
+        raise ValueError("Неизвестный способ выбора модели.")
+    for key in ("auto_pick", "single_model"):
+        if key in body and not isinstance(body[key], bool):
+            raise ValueError("Проверьте переключатели выбора модели.")
     if mode == "privacy":
         policy = body.get("policy")
         if _ai_mode(cfg)["locked"] or policy not in ("local", "free", "all"):
@@ -3051,10 +3075,12 @@ def api_ai_select(q, body):
         with _JOBS_LOCK:
             if any(j.get("running") for j in _JOBS.values()):
                 raise ValueError("Дождитесь окончания обработки перед сменой режима.")
+        was_local = local_only(cfg)
         cfg.set("ai.local_only", policy == "local")
         cfg.set("ai.allow_paid", policy == "all")
-        cfg.set("ai.single_model", True)
-        cfg.set("ai.auto_pick", policy != "local")
+        if was_local or policy == "local":
+            cfg.set("ai.single_model", True)
+            cfg.set("ai.auto_pick", policy != "local")
         if policy == "local":
             cfg.set("ai.default_provider", "ollama")
             from pmoos.core.local_ai import probe
@@ -3062,8 +3088,12 @@ def api_ai_select(q, body):
             if info.get("best_model") and cfg.model_for("ollama", "answer") not in info.get("models", []):
                 for role in ("answer", "review", "extract", "expand"):
                     cfg.set("ai.providers.ollama." + role, info["best_model"])
-        elif not provider_allowed(cfg, cfg.default_provider(), cfg.model_for(cfg.default_provider())):
+        elif auto_pick(cfg) and not provider_allowed(cfg, cfg.default_provider(), cfg.model_for(cfg.default_provider())):
             cfg.set("ai.default_provider", "ovh")
+            from pmoos.core.freellm import OVH_MODELS
+            for role in ("answer", "review", "extract", "expand"):
+                if not provider_allowed(cfg, "ovh", cfg.model_for("ovh", role)):
+                    cfg.set("ai.providers.ovh." + role, OVH_MODELS[0])
         cfg.save()
         _STARTUP.update(running=False, done_at="", chosen="", note="")
         return _ai_mode(cfg)
@@ -3076,7 +3106,7 @@ def api_ai_select(q, body):
         # снятая галочка закрепляет текущий выбор
         cfg.set("ai.auto_pick", bool(body.get("auto_pick", True)))
         cfg.save()
-        return {"auto_pick": bool(cfg.get("ai.auto_pick", True))}
+        return {"auto_pick": auto_pick(cfg)}
     if mode == "auto":
         p, m = auto_select(cfg, read_health() or None, force=True)
         if not p:
@@ -3086,8 +3116,9 @@ def api_ai_select(q, body):
     model = str(body.get("model", "")).strip()
     if not provider:
         raise ValueError("не указан провайдер")
-    if not provider_allowed(cfg, provider, model or cfg.model_for(provider)):
-        raise ValueError("Выбранная модель исключена текущим режимом обработки.")
+    model = model or cfg.model_for(provider)
+    if not model or not provider_allowed(cfg, provider, model):
+        raise ValueError("Модель недоступна в этом режиме. Выберите разрешённую модель из списка.")
     cfg.set("ai.default_provider", provider)
     if model:
         # «одна модель во всех местах»: ВСЕ роли, включая extract/expand —
@@ -3161,12 +3192,12 @@ def api_gen_state(q, body):
 
 
 def api_health(q, body):
-    from pmoos.core.health import read_health, rank_working, TIER_RU, TIERS
+    from pmoos.core.health import read_health, allowed_working, model_label
     h = read_health()
     return {"providers": [
-        {"name": p, "tier": TIER_RU.get(TIERS.get(p, 9), "?"),
+        {"name": p, "tier": model_label(p, r.get("best_model")),
          "model": (r or {}).get("best_model", ""), "ms": (r or {}).get("ms")}
-        for p, r in rank_working(h)]}
+        for p, r in allowed_working(_cfg(), h)]}
 
 
 _BAD_RX = re.compile(r'[<>:"|?*]')
@@ -3485,7 +3516,8 @@ def startup_pick(cfg, *, probe=None, select=None) -> dict:
     from pmoos.core.health import auto_select, probe_all
     probe = probe or probe_all
     select = select or auto_select
-    auto = bool(cfg.get("ai.auto_pick", True))
+    from pmoos.core.local_ai import auto_pick, provider_allowed, canonical_model
+    auto = auto_pick(cfg)
     _STARTUP.update(running=True, note="проверка моделей при запуске…", auto=auto, chosen="")
     _log("проверка моделей при запуске…")
     chosen, note = "", ""
@@ -3505,8 +3537,13 @@ def startup_pick(cfg, *, probe=None, select=None) -> dict:
                 note = ("Модель есть на компьютере. Облачный резерв выключен."
                         if p == "ollama" and cfg.model_for(p, "answer") in available else
                         "Выбранная модель недоступна. Выберите установленную модель Ollama в Сервисе. Облачный резерв выключен.")
+            elif not provider_allowed(cfg, p, cfg.model_for(p)):
+                chosen = ""
+                note = "Выбор закреплён, но модель исключена текущим режимом. Выберите доступную модель в Сервисе."
             elif (h.get(p) or {}).get("ok"):
-                note = "выбор закреплён вручную (галочка «при запуске» снята), провайдер работает"
+                note = ("Выбор закреплён. Проверена выбранная модель."
+                        if canonical_model(p, h[p].get("best_model")) == canonical_model(p, cfg.model_for(p)) else
+                        "Выбор закреплён. Провайдер доступен, выбранная модель не проверена.")
             else:
                 note = (f"закреплённый провайдер «{p}» сейчас НЕ работает "
                         f"({(h.get(p) or {}).get('error', '')[:80] or 'нет ответа'}) — "

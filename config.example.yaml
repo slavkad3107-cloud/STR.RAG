@@ -16,7 +16,12 @@
 
 object_type: площадной
 ai:
-  default_provider: deepseek
+  default_provider: ovh
+  # На первом запуске облачная модель может получать фрагменты документов.
+  # Для работы без передачи в облако задайте local_only: true.
+  allow_paid: false
+  auto_pick: true
+  single_model: true
   providers:
     deepseek:
       base_url: https://api.deepseek.com
@@ -34,10 +39,10 @@ ai:
       supports_json_mode: true
     gemini:
       base_url: ''
-      answer: gemini-1.5-pro
-      review: gemini-1.5-pro
-      extract: gemini-1.5-flash
-      expand: gemini-1.5-flash
+      answer: gemini-3.5-flash-lite
+      review: gemini-3.5-flash-lite
+      extract: gemini-3.5-flash-lite
+      expand: gemini-3.5-flash-lite
       supports_json_mode: true
     anthropic:
       base_url: https://api.anthropic.com

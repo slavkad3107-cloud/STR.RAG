@@ -1,6 +1,21 @@
 """Единая граница локального режима для выбора, опроса и вызовов модели."""
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, build_opener
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def open_request(request, timeout):
+    """Перенаправление не должно повторно передавать текст или заголовок доступа."""
+    opener = build_opener(_NoRedirect())
+    before_send()
+    return opener.open(request, timeout=timeout)
 
 
 def local_only(cfg):
@@ -12,20 +27,67 @@ def local_only(cfg):
     mode = cfg.get("ai.local_only", None)
     if mode is not None:
         return mode is not False
-    return cfg.get("ai.default_provider") == "ollama" and not cfg.get("ai.auto_pick", True)
+    return cfg.get("ai.default_provider") == "ollama" and not auto_pick(cfg)
+
+
+def auto_pick(cfg):
+    return cfg.get("ai.auto_pick", True) is True
+
+
+def paid_allowed(cfg):
+    return not local_only(cfg) and cfg.get("ai.allow_paid") is True
+
+
+def canonical_model(provider, model):
+    # Старые имена в config.yaml и новые имена из опроса обозначают одну попытку.
+    if provider == "deepseek" and isinstance(model, str):
+        return {"deepseek-chat": "deepseek-v4-flash",
+                "deepseek-reasoner": "deepseek-v4-pro"}.get(model, model)
+    return model
+
+
+def free_model(provider, model):
+    """Локальный перечень программы. Он не подтверждает тариф аккаунта."""
+    from .freellm import FREE_MODELS, DEAD_MODELS
+    if not isinstance(model, str) or not model or model in DEAD_MODELS:
+        return False
+    if provider == "openrouter":
+        return len(model) > 5 and model.endswith(":free") and not any(c.isspace() for c in model)
+    return model in FREE_MODELS.get(provider, ())
 
 
 def provider_allowed(cfg, provider, model=""):
     """Режим без платного резерва пользуется таблицей классов программы.
     У конкретной учётной записи провайдера может быть собственный тариф."""
     from .health import TIERS
-    if local_only(cfg):
-        return provider == "ollama" and (not model or local_name(model))
-    if cfg.get("ai.allow_paid", True) is not False:
-        return True
-    if provider == "openrouter" and model and not model.endswith(":free"):
+    if not isinstance(provider, str) or provider not in TIERS or not isinstance(model, str):
         return False
-    return TIERS.get(provider, 9) < 2
+    if provider == "ollama":
+        return not model or local_name(model)
+    if local_only(cfg):
+        return False
+    return paid_allowed(cfg) or (TIERS[provider] == 0 and (not model or free_model(provider, model)))
+
+
+# У опроса и генерации есть собственные ожидания и повторы. Настройки
+# проверяем и при входе, и непосредственно перед каждым новым запросом.
+_active = ContextVar("ai_access", default=None)
+
+
+@contextmanager
+def model_access(cfg, provider, model=""):
+    check_current_policy(cfg, provider, model)
+    token = _active.set((cfg, provider, model))
+    try:
+        yield
+    finally:
+        _active.reset(token)
+
+
+def before_send():
+    active = _active.get()
+    if active:
+        check_current_policy(*active)
 
 
 def check_current_policy(cfg, provider, model):
@@ -64,7 +126,7 @@ def endpoint(cfg):
 
 
 def local_name(name):
-    return bool(name) and "cloud" not in name.lower() and "/" not in name and not any(c.isspace() for c in name)
+    return isinstance(name, str) and bool(name) and "cloud" not in name.lower() and "/" not in name and not any(c.isspace() for c in name)
 
 
 def request(cfg, path, payload=None, timeout=6):

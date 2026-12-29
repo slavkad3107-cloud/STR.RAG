@@ -17,7 +17,7 @@ def _user_config():
     cfg = load_config()
     cfg.set("target_section", "IEI")
     cfg.set("storage.keep_sources", True)
-    cfg.set("ai.providers.groq.answer", "osnovnaya-model")
+    cfg.set("ai.providers.groq.answer", "openai/gpt-oss-120b")
     cfg.set("ai.fallback_provider", "")
     cfg.save()
     return config_path()
@@ -44,11 +44,11 @@ def _model_found_in_background(monkeypatch, cfg):
     from pmoos.core import ai_providers as AI
     import pmoos.core.health as H
     monkeypatch.setenv("GROQ_API_KEY", "FAKE-NOT-REAL")
-    monkeypatch.setattr(H, "read_health", lambda: {"groq": {"best_model": "zapasnaya-model"}})
+    monkeypatch.setattr(H, "read_health", lambda: {"groq": {"best_model": "openai/gpt-oss-20b"}})
     monkeypatch.setattr(H, "fallback_order", lambda cfg: [])
 
     def fake(base_url, key, model, *a, **k):
-        if model == "osnovnaya-model":
+        if model == "openai/gpt-oss-120b":
             raise AI.LLMError("404 model not found")
         return '{"answer": "ok"}'
     monkeypatch.setattr(AI, "_openai_like", fake)
@@ -64,7 +64,7 @@ def test_r3_one_failed_read_does_not_replace_settings_with_defaults(monkeypatch)
     _model_found_in_background(monkeypatch, cfg)
     disk = load_config()
     assert disk.get("target_section") == "IEI" and disk.get("storage.keep_sources") is True   # на f29a14b: OOS и False
-    assert disk.get("ai.providers.groq.answer") == "zapasnaya-model" and not disk.unread      # находка записана
+    assert disk.get("ai.providers.groq.answer") == "openai/gpt-oss-20b" and not disk.unread      # находка записана
 
 
 def test_r3_unreadable_file_is_never_overwritten(monkeypatch, capsys):
@@ -76,7 +76,7 @@ def test_r3_unreadable_file_is_never_overwritten(monkeypatch, capsys):
     left = _fail_reads(monkeypatch, 10 ** 6)               # файл не читается совсем (держит другая программа)
     _model_found_in_background(monkeypatch, cfg)
     assert path.read_bytes() == before                     # ничего не записано
-    assert cfg.get("ai.providers.groq.answer") == "zapasnaya-model"       # в памяти процесса находка есть
+    assert cfg.get("ai.providers.groq.answer") == "openai/gpt-oss-20b"       # в памяти процесса находка есть
     assert "в config.yaml не записана" in capsys.readouterr().out
     # все места «прочитать — изменить — сохранить» в интерфейсе: отказ с понятным текстом, файл цел
     for call in (lambda: S.api_target({}, {"code": "OOS"}),

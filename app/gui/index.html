@@ -67,6 +67,15 @@ tr:hover td{background:#f7fafd}
   border-radius:6px;padding:8px 12px;margin:0 0 6px;max-height:22vh;overflow:auto;overflow-wrap:anywhere}
 #answerNotice.warn:not([hidden]){background:#fff0df;color:#803700}
 body:has(#tab3.on #answerNotice) #toast{display:none}
+body:has(#tab6.on #serviceNotice) #toast{display:none}
+#serviceNotice:not([hidden]){margin-top:8px;color:#075744;overflow-wrap:anywhere}
+#serviceNotice.warn:not([hidden]){color:#803700}
+#tab6 select,#tab6 input[type=text]{max-width:100%;box-sizing:border-box}
+#aiManual{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center}
+#aiManual label{max-width:100%}
+#aiManual input[type=text]{flex:1 1 270px;min-width:0}
+#aiManual select{max-width:min(420px,75vw)}
+#tab6 .card{overflow-wrap:anywhere}
 #taskEditor{margin-top:10px;padding:9px 12px;background:#f3f7fa;border-radius:6px}
 #taskEditor summary{cursor:pointer;font-weight:600;overflow-wrap:anywhere}
 #taskEditor textarea,#taskEditor pre{box-sizing:border-box;width:100%;max-height:36vh;resize:vertical;
@@ -615,6 +624,16 @@ function toast(t, isErr) {
   el._t = setTimeout(() => {el.style.opacity = 0;answerNotice();}, isErr ? 7000 : 3500);
 }
 function answerNotice(){
+  const service=$("serviceNotice"), msg=$("toast");
+  if(service && msg){
+    service.hidden=Number(msg.style.opacity)!==1 || !!msg._forAnswer;
+    service.className=msg._warning?"warn":"";
+    service.textContent=service.hidden?"":msg.textContent;
+    if(!service.hidden && msg._warning && $("tab6")?.classList.contains("on") && !$("entry")?.open){
+      const bounds=service.getBoundingClientRect();
+      if(bounds.bottom>innerHeight || bounds.top<0)service.scrollIntoView({block:"center"});
+    }
+  }
   const el=$("toast"), note=$("answerNotice");
   if(!el || !note)return;
   const saved=el._forAnswer;
@@ -8794,10 +8813,31 @@ async function upUprza(f) {
 }
 
 /* ── СЕРВИС (как в ЭКО.DOC): модели ИИ ── */
-async function renderService() {
+let serviceLoad=0, serviceTimer, serviceBusy=false;
+function serviceChanged() {
+  const form=$("aiManual");
+  form.dataset.edited="1";
+  $("aiDraft").hidden=false;
+}
+async function renderService(reset=false) {
+  clearTimeout(serviceTimer);
+  const load=++serviceLoad;
   let d;
   try { d = await api("ai_options"); } catch (e) { err(e); return; }
+  if(load!==serviceLoad || !$("tab6").classList.contains("on"))return;
+  if(serviceBusy){
+    serviceTimer=setTimeout(()=>renderService(),500);
+    return;
+  }
+  const form=$("aiManual"), previous=window._ai?.mode;
+  const preserve=!reset && form?.dataset.edited==="1" &&
+    previous?.local_only===d.mode.local_only && previous?.allow_paid===d.mode.allow_paid &&
+    d.providers.some(p=>p.name===$("aiProv").value);
+  const focused=preserve && form.contains(document.activeElement)?document.activeElement:null;
   window._ai = d;
+  META.mode=d.mode;
+  $("modeTag").textContent=modeName(d.mode);
+  $("modeTag").classList.toggle("cloud",!d.mode.local_only);
   const probing = d.probe && d.probe.running;
   const rows = d.providers.map(p => {
     const st = !p.has_key ? "<span class='mut'>нет ключа</span>"
@@ -8812,7 +8852,8 @@ async function renderService() {
       <td>${esc(p.best_model || p.current_model || "")}</td>
       <td>${p.ms != null ? p.ms + " мс" : ""}</td></tr>`;
   }).join("");
-  $("tab6").innerHTML = `
+  const layout=document.createElement("div");
+  layout.innerHTML = `
   <div class="card"><h3>Где обрабатываются документы</h3>
     <select id="privacy" class="inp" aria-label="Режим обработки" ${d.mode.locked?"disabled":""} onchange="changeMode(this.value)">
       <option value="free" ${!d.mode.local_only&&!d.mode.allow_paid?"selected":""}>Бесплатные облачные модели, затем локальные · без платного резерва</option>
@@ -8821,6 +8862,7 @@ async function renderService() {
     </select>
     <p>${d.mode.local_only?"Фрагменты для ИИ остаются на компьютере. Если Ollama недоступна, задание остановится.":"Для подготовки ответа фрагменты документов передаются провайдеру. Классификация сервисов в программе не проверяет тариф вашего аккаунта. Сверьте его и лимиты у провайдера."}</p>
     ${readyLine()}
+    ${d.blocked?'<p class="warn">Сохранённая модель недоступна в этом режиме. Выберите разрешённую модель ниже или примените лучшую из проверенных.</p>':""}
   </div>
   <div class="card"><h3>Модели ИИ</h3>
     <div class="msg">${d.mode.local_only?"Проверяются модели Ollama на этом компьютере.":"При автоматическом выборе первыми проверяются крупные бесплатные модели."}
@@ -8838,29 +8880,46 @@ async function renderService() {
     <tbody>${rows}</tbody></table>
   </div>
   <div class="card"><h3>✋ Выбор ИИ вручную (провайдер и модель)</h3>
-    <div class="msg">Текущий: <b>${esc(d.current)}</b> · ${esc(d.current_model || "—")}</div>
-    <label>Провайдер: <select id="aiProv" onchange="aiFillModels()">${d.providers.map(p =>
+    <div class="msg">${d.blocked?"Требуется выбор модели":`Текущий выбор — <b>${esc(d.current)}</b> · ${esc(d.current_model || "—")} · ${esc(d.current_tier || "")}`}</div>
+    <div id="aiManual" oninput="serviceChanged()" onchange="serviceChanged()">
+    <label>Провайдер: <select id="aiProv" onchange="$('aiModelTxt').value='';aiFillModels()">${d.providers.map(p =>
       `<option value="${esc(p.name)}" ${p.name === d.current ? "selected" : ""}>${esc(p.name)}${p.has_key ? "" : " (нет ключа)"}</option>`).join("")}</select></label>
-    <label>Модель: <select id="aiModel"></select></label>
-    <input type="text" id="aiModelTxt" placeholder="…или имя модели вручную" style="width:36%">
+    <label>Модель: <select id="aiModel" onchange="$('aiModelTxt').value=''"></select></label>
+    <input type="text" id="aiModelTxt" aria-label="Имя модели вручную" placeholder="…или имя модели вручную">
     <label><input type="checkbox" id="aiSingle" ${d.single_model ? "checked" : ""}> одна модель во всех местах</label>
-    <label><input type="checkbox" id="aiPin" ${d.auto_pick ? "" : "checked"}> закрепить этот выбор (не менять при запуске)</label>
+    <label><input type="checkbox" id="aiPin" onchange="$('aiAutoPick').checked=!this.checked" ${d.auto_pick ? "" : "checked"}> закрепить этот выбор (не менять при запуске)</label>
     <button class="act" onclick="aiSet()">💾 Применить</button>
+    <span class="mut" id="aiDraft" hidden>Есть изменения. Нажмите «Применить», чтобы сохранить выбор.</span>
+    </div>
+    <div id="serviceNotice" role="status" hidden></div>
   </div>`;
-  aiFillModels();
-  if (probing) setTimeout(() => { if ($("tab6").classList.contains("on")) renderService(); }, 4000);
+  if(preserve)layout.querySelector("#aiManual").replaceWith(form);
+  $("tab6").replaceChildren(...layout.children);
+  if(preserve){
+    $("aiAutoPick").checked=!$("aiPin").checked;
+    focused?.focus({preventScroll:true});
+  }else aiFillModels();
+  answerNotice();
+  if (probing) serviceTimer=setTimeout(() => { if ($("tab6").classList.contains("on")) renderService(); }, 4000);
 }
 async function changeMode(policy) {
+  const expected_mode={...window._ai.mode};
   const local=policy==="local", paid=policy==="all";
   const note=local ? "Все новые запросы ИИ останутся на этом компьютере." :
-    "Фрагменты документов могут передаваться внешним сервисам ИИ."+(paid?" Резервные запросы могут быть платными.":" Платный резерв будет отключён.");
-  const confirmed=await askEntry("Изменить режим обработки?",null,note,"Применить");
-  if(confirmed===null){renderService();return;}
+    "Фрагменты документов могут передаваться внешним сервисам ИИ."+(paid?" Проверка моделей, основные и резервные запросы могут быть платными.":" Платный резерв будет отключён.");
+  const saved=await askEntry("Изменить режим обработки?",null,note,"Применить",async()=>{
+    try{
+      return await api("ai_select",{mode:"privacy",policy,confirm_cloud:!local,confirm_paid:paid,expected_mode});
+    }catch(e){
+      await renderService();
+      throw e;
+    }
+  });
+  if(saved===null){renderService();return;}
   try {
-    await api("ai_select",{mode:"privacy",policy,confirm_cloud:!local,confirm_paid:paid});
     META=await api("meta"); await refreshHeader();
     window._startupDone=false;
-    await api("ai_probe",{apply_profile:true});
+    await api("ai_probe",{apply_profile:true,expected_mode:saved});
     toast("Режим сохранён. Проверяю доступные модели.");
   } catch(e){err(e);}
   renderService();
@@ -8875,31 +8934,56 @@ function aiFillModels() {
     "<option value=''>— список появится после проверки —</option>";
 }
 async function aiAutoPickToggle(on) {
+  if(serviceBusy)return;
+  serviceBusy=true;
+  $("aiPin").checked=!on;
+  $("aiAutoPick").disabled=$("aiPin").disabled=true;
   try {
-    await api("ai_select", {mode: "auto_pick", auto_pick: on});
+    await api("ai_select", {mode: "auto_pick", auto_pick: on,expected_mode:window._ai.mode});
+    window._ai.auto_pick=on;
     toast(on ? "При запуске будет выбираться лучшая модель." : "Выбор модели закреплён — при запуске не меняется.");
-  } catch (e) { err(e); }
+  } catch (e) {
+    $("aiAutoPick").checked=window._ai.auto_pick;
+    $("aiPin").checked=!window._ai.auto_pick;
+    err(e);
+  } finally{
+    $("aiAutoPick").disabled=$("aiPin").disabled=false;
+    serviceBusy=false;
+    renderService();
+  }
 }
 async function aiProbe() {
-  try { await api("ai_probe", {}); toast("Проверка запущена (до минуты)…"); renderService(); }
+  try { await api("ai_probe", {expected_mode:window._ai.mode}); toast("Проверка запущена…"); }
   catch (e) { err(e); }
+  renderService();
 }
 async function aiAuto() {
   try {
-    const r = await api("ai_select", {mode: "auto"});
+    const r = await api("ai_select", {mode: "auto",expected_mode:window._ai.mode});
     toast(`Выбрано: ${r.provider} · ${r.model}`);
-    META = await api("meta"); await refreshHeader(); renderService();
-  } catch (e) { err(e); }
+    META = await api("meta"); await refreshHeader(); renderService(true);
+  } catch (e) { err(e); renderService(); }
 }
 async function aiSet() {
+  if(serviceBusy)return toast("Дождитесь сохранения настройки.",true);
+  serviceBusy=true;
+  const controls=[...$("aiManual").querySelectorAll("button,input,select"),$("aiAutoPick"),$("privacy")];
+  const enabled=controls.filter(el=>!el.disabled);
+  enabled.forEach(el=>el.disabled=true);
   const model = ($("aiModelTxt").value || "").trim() || $("aiModel").value;
   try {
     const r = await api("ai_select", {mode: "manual", provider: $("aiProv").value, model,
                                       single_model: $("aiSingle").checked,
-                                      auto_pick: !$("aiPin").checked});
+                                      auto_pick: !$("aiPin").checked,expected_mode:window._ai.mode});
     toast(`Применено: ${r.provider} · ${r.model}`);
-    META = await api("meta"); await refreshHeader(); renderService();
+    META = await api("meta"); await refreshHeader();
+    $("aiManual").dataset.edited="";
   } catch (e) { err(e); }
+  finally{
+    enabled.forEach(el=>el.disabled=false);
+    serviceBusy=false;
+    renderService();
+  }
 }
 
 /* ── опрос фоновых процессов ── */
@@ -8918,7 +9002,7 @@ async function pollStartup() {
       window._startupDone = true;
       META=await api("meta");
       await refreshHeader();
-      toast(`Модели проверены: ${s.chosen || "—"}. ${s.note || ""}`, !s.chosen);
+      if(!$("tab6")?.classList.contains("on"))toast(`Модели проверены: ${s.chosen || "—"}. ${s.note || ""}`, !s.chosen);
       if ($("tab6") && $("tab6").classList.contains("on")) renderService();
     }
   } catch (e) {}

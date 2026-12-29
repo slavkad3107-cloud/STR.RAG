@@ -187,7 +187,7 @@ def _groq_cfg(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "FAKE-NOT-REAL")
     from pmoos.config import load_config
     cfg = load_config()
-    cfg.set("ai.providers.groq.answer", "osnovnaya-model")
+    cfg.set("ai.providers.groq.answer", "openai/gpt-oss-120b")
     cfg.set("ai.fallback_provider", "")
     return cfg
 
@@ -196,22 +196,22 @@ def test_d16_fallback_model_recorded(monkeypatch):
     from pmoos.core import ai_providers as AI
     import pmoos.core.health as H
     cfg = _groq_cfg(monkeypatch)
-    monkeypatch.setattr(H, "read_health", lambda: {"groq": {"best_model": "zapasnaya-model"}})
+    monkeypatch.setattr(H, "read_health", lambda: {"groq": {"best_model": "openai/gpt-oss-20b"}})
     monkeypatch.setattr(H, "fallback_order", lambda cfg: [])
 
     def fake(base, key, model, *a, **k):
-        if model == "osnovnaya-model":
+        if model == "openai/gpt-oss-120b":
             raise AI.LLMError("429 Too Many Requests")
         return '{"answer": "ok"}'
     monkeypatch.setattr(AI, "_openai_like", fake)
     res = AI.batch_chat(cfg, [[{"role": "user", "content": "вопрос"}]], provider="groq", role="answer",
                         json_mode=True, use_cache=False)
     ai = res[0]["ai"]
-    assert ai["model"] == "zapasnaya-model" and ai["fallback"] is True and "429" in ai["reason"]
+    assert ai["model"] == "openai/gpt-oss-20b" and ai["fallback"] is True and "429" in ai["reason"]
     monkeypatch.setattr(AI, "_openai_like", lambda *a, **k: '{"answer": "ok"}')
     res2 = AI.batch_chat(cfg, [[{"role": "user", "content": "вопрос 2"}]], provider="groq", role="answer",
                          json_mode=True, use_cache=False)
-    assert res2[0]["ai"] == {"provider": "groq", "model": "zapasnaya-model"}   # модель роли обновлена прошлым вызовом
+    assert res2[0]["ai"] == {"provider": "groq", "model": "openai/gpt-oss-20b"}   # модель роли обновлена прошлым вызовом
 
 
 def test_d16_unparseable_json_not_cached(monkeypatch):

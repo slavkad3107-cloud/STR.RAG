@@ -89,7 +89,7 @@ def test_ovh_generation_sends_no_authorization_header(monkeypatch):
         got["body"] = json.loads(req.data.decode("utf-8"))
         return _Resp(json.dumps({"choices": [{"message": {"content": '{"a": 1}'}}]}).encode())
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("pmoos.core.local_ai.open_request", fake_urlopen)
     monkeypatch.setattr(freellm, "ovh_gate", lambda *a, **k: True)
     out = ai_providers._ovh(freellm.OVH_BASE, "gpt-oss-120b",
                             [{"role": "user", "content": "x"}], 0, 300)
@@ -102,7 +102,7 @@ def test_ovh_generation_sends_no_authorization_header(monkeypatch):
 def test_ovh_empty_reasoning_only_answer_raises_so_fallback_runs(monkeypatch):
     from pmoos.core import ai_providers, freellm
     monkeypatch.setattr(freellm, "ovh_gate", lambda *a, **k: True)
-    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: _Resp(
+    monkeypatch.setattr("pmoos.core.local_ai.open_request", lambda req, timeout=None: _Resp(
         json.dumps({"choices": [{"message": {"content": None}}]}).encode()))
     with pytest.raises(ai_providers.LLMError, match="пустой ответ"):
         ai_providers._ovh(freellm.OVH_BASE, "Qwen3.8-27B", [{"role": "user", "content": "x"}], 0, 100)
@@ -120,7 +120,7 @@ def test_ovh_429_waits_retry_after_and_retries_once(monkeypatch):
             raise _http_error(429, '{"message":"API rate limit exceeded"}', {"retry-after": "4"})
         return _Resp(json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode())
 
-    monkeypatch.setattr("urllib.request.urlopen", fake)
+    monkeypatch.setattr("pmoos.core.local_ai.open_request", fake)
     assert ai_providers._ovh(freellm.OVH_BASE, "gpt-oss-120b",
                              [{"role": "user", "content": "x"}], 0, 2000) == "ok"
     assert len(calls) == 2 and slept == [4.0]
@@ -168,9 +168,9 @@ def test_mistral_short_429_is_a_pause_not_a_dead_provider(monkeypatch):
         calls.append(1)
         if len(calls) == 1:
             raise _http_error(429, '{"message":"Rate limit exceeded"}', {})
-        return _Resp()
+        return _Resp(b'{"choices":[{"message":{"content":"OK"}}]}')
 
-    monkeypatch.setattr(health.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(health.local_ai, "open_request", fake)
     ok, why = health._try_generate("mistral", "https://api.mistral.ai/v1", "k", "ministral-14b-latest")
     assert ok and len(calls) == 2 and slept and slept[0] <= 2
 
@@ -184,7 +184,7 @@ def test_zero_limit_429_is_not_retried(monkeypatch):
         calls.append("req")
         raise _http_error(429, "", {"x-ratelimit-limit-req-minute": "0"})
 
-    monkeypatch.setattr(health.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(health.local_ai, "open_request", fake)
     ok, why = health._try_generate("mistral", "https://api.mistral.ai/v1", "k", "mistral-small-latest")
     assert not ok and "не входит в бесплатный" in why and calls == ["req"]
 

@@ -8426,6 +8426,7 @@ _PAUSE_LAYOUTS = {
     "0.162.0": "0.131.0",
     "0.163.0": "0.131.0",
     "0.165.0": "0.131.0",
+    "0.166.0": "0.131.0",
     "0.164.0": "0.131.0",
     "0.161.0": "0.131.0",
     "0.160.0": "0.131.0",
@@ -8596,33 +8597,14 @@ class _OutTap:
 
 
 def _alt_providers(cfg, main: str) -> list[str]:
-    """Другие провайдеры ИИ для подраздела, на который основной не дал текста (v0.57, Т11 ТОП-10 п. 8: «Введение» пустое
-    два прогона подряд — 5 обращений к той же модели): ai.fallback_provider, затем проверенные (health) по рангу; без
-    основного и без провайдеров без ключа. Выбор пользователя (module4) не меняется — это запасная модель только для
-    этого подраздела."""
-    from ..core.local_ai import local_only
-    if local_only(cfg):
-        return []
-    chain: list[str] = []
-    fb = str(cfg.get("ai.fallback_provider", "") or "").strip()
-    if fb:
-        chain.append(fb)
-    try:
-        from ..core.health import fallback_order
-        chain += list(fallback_order(cfg))
-    except Exception:  # noqa: BLE001 — нет проверки провайдеров
-        pass
-    out: list[str] = []
-    for prov in chain:
-        if not prov or prov == main or prov in out:
-            continue
-        try:
-            if not (cfg.has_key(prov) or prov == "ollama"):
-                continue
-        except Exception:  # noqa: BLE001
-            continue
-        out.append(prov)
-    return out
+    """Первый доступный вариант каждого другого сервиса по порядку резерва."""
+    from ..core.health import backup_models
+    return list(dict.fromkeys(p for p, m in backup_models(cfg, "answer") if p != main))
+
+
+def _alt_model(cfg, provider):
+    from ..core.health import backup_models
+    return next((m for p, m in backup_models(cfg, "answer") if p == provider), _model_of(cfg, provider))
 
 
 def _model_of(cfg, prov: str) -> str:
@@ -8695,8 +8677,8 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             object_type = _rs(project).get("object_type") or "площадной"
         except Exception:  # noqa: BLE001
             object_type = "площадной"
+    from ..core.ai_providers import chat as _chat, last_call_info
     if chat is None:
-        from ..core.ai_providers import chat as _chat
         chat = _chat
     own_retr = retrieve is None
     files = _base_files(project)
@@ -8798,6 +8780,8 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
         kw: dict = {"module": "module4", "max_tokens": max_tokens}
         if alt_on["provider"]:
             kw["provider"] = alt_on["provider"]
+            if alt_on.get("model"):
+                kw["model"] = alt_on["model"]
         try:
             return chat(cfg, msgs, **kw) or ""
         finally:
@@ -8809,11 +8793,17 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             # v0.59b (Т14б): кто ответил на самом деле — последний «повтор через» каскада (модель — названная там или
             # модель роли этого провайдера); при запросе к другой модели, которая вернула 404 и каскад ушёл дальше
             # (groq/moonshotai → … → zai/glm-4.5-flash), пометка, журнал и ведомость называют ответившую модель
+            info = last_call_info() if chat is _chat else {}
+            if info.get("provider") and info.get("model"):
+                if info.get("fallback"):
+                    fb = [(info["provider"], info["model"])]
+                else:
+                    fb = []
             if fb:
                 fp, fm = fb[-1][0], fb[-1][1] or _model_of(cfg, fb[-1][0])
                 log_u["answered"] = f"{fp}" + (f"/{fm}" if fm else "")
                 asked = alt_on["provider"]
-                asked_full = f"{asked}{'/' + _model_of(cfg, asked) if asked and _model_of(cfg, asked) else ''}"
+                asked_full = asked + ("/" + alt_on["model"] if asked and alt_on.get("model") else "")
                 if asked and fp == prov0:
                     # ревизия Т14б: каскад от недоступной другой модели вернулся к ОСНОВНОМУ провайдеру — текст дала
                     # основная модель с повтора, а не «другая»; пометка и журнал не противоречат друг другу
@@ -8823,12 +8813,13 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                 else:
                     log_u["who"] = log_u["answered"] + f" (запасной; основной {prov0})"
             elif alt_on["provider"]:
-                am = _model_of(cfg, alt_on["provider"])
+                am = alt_on["model"]
                 log_u["answered"] = f"{alt_on['provider']}" + (f"/{am}" if am else "")
                 log_u["who"] = (log_u["answered"]
                                 + f" (другая модель: основная {prov0}{'/' + model0 if model0 else ''} текста не дала)")
             else:
-                log_u["answered"] = f"{prov0}" + (f"/{model0}" if model0 else "")
+                fp, fm = info.get("provider") or prov0, info.get("model") or model0
+                log_u["answered"] = f"{fp}" + (f"/{fm}" if fm else "")
 
     def ask_full(msgs: list[dict], n: str) -> tuple[str, str]:
         """Ответ ИИ и признак обрыва («» — закончен). ОБРЫВ (Т8, Н8: 5.4.2 кончалась «| ПК 3 | У |»): повтор с
@@ -9039,7 +9030,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             if (not ok or not text.strip() or not _substantial(text)) and not ai_failed \
                     and not (pass2_error or retry_error) and cfg.get("gen.alt_model_on_empty", True):
                 for altp in _alt_providers(cfg, prov0)[:max(0, int(cfg.get("gen.alt_models", 1) or 0))]:
-                    am = _model_of(cfg, altp)
+                    am = _alt_model(cfg, altp)
                     print(f"[gen] подраздел {n}: модель {prov0 or '?'}{'/' + model0 if model0 else ''} текста не дала — "
                           f"запрос к другой модели {altp}{'/' + am if am else ''}", flush=True)
                     _progress(project, total, k - 1, f"Подраздел {n} ({k}/{total}): другая модель ИИ — {altp}")
@@ -9048,7 +9039,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                     else:
                         frag4, ind4 = frag1, indicators
                     user4 = _USER.format(target=tname, n=n, chapter=chapter, needs=needs, indicators=ind4, fragments=frag4)
-                    alt_on["provider"] = altp
+                    alt_on.update(provider=altp, model=am)
                     try:
                         raw4, trunc4 = ask_full([sys_msg, {"role": "user", "content": user4}], str(n))
                         ok4, need4, text4 = _parse_status(raw4)
@@ -9077,7 +9068,7 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                     except Exception as e:  # noqa: BLE001 — другая модель недоступна: подраздел как без неё
                         print(f"[gen] подраздел {n}: другая модель {altp} недоступна ({str(e)[:160]})", flush=True)
                     finally:
-                        alt_on["provider"] = ""
+                        alt_on.update(provider="", model="")
             if alt_used:
                 res["alt_model"] = alt_used
             incoh = ""

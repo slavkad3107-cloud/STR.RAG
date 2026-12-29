@@ -1789,6 +1789,9 @@ def test_gui_service_endpoints(tmp_path, monkeypatch):
         q = urllib.parse.quote
         assert post("/api/project_new", {"name": "Серв"})["ok"]
         # СЕРВИС: состояние моделей + ручной выбор → единая модель в шапке
+        assert "deepseek" not in {p["name"] for p in get("/api/ai_options")["providers"]}
+        post("/api/ai_select", {"mode": "privacy", "policy": "all",
+                                "confirm_cloud": True, "confirm_paid": True})
         o = get("/api/ai_options")
         names = {p["name"] for p in o["providers"]}
         assert {"mistral", "ollama", "deepseek"} <= names and o["current"]
@@ -2361,6 +2364,7 @@ def test_auto_select_preserves_user_settings(tmp_path, monkeypatch):
     from pmoos.core.health import auto_select
     cfg = load_config()
     cfg.set("ai.default_provider", "mistral")
+    cfg.set("ai.allow_paid", True)
     cfg.set("ai.modules.module4.provider", "deepseek")
     cfg.set("ai.providers.mistral.extract", "mistral-small-latest")
     cfg.save()
@@ -2408,7 +2412,7 @@ def test_health_ranking_and_model_pick():
     from pmoos.core.health import TIERS
     big_local = {"ok": True, "tier": TIERS["ollama"], "best_model": "qwen3:32b", "ms": 900}
     small_local = {"ok": True, "tier": TIERS["ollama"], "best_model": "qwen2.5:7b", "ms": 700}
-    mis = {"ok": True, "tier": TIERS["mistral"], "best_model": "mistral-large-2512", "ms": 2000}
+    mis = {"ok": True, "tier": TIERS["mistral"], "best_model": "ministral-14b-latest", "ms": 2000}
     dsk = {"ok": True, "tier": TIERS["deepseek"], "best_model": "deepseek-v4-pro", "ms": 1500}
     # бесплатный облачный впереди даже крупной локальной, платный — последний
     order_big = [p for p, _ in rank_working({"ollama": big_local, "mistral": mis, "deepseek": dsk})]
