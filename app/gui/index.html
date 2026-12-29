@@ -171,6 +171,11 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .bookHints button{font-size:13px;text-align:left;white-space:normal;overflow-wrap:anywhere;line-height:1.35;padding:9px}
 .bookHints button[aria-current=true]{background:#d9efef;color:#11465b;box-shadow:inset 4px 0 #14766c}
 .bookHints strong{display:block;color:#115e77}
+.bookTables{flex:none;padding:6px 0}
+.bookTables .bookHints{max-height:34vh;min-height:0}
+.bookTables button{padding:6px 9px;background:#eef6fa}
+.bookTables .repeat{font-weight:bold;color:#974607}
+.bookTables b{font-size:13px}
 .bookImage{overflow:auto;height:64vh;background:#ecf0f3;border:1px solid var(--line);border-radius:8px}
 .bookImage img{display:block;width:100%;max-width:none;margin:0 auto}
 @media(min-width:781px) and (min-height:500px){
@@ -285,7 +290,7 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .sourceCanvas{position:relative;width:100%}
 .sourceCanvas img{display:block;border:0}
 .sourceMarker{position:absolute;background:#ffd64047;outline:2px solid #aa5705;pointer-events:none}
-#noisePanel{overflow-wrap:anywhere;min-width:0}
+#noisePanel,#readNoisePanel{overflow-wrap:anywhere;min-width:0}
 .noiseList{max-height:58vh;overflow:auto;padding-right:6px;margin:12px 0}
 .noiseList details{border:1px solid var(--line);border-radius:8px;margin-bottom:8px}
 .noiseList summary{position:sticky;top:0;cursor:pointer;padding:10px;background:#eff5f7;border-radius:8px;font-weight:600}
@@ -324,7 +329,8 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .noiseCompare .compareNote{color:#884300;font-weight:600}
 .noiseCompare td{overflow-wrap:anywhere}
 .noiseCompare td:last-child{vertical-align:middle}
-#noiseText{display:block;width:100%;margin-top:8px;font:inherit}
+#noiseText,#readNoiseText{display:block;width:100%;margin-top:8px;font:inherit}
+.reviewSheet #readSourceImage{max-height:clamp(195px,calc(92vh - 295px),72vh);line-height:0}
 .wasteList{max-height:clamp(225px,92vh - 292px,58vh);overflow:auto;padding-right:6px;margin:10px 0}
 @media(min-width:851px){.reviewSheet #sourceImage{max-height:clamp(255px,92vh - 298px,72vh)}}
 .wasteList .noiseData{padding:0 2px}
@@ -2799,6 +2805,11 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
       <select id="bookChoices" aria-label="Выберите том" disabled></select>
       <div id="bookScope" class="msg"></div>
       <div id="bookRole" class="msg"></div>
+      <section id="bookTables" class="bookTables" hidden>
+        <b>Таблицы из замечания</b>
+        <div id="bookLinks" class="bookHints"></div>
+        <div id="bookMissing" class="msg"></div>
+      </section>
       <div id="bookNav" hidden>
         <label>Поиск по листам<input type="search" id="hintFilter" placeholder="График, приложение 3.2, PDF 98"></label>
         <select id="bookType" aria-label="Что показывать в списке листов">
@@ -2819,6 +2830,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
         <button type="button" class="sec" id="bookNext" aria-label="Следующая страница" disabled>→</button>
         <button type="button" class="act" id="bookGo" disabled>Открыть</button>
         <button type="button" class="sec" id="bookZoom" disabled>Увеличить</button>
+        <button type="button" class="sec" id="bookNoise" disabled>Проверить суммы шума</button>
         <button type="button" class="sec" id="bookBack" hidden>Назад</button>
       </div>
       <div id="bookMessage" role="status" class="msg">Сверяю состав томов…</div>
@@ -2830,11 +2842,32 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
   const el=id=>dlg.querySelector("#"+id), choices=el("bookChoices"), page=el("bookPage"), message=el("bookMessage"),
     box=el("bookImage"), zoom=el("bookZoom"), go=el("bookGo"), back=el("bookBack"), hints=el("bookHints");
   let list=[],active=null,seq=0,file=null,at=0,total=0,nav=null,wide=false,history=[];
+  let caption=null;
+  const links=el("bookLinks"),noise=el("bookNoise");
   const current=()=>dlg.open&&P===args.project&&(window._ans||[])[window._ansSel]===a&&a.revision===args.revision&&String(a.number)===args.number;
   const close=()=>{seq++;file=null;dlg.close();dlg.remove();};
   el("bookClose").onclick=close;dlg.oncancel=e=>{e.preventDefault();close();};dlg.showModal();
   function mark() {
     for(const b of hints.children)b.setAttribute("aria-current",String(Number(b.dataset.page)===at));
+    for(const b of links.children)b.setAttribute("aria-current",String(b===caption));
+  }
+  function showTables(){
+    links.replaceChildren();
+    const status=el("bookMissing");
+    status.textContent=nav?.table_status||"";
+    for(const hit of nav?.tables||[]){
+      const xy=hit?.box;
+      if(!Number.isInteger(hit?.page)||hit.page<1||hit.page>total||!hit.number||!hit.title||
+         !Array.isArray(xy)||xy.length!==4||!xy.every(n=>Number.isFinite(n)&&n>=0&&n<=1)||
+         xy[0]>=xy[2]||xy[1]>=xy[3])continue;
+      const b=document.createElement("button");
+      b.className="sec";b.type="button";b.dataset.table=hit.number;b.dataset.page=hit.page;
+      b.innerHTML="<strong>"+esc(hit.number)+" · PDF "+hit.page+
+        (hit.repeated?' <span class="repeat">· номер повторяется</span>':"")+"</strong>"+esc(hit.title);
+      b.onclick=()=>load(hit.page,false,{button:b,box:xy});
+      links.appendChild(b);
+    }
+    el("bookTables").hidden=!links.childElementCount&&!status.textContent;
   }
   function showHints() {
     hints.replaceChildren();hints.scrollTop=0;
@@ -2896,13 +2929,14 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
     more();
   }
   function clearPage(){
+    noise.disabled=true;caption=null;mark();
     box.hidden=true;box.replaceChildren();el("bookPick").hidden=true;
     el("bookPrev").disabled=el("bookNext").disabled=zoom.disabled=true;
   }
   function selectBook(n=1,copy=null){
     seq++;clearPage();page.disabled=back.disabled=false;at=total=0;history=[];file=copy;nav=null;wide=false;
     page.value=n;page.removeAttribute("max");el("bookPages").textContent="";back.hidden=true;
-    el("hintFilter").value="";el("bookType").value="all";showHints();
+    el("hintFilter").value="";el("bookType").value="all";showHints();showTables();
     active=list.find(b=>b.book===choices.value);go.disabled=!active;
     el("bookTitle").textContent=active?.file||"";
     const role=el("bookRole");role.className=active&&["other","conflict"].includes(active.relation)?"warn":"msg";
@@ -2920,7 +2954,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
     }
     selectBook();
   }
-  async function load(n,returning=false) {
+  async function load(n,returning=false,hit=null) {
     if(!current()||!active||go.disabled)return;
     if(!Number.isInteger(n)||n<1||(total&&n>total)){
       page.value=at||1;message.textContent="Проверьте номер физической страницы PDF.";return;
@@ -2942,22 +2976,46 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
       el("bookPages").textContent="из "+total;
       back.hidden=!history.length;back.textContent="Назад к PDF "+history.at(-1);
       el("bookPrev").disabled=n===1;el("bookNext").disabled=n===total;
-      if(!nav){nav=data.navigation;showHints();}else mark();
+      if(!nav){nav=data.navigation;showHints();showTables();}
+      caption=hit?.button||null;mark();
       const image=document.createElement("img");
+      const canvas=document.createElement("div");
+      canvas.className="sourceCanvas";canvas.appendChild(image);
+      let marker=null;
+      if(hit){
+        const [x,y,r,b]=hit.box;
+        marker=document.createElement("div");marker.className="sourceMarker";
+        Object.assign(marker.style,{left:x*100+"%",top:y*100+"%",width:(r-x)*100+"%",height:(b-y)*100+"%"});
+        canvas.appendChild(marker);
+      }
+      function center(){
+        if(!valid()||!marker)return;
+        box.scrollTop=marker.offsetTop-Math.min(84,box.clientHeight/4);
+        box.scrollLeft=marker.offsetLeft-48;
+      }
+      image.onload=()=>{if(valid()){noise.disabled=false;center();}};
       image.alt=chosen.file+" · страница PDF "+n;
       image.onerror=()=>{if(valid()){clearPage();message.textContent="Не удалось показать PDF. Повторите открытие.";}};
-      const resize=()=>{image.style.width=wide?"200%":"100%";zoom.textContent=wide?"По ширине":"Увеличить";};
+      const resize=()=>{canvas.style.width=wide?"200%":"100%";zoom.textContent=wide?"По ширине":"Увеличить";center();};
       resize();zoom.disabled=false;zoom.onclick=()=>{wide=!wide;resize();};
-      image.src=data.image;box.replaceChildren(image);box.hidden=false;box.scrollLeft=box.scrollTop=0;
-      message.textContent=data.origin+" · PDF "+n+" · редакция совпала с индексом.";
+      image.src=data.image;box.replaceChildren(canvas);box.hidden=false;box.scrollLeft=box.scrollTop=0;
+      message.textContent=data.origin+" · PDF "+n+" · редакция совпала с индексом."+
+        (hit?" Рамкой отмечена подпись таблицы "+caption.dataset.table+". Сверьте её с замечанием.":"");
+      if(hit&&window.innerWidth<=780)box.scrollIntoView({block:"start"});
     }catch(e){
       if(valid()){
         file=null;message.textContent=e.message;el("bookPick").hidden=false;
-        nav=null;showHints();at=0;history=[];back.hidden=true;
+        nav=null;showHints();showTables();at=0;history=[];back.hidden=true;
       }
     }finally{if(valid()){go.disabled=false;page.disabled=false;back.disabled=false;}}
   }
   el("bookFilter").oninput=()=>filter(active?.book);
+  noise.onclick=()=>{
+    if(!current()||!active||!at||noise.disabled||box.hidden)return;
+    if(Number(page.value)!==at){message.textContent="Откройте введённую страницу перед проверкой.";return;}
+    const table=caption&&!caption.querySelector(".repeat")?caption.dataset.table:null;
+    inspectSource(a,null,false,null,null,0,{...active,page:at,pages:total,copy:file,table});
+  };
   el("hintFilter").oninput=showHints;
   el("bookType").onchange=showHints;
   choices.onchange=()=>selectBook();
@@ -4588,17 +4646,19 @@ function sourcePairUI(a,el,current,active,dialog){
   return {update,back,hide,open:()=>!box.hidden};
 }
 
-async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1,massPage=0) {
-  if(!answerCurrent(a)||!answerCanLeave()) return;
-  const args={project:P,number:String(a.number),revision:a.revision,ordinal};
+async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1,massPage=0,reading=null) {
+  if(!answerCurrent(a)||(!reading&&!answerCanLeave())) return;
+  const args={project:P,number:String(a.number),revision:a.revision};
+  if(reading)args.book=reading.book;else args.ordinal=ordinal;
   if(found)args.pool="found";
   if(lookup)args.lookup=lookup.key;
-  const source=lookup||(found?a.found_sources:a.sources)[ordinal];
+  const source=reading||lookup||(found?a.found_sources:a.sources)[ordinal];
   if(!source) return;
   const dlg=document.createElement("dialog");
   dlg.className="reviewSheet";
-  dlg.setAttribute("aria-label","Проверка источника № "+display);
-  dlg.innerHTML=`<div class="actions"><b>Замечание № ${esc(a.number)} · ${found?"результат поиска":"источник"} ${display}</b>
+  dlg.setAttribute("aria-label",reading?"Проверка таблиц тома":"Проверка источника № "+display);
+  const title=reading?"сверка по оригиналу":(found?"результат поиска ":"источник ")+display;
+  dlg.innerHTML=`<div class="actions"><b>Замечание № ${esc(a.number)} · ${esc(title)}</b>
     <div id="pairActions" class="reviewBtns">
       <button type="button" class="sec" id="sourcePin" disabled>Закрепить страницу</button>
       <button type="button" class="act" id="sourceCompare" hidden disabled>Сравнить рядом</button>
@@ -4657,8 +4717,12 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
         <div class="reviewImageBox" id="sourceImage"></div>
       </aside>
     </div>`;
+  // Книга может быть открыта поверх исходной цитаты. У второго окна свои кнопки.
+  const key=id=>reading?"read"+id[0].toUpperCase()+id.slice(1):id;
+  const ownIds=root=>{if(reading)for(const e of root.querySelectorAll("[id]"))e.id=key(e.id);};
+  ownIds(dlg);
   document.body.appendChild(dlg);
-  const el=id=>dlg.querySelector("#"+id),note=el("sourceNote"),button=el("sourceApply");
+  const el=id=>dlg.querySelector("#"+key(id)),note=el("sourceNote"),button=el("sourceApply");
   const current=()=>dlg.open && P===args.project && (window._ans||[])[window._ansSel]===a &&
     a.revision===args.revision && String(a.number)===args.number;
   let saving=false,seq=0,file=null,selected=null,at=0,total=0;
@@ -4680,7 +4744,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   let returnTo=check;
   let shown=null,canvas=null,marker=null,marked=null,task=0,alignStart=false,view;
   el("sourceBook").onclick=()=>{if(current()&&shown)openProjectBook(a,{...shown,copy:file});};
-  const pair=sourcePairUI(a,el,current,()=>{
+  const pair=reading?{open:()=>false,hide(){},update(){}}:sourcePairUI(a,el,current,()=>{
     if(!current()||!pdf||!shown||saving||check.disabled||at!==Number(pages.value))return null;
     const frame=marker?{alignStart,css:{left:marker.style.left,top:marker.style.top,width:marker.style.width,height:marker.style.height}}:null;
     return {args:{...args},file:shown.file,page:at,pages:total,sha256:shown.sha256,frame,upload:file,
@@ -4810,7 +4874,16 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
         throw new Error("Сверка прервана. Заново откройте страницу той же редакции.");
       if(!(isTkr?tkrDataValid:isMass?massDataValid:isWaste?wasteDataValid:noiseDataValid)(data))throw new Error("Неполные данные сверки. Проверьте строки по оригиналу.");
       report.innerHTML=(isTkr?tkrReport:isMass?massReport:isWaste?wasteReport:noiseReport)(data.tables);
+      ownIds(report);
       bindRows(data,isWaste||isMass,isMass,isTkr);
+      if(reading?.table&&at===reading.page&&data.tables.filter(t=>t.number===reading.table).length===1){
+        const index=data.tables.findIndex(t=>t.number===reading.table&&t.start===at);
+        const list=report.querySelector(".noiseList"),item=list?.children[index];
+        if(item){
+          item.open=true;
+          list.scrollTop+=item.getBoundingClientRect().top-list.getBoundingClientRect().top;
+        }
+      }
       if(isTkr||(isMass&&data.tables.length===1&&data.tables[0].rows.length===1))el("noiseRow0_0").onclick();
     }catch(e){if(valid())report.textContent=e.message;}
     finally{if(valid())disableChecks(false);}
@@ -4828,12 +4901,14 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     message.textContent="Проверяю редакцию PDF…";
     el("sourcePrev").disabled=el("sourceNext").disabled=el("sourceBook").disabled=zoom.disabled=true;
     try{
-      const data=await apiRaw("source_page",{...args,page:n},file||new Blob([]));
+      const data=await apiRaw("source_page",{...args,page:n,...(reading?{nav:"0"}:{})},file||new Blob([]));
       if(!current()||seq!==request) return;
       if(data.missing) {missingPage=n;back();message.textContent=data.reason;el("sourcePick").hidden=false;return;}
       if(data.page!==n || !data.image?.startsWith("data:image/png;base64,")) throw new Error("Страница не получена.");
       if(!Number.isInteger(data.pages)||n>data.pages||data.file!==source.file.replaceAll("\\","/")||
         !/^[0-9a-f]{64}$/.test(data.sha256))throw new Error("Не удалось подтвердить документ. Откройте источник заново.");
+      if(reading&&(data.sha256!==reading.sha256||data.pages!==reading.pages))
+        throw new Error("Сверка прервана. Заново откройте том и уточните редакцию.");
       if(hit&&(data.sha256!==hit.sha||data.file!==hit.file||data.pages!==hit.pages))
         throw new Error("Изменилась редакция PDF. Откройте страницу заново.");
       at=n;total=data.pages;pages.value=n;pages.max=total;
@@ -4871,6 +4946,18 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     if(!Number.isInteger(n)||n<1||(total&&n>total)){pages.value=at||"";message.textContent="Укажите номер страницы перед выбором PDF.";return;}
     file=f;page(n);
   };
+  if(reading){
+    file=reading.copy;
+    el("pairActions").remove();el("pairPanel").remove();
+    el("sourceClose").textContent="К тому";
+    el("noiseBack").textContent="К просмотру";
+    el("sourceBook").hidden=tkr.hidden=waste.hidden=mass.hidden=true;
+    el("sourceEvidence").innerHTML="<b>"+esc(source.file)+"</b><p>"+esc(a.remark)+
+      "</p><p class='msg'>Сверка по открытой странице. Источники и решение по замечанию не меняются.</p>";
+    await page(reading.page);
+    if(current()&&shown&&at===reading.page&&Number(pages.value)===at)await checkPage("noise");
+    return;
+  }
   try {
     view=await api("source_review",{...args,action:found?"inspect_found":"inspect"});
     if(!current())return;

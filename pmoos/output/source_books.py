@@ -113,7 +113,9 @@ def _select(body, answer):
 
 
 def read(body, answer, raw):
-    if set(body) - {"project", "number", "revision", "book", "page", "nav"}:
+    check = "check" in body
+    fields = {"check", "shown_sha"} if check else {"nav"}
+    if set(body) - {"project", "number", "revision", "book", "page"} - fields:
         raise ValueError("Откройте страницу из списка томов без дополнительных действий.")
     page = str(body.get("page", ""))
     if not re.fullmatch(r"[1-9][0-9]{0,6}", page):
@@ -121,6 +123,8 @@ def read(body, answer, raw):
     project = body["project"]
     book, root, index, initial = _select(body, answer)
     name = book["file"]
+    if check and (body["check"] != "noise" or body.get("shown_sha") != book["sha256"]):
+        raise ValueError("Откройте страницу той же редакции перед сверкой шума.")
 
     def navigation(count, data):
         from .source_outline import outline
@@ -128,13 +132,19 @@ def read(body, answer, raw):
             context = corpus._index(project, index, set())
             corpus._document(project, name, context)
             info = _navigation(context[2][name], count)
+            if book["target"] and not info["status"]:
+                from .book_tables import hints
+                info.update(hints(answer.get("remark"), name, context[2][name], count, data))
         except (ValueError, OSError, TypeError, KeyError):
             info = dict(hints=[], status=_NO_HINTS)
         info.update(outline(data, count))
         return info
 
-    result = source_page.read_page(project, name, book["sha256"], int(page), raw=raw or None,
-                                   navigation=navigation if body.get("nav") != "0" else None)
+    if check:
+        result = source_page.read_page(project, name, book["sha256"], int(page), raw=raw or None, noise=True)
+    else:
+        result = source_page.read_page(project, name, book["sha256"], int(page), raw=raw or None,
+                                       navigation=navigation if body.get("nav") != "0" else None)
     if source_complex.state(root) != initial or _select(body, answer)[0] != book:
         raise ValueError(_CHANGED)
     return result
