@@ -4,3 +4,4 @@
 # с LF cmd.exe режет строки по границам блоков — install.bat из zip не работал вовсе
 *.bat text eol=crlf
 *.cmd text eol=crlf
+*.sh text eol=lf

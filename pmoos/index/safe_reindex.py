@@ -129,7 +129,7 @@ def _recover_locked() -> None:
                 paths[key].unlink(missing_ok=True)
         current.update(status="error", pid=0, current_file="", rollback_generation=token,
                        message="Переиндексация прервана. Восстановлены прежние данные поиска.")
-        _update_counts(current)
+        _update_counts(current, keep_chunks=True)
         with tempfile.TemporaryDirectory(dir=root) as work:
             part = Path(work) / "state"
             _json(part, current)
@@ -145,10 +145,13 @@ def recover_pending() -> None:
             _recover_locked()
 
 
-def _update_counts(state: dict) -> None:
+def _update_counts(state: dict, *, keep_chunks=False) -> None:
     files = state.get("files", {})
     state["total_files"] = len(files)
     state["done_files"] = sum(f.get("status") in {"done", "skipped"} for f in files.values())
+    if keep_chunks:
+        # При откате реестр может быть неполным. Пересчёт скрыл бы потерю документа.
+        return
     state["total_chunks"] = state["done_chunks"] = sum(
         int(f.get("chunks") or 0) for f in files.values() if f.get("status") == "done")
 

@@ -381,8 +381,11 @@ def api_index_state(q, body):
     from pmoos.index.indexer import log_path as _lp
     st = _stale_fix(read_state(p), lambda s: write_state(p, s), "Индексация", log=_lp(p))
     _registry_sync_poll(p, st)                  # круг 3 (R2-01): база объекта приехала после zip — сверить список
-    out = {k: st.get(k) for k in ("status", "message", "total_files", "done_files",
-                                  "total_chunks", "object_type", "current_file", "reindex_blocked")}
+    from pmoos.index.indexer import display_counts
+    out = {k: st.get(k) for k in ("status", "message", "object_type", "current_file", "reindex_blocked")}
+    out.update(display_counts(st))
+    if st.get("status") == "done" and "batch_files" in st:
+        out["batch_files"] = st["batch_files"]
     try:                                        # v0.62, D-07: файлы с ошибкой и без текста — на вкладку БАЗА
         from pmoos.index.indexer import problem_files
         out["problems"] = problem_files(st)

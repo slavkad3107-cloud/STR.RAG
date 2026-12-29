@@ -8251,8 +8251,17 @@ async function pollStates() {
     const s = await api("index_state");
     if ($("idxBar")) {
       const t = s.total_files || 0, dn = s.done_files || 0;
-      $("idxBar").style.width = (t ? Math.round(dn/t*100) : 0) + "%";
-      $("idxMsg").textContent = `[${s.status||"—"}] файлов ${dn}/${t}` +
+      const progressOk=Number.isSafeInteger(t)&&Number.isSafeInteger(dn)&&dn>=0&&dn<=t;
+      $("idxBar").style.width = (progressOk&&t ? Math.round(dn/t*100) : 0) + "%";
+      const status=({done:"Обработка завершена",running:"Идёт обработка",paused:"Пауза",
+        error:"Ошибка",idle:"Ожидание"})[s.status]||"Состояние базы";
+      const progress=progressOk?(s.status==="running"?" · в этой загрузке ":" · обработано файлов ")+dn+"/"+t:
+        " · проверьте счётчики файлов";
+      $("idxMsg").textContent = status + progress +
+        (Number.isSafeInteger(s.registry_documents) ?
+          `\nПо реестру в поиске документов — ${s.registry_documents}, фрагментов — ${s.registry_chunks}.` : "") +
+        (s.batch_files===0?"\nВ последней загрузке новых файлов нет.":"") +
+        (s.count_warning?"\n⚠ "+s.count_warning:"") +
         (s.current_file ? ` · сейчас: ${s.current_file}` : "") +
         (s.message ? `\n${s.message}` : "");
       if (s.reindex_blocked && (!window._reidx || window._reidx.sig !== s.reindex_blocked.sig)) reindexAsk(s.reindex_blocked);

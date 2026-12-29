@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 import subprocess
@@ -307,9 +308,12 @@ def _file_sha256(path: Path) -> str:
 
 
 def _raw_sha_owner(state: dict, raw_sha: str) -> str:
-    """rel-путь уже обработанного (done/skipped) файла с тем же raw_sha, если есть."""
+    """Дубликат без собственных фрагментов не подтверждает наличие оригинала."""
+    if not raw_sha:
+        return ""
     for rel, fi in (state.get("files") or {}).items():
-        if fi.get("raw_sha") == raw_sha and fi.get("status") in ("done", "skipped"):
+        if (fi.get("raw_sha") == raw_sha and fi.get("status") == "done"
+                and type(fi.get("chunks")) is int and fi["chunks"] > 0):
             return rel
     return ""
 
@@ -374,6 +378,82 @@ _SERVER_REINDEX_WARNING = ("Внешний сервер Qdrant. После по�
                            "При сбое записи потребуется повторная переиндексация.")
 
 
+def _registry_counts(state: dict) -> dict | None:
+    """Сводка реестра без открытия векторной базы и без изменения исходных данных."""
+    files = state.get("files")
+    from .registry_sync import pending
+    if not isinstance(files, dict) or state.get("state_broken") or pending(state):
+        return None
+    chunks = documents = duplicates = 0
+    for name, info in files.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(info, dict):
+            return None
+        status = info.get("status")
+        n = info.get("chunks", 0)
+        if type(n) is not int or n < 0:
+            return None
+        if status == "done" and n:
+            chunks += n
+            documents += 1
+        elif status == "skipped" and not n:
+            duplicates += 1
+        elif status not in ("error", "empty", "missing", "pending") or n:
+            return None
+    # При переносе без базы список может содержать дополнительные ожидаемые имена.
+    mismatch = state.get("registry_mismatch") or {}
+    if not isinstance(mismatch, dict):
+        return None
+    missing = mismatch.get("missing", [])
+    if not isinstance(missing, list) or not all(isinstance(n, str) for n in missing):
+        return None
+    from .registry_sync import norm_rel
+    absent = set(map(norm_rel, missing)) - set(map(norm_rel, files))
+    return dict(total_files=len(files) + len(absent), done_files=documents + duplicates,
+                documents=documents, duplicates=duplicates, chunks=chunks)
+
+
+def _finish_counts(state: dict, batch: int) -> None:
+    """Итог по всем файлам. Размер очереди загрузки больше не нужен для восстановления."""
+    state.update(batch_files=batch, current_file="", pid=0)
+    counts = _registry_counts(state)
+    if counts is None:
+        return
+    state.update(total_files=counts["total_files"], done_files=counts["done_files"])
+    # Счётчик прогресса можно уточнить, число фрагментов самой базы не подменяем.
+    if state.get("total_chunks") == counts["chunks"]:
+        state["done_chunks"] = counts["chunks"]
+
+
+def display_counts(state: dict) -> dict:
+    """Чтение старого состояния не должно ни исправлять файл, ни подтверждать наличие документов."""
+    result = {k: state.get(k, 0) for k in ("total_files", "done_files", "total_chunks", "done_chunks")}
+    if state.get("status") not in ("done", "paused", "error"):
+        return result
+    counts = _registry_counts(state)
+    if counts is None:
+        result["count_warning"] = "Не удалось сверить состав реестра. Проверьте копию базы и исходные файлы."
+        return result
+    result.update(registry_documents=counts["documents"], registry_chunks=counts["chunks"])
+    if result["total_chunks"] != counts["chunks"]:
+        result["count_warning"] = "Число фрагментов в реестре и счётчике базы различается. Проверьте копию базы."
+    elif state.get("status") == "done":
+        if any(result[key] != counts[key] for key in ("total_files", "done_files")) or (
+                result["done_chunks"] != counts["chunks"]):
+            result["count_warning"] = "Старые счётчики расходятся с реестром. Показаны данные реестра. Проверьте копию базы."
+        result.update(total_files=counts["total_files"], done_files=counts["done_files"],
+                      done_chunks=counts["chunks"])
+    # Старые версии сохраняли сводку в составе текста. После изменения состава
+    # она противоречит реестру. Предупреждения в конце строки остаются видимыми.
+    if state.get("status") == "done":
+        message = state.get("message")
+        previous = re.match(r"Индексация завершена:\s*файлов\s*(\d+)/(\d+),\s*чанков\s*(\d+)\.\s*",
+                            message if isinstance(message, str) else "")
+        if previous:
+            tail = message[previous.end():].strip()
+            result["message"] = "При предыдущей индексации · " + tail if tail else ""
+    return result
+
+
 def run_indexing(project: str, cfg: Config | None = None, *, object_type: str | None = None,
                  reindex: bool = False, confirm_lost: str = "") -> dict:
     """Синхронная индексация (вызывается в фоновом процессе или напрямую).
@@ -422,6 +502,18 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
     _lo_state = _leftover_state(project)
     _keep_broken_state(project)                 # круг 3: нечитаемый реестр — копия рядом, а не молчаливое обнуление
     state = read_state(project)
+    if not files and state.get("current_file") and state.get("status") in ("running", "error", "paused"):
+        return state
+    if not reindex:
+        # Проверять до загрузки модели и до первой записи данных поиска.
+        total = state.get("total_chunks", 0)
+        if type(total) is not int or total < 0:
+            state.update(status="error", pid=0, message="Повреждён счётчик фрагментов базы. "
+                         "Индексация не начата. Проверьте копию базы. Загрузки сохранены.")
+            write_state(project, state)
+            return state
+        if type(state.get("done_chunks")) is not int or state["done_chunks"] < 0:
+            state["done_chunks"] = total
     # ТИП ОБЪЕКТА ФИКСИРУЕТСЯ ПРИ ПЕРВОМ ЗАПУСКЕ (v0.30.3). Раньше «⏯ Продолжить»
     # брал тип из переключателя интерфейса на момент нажатия: переключил
     # площадной↔линейный посреди проекта — и остаток файлов размечался по ДРУГОМУ
@@ -447,7 +539,7 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
     # Помечаем его error — иначе при возобновлении дедуп по doc_sha посчитал бы
     # его «дубликатом» (частичные чанки уже в базе) и файл навсегда остался бы
     # неполным. (Кнопка «Стоп» делает это сама; краш — не делает.)
-    _crash_cur = (state.get("current_file") or "") if state.get("status") == "running" else ""
+    _crash_cur = state.get("current_file") if state.get("status") in ("running", "paused", "error") else ""
     if _crash_cur and state.get("files", {}).get(_crash_cur, {}).get("status") \
             not in ("done", "skipped"):
         state.setdefault("files", {})[_crash_cur] = {
@@ -489,6 +581,10 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
     state.pop("reindex_blocked", None)          # v0.63 (круг 2): отказ прошлой переиндексации — не про этот запуск
     state.setdefault("files", {})
     state.setdefault("total_chunks", 0)
+    state.pop("batch_files", None)
+    previous = _registry_counts(state)
+    if previous is not None and previous["chunks"] == state["total_chunks"]:
+        state["done_chunks"] = previous["chunks"]
     state.setdefault("done_chunks", 0)
     write_state(project, state)
 
@@ -505,6 +601,7 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
 
     # Нет файлов — не грузим модель (2 ГБ), сразу понятное сообщение.
     if not files:
+        _finish_counts(state, 0)
         state["status"] = "done"
         state["message"] = ("Нет файлов для индексации. Загрузите файлы проекта "
                             "в Модуле 1 (поддерживаются pdf/docx/xlsx/txt).")
@@ -687,7 +784,7 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
                         state.update(status="error", pid=0, message=f"Восстановление индекса: {recovery_error}")
                         print(f"[indexer] {state['message']}", flush=True)
                         return state
-                    _update_counts(state)
+                    _update_counts(state, keep_chunks=True)
                     state.update(status="error", pid=0, current_file="",
                                  message=f"✗ Переиндексация не начата, база не стёрта: {reason}")
                     write_state(project, state)
@@ -779,17 +876,124 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
         if conflict:
             store.close()
             from .safe_reindex import _update_counts
-            _update_counts(state)
+            _update_counts(state, keep_chunks=True)
             state.update(status="paused", pid=0, current_file="",
                          message=f"Файл «{conflict}» изменён или его совпадение с базой не подтверждено. "
                                  "В поиске осталась прежняя редакция. Исходники сохранены. "
                                  "Для замены соберите полный комплект и нажмите «♻ Переиндексировать заново».")
             write_state(project, state)
             return state
+        counts = _registry_counts(state)
+        if not reindex and (counts is None or counts["chunks"] != state.get("total_chunks")):
+            store.close()
+            reason = ("Не удалось подтвердить состав реестра." if counts is None else
+                      "Число фрагментов расходится с реестром.")
+            state.update(status="paused", pid=0, current_file="",
+                         message=reason + " Догрузка остановлена до сверки. "
+                                 "Файлы сохранены. Сначала проверьте копию базы.")
+            write_state(project, state)
+            return state
+
+        # При переносе проекта без коллекции в реестре могут остаться только
+        # отметки skipped. Прежде чем пропустить повтор, нужен сам оригинал.
+        def index_one(fpath, rel, finfo):
+            was_error = finfo.get("status") == "error"
+            section = file_section(fpath, rel)
+            ver = detect_version_hint(fpath.name) or ""
+            # БЫСТРЫЙ ПУТЬ для побайтовых дубликатов (один том в разных папках,
+            # повторная загрузка): sha256 сырых байтов считается за мс, а полный
+            # парсинг+OCR дубля стоил от секунд до десятков минут (скан) — и лишь
+            # затем дедуп по doc_sha его отбрасывал. Побайтно идентичный файл даёт
+            # идентичное извлечение → тот же doc_sha → итог тот же «skipped».
+            raw_sha = prepared[fpath][0] if stage is not None else _file_sha256(fpath)
+            if not was_error and raw_sha:
+                _owner = _raw_sha_owner(state, raw_sha)
+                if _owner and _owner != rel:
+                    state["files"][rel] = {"status": "skipped", "chunks": 0,
+                                           "section": section, "version": ver,
+                                           "raw_sha": raw_sha,
+                                           "reason": f"дубликат файла ({_owner})"}
+                    return
+            if stage is None:
+                pages = read_pages(fpath)
+            else:
+                pages, chunks, vectors = read_prepared(fpath)
+            if getattr(pages, "unread_pages", None):
+                # Нельзя считать дубликатом или сохранить в поиске только доступную часть скана.
+                # «error» и «empty» сохраняют загрузку и допускают повторную индексацию.
+                info = {"chunks": 0, "section": section, "version": ver, "raw_sha": raw_sha,
+                        "total_pages": pages.total_pages,
+                        "unread_pages": {str(n): reason for n, reason in sorted(pages.unread_pages.items())}}
+                if pages:
+                    info.update(status="error", error=pages.problem() + " Этот файл не добавлен в поиск.")
+                else:
+                    info.update(status="empty", reason=EMPTY_REASON)
+                state["files"][rel] = info
+                return
+            sha = doc_fingerprint(pages)
+            # подпись содержимого для контентного сравнения версий (пункт 4).
+            # Кэш по doc_sha: simhash+minhash — ~1 c чистого Python на файл,
+            # при reindex неизменённого контента переиспользуем готовую подпись.
+            try:
+                from ..ingest.dedup import content_signature
+                from ..versioning.versions import save_content_sig, load_content_sigs
+                _prev_sig = load_content_sigs(project).get(fpath.name) or {}
+                if _prev_sig.get("doc_sha") != sha:
+                    _sig = content_signature(pages)
+                    _sig["doc_sha"] = sha
+                    save_content_sig(project, fpath.name, _sig)
+            except Exception:  # noqa: BLE001
+                pass
+            # Файл ранее падал (ошибка/жёсткий «Стоп»): подчищаем возможные
+            # полузаписанные чанки и УБИРАЕМ его sha из дедуп-набора — иначе
+            # known_shas (снятый ДО удаления) пометил бы файл «дубликатом», и
+            # документ ТИХО выпал бы из индекса (чанки удалены, повтора нет).
+            if was_error:
+                try:
+                    store.delete_by_file(project, rel)
+                except Exception:  # noqa: BLE001
+                    pass
+                known_shas.discard(sha)
+                _mark_changed()
+            if sha in known_shas:
+                state["files"][rel] = {"status": "skipped", "chunks": 0,
+                                       "section": section, "version": ver,
+                                       "raw_sha": raw_sha,
+                                       "reason": "дубликат (sha256)"}
+                return
+
+            if stage is None:
+                chunks, vectors = prepare_chunks(rel, section, sha, pages)
+            if chunks:
+                try:
+                    store.upsert_chunks(project, chunks, vectors)
+                except Exception:
+                    # откат частичной записи (OOM/сбой между пачками): иначе
+                    # раздел останется недоиндексированным без предупреждения.
+                    try:
+                        store.delete_by_file(project, rel)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise
+                known_shas.add(sha)
+                _mark_changed()
+
+            state["files"][rel] = {"status": "done", "chunks": len(chunks),
+                                   "section": section, "version": ver,
+                                   "raw_sha": raw_sha}
+            if not chunks:
+                # v0.62, D-07: текст не извлечён (скан не распознан, пустой файл) — не «готово», а «пусто»
+                state["files"][rel].update(status="empty", reason=EMPTY_REASON)
+            state["done_chunks"] = state.get("done_chunks", 0) + len(chunks)
+            state["total_chunks"] = state.get("total_chunks", 0) + len(chunks)
+
+        reused = False
         for fpath in (() if local_replace else files):
             rel = str(fpath.relative_to(upload_dir))
             finfo = state["files"].get(rel, {})
-            if finfo.get("status") in ("done", "skipped"):
+            if finfo.get("status") == "done" or (finfo.get("status") == "skipped"
+                                                 and _raw_sha_owner(state, finfo.get("raw_sha"))):
+                reused = True
                 state["done_files"] += 1
                 # троттлинг: при возобновлении с сотнями готовых файлов полная
                 # перезапись state на КАЖДЫЙ давала O(n²) I/O; пишем раз в секунду
@@ -815,118 +1019,38 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
             write_state(project, state)
 
             try:
-                was_error = finfo.get("status") == "error"
-                section = file_section(fpath, rel)
-                ver = detect_version_hint(fpath.name) or ""
-                # БЫСТРЫЙ ПУТЬ для побайтовых дубликатов (один том в разных папках,
-                # повторная загрузка): sha256 сырых байтов считается за мс, а полный
-                # парсинг+OCR дубля стоил от секунд до десятков минут (скан) — и лишь
-                # затем дедуп по doc_sha его отбрасывал. Побайтно идентичный файл даёт
-                # идентичное извлечение → тот же doc_sha → итог тот же «skipped».
-                raw_sha = prepared[fpath][0] if stage is not None else _file_sha256(fpath)
-                if not was_error and raw_sha:
-                    _owner = _raw_sha_owner(state, raw_sha)
-                    if _owner and _owner != rel:
-                        state["files"][rel] = {"status": "skipped", "chunks": 0,
-                                               "section": section, "version": ver,
-                                               "raw_sha": raw_sha,
-                                               "reason": f"дубликат файла ({_owner})"}
-                        state["done_files"] += 1
-                        write_state(project, state)
-                        continue
-                if stage is None:
-                    pages = read_pages(fpath)
-                else:
-                    pages, chunks, vectors = read_prepared(fpath)
-                if getattr(pages, "unread_pages", None):
-                    # Нельзя считать дубликатом или сохранить в поиске только доступную часть скана.
-                    # «error» и «empty» сохраняют загрузку и допускают повторную индексацию.
-                    info = {"chunks": 0, "section": section, "version": ver, "raw_sha": raw_sha,
-                            "total_pages": pages.total_pages,
-                            "unread_pages": {str(n): reason for n, reason in sorted(pages.unread_pages.items())}}
-                    if pages:
-                        info.update(status="error", error=pages.problem() + " Этот файл не добавлен в поиск.")
-                    else:
-                        info.update(status="empty", reason=EMPTY_REASON)
-                    state["files"][rel] = info
-                    state["done_files"] += 1
-                    state["current_file"] = ""
-                    write_state(project, state)
-                    continue
-                sha = doc_fingerprint(pages)
-                # подпись содержимого для контентного сравнения версий (пункт 4).
-                # Кэш по doc_sha: simhash+minhash — ~1 c чистого Python на файл,
-                # при reindex неизменённого контента переиспользуем готовую подпись.
-                try:
-                    from ..ingest.dedup import content_signature
-                    from ..versioning.versions import save_content_sig, load_content_sigs
-                    _prev_sig = load_content_sigs(project).get(fpath.name) or {}
-                    if _prev_sig.get("doc_sha") != sha:
-                        _sig = content_signature(pages)
-                        _sig["doc_sha"] = sha
-                        save_content_sig(project, fpath.name, _sig)
-                except Exception:  # noqa: BLE001
-                    pass
-                # Файл ранее падал (ошибка/жёсткий «Стоп»): подчищаем возможные
-                # полузаписанные чанки и УБИРАЕМ его sha из дедуп-набора — иначе
-                # known_shas (снятый ДО удаления) пометил бы файл «дубликатом», и
-                # документ ТИХО выпал бы из индекса (чанки удалены, повтора нет).
-                if was_error:
-                    try:
-                        store.delete_by_file(project, rel)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    known_shas.discard(sha)
-                    _mark_changed()
-                if sha in known_shas:
-                    state["files"][rel] = {"status": "skipped", "chunks": 0,
-                                           "section": section, "version": ver,
-                                           "raw_sha": raw_sha,
-                                           "reason": "дубликат (sha256)"}
-                    state["done_files"] += 1
-                    write_state(project, state)
-                    continue
-
-                if stage is None:
-                    chunks, vectors = prepare_chunks(rel, section, sha, pages)
-                if chunks:
-                    try:
-                        store.upsert_chunks(project, chunks, vectors)
-                    except Exception:
-                        # откат частичной записи (OOM/сбой между пачками): иначе
-                        # раздел останется недоиндексированным без предупреждения.
-                        try:
-                            store.delete_by_file(project, rel)
-                        except Exception:  # noqa: BLE001
-                            pass
-                        raise
-                    known_shas.add(sha)
-                    _mark_changed()
-
-                state["files"][rel] = {"status": "done", "chunks": len(chunks),
-                                       "section": section, "version": ver,
-                                       "raw_sha": raw_sha}
-                if not chunks:
-                    # v0.62, D-07: текст не извлечён (скан не распознан, пустой файл) — не «готово», а «пусто»
-                    state["files"][rel].update(status="empty", reason=EMPTY_REASON)
-                state["done_chunks"] = state.get("done_chunks", 0) + len(chunks)
-                state["total_chunks"] = state.get("total_chunks", 0) + len(chunks)
-                state["done_files"] += 1
-                # сброс current_file СРАЗУ после успеха: иначе «⏹ Стоп», нажатый
-                # во время прохода по уже-готовым файлам, пометил бы error файл,
-                # который на деле завершён (а при возобновлении его чанки удалились бы).
-                state["current_file"] = ""
-                write_state(project, state)
+                index_one(fpath, rel, finfo)
             except Exception as e:  # noqa: BLE001
                 state["files"][rel] = {"status": "error", "chunks": 0, "error": str(e)}
-                state["done_files"] += 1
                 state["message"] = f"Ошибка в {rel}: {e}"
-                write_state(project, state)
+            # После upsert ошибка записи реестра относится ко всему запуску.
+            # Не помечать уже добавленный файл как ошибку чтения и не считать его дважды.
+            state["done_files"] += 1
+            state["current_file"] = ""
+            write_state(project, state)
 
+        _finish_counts(state, len(files))
+        if not reindex and not cfg.get("storage.keep_sources", False) and not problem_files(state):
+            # Перед очисткой уже учтённых загрузок проверяем реальные точки поиска.
+            # Наличие записи done со старым числом фрагментов ещё не доказывает,
+            # что после переноса сохранилась сама коллекция.
+            from ..ingest.supplements import supplement_number
+            from .registry_sync import base_documents
+            expected = {name: info["chunks"] for name, info in state["files"].items()
+                        if info.get("status") == "done"}
+            may_clean = any(not supplement_number(path.name) for path in files)
+            if may_clean and (reused or any(i.get("status") == "skipped" for i in state["files"].values())):
+                actual = base_documents(store, project)
+                if not expected or expected != {name: info["chunks"] for name, info in actual.items()}:
+                    store.close()
+                    state.update(status="paused", message="Состав поиска расходится с реестром. "
+                                 "Файлы сохранены. Проверьте копию базы.")
+                    write_state(project, state)
+                    return state
         state["status"] = "done"
         state["current_file"] = ""
-        state["message"] = (f"Индексация завершена: файлов {state.get('done_files', 0)}/"
-                            f"{state.get('total_files', 0)}, чанков {state.get('total_chunks', 0)}.")
+        state["message"] = (f"Индексация завершена. Файлов в последней загрузке — {len(files)}. "
+                            f"Фрагментов в реестре — {state.get('total_chunks', 0)}.")
         state["message"] += problems_note(state)    # v0.62, D-07: ошибки и пустые файлы — числом и именами
         _rr = state.pop("registry_rep", None)       # круги 3–4: список сверялся с базой — сказать, что осталось верным
         if isinstance(_rr, dict):                   # ПОСЛЕ индексации (тома, проиндексированные сейчас, не «недостающие»)
@@ -967,7 +1091,11 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
         return state
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
-        state["status"] = "error"
+        state.update(status="error", pid=0)
+        try:
+            store.close()
+        except Exception:
+            pass
         _es = str(e).lower()
         if ("no space left" in _es or "disk is full" in _es
                 or getattr(e, "errno", None) == 28):
@@ -1003,8 +1131,12 @@ def start_background(project: str, *, object_type: str | None = None,
     files = _iter_source_files(upload_dir)
     if not files:
         st0 = read_state(project)
-        st0.update({"status": "done", "total_files": 0, "done_files": 0,
-                    "message": "Нет файлов для индексации. Загрузите файлы в Модуле 1."})
+        if st0.get("current_file") and st0.get("status") in ("running", "error", "paused"):
+            return 0  # сохранить имя документа для очистки частично записанных фрагментов
+        from .reindex_guard import EMPTY_UPLOADS
+        _finish_counts(st0, 0)
+        st0.update(status="done", message=EMPTY_UPLOADS if reindex else
+                   "Нет файлов для индексации. Загрузите файлы в Модуле 1.")
         write_state(project, st0)
         return 0
 
@@ -1013,7 +1145,7 @@ def start_background(project: str, *, object_type: str | None = None,
     st = read_state(project)
     st.update({
         "status": "running", "pid": 0,
-        "total_files": len(files), "done_files": st.get("done_files", 0),
+        "total_files": len(files), "done_files": 0,
         # current_file НЕ обнуляем: если прошлый прогон жёстко упал, здесь лежит
         # имя недописанного файла — дочерний run_indexing прочитает его и пометит
         # error (краш-маркер). Обнуление тут делало краш-маркер мёртвым на
@@ -1157,12 +1289,13 @@ def start_prefetch_background(project: str) -> int:
 
 def progress_summary(project: str) -> dict:
     st = read_state(project)
-    total_f = st.get("total_files", 0)
-    done_f = st.get("done_files", 0)
-    pct = (done_f / total_f * 100.0) if total_f else 0.0
+    counts = display_counts(st)
+    total_f = counts["total_files"]
+    done_f = counts["done_files"]
+    pct = min(100.0, done_f / total_f * 100.0) if total_f else 0.0
     status = st.get("status", "idle")
     running = is_running(project)
-    message = st.get("message", "")
+    message = counts.get("message", st.get("message", ""))
 
     def _age_sec(ts: str) -> float:
         try:
@@ -1194,7 +1327,10 @@ def progress_summary(project: str) -> dict:
     return {
         "status": status,
         "files_done": done_f, "files_total": total_f,
-        "chunks_done": st.get("done_chunks", 0),
+        "chunks_done": counts["done_chunks"],
+        "count_warning": counts.get("count_warning", ""),
+        "batch_files": st.get("batch_files") if status == "done" else None,
+        "registry_documents": counts.get("registry_documents"),
         "percent": round(pct, 1),
         "current_file": st.get("current_file", ""),
         "message": message,

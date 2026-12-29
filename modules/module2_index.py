@@ -24,7 +24,13 @@ def _print_status(project: str) -> None:
     s = progress_summary(project)
     kv("Статус", s["status"] + (" (выполняется)" if s["running"] else ""))
     kv("Файлы", f"{s['files_done']} / {s['files_total']}  ({s['percent']}%)")
-    kv("Чанков проиндексировано", s["chunks_done"])
+    if s.get("batch_files") is not None:
+        kv("Файлов в последней загрузке", s["batch_files"])
+    if s.get("registry_documents") is not None:
+        kv("Документов по реестру", s["registry_documents"])
+    kv("Фрагментов по счётчику", s["chunks_done"])
+    if s.get("count_warning"):
+        kv("Проверка", s["count_warning"])
     if s.get("current_file"):
         kv("Текущий файл", s["current_file"])
     if s.get("message"):
