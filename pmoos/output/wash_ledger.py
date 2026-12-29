@@ -161,7 +161,8 @@ def _sum(total, parts):
                                 if actual.quantize(expected, rounding=ROUND_HALF_UP) == expected else "different")
 
 
-def unpack(hits, data, *, with_entries=False):
+def read_rows(hits, data):
+    """Полный перечень с двумя классами, продолжением и итогами по группам."""
     _check(1 <= len(hits) <= 2)
     rows, totals, group = [], [], []
     edges, table, head = None, None, None
@@ -187,23 +188,34 @@ def unpack(hits, data, *, with_entries=False):
             group = []
             totals.append(item)
     _check(len(totals) == 3 and not group and len(set(r["code"] for r in rows)) == len(rows))
+    return dict(table=table, count=len(rows), hits=hits, head=head, totals=totals, entries=rows)
+
+
+def unpack(hits, data, *, with_entries=False):
+    result = read_rows(hits, data)
+    rows = result.pop("entries")
     row = dict(_one(r for r in rows if r["code"] == _CODE))
     row.pop("grade")
     row.pop("name")
     changes = [k for k in ("mass", "m3") if _decimal(row[k]) != _decimal(data[k])]
-    result = dict(table=table, count=len(rows), hits=hits, head=head, row=row, totals=totals, changes=changes)
+    result.update(row=row, changes=changes)
     if with_entries:
         result["entries"] = rows
     return result
 
 
-def _find(doc):
+def _pages(doc):
     from ..ingest.loaders import decode_garbled_text
     for page in doc:
         raw = page.get_text()
         _check(len(raw) < 250000)
-        if _SECTION in " ".join(decode_garbled_text(raw).split()):
-            yield page.number+1
+        yield page.number+1, decode_garbled_text(raw)
+
+
+def _find(doc):
+    for number, text in _pages(doc):
+        if _SECTION in " ".join(text.split()):
+            yield number
 
 
 def _hit(page, title, first):

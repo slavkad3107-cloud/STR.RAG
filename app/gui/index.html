@@ -229,6 +229,14 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .feeRows td:nth-child(n+2){font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
 .feeRows td:first-child{padding:0}
 .feeRows .feeDiff{background:#fff1de}
+.ledgerRows table{width:100%;margin:0;font-size:13px;border-spacing:0}
+.ledgerRows th{position:sticky;top:0;z-index:1}
+.ledgerRows td:nth-child(2){white-space:normal;text-align:left;overflow-wrap:anywhere;width:100%}
+.ledgerRows th:nth-child(n+3){text-align:right}
+.ledgerRows .basis{display:block;color:#405a68;font-variant-numeric:tabular-nums;margin-top:3px}
+.ledgerRows .marked{background:#fff4d9}
+.ledgerRows button{width:100%;padding:7px}
+.ledgerRows button[aria-pressed=true]{background:#19638a;color:white}
 .feePick{cursor:pointer;display:block;width:100%;text-align:left;background:transparent;color:#174e68;border:0;padding:9px;font:inherit}
 .feePick:hover,.feePick[aria-pressed=true]{background:#e2eef6;box-shadow:inset 4px 0 #1a6187}
 .washWater{border-bottom:1px solid var(--line);margin:8px 0 12px;padding-bottom:12px}
@@ -4456,6 +4464,151 @@ function massText(file,tables){
     ...(t.summary?["В абзаце "+t.summary.volume+" м³, "+t.summary.mass+" т."]:[]),...massNotes(t)]),
     "Расчётное произведение само по себе не устанавливает фактическую массу.",massRequest].join("\n");
 }
+function massLedgerValid(d,source,t){
+  const g=d?.ledger;
+  const code="8 22 201 01 21 5";
+  if(!g||d.sha256!==source.sha256||d.page!==t.start||d.file!==source.file||d.pages!==source.pages||
+    g.source!==t.number||g.mark!==t.mark||g.sheet!==t.sheet||g.mass!==t.total.mass||g.volume!==t.total.volume||
+    g.code!==code||typeof g.table!=="string"||!/^5\.\d{1,3}$/.test(g.table)||g.table===t.number||
+    !Number.isInteger(g.count)||g.count<2||g.count>240||!Array.isArray(g.entries)||g.entries.length!==g.count||
+    !Array.isArray(g.totals)||g.totals.length!==3||!Array.isArray(g.hits)||![1,2].includes(g.hits.length))return false;
+  const num=s=>typeof s==="string"&&/^\d{1,20}(?:[,.]\d{1,12})?$/.test(s);
+  const number=s=>{
+    const [int,part=""]=s.split(/[,.]/);
+    return BigInt(int+part.padEnd(12,"0"));
+  };
+  if(!num(g.mass)||!num(g.volume)||g.table.replace(/^5\.0+/,"5.")===t.number.replace(/^5\.0+/,"5."))return false;
+  const place=r=>{
+    const h=g.hits.find(p=>p.page===r?.page);
+    return h&&r.sheet===h.sheet&&Array.isArray(r.rect)&&r.rect.length===4&&r.rect.every(Number.isFinite)&&
+      r.rect[0]>=0&&r.rect[1]>=0&&r.rect[0]<r.rect[2]&&r.rect[1]<r.rect[3]&&r.rect[2]<=h.size[0]&&r.rect[3]<=h.size[1];
+  };
+  if(!g.hits.every((h,i)=>h&&Number.isInteger(h.page)&&h.page>t.start&&h.page<=d.pages&&
+    h.sheet===h.page-t.start+t.sheet&&(!i||h.page===g.hits[0].page+1)&&
+    Array.isArray(h.size)&&h.size.length===2&&h.size.every(v=>Number.isFinite(v)&&v>0&&v<=3000)&&
+    typeof h.image==="string"&&h.image.startsWith("data:image/png;base64,iVBORw0KGgo"))||
+    !place(g.head)||g.head.page!==g.hits[0].page||
+    !g.entries.every((e,i)=>e&&e.number===String(i+1)&&typeof e.name==="string"&&e.name.trim()&&
+      typeof e.code==="string"&&/^\d \d{2} \d{3} \d{2} \d{2} [45]$/.test(e.code)&&
+      e.grade===e.code.slice(-1)&&num(e.m3)&&num(e.mass)&&place(e))||
+    new Set(g.entries.map(e=>e.code)).size!==g.count||
+    !g.totals.every(r=>place(r)&&num(r.mass)&&num(r.m3)&&["exact","rounded"].includes(r.status_mass)&&
+      ["exact","rounded"].includes(r.status_m3))||g.totals[2].page!==g.hits[g.hits.length-1].page)return false;
+  const groups=[[],[],g.entries];
+  for(const entry of g.entries){
+    if(entry.grade==="4"&&groups[1].length)return false;
+    groups[Number(entry.grade)-4].push(entry);
+    if(entry.code===code){
+      if(!/^Лом бетонных изделий,\s*отходы бетона в кусковой форме(?: \(вид обращения [–—-] размещение\))?$/i.test(entry.name))return false;
+    }else if(/ломбетонныхизделий|отходыбетонавкусковойформе|82220101215/i.test(entry.name.replace(/[\s\u00ad–—-]+/g,"")))return false;
+  }
+  for(const [i,total] of g.totals.entries()){
+    if(!groups[i].length||total.label!==["Итого 4-го класса опасности","Итого 5-го класса опасности","Итого:"][i])return false;
+    for(const key of ["m3","mass"]){
+      const sum=groups[i].reduce((n,r)=>n+number(r[key]),0n),value=number(total[key]);
+      const step=10n**BigInt(12-(total[key].split(/[,.]/)[1]||"").length);
+      if(!num(total["sum_"+key])||number(total["sum_"+key])!==sum||
+         (sum+step/2n)/step*step!==value||total["status_"+key]!== (sum===value?"exact":"rounded"))return false;
+    }
+  }
+  const row=g.entries.find(e=>e.code===code);
+  const changes=[];
+  if(row&&number(row.mass)!==number(g.mass))changes.push("mass");
+  if(row&&number(row.m3)!==number(g.volume))changes.push("volume");
+  return JSON.stringify(g.changes)===JSON.stringify(changes)&&g.status===(!row?"absent":changes.length?"different":"equal");
+}
+
+async function openMassLedger(a,source,t,file,book,owner){
+  if(!owner())return;
+  const dlg=document.createElement("dialog"),base={project:P,number:String(a.number),revision:a.revision};
+  const valid=()=>dlg.open&&owner()&&P===base.project&&a.revision===base.revision;
+  dlg.className="reviewSheet";dlg.setAttribute("aria-label","Бетонный лом в перечне отходов");
+  dlg.innerHTML=`<div class="actions"><b>№ ${esc(a.number)} · Бетонный лом в перечне отходов</b>
+    <button type="button" class="sec" id="ledgerBack">К расчёту массы</button></div>
+    <div data-content role="status">Сверяю код, строки, продолжение таблицы и итоги по оригиналу…</div>`;
+  const el=id=>dlg.querySelector("#"+id),out=dlg.querySelector("[data-content]");
+  el("ledgerBack").onclick=()=>dlg.close();
+  dlg.onclose=()=>dlg.remove();
+  document.body.appendChild(dlg);dlg.showModal();
+  try{
+    if(!book){
+      const catalog=await api("source_review",{...base,action:"books"});
+      if(!valid())return;
+      const candidates=catalog.books.filter(b=>b.target&&b.file===source.file&&b.sha256===source.sha256);
+      if(candidates.length!==1)throw new Error("Выберите таблицу из замечания через «Открыть том».");
+      book=candidates[0].book;
+    }
+    const pending=openMassLedger.pending??=new Map();
+    const key=JSON.stringify([base,book,t.start,t.number,source.sha256]);
+    if(!pending.has(key)){
+      const request=apiRaw("source_page",{...base,book,page:t.start,table:t.number,check:"mass_ledger",
+        shown_sha:source.sha256},file||new Blob([]));
+      pending.set(key,request.finally(()=>pending.delete(key)));
+    }
+    const d=await pending.get(key);
+    if(!valid())return;
+    if(!massLedgerValid(d,source,t))throw new Error("Сверка не завершена. Проверьте перечень на исходных листах.");
+    const g=d.ledger,r=g.entries.find(e=>e.code===g.code),total=g.totals[2];
+    const title=!r?"В перечне код не найден":g.status==="different"?"Количество в таблицах различается":"Напечатанные значения совпадают";
+    const text=r?`В строке ${esc(r.number)} таблицы ${esc(g.table)} указано ${esc(r.m3)} м³ и ${esc(r.mass)} т.`:
+      `В таблице ${esc(g.table)} проверены все позиции (${g.count})${g.hits.length===2?", включая продолжение":""}. Уточните, почему различается состав отходов.`;
+    const address=g.hits.map(h=>"PDF "+h.page+" · лист "+h.sheet).join(", ");
+    out.innerHTML=`<div class="feeGrid"><div class="transfer">
+      <h3>${esc(source.file)}</h3>
+      <p class="msg">${esc(g.mark)} · код ФККО ${esc(g.code)}</p>
+      <div class="${g.status==="equal"?"staffCompare":"nextAction"}"><b>${title}</b>
+      <p>Таблица ${esc(g.source)} · PDF ${t.start} · лист ${g.sheet}. В итоге ${esc(g.volume)} м³ и ${esc(g.mass)} т.</p>
+      <p>${text}</p></div>
+      <p class="msg">Сравниваются напечатанные итоги. Верность объёма, плотности и массы требует проверки по ведомости работ.</p>
+      <h3>Таблица ${esc(g.table)} · ${g.count} позиций</h3>
+      <div class="reviewBtns"><button class="sec" data-row="head">Заголовок</button>
+        <button class="sec" data-row="total">Общий итог</button><span class="msg">${address}</span></div>
+      <div class="feeRows ledgerRows"><table><thead><tr><th>Строка</th><th>Отход и код</th><th>м³</th><th>т</th></tr></thead><tbody>
+      ${g.entries.map((e,i)=>`<tr${e===r?' class="marked"':""}><td><button class="sec" data-row="${i}" aria-label="Строка ${e.number} · PDF ${e.page}">${e.number}</button></td>
+        <td>${esc(e.name)}<span class="basis">${esc(e.code)}</span></td><td>${esc(e.m3)}</td><td>${esc(e.mass)}</td></tr>`).join("")}
+      </tbody></table></div>
+      <p>Напечатано в общем итоге ${esc(total.m3)} м³ и ${esc(total.mass)} т.</p></div>
+      <div class="feeSheet"><div class="reviewBtns"><b id="ledgerAddress"></b>
+      <button class="sec" id="ledgerZoom">Увеличить</button></div>
+      <div class="pdfPageScroll" id="ledgerScroll" tabindex="0" aria-label="Лист перечня">
+      <div class="pdfPageCanvas" id="ledgerCanvas"><img id="ledgerImage" alt="Оригинал перечня">
+      <span class="pdfPageMark" id="ledgerFrame" aria-hidden="true"></span></div></div></div></div>`;
+    let selected=r?String(g.entries.indexOf(r)):"head",large=false;
+    const image=el("ledgerImage"),frame=el("ledgerFrame"),canvas=el("ledgerCanvas"),scroll=el("ledgerScroll");
+    const buttons=[...dlg.querySelectorAll("[data-row]")];
+    function pick(key){
+      if(!valid())return;
+      selected=key;
+      const item=key==="head"?g.head:key==="total"?total:g.entries[Number(key)];
+      const hit=g.hits.find(h=>h.page===item.page);
+      const [x,y,right,bottom]=item.rect,[w,h]=hit.size;
+      el("ledgerAddress").textContent=`PDF ${hit.page} · лист ${hit.sheet} · `+
+        (key==="head"?"заголовок":key==="total"?"итог":"строка "+item.number);
+      buttons.forEach(b=>b.setAttribute("aria-pressed",String(key===b.dataset.row)));
+      const active=buttons.find(b=>b.getAttribute("aria-pressed")==="true");
+      const list=dlg.querySelector(".ledgerRows");
+      if(active&&list.contains(active)){
+        const rect=active.getBoundingClientRect(),box=list.getBoundingClientRect();
+        if(rect.top<box.top+list.querySelector("thead").offsetHeight||rect.bottom>box.bottom)
+          list.scrollTop+=(rect.top+rect.bottom-box.top-box.bottom)/2;
+      }else if(key==="head")list.scrollTop=0;
+      canvas.style.width=large?`max(100%, ${Math.round(w*2.15)}px)`:"100%";
+      canvas.style.aspectRatio=w+" / "+h;
+      Object.assign(frame.style,{left:x/w*100+"%",top:y/h*100+"%",width:(right-x)/w*100+"%",height:(bottom-y)/h*100+"%"});
+      const center=()=>{if(valid()&&selected===key){
+        scroll.scrollTop=frame.offsetTop+(frame.offsetHeight-scroll.clientHeight)/2;
+        scroll.scrollLeft=Math.max(0,frame.offsetLeft-10);
+      }};
+      image.onload=center;
+      if(image.src!==hit.image)image.src=hit.image;
+      requestAnimationFrame(center);
+    }
+    buttons.forEach(b=>b.onclick=()=>pick(b.dataset.row));
+    el("ledgerZoom").onclick=()=>{large=!large;el("ledgerZoom").textContent=large?"По ширине":"Увеличить";pick(selected);};
+    pick(selected);
+  }catch(e){if(valid())out.textContent=e.message;}
+}
+
 function massReport(tables){
   if(!tables.length)return `<p class="nextAction">На этой странице не удалось прочитать целую таблицу демонтажа бетонного лома. Нужны четыре графы, код отхода, объём в м³, масса в тоннах и итог. Проверьте номер таблицы и оригинал. Для скана или другой формы требуется ручная сверка.</p>`;
   const show=(id,text)=>`<button type="button" class="sec" id="${id}">${text}</button>`;
@@ -4894,8 +5047,19 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       if(reading&&isMass&&(data.tables.length!==1||data.tables[0].number!==reading.table||data.tables[0].start!==at))
         throw new Error("Сверка прервана. Номер таблицы не совпал с выбранной подписью.");
       report.innerHTML=(isTkr?tkrReport:isMass?massReport:isWaste?wasteReport:noiseReport)(data.tables);
+      if(isMass&&data.tables.length===1&&data.tables[0].sheet){
+        report.innerHTML='<button type="button" class="act" id="massLedger">Сверить с перечнем отходов</button>'+report.innerHTML;
+      }
       ownIds(report);
       bindRows(data,isWaste||isMass,isMass,isTkr);
+      const ledger=el("massLedger");
+      if(isMass&&ledger&&data.tables.length===1)ledger.onclick=()=>{
+        if(!valid()||Number(pages.value)!==at){
+          message.textContent="Откройте введённую страницу перед проверкой.";
+          return;
+        }
+        openMassLedger(a,{...snapshot,pages:total},data.tables[0],file,reading?.book,valid);
+      };
       if(!isMass&&reading?.table&&at===reading.page&&data.tables.filter(t=>t.number===reading.table).length===1){
         const index=data.tables.findIndex(t=>t.number===reading.table&&t.start===at);
         const list=report.querySelector(".noiseList"),item=list?.children[index];
