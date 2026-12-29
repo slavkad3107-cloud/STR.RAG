@@ -10,8 +10,9 @@ from . import fee_review as fee, page_review, wash_ledger, wash_page as wp, wash
 
 _TASK = re.compile(
     r"(?:уточнить|проверить|сверить|откорректировать|скорректировать) количество "
-    r"(?:образования |образующихся )?отходов от установки мойки кол[её]с автотранспорта\. "
-    r"том\s*№?\s*(?P<vol>\d{1,2}\.\d{1,2}),?\s*п\.\s*5\.1\.?"
+    r"(?:образования |образующихся )?отходов от установки мойки кол[её]с автотранспорта"
+    r"(?: и сверить исходные данные)?\s*[.;] "
+    r"том\s*№?\s*(?P<vol>\d{1,2}\.\d{1,2})\s*,?\s*(?:п\.|пункт)\s*5\.1(?:\s*\.)?"
     r"(?: постановление правительства РФ от \d{1,2} [а-яё]+ \d{4} г\. №\s*\d+, п\.\s*\d+,? [а-я]\)\.?)?", re.I)
 
 
@@ -20,7 +21,23 @@ def requested(answer):
 
 
 def inspect(project, answer):
-    return fee._inspect_volume(project, answer, requested(answer), wash=True)
+    result = fee._inspect_volume(project, answer, requested(answer), wash=True)
+    if fee._requested_volume(answer, _TASK):
+        result["data_request"] = data_request(result)
+    return result
+
+
+def data_request(result):
+    """Запрос об исходных условиях. Страницы взяты из проверенной текущей книги."""
+    data = result["inputs"]
+    first, last = result["hits"]
+    return (f"Том {result['volume']}, п. 5.1, листы {first['sheet']} и {last['sheet']} "
+            f"(PDF {first['page']} и {last['page']}). Для расчёта осадка от мойки колёс уточните по ПОС число "
+            f"установок и режим работы. В расчёте принята одна установка, {data['hours']} ч/сут, {data['days']} дн. "
+            f"Укажите модификацию и подтвердите паспортом расход воды {data['flow']} м³/ч. "
+            f"Предоставьте протокол для осадка с влажностью {data['humidity']} % и обоснование применимости "
+            f"аналога. Проверьте ссылку на приложение {data['appendix']}, исходные концентрации взвешенных "
+            "веществ и нефтепродуктов на входе и выходе, плотность и порядок округления.")
 
 
 def _review(raw):
@@ -96,7 +113,8 @@ def _calculate(data):
         places = max(3, -daily.as_tuple().exponent)
         return dict(product=fmt(product, places), delta=fmt(mass-product, max(places, -mass.as_tuple().exponent)),
                     different=mass != product, dry=fmt(dry, 9), wet=fmt(wet, 9), period=fmt(wet*days, 6),
-                    m3=fmt(product/density, 3), printed_m3=fmt(mass/density, 3))
+                    m3=fmt(product/density, 3), printed_m3=fmt(mass/density, 3),
+                    period_m3=fmt(wet*days/density, 3))
 
 
 def _verified(raw, page):

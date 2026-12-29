@@ -81,7 +81,8 @@ def test_decimal_and_units():
     calc = wr._calculate(got)
     assert got["units"] == 1 and got["days"] == 125
     assert calc == dict(product="1,000", different=True, delta="-0,040", dry="0,006000000",
-                        wet="0,008000000", period="1,000000", m3="0,625", printed_m3="0,600")
+                        wet="0,008000000", period="1,000000", m3="0,625", printed_m3="0,600",
+                        period_m3="0,625")
     assert not wr._calculate(dict(got, mass="1,0"))["different"]
 
 

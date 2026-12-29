@@ -270,6 +270,16 @@ body:not(:has(#tab3.on)) #toast[data-answer-bound]{display:none}
 .feeGrid .reviewBtns button{font-size:13px;padding:7px 9px}
 .feeGrid p,.feeGrid .nextAction{margin:8px 0}
 .feeGrid details{margin:10px 0}
+#washVariants{grid-template-columns:repeat(3,minmax(0,1fr))}
+#washVariants div{display:flex;flex-direction:column;gap:4px;padding:8px;font-size:13px}
+#washVariants strong{margin-top:auto;font-size:17px}
+#washVariants span{font-variant-numeric:tabular-nums;color:#193e4e;font-size:15px}
+#washVariants div:first-child{background:#fff2df}
+#washAsk{padding:10px;border:1px solid var(--line);border-radius:8px}
+#washAsk>summary{font-weight:600;cursor:pointer;color:#12587e}
+#washAsk[open]>summary{margin-bottom:10px}
+#washPriorTask{white-space:pre-wrap;overflow-wrap:anywhere}
+@media(max-width:540px){#washVariants{grid-template-columns:1fr}#washVariants div{display:grid;grid-template-columns:1fr 1fr}#washVariants b{grid-column:span 2}}
 .feeRows td:nth-child(n+2){font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
 .feeRows td:first-child{padding:0}
 .feeRows .feeDiff{background:#fff1de}
@@ -3182,7 +3192,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
   dlg.className="reviewSheet";dlg.setAttribute("aria-label","Тома проекта");
   dlg.setAttribute("data-source-review","");
   dlg.innerHTML=`<div class="actions"><b>Тома проекта · замечание № ${esc(a.number)}</b>
-    <button class="sec" type="button" id="bookClose">${start?"К исходной странице":"К ответу"}</button></div>
+    <button class="sec" type="button" id="bookClose">${start?.fromWash?"К расчёту мойки":start?"К исходной странице":"К ответу"}</button></div>
     <div class="bookLayout"><aside>
       <label>Документы PDF<input id="bookFilter" type="search" placeholder="Название или номер тома"></label>
       <select id="bookChoices" aria-label="Выберите том" disabled></select>
@@ -4216,7 +4226,7 @@ function washValid(a,d){
   const [a1,b]=d.hits,u=d.inputs,c=d.calc;
   const numeric=x=>typeof x==="string"&&/^-?\d{1,15}(?:,\d{1,9})?$/.test(x);
   return u.units===1&&Number.isInteger(u.days)&&u.days>0&&u.limits?.length===4&&
-    [u.dry,u.daily,u.mass,u.m3,u.flow,u.hours,u.density,u.humidity,...u.limits,c.product,c.delta,c.period,c.m3,c.printed_m3,c.dry,c.wet].every(numeric)&&
+    [u.dry,u.daily,u.mass,u.m3,u.flow,u.hours,u.density,u.humidity,...u.limits,c.product,c.delta,c.period,c.m3,c.period_m3,c.printed_m3,c.dry,c.wet].every(numeric)&&
     b.page===u.pdf&&b.sheet===u.sheet&&a1.page+1===b.page&&a1.sheet+1===b.sheet&&
     d.hits.every(h=>Number.isInteger(h.page)&&h.page>1&&h.page<=d.pages&&Number.isInteger(h.sheet)&&h.sheet>0&&
       h.image?.startsWith("data:image/png;base64,")&&h.size?.length===2&&h.areas?.length===3&&
@@ -4323,8 +4333,8 @@ function washBrief(d){
   const lines=[
     `№ ${d.number} · ООС, том ${d.volume}, ПК ${d.title.pk} · ${d.title.code}`,
     "Проверить массу и объём осадка от мойки колёс за период реконструкции. Подготовить расчёт с указанием исходных листов. Итоговая масса пока не согласована.",
-    `Пункт 5.1, ${where(first)}. Для одной установки принято ${u.flow} м³/ч по ${u.hours} ч/сут. Пределы в мг/л, вход и выход соответственно. Взвешенные вещества — ${a} и ${b}, нефтепродукты — ${e} и ${f}. Влажность осадка — ${u.humidity} % по объекту-аналогу. Проверить протокол из приложения ${u.appendix}.`,
-    `Пункт 5.1, ${where(last)}. За ${u.days} дн. в формуле и выводе указаны ${u.mass} т и ${u.m3} м³ при плотности ${u.density} т/м³. Контроль по печатным величинам даёт ${u.daily} т/сут × ${u.days} дн. = ${c.product} т. При подстановке пределов концентраций без промежуточного округления получается около ${c.period} т. Обосновать исходные данные и порядок округления.`
+    `Пункт 5.1, ${where(first)}. Для одной установки принято ${u.flow} м³/ч по ${u.hours} ч/сут. Пределы в мг/л, вход и выход соответственно. Взвешенные вещества — ${a} и ${b}, нефтепродукты — ${e} и ${f}. В п. 5.1 указано ${u.humidity} % со ссылкой на приложение ${u.appendix}. Нужен протокол именно по осадку от мойки и обоснование применимости аналога.`,
+    `Пункт 5.1, ${where(last)}. За ${u.days} дн. в формуле и выводе указаны ${u.mass} т и ${u.m3} м³ при плотности ${u.density} т/м³. Контроль по печатным величинам даёт ${u.daily} т/сут × ${u.days} дн. = ${c.product} т. При подстановке пределов концентраций без промежуточного округления получается около ${c.period} т (${c.period_m3} м³). Обосновать исходные данные и порядок округления.`
   ];
   const fields=washWaterRows(d);
   if(fields){
@@ -4341,19 +4351,97 @@ function washBrief(d){
   }else lines.push("Вручную найти строку осадка в перечне п. 5.2 и проверить суммы.");
   return lines.join("\n\n");
 }
+// После просмотра меняем ровно одну строку текущего черновика. Повторная
+// сверка проверяет тот же исходник и редакцию карточки после подтверждения.
+function bindReviewedLine({a,editor,text,preview,add,pick,replace,status,valid,available,verify,progress,stale}){
+  const input=editor.input;
+  preview.value=text;
+  const lines=editor.before.split("\n");
+  lines.forEach((v,i)=>{if(v.trim())pick.add(new Option((i+1)+". "+v,String(i)));});
+  const same=v=>v.trim().replace(/\s+/g," ");
+  let busy=false,done=lines.some(v=>same(v)===same(text));
+  function controls(){
+    add.disabled=busy||done;
+    replace.disabled=busy||done||!pick.value;
+    pick.disabled=busy||done;
+    replace.hidden=pick.hidden=pick.options.length===1;
+  }
+  const ready=()=>valid()&&available()&&!window._answerPosting&&!a._uncertain&&
+    editor.epoch===window._ansEpoch&&editor.session===window._inputSession&&answerCurrent(a)&&
+    input===$("edMiss")&&!input.disabled&&!input.readOnly&&input.value===editor.before&&preview.value===text;
+  async function transfer(overwrite){
+    if(done||busy)return;
+    if(!ready()){status.textContent=stale;return;}
+    const choice=pick.value,n=Number(choice);
+    if(overwrite&&(!choice||!lines[n]?.trim()||
+        !confirm("Заменить только строку "+(n+1)+" в поле «Не хватает данных»?\n\n"+lines[n]+"\n\nНовый запрос\n"+text)))return;
+    busy=true;controls();
+    status.textContent=progress;
+    try{
+      const checked=await verify();
+      if(!checked||!ready()||pick.value!==choice){status.textContent=stale;return;}
+      const edited=lines.slice();
+      if(overwrite)edited[n]=text;
+      const before=editor.before;
+      input.value=overwrite?edited.join("\n"):before+(before&&!before.endsWith("\n")?"\n":"")+text;
+      done=true;
+      input.dispatchEvent(new Event("input",{bubbles:true}));
+      status.textContent=(overwrite?"Заменена строка "+(n+1):"Запрос добавлен")+" в «Не хватает данных». Вернитесь к ответу и сохраните изменения.";
+    }catch(e){if(valid())status.textContent="Запрос не перенесён. "+e.message;}
+    finally{busy=false;controls();}
+  }
+  pick.onchange=controls;
+  add.onclick=()=>transfer(false);
+  replace.onclick=()=>transfer(true);
+  if(done)status.textContent="Такой запрос уже есть в карточке.";
+  controls();
+}
+function washDocuments(d){
+  const labels={contents:"Содержание",equipment:"Сведения об установке",scan:"Скан после заголовка",protocol:"Приложение "+String(d.inputs.appendix)};
+  const links=(Array.isArray(d.documents)?d.documents:[]).filter(h=>h&&Object.hasOwn(labels,h.kind)&&
+    Number.isInteger(h.page)&&h.page>0&&h.page<=d.pages&&(h.sheet==null||Number.isInteger(h.sheet)&&h.sheet>0));
+  return `<section class="nextAction" id="washDocuments">
+    <b>Проверить исходные данные</b>
+    <p>В п. 5.1 указано ${d.inputs.flow} м³/ч. Сверьте модификацию и расход воды. Мощность в кВт и число машин в час не подтверждают расход.</p>
+    <p>Для влажности ${d.inputs.humidity} % в расчёте указано приложение ${esc(d.inputs.appendix)}. Нужен протокол именно по осадку от мойки. Его наличие и применимость ещё не подтверждены.</p>
+    <div class="reviewBtns">${links.map(h=>`<button type="button" class="sec" data-wash-document="${h.kind}"
+      data-wash-page="${h.page}" title="Открыть том ${esc(d.volume)}${h.sheet?" · лист "+h.sheet:""} · PDF ${h.page}">${esc(labels[h.kind])} · PDF ${h.page}</button>`).join("")}
+      ${links.length<4?'<button type="button" class="sec" data-wash-document="manual" data-wash-page="1">Открыть том вручную</button>':""}</div>
+    ${links.length<4?'<p class="msg">Часть адресов не удалось определить однозначно. Сверьте приложения по содержанию тома.</p>':""}
+  </section>`;
+}
+function washAsk(d){
+  if(typeof d.data_request!=="string"||!d.data_request.trim()||/[\r\n]/.test(d.data_request))return "";
+  return `<details id="washAsk" class="noiseDraft"><summary>Сравнить и уточнить запрос исходных данных</summary>
+    <label>Текущий запрос в карточке<textarea id="washPriorRequest" readonly rows="3"></textarea></label>
+    <details><summary>Прежнее задание из карточки</summary><p class="reviewText" id="washPriorTask"></p></details>
+    <label><b>Запрос расчётчику по этому тому</b><textarea id="washRequest" readonly rows="7"></textarea></label>
+    <p class="msg">Проверьте документы и цифры. Можно перенести одну строку в «Не хватает данных». Прежнее задание и ответ сохранятся. Отправки нет.</p>
+    <div class="reviewBtns"><button type="button" class="act" id="washAppend">Добавить строку</button>
+      <select id="washReplaceLine" aria-label="Какую строку заменить"><option value="">Выбрать строку для замены</option></select>
+      <button type="button" class="sec" id="washReplace" disabled>Заменить строку…</button></div>
+    <p id="washTransferStatus" role="status"></p></details>`;
+}
 function washPanel(d){
   const u=d.inputs,c=d.calc,[a,b,e,f]=u.limits;
   const rows=[
     ["Установка","Мойка колёс · одна установка по ООС. Сопоставьте с количеством постов и режимом в ПОС."],
-    ["Расход воды и влажность",`${u.flow} м³/ч по ${u.hours} ч/сут. Влажность ${u.humidity} % взята для объекта-аналога. Проверьте протокол в приложении ${u.appendix}.`],
+    ["Расход воды и влажность",`${u.flow} м³/ч по ${u.hours} ч/сут. На влажность ${u.humidity} % дана ссылка на приложение ${u.appendix}. Сверьте вид отхода и протокол объекта-аналога.`],
     ["Примеси",`Указано «не более», мг/л. Взвешенные вещества ${a} → ${b}, нефтепродукты ${e} → ${f}. Это не измерения.`],
     ["За сутки",`В томе сухой осадок ${u.dry} т/сут и влажность ${u.humidity} %. Сверьте графические формулы на листе.`],
     ["За период",`${u.daily} т/сут × ${u.days} дн. = ${c.product} т. Напечатано ${u.mass} т (${u.m3} м³).`],
     ["Вывод",`Повторено ${u.mass} т и ${u.m3} м³. При плотности ${u.density} т/м³ для напечатанной массы получается ${c.printed_m3} м³, для произведения — ${c.m3} м³.`]
   ];
   return `<div class="feeGrid"><div>
-    <div class="feeSums"><div>Масса в томе<strong>${u.mass} т</strong></div><div>По суточной массе из тома<strong>${c.product} т</strong></div></div>
+    <div class="feeSums" id="washVariants">
+      <div><b>В томе</b><strong>${u.mass} т</strong><span>${u.m3} м³</span></div>
+      <div><b>${u.daily} т/сут × ${u.days} дн.</b><strong>${c.product} т</strong><span>${c.m3} м³</span></div>
+      <div><b>Без промежуточного округления</b><strong>${c.period} т</strong><span>${c.period_m3} м³</span></div>
+    </div>
+    <p class="msg">Для двух проверок взята плотность ${u.density} т/м³. В третьем варианте использованы пределы концентраций. Результат подтверждает специалист после проверки условий.</p>
     <p class="${c.different?"warn":"msg"}">${c.different?`Расхождение на ${c.delta.replace("-","")} т. В томе масса ${c.delta.startsWith("-")?"меньше":"больше"}.`:"Произведение совпало с массой в томе."} Взята одна установка, как в формуле ООС.</p>
+    ${washDocuments(d)}
+    ${washAsk(d)}
     <details class="washTask"><summary>Задание расчётчику с адресами листов</summary>
       <p class="msg">Черновик для передачи специалисту. Прежнее задание, правка и решение сохранятся.</p>
       <textarea id="washBrief" readonly rows="9" style="width:100%;font:inherit;padding:9px" aria-label="Задание расчётчику">${esc(washBrief(d))}</textarea>
@@ -4387,6 +4475,8 @@ function washPanel(d){
 async function inspectWash(a){
   if(!answerCurrent(a)||!a.wash_request)return;
   const project=P,revision=a.revision,dlg=document.createElement("dialog");
+  const editor={input:$("edMiss"),before:$("edMiss")?.value,epoch:window._ansEpoch,session:window._inputSession};
+  const request={project,revision,number:String(a.number),action:"wash"};
   dlg.className="reviewSheet";dlg.setAttribute("aria-label","Осадок от мойки колёс");
   dlg.innerHTML=`<div class="actions"><b>№ ${esc(a.number)} · Осадок от мойки колёс · том ${esc(a.wash_request.volume)}</b>
     <button class="sec" id="washClose">К ответу</button></div>
@@ -4398,11 +4488,28 @@ async function inspectWash(a){
   const close=()=>{dlg.close();dlg.remove();};
   el("washClose").onclick=close;dlg.oncancel=e=>{e.preventDefault();close();};dlg.showModal();
   try{
-    const d=await api("source_review",{project,revision,number:String(a.number),action:"wash"});
+    const d=await api("source_review",request);
     if(!live()){if(dlg.open)close();return;}
     if(!washValid(a,d))throw new Error("Проверьте адрес листа и расчёт в исходном PDF.");
     status.textContent=`${d.file} · ${d.title.code} · ПК ${d.title.pk} · ${d.origin}. Ответ и том не изменены.`;
     body.innerHTML=washPanel(d);body.hidden=false;
+    dlg.querySelectorAll("[data-wash-document]").forEach(b=>b.onclick=()=>{
+      if(live())openProjectBook(a,{file:d.file,sha256:d.sha256,page:Number(b.dataset.washPage),fromWash:true});
+    });
+    if(el("washAsk")&&editor.input){
+      el("washPriorRequest").value=editor.before;
+      el("washPriorTask").textContent=String(a.calc_task||"Задания в карточке нет.");
+      bindReviewedLine({a,editor,text:d.data_request,preview:el("washRequest"),add:el("washAppend"),
+        pick:el("washReplaceLine"),replace:el("washReplace"),status:el("washTransferStatus"),valid:live,
+        available:()=>el("washAsk").open&&el("washPriorRequest").value===editor.before,
+        progress:"Повторно сверяю карточку, редакцию PDF и исходные данные…",
+        stale:"Состояние карточки, поля или тома изменилось. Повторите сверку. Запрос не перенесён.",
+        verify:async()=>{
+          const next=await api("source_review",request);
+          return washValid(a,next)&&next.file===d.file&&next.sha256===d.sha256&&
+            next.pages===d.pages&&next.data_request===d.data_request;
+        }});
+    }else if(el("washAsk"))el("washAsk").hidden=true;
     if(el("washFee"))el("washFee").onclick=()=>inspectTransfer(a,d,live);
     el("washCopy").onclick=async()=>{
       if(!live()){if(dlg.open)close();return;}
@@ -5459,51 +5566,16 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     report.prepend(box);
     const preview=el("noiseRequest"),add=el("noiseAppend"),pick=el("noiseReplaceLine");
     const replace=el("noiseReplace"),status=el("noiseStatus");
-    preview.value=text;
-    const lines=editor.before.split("\n");
-    lines.forEach((v,i)=>{if(v.trim())pick.add(new Option((i+1)+". "+v,String(i)));});
-    const same=v=>v.trim().replace(/\s+/g," ");
-    let busy=false,done=lines.some(v=>same(v)===same(text));
-    function controls(){
-      add.disabled=busy||done;
-      replace.disabled=busy||done||!pick.value;
-      pick.disabled=busy||done;
-      replace.hidden=pick.hidden=pick.options.length===1;
-    }
-    const ready=()=>valid()&&!panel.hidden&&!pair.open()&&!saving&&!window._answerPosting&&!a._uncertain&&
-      editor.epoch===window._ansEpoch&&editor.session===window._inputSession&&answerCurrent(a)&&
-      input===$("edMiss")&&!input.disabled&&!input.readOnly&&input.value===editor.before&&
-      Number(pages.value)===request.page&&shown.page===request.page&&file===editor.file&&preview.value===text;
-    const stale="Карточка, ввод или страница изменились. Повторите сверку. Запрос не перенесён.";
-    async function transfer(overwrite){
-      if(done||busy)return;
-      if(!ready()){status.textContent=stale;return;}
-      const choice=pick.value,n=Number(choice);
-      if(overwrite&&(!choice||!lines[n]?.trim()||
-          !confirm("Заменить только строку "+(n+1)+" в поле «Не хватает данных»?\n\n"+lines[n]+"\n\nНовый запрос\n"+text)))return;
-      busy=true;controls();
-      status.textContent="Повторно сверяю карточку, редакцию PDF и таблицы…";
-      try{
+    bindReviewedLine({a,editor,text,preview,add,pick,replace,status,valid,
+      available:()=>!panel.hidden&&!pair.open()&&!saving&&Number(pages.value)===request.page&&
+        shown.page===request.page&&file===editor.file,
+      progress:"Повторно сверяю карточку, редакцию PDF и таблицы…",
+      stale:"Карточка, ввод или страница изменились. Повторите сверку. Запрос не перенесён.",
+      verify:async()=>{
         const check=await apiRaw("source_page",request,file||new Blob([]));
-        if(!ready()||pick.value!==choice||check.missing||check.page!==data.page||check.pages!==data.pages||
-           check.sha256!==data.sha256||check.file!==data.file||check.noise_request!==text||check.noise_ticket!==ticket){
-          status.textContent=stale;return;
-        }
-        const edited=lines.slice();
-        if(overwrite)edited[n]=text;
-        const before=editor.before;
-        input.value=overwrite?edited.join("\n"):before+(before&&!before.endsWith("\n")?"\n":"")+text;
-        done=true;
-        input.dispatchEvent(new Event("input",{bubbles:true}));
-        status.textContent=(overwrite?"Заменена строка "+(n+1):"Запрос добавлен")+" в «Не хватает данных». Вернитесь к ответу и сохраните изменения.";
-      }catch(e){if(valid())status.textContent="Запрос не перенесён. "+e.message;}
-      finally{busy=false;controls();}
-    }
-    pick.onchange=controls;
-    add.onclick=()=>transfer(false);
-    replace.onclick=()=>transfer(true);
-    if(done)status.textContent="Такой запрос уже есть в карточке.";
-    controls();
+        return !check.missing&&check.page===data.page&&check.pages===data.pages&&check.sha256===data.sha256&&
+          check.file===data.file&&check.noise_request===text&&check.noise_ticket===ticket;
+      }});
   }
   async function checkPage(kind){
     const isWaste=kind==="waste",isMass=kind==="mass",isTkr=kind==="tkr";

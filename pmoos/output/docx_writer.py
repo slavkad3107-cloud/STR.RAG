@@ -8488,6 +8488,9 @@ def _require_volume_answers(answers: list[dict], project=None) -> None:
         if a.get("needs_ai") or a.get("error"):
             raise ValueError(f"№{a.get('number')}. Вместо ответа осталась ошибка подготовки. "
                              "Введите ответ специалиста, проверьте и согласуйте его заново.")
+        from .mass_product import reason as product_reason
+        if problem := product_reason(a):
+            raise ValueError(f"№{a.get('number')}. До внесения правки нужно {problem}")
         from .answer_topic import reason as topic_reason
         if topic := topic_reason(a, project):
             raise ValueError(f"№{a.get('number')}. До внесения правки нужно {topic}")

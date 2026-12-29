@@ -159,6 +159,10 @@ def current_source_problems(project: str, answers: list[dict], *, manual_plan=Fa
             prefix = "Не удалось проверить изменённые ссылки. " if "source_history" in answer else ""
             problems[number] = f"№{number}. {prefix}{blocked[number]}"
             continue
+        from .mass_product import reason as product_reason
+        if problem := product_reason(answer):
+            problems[number] = f"№{number}. До согласования нужно {problem}"
+            continue
         from .answer_topic import reason as topic_reason
         if reason := topic_reason(answer, project):
             problems[number] = f"№{number}. До согласования нужно {reason}"

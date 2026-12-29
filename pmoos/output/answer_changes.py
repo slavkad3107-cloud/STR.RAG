@@ -120,6 +120,9 @@ def unsafe_replacement(a, volume, was, shall, *, defer_formula=False):
     from ..pipeline.legacy_destination import conflict
     if reason := conflict(a):
         return reason
+    from .mass_product import field_problem
+    if reason := field_problem(shall, "Стало"):
+        return reason
     boundary = list_reason(was, shall)
     if boundary:
         return boundary
@@ -145,6 +148,8 @@ def issues(a, *, working=False):
             if reason := list_reason(was, shall):
                 results.append(reason)
         draft = block._draft_answer(text)
+        from .mass_product import reasons
+        results.extend(reasons(a, draft, edits))
         results.extend(_road_claims(draft, edits, a.get("remark") or ""))
         from .answer_topic import reason as topic_reason
         if topic := topic_reason(a):

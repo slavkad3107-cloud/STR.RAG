@@ -237,6 +237,9 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
             else:
                 from .noise_review import analyze
             result = analyze(raw, page)
+            if wash:
+                from .wash_documents import links
+                result["documents"] = links(raw, result)
             if noise and noise_guard is not None:
                 result = noise_guard(result, raw)
             if mass and mass_guard is not None:
