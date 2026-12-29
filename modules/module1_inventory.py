@@ -1,8 +1,8 @@
 """МОДУЛЬ 1 — загрузка, анализ и систематизация ПД по ПП-87, версификация.
 
 Примеры:
-  python modules/module1_inventory.py --project "ОПОЧКА-ДУБРОВКА 83-26С" --uploads ./files --object-type линейный
-  python modules/module1_inventory.py --project "ОПОЧКА-ДУБРОВКА 83-26С" --show
+  python modules/module1_inventory.py --project "УЧЕБНЫЙ ОБЪЕКТ 03-20С" --uploads ./files --object-type линейный
+  python modules/module1_inventory.py --project "УЧЕБНЫЙ ОБЪЕКТ 03-20С" --show
   python modules/module1_inventory.py --project "X" --set-section "ИЭИ том2.pdf=IEI"
 """
 from __future__ import annotations

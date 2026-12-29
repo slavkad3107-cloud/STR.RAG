@@ -169,7 +169,7 @@ def cell_text(cell, text: str, *, bold: bool = False, size: int = 10,
 
 
 # ─────────────── v0.62 (аудит, C-07): управляющие символы в тексте ───────────────
-# В текстовом слое PDF и в выводе OCR бывают управляющие символы (корпус Опочки: \x0e, \x01, \x0f, \x15… — больше
+# В текстовом слое PDF и в выводе OCR бывают управляющие символы (корпус примера: \x0e, \x01, \x0f, \x15… — больше
 # тысячи в 20+ файлах, Tesseract завершает страницу знаком \x0c). Такой знак в тексте ответа срывал выпуск «Ответов»
 # (docx: ValueError «All strings must be XML compatible», xlsx: IllegalCharacterError) и «ТАБЛИЦЫ изменений».
 _CTRL_CHARS = "".join(chr(i) for i in list(range(0, 9)) + [11, 12] + list(range(14, 32)))

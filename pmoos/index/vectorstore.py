@@ -133,7 +133,7 @@ def _purge_local_dir(client, name: str) -> bool:
     if entry is None:                           # настоящей папки с таким именем нет (в т. ч. имя-двойник чужой папки)
         return False
     # Windows не различает регистр букв в именах папок: «папка есть» может означать папку ЖИВОЙ коллекции объекта,
-    # имя которого отличается только регистром («ОПОЧКА» и «Опочка»), — её не трогаем
+    # имя которого отличается только регистром («ПРИМЕР» и «Пример»), — её не трогаем
     live = getattr(getattr(client, "_client", None), "collections", None) or {}
     if any(str(n).casefold() == name.casefold() for n in live):
         return False

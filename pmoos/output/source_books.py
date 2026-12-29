@@ -114,7 +114,10 @@ def _select(body, answer):
 
 def read(body, answer, raw):
     check = "check" in body
+    mass = body.get("check") == "mass"
     fields = {"check", "shown_sha"} if check else {"nav"}
+    if mass:
+        fields.add("table")
     if set(body) - {"project", "number", "revision", "book", "page"} - fields:
         raise ValueError("Откройте страницу из списка томов без дополнительных действий.")
     page = str(body.get("page", ""))
@@ -123,8 +126,8 @@ def read(body, answer, raw):
     project = body["project"]
     book, root, index, initial = _select(body, answer)
     name = book["file"]
-    if check and (body["check"] != "noise" or body.get("shown_sha") != book["sha256"]):
-        raise ValueError("Откройте страницу той же редакции перед сверкой шума.")
+    if check and (body["check"] not in ("mass", "noise") or body.get("shown_sha") != book["sha256"]):
+        raise ValueError("Откройте страницу той же редакции перед сверкой.")
 
     def navigation(count, data):
         from .source_outline import outline
@@ -140,7 +143,28 @@ def read(body, answer, raw):
         info.update(outline(data, count))
         return info
 
-    if check:
+    if mass:
+        from .book_tables import hints, requested
+        number = body.get("table")
+        problem = "Выберите в списке замечания однозначную таблицу бетонного лома и проверьте её заголовок."
+        if (not book["target"] or not isinstance(number, str)
+                or number not in requested(answer.get("remark"), name)):
+            raise ValueError(problem)
+        context = corpus._index(project, index, set())
+        corpus._document(project, name, context)
+
+        def verify(result, data):
+            nav = hints(answer.get("remark"), name, context[2][name], result["pages"], data)
+            hits = [h for h in nav.get("tables", []) if h["number"] == number]
+            tables = [t for t in result["tables"] if t["number"] == number and t["start"] == int(page)]
+            if (len(hits) != 1 or hits[0]["page"] != int(page) or not hits[0].get("mass")
+                    or len(tables) != 1):
+                raise ValueError(problem)
+            return dict(pages=result["pages"], tables=tables)
+
+        result = source_page.read_page(project, name, book["sha256"], int(page),
+                                       raw=raw or None, mass=True, mass_guard=verify)
+    elif check:
         result = source_page.read_page(project, name, book["sha256"], int(page), raw=raw or None, noise=True)
     else:
         result = source_page.read_page(project, name, book["sha256"], int(page), raw=raw or None,

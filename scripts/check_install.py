@@ -149,7 +149,7 @@ def release_errors(root: Path) -> list[str]:
     try:
         return _verify(root)
     except (OSError, ValueError, RuntimeError) as exc:
-        return [f"Не удалось прочитать выпуск. Проверьте доступность файлов OneDrive. {exc}"]
+        return [f"Не удалось прочитать выпуск. Проверьте доступ к папке с файлами программы. {exc}"]
 
 
 def main(argv=None) -> int:

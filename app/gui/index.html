@@ -2043,7 +2043,7 @@ async function renderAnswers(number, preview, citations=false) {
     <button class="sec" onclick="checkPlacement()" title="куда встанет каждая правка в загруженных томах (ВЫГРУЗКА)">🔎 Проверить размещение правок</button>
     ${d.citations?`<div class="nextAction" role="status" id="citationResult">
       ${!d.citations.total?"Нет выбранных цитат для проверки. Предложения поиска и отклонённые ответы пропущены.":
-        !d.citations.available && META.review_project?"База сверки недоступна. Закройте программу и проверьте, все ли файлы загрузились из OneDrive.":
+        !d.citations.available && META.review_project?"База сверки недоступна. Проверьте папку «Сверка СтройРАГ» рядом с папкой запуска.":
         !d.citations.available?"В этом архиве нет поисковой базы. Подтвердить текст цитат нельзя. Проверьте документы на вкладке «База».":
         `<b>Цитаты с подтверждённым текстом и местом — ${d.citations.matched} из ${d.citations.total}.</b>
         ${d.citations.affected?`Требуют сверки — ${d.citations.affected} из ${d.answers.length} карточек.
@@ -2831,6 +2831,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
         <button type="button" class="act" id="bookGo" disabled>Открыть</button>
         <button type="button" class="sec" id="bookZoom" disabled>Увеличить</button>
         <button type="button" class="sec" id="bookNoise" disabled>Проверить суммы шума</button>
+        <button type="button" class="act" id="bookMass" hidden disabled>Проверить массу бетонного лома</button>
         <button type="button" class="sec" id="bookBack" hidden>Назад</button>
       </div>
       <div id="bookMessage" role="status" class="msg">Сверяю состав томов…</div>
@@ -2844,6 +2845,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
   let list=[],active=null,seq=0,file=null,at=0,total=0,nav=null,wide=false,history=[];
   let caption=null;
   const links=el("bookLinks"),noise=el("bookNoise");
+  const mass=el("bookMass");
   const current=()=>dlg.open&&P===args.project&&(window._ans||[])[window._ansSel]===a&&a.revision===args.revision&&String(a.number)===args.number;
   const close=()=>{seq++;file=null;dlg.close();dlg.remove();};
   el("bookClose").onclick=close;dlg.oncancel=e=>{e.preventDefault();close();};dlg.showModal();
@@ -2864,6 +2866,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
       b.className="sec";b.type="button";b.dataset.table=hit.number;b.dataset.page=hit.page;
       b.innerHTML="<strong>"+esc(hit.number)+" · PDF "+hit.page+
         (hit.repeated?' <span class="repeat">· номер повторяется</span>':"")+"</strong>"+esc(hit.title);
+      if(hit.mass===true&&!hit.repeated)b.dataset.mass="1";
       b.onclick=()=>load(hit.page,false,{button:b,box:xy});
       links.appendChild(b);
     }
@@ -2930,6 +2933,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
   }
   function clearPage(){
     noise.disabled=true;caption=null;mark();
+    mass.disabled=mass.hidden=true;
     box.hidden=true;box.replaceChildren();el("bookPick").hidden=true;
     el("bookPrev").disabled=el("bookNext").disabled=zoom.disabled=true;
   }
@@ -2993,7 +2997,12 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
         box.scrollTop=marker.offsetTop-Math.min(84,box.clientHeight/4);
         box.scrollLeft=marker.offsetLeft-48;
       }
-      image.onload=()=>{if(valid()){noise.disabled=false;center();}};
+      image.onload=()=>{
+        if(!valid())return;
+        noise.disabled=false;
+        mass.disabled=mass.hidden=caption?.dataset.mass!=="1";
+        center();
+      };
       image.alt=chosen.file+" · страница PDF "+n;
       image.onerror=()=>{if(valid()){clearPage();message.textContent="Не удалось показать PDF. Повторите открытие.";}};
       const resize=()=>{canvas.style.width=wide?"200%":"100%";zoom.textContent=wide?"По ширине":"Увеличить";center();};
@@ -3010,12 +3019,15 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
     }finally{if(valid()){go.disabled=false;page.disabled=false;back.disabled=false;}}
   }
   el("bookFilter").oninput=()=>filter(active?.book);
-  noise.onclick=()=>{
+  function reviewPage(kind){
     if(!current()||!active||!at||noise.disabled||box.hidden)return;
     if(Number(page.value)!==at){message.textContent="Откройте введённую страницу перед проверкой.";return;}
     const table=caption&&!caption.querySelector(".repeat")?caption.dataset.table:null;
-    inspectSource(a,null,false,null,null,0,{...active,page:at,pages:total,copy:file,table});
-  };
+    if(kind==="mass"&&(mass.disabled||!table||caption.dataset.mass!=="1"))return;
+    inspectSource(a,null,false,null,null,0,{...active,page:at,pages:total,copy:file,table,kind});
+  }
+  noise.onclick=()=>reviewPage("noise");
+  mass.onclick=()=>reviewPage("mass");
   el("hintFilter").oninput=showHints;
   el("bookType").onchange=showHints;
   choices.onchange=()=>selectBook();
@@ -4857,6 +4869,10 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   async function checkPage(kind){
     const isWaste=kind==="waste",isMass=kind==="mass",isTkr=kind==="tkr";
     if(!current()||!shown||saving||check.disabled||waste.disabled||mass.disabled)return;
+    if(reading&&isMass&&(reading.kind!=="mass"||reading.page!==at)){
+      message.textContent="Вернитесь к выбранной таблице на странице PDF "+reading.page+".";
+      return;
+    }
     if(Number(pages.value)!==at){message.textContent="Откройте введённую страницу перед проверкой.";return;}
     back();
     const id=++task,requested=seq,snapshot=shown;
@@ -4867,16 +4883,20 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     report.textContent=isTkr?"Сверяю графы, титулы и штамп…":isWaste||isMass?"Проверяю объём и массу по строкам PDF…":"Проверяю суммы по исходным строкам PDF…";
     dlg.scrollTop=0;el("noiseBack").focus({preventScroll:true});
     try{
-      const data=await apiRaw("source_page",{...args,page:at,check:kind,shown_sha:snapshot.sha256},file||new Blob([]));
+      const request={...args,page:at,check:kind,shown_sha:snapshot.sha256};
+      if(reading&&isMass)request.table=reading.table;
+      const data=await apiRaw("source_page",request,file||new Blob([]));
       if(!valid())return;
       if(Number(pages.value)!==at)throw new Error("Номер страницы изменился. Откройте введённую страницу и повторите проверку.");
       if(data.missing||data.page!==at||data.pages!==total||data.sha256!==snapshot.sha256||data.file!==snapshot.file)
         throw new Error("Сверка прервана. Заново откройте страницу той же редакции.");
       if(!(isTkr?tkrDataValid:isMass?massDataValid:isWaste?wasteDataValid:noiseDataValid)(data))throw new Error("Неполные данные сверки. Проверьте строки по оригиналу.");
+      if(reading&&isMass&&(data.tables.length!==1||data.tables[0].number!==reading.table||data.tables[0].start!==at))
+        throw new Error("Сверка прервана. Номер таблицы не совпал с выбранной подписью.");
       report.innerHTML=(isTkr?tkrReport:isMass?massReport:isWaste?wasteReport:noiseReport)(data.tables);
       ownIds(report);
       bindRows(data,isWaste||isMass,isMass,isTkr);
-      if(reading?.table&&at===reading.page&&data.tables.filter(t=>t.number===reading.table).length===1){
+      if(!isMass&&reading?.table&&at===reading.page&&data.tables.filter(t=>t.number===reading.table).length===1){
         const index=data.tables.findIndex(t=>t.number===reading.table&&t.start===at);
         const list=report.querySelector(".noiseList"),item=list?.children[index];
         if(item){
@@ -4951,11 +4971,13 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     el("pairActions").remove();el("pairPanel").remove();
     el("sourceClose").textContent="К тому";
     el("noiseBack").textContent="К просмотру";
-    el("sourceBook").hidden=tkr.hidden=waste.hidden=mass.hidden=true;
+    el("sourceBook").hidden=tkr.hidden=waste.hidden=true;
+    mass.hidden=reading.kind!=="mass";
+    check.hidden=reading.kind==="mass";
     el("sourceEvidence").innerHTML="<b>"+esc(source.file)+"</b><p>"+esc(a.remark)+
       "</p><p class='msg'>Сверка по открытой странице. Источники и решение по замечанию не меняются.</p>";
     await page(reading.page);
-    if(current()&&shown&&at===reading.page&&Number(pages.value)===at)await checkPage("noise");
+    if(current()&&shown&&at===reading.page&&Number(pages.value)===at)await checkPage(reading.kind);
     return;
   }
   try {

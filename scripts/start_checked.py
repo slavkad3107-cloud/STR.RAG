@@ -1,4 +1,4 @@
-"""Автономный комплект Windows. Данные и обе исходные упаковки остаются в OneDrive."""
+"""Автономный комплект Windows. Данные и обе исходные упаковки хранятся рядом с папкой запуска."""
 from __future__ import annotations
 
 import argparse
@@ -56,7 +56,7 @@ def wheel_archive(kit: Path, wheels: str) -> Path:
         return bundled
     shared = kit.parent / "Библиотеки" / (wheels + ".zip")
     if not shared.is_file():
-        raise ValueError(f"В OneDrive откройте папку «Библиотеки» рядом с «{kit.name}» "
+        raise ValueError(f"Откройте папку «Библиотеки» рядом с «{kit.name}» "
                          f"и скачайте архив {shared.name} на этот компьютер.")
     return shared
 
@@ -184,5 +184,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except (OSError, RuntimeError, subprocess.SubprocessError, zipfile.BadZipFile, ValueError, KeyError, TypeError) as e:
-        print(f"СтройРАГ не запущен. {e}\nПроверьте доступность файлов комплекта и профиля в OneDrive.")
+        print(f"СтройРАГ не запущен. {e}\nПроверьте доступность файлов комплекта и профиля рядом с папкой запуска.")
         raise SystemExit(1)

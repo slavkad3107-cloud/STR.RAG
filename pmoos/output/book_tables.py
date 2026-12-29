@@ -174,8 +174,11 @@ def hints(remark, name, rows, count, data):
         if len(hits) > 60:
             return dict(table_status=_UNAVAILABLE)
         counts = Counter(h["number"] for h in hits)
+        from .mass_review import matches_heading
         for hit in hits:
             hit["repeated"] = counts[hit["number"]] > 1
+            if not hit["repeated"] and matches_heading(hit["number"], hit["title"]):
+                hit["mass"] = True
         missing = sorted(wanted - counts.keys())
         return dict(tables=hits, table_status=("Проверьте вручную · " + ", ".join(missing)) if missing else "")
     except Exception:

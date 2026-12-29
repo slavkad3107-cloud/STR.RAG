@@ -73,7 +73,7 @@ def review_check(profile: Path, spec: dict) -> str:
             with path.open("rb") as stream:
                 actual = hashlib.file_digest(stream, "sha256").hexdigest()
         except OSError as err:
-            raise ValueError(f"Недоступен файл {key}. Дождитесь загрузки из OneDrive.") from err
+            raise ValueError(f"Недоступен файл {key}. Проверьте папку профиля и права на чтение.") from err
         if actual != digest:
             raise ValueError(f"Файл {key} отличается от описи. Проверьте редакцию и синхронизацию.")
     return project

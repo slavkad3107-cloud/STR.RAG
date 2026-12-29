@@ -9,7 +9,8 @@
 venv НЕ копируется: он общий (%USERPROFILE%\\.pmoos-rag\\venv) и СТРОЙРАГ.bat находит
 его сам — поэтому папка релиза лёгкая (только код).
 
-Запуск:  python scripts/build_release.py         (из папки приложения)
+Проверка — python scripts/build_release.py
+Поставка — python scripts/build_release.py --runtime
    либо:  собрать_релиз.bat                       (двойным кликом)
 
 В релиз НЕ кладём мусор и приватное: __pycache__, .git, venv, кэши, ключи.
@@ -59,39 +60,48 @@ def _keep(p: Path) -> bool:
     return p.parts[0] in SOURCE_DIRS and p.suffix == ".py"
 
 
-def build() -> Path:
-    # Структура с v0.34: ИСХОДНЫЙ КОД живёт отдельно (папка разработки), а
-    # витрина STR.RAG содержит только релизы и резюме — как просил пользователь.
-    # Собираем из папки с кодом → в <...>/STR.RAG/releases/STR.RAG-vX.Y.Z/.
-    # Витрину ищем по СОДЕРЖИМОМУ, а не по точному имени: папку переименовывали
-    # (STR.RAG → STRRAG), и сборка молча уходила внутрь папки разработки.
-    def _find_showcase() -> Path | None:
-        import os
-        env = os.environ.get("STRRAG_RELEASES_DIR", "").strip()
-        if env:
-            return Path(env).parent if Path(env).name == "releases" else Path(env)
-        # У подключённого рабочего дерева своя папка может быть вне OneDrive.
-        # Ищем витрину рядом с основным репозиторием, где уже лежат выпуски.
-        link = APP / ".git"
-        if link.is_file():
-            ref = link.read_text(encoding="utf-8").strip()
-            if ref.startswith("gitdir:"):
-                gitdir = (APP / ref.partition(":")[2].strip()).resolve()
-                if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
-                    repo = gitdir.parent.parent.parent
-                    showcase = repo.parent / "STRRAG"
-                    if repo.name == "_GH_MRAG_" and (showcase / "releases").is_dir():
-                        return showcase
-        cands = []
-        for d in sorted(APP.parent.iterdir()):
-            if not d.is_dir() or d.resolve() == APP.resolve() or d.name.startswith("_"):
-                continue
-            if (d / "releases").is_dir() or any(d.glob("РЕЗЮМЕ_*.md")):
-                cands.append(d)
-        return cands[0] if cands else None
+def _destination():
+    """Временные файлы и блокировки остаются на локальном диске."""
+    import os
+    value = os.environ.get("STRRAG_RELEASES_DIR", "").strip()
+    if value:
+        dest = Path(value).absolute()
+        if dest.name != "releases":
+            dest /= "releases"
+    elif APP.name == "Код" and (APP.parent / "Проверки").is_dir():
+        dest = APP.parent / "Проверки" / "Сборки" / "releases"
+    else:
+        dest = APP / "releases"
+    # Проверить до mkdir и file_lock. Витрина может быть junction в облако.
+    resolved = dest.resolve()
+    for key in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        cloud = os.environ.get(key)
+        if cloud and resolved.is_relative_to(Path(cloud).resolve()):
+            raise SystemExit("Для сборки укажите локальную папку вне OneDrive.")
+    if any(part.casefold() == "onedrive" for part in resolved.parts) or (
+            os.name == "nt" and resolved != Path(os.path.abspath(dest))):
+        raise SystemExit("Путь сборки ведёт через ссылку или OneDrive. Выберите локальную папку.")
+    return resolved
 
-    showcase = _find_showcase()
-    rel_dir = ((showcase / "releases") if showcase else (APP / "releases"))
+
+def _tracked():
+    """Ограничить поставку файлами индекса Git, включая добавленные в текущую проверку."""
+    if not (APP / ".git").exists():
+        return None
+    import subprocess
+    try:
+        raw = subprocess.check_output(["git", "ls-files", "-z", "--cached"], cwd=APP)
+        names = {Path(x.decode("utf8")) for x in raw.split(b"\x00") if x}
+    except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
+        raise SystemExit("Не удалось прочитать список исходников Git.") from exc
+    if not names:
+        raise SystemExit("Пустой список файлов в Git.")
+    return names
+
+
+def build(*, runtime=False) -> Path:
+    rel_dir = _destination()
+    showcase = rel_dir.parent
     rel_dir.mkdir(parents=True, exist_ok=True)
     top = f"STR.RAG-v{__version__}"
     folder = rel_dir / top                 # РАСПАКОВАННАЯ папка релиза (запускать из неё)
@@ -104,7 +114,7 @@ def build() -> Path:
         with tempfile.TemporaryDirectory(prefix="_build-", dir=rel_dir) as work:
             staged = Path(work) / top
             archive = Path(work) / zip_out.name
-            count = _stage(showcase, staged, archive)
+            count = _stage(showcase, staged, archive, runtime=runtime)
             old = None
             if folder.exists() or zip_out.exists():
                 if not folder.is_dir() or not zip_out.is_file() or release_errors(folder):
@@ -148,7 +158,7 @@ def build() -> Path:
     return folder
 
 
-def _stage(showcase: Path | None, folder: Path, zip_out: Path) -> int:
+def _stage(showcase: Path | None, folder: Path, zip_out: Path, *, runtime=False) -> int:
     top = folder.name
     conflicts = conflict_errors(APP)
     if conflicts:
@@ -158,7 +168,18 @@ def _stage(showcase: Path | None, folder: Path, zip_out: Path) -> int:
     files = [p for p in sorted([*candidates, *sources])
              if p.is_file() and not p.is_symlink() and _keep(p.relative_to(APP))]
 
-    # Занятые OneDrive файлы копируем с повторами.
+    tracked = _tracked()
+    if runtime and tracked is None:
+        raise SystemExit("Для публикации нужен проверенный состав Git.")
+    if tracked is not None:
+        files = [p for p in files if p.relative_to(APP) in tracked]
+    if runtime:
+        exclude = {"run_tests.bat", "requirements-dev.txt", ".gitignore", ".gitattributes"}
+        files = [p for p in files if p.relative_to(APP).parts[0] != "tests" and p.name not in exclude]
+    if any(not p.resolve().is_relative_to(APP) for p in files):
+        raise SystemExit("Файл выпуска ведёт за пределы исходников.")
+
+    # Занятые файлы копируем с повторами.
     import time as _t
     expected: set[Path] = set()
     failed: list[str] = []
@@ -283,6 +304,9 @@ def bat_lf_problems(root: Path) -> list[str]:
 
 if __name__ == "__main__":
     try:
-        build()
+        import argparse
+        parser = argparse.ArgumentParser(description="Сборка локального выпуска")
+        parser.add_argument("--runtime", action="store_true", help="поставка без тестовых файлов")
+        build(runtime=parser.parse_args().runtime)
     except (OSError, RuntimeError) as exc:
         raise SystemExit(f"Сборка остановлена. Проверьте доступность папки и архивов. {exc}") from exc

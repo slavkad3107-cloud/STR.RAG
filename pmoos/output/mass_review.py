@@ -21,6 +21,12 @@ _TEXT = re.compile(r"Количество отходов «" + _NAME + r"» со
 _HEADER = ["наименованиеконструктивныхэлементов", "видработ", "объем,м3", "количество,т"]
 
 
+def matches_heading(number, title):
+    """Та же форма и код отхода, что и при разборе строк PDF."""
+    m = _CAPTION.fullmatch(f"Таблица {number}. {title}")
+    return bool(m and m[1] == number)
+
+
 def _check(ok):
     if not ok:
         raise ValueError(_ERROR)

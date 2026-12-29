@@ -30,15 +30,15 @@ def _http_error(code, body="", headers=None):
 
 
 def test_freellm_copy_matches_source_of_truth():
-    """Копия в программе должна совпадать с оригиналом (C:\\Users\\veter\\freellm).
+    """Копия в программе должна совпадать с оригиналом (%USERPROFILE%\\freellm).
     На компьютере без оригинала проверка пропускается."""
     from pmoos.core import freellm
-    src = Path(r"C:\Users\veter\freellm\freellm.py")
+    src = Path.home() / "freellm" / "freellm.py"
     if not src.exists():
         pytest.skip("оригинал freellm не найден на этом компьютере")
     norm = lambda b: hashlib.sha256(b.replace(b"\r\n", b"\n")).hexdigest()
     assert norm(Path(freellm.__file__).read_bytes()) == norm(src.read_bytes()), \
-        "копия разошлась с оригиналом — запустите C:\\Users\\veter\\freellm\\sync.py"
+        "копия разошлась с оригиналом — запустите %USERPROFILE%\\freellm\\sync.py"
 
 
 def test_ovh_registered_keyless_and_in_ranking():
