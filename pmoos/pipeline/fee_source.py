@@ -24,9 +24,10 @@ _COMPLEX = r"(?:пусков\w*\s+комплекс\w*|ПК)"
 _ORDINALS = {"перв": 1, "втор": 2, "трет": 3, "четв[её]рт": 4, "пят": 5, "шест": 6,
              "седьм": 7, "восьм": 8, "девят": 9, "десят": 10}
 _NUMBER = rf"(?:[IVX]+|\d{{1,3}}|(?:{'|'.join(_ORDINALS)})\w*)"
-_SERIES = rf"{_NUMBER}(?:\s*(?:[,–—-]|\bи\b)\s*{_NUMBER})*"
+_ORDINAL = rf"{_NUMBER}(?:[-‑–‐]?(?:й|го|ый|ий|ого))?"
+_SERIES = rf"{_ORDINAL}(?:\s*(?:[,;/–—-]|\bи\b|\bили\b|\bлибо\b)\s*(?:No\s*)?{_ORDINAL})*"
 _PK = re.compile(
-    rf"(?<![\w+])(?:({_SERIES})(?:[-‑–‐]?(?:й|го|ый|ий|ого))?\s+{_COMPLEX}\b"
+    rf"(?<![\w+])(?:({_SERIES})\s+{_COMPLEX}\b"
     rf"|{_COMPLEX}\s*(?:[-‑–—]|No)?\s*({_SERIES})(?!\w|\s*\+))", re.I)
 _CHAINAGE = re.compile(r"\bПК\s*\d+\s*\+\s*\d+(?:[,.]\d+)?", re.I)
 _OTHER = re.compile(r"за исключением|кроме|не (?:относящ|являющ)", re.I)
@@ -61,6 +62,41 @@ def _pk(value):
     return str(sum(-v if v < following else v for v, following in zip(values, values[1:] + [0])))
 
 
+def _caption_title(caption):
+    """Пикеты ПК 10+00 не являются номерами комплексов."""
+    text = unicodedata.normalize("NFKC", caption).translate(str.maketrans("Іі", "Ii"))
+    text = re.sub(r"(?<!\w)п\s*\.\s*к\.?(?![а-яё])", "ПК ", text, flags=re.I)
+    text = re.sub(r"\bпуск\.\s*компл\.", "пусковой комплекс", text, flags=re.I)
+    return _CHAINAGE.sub("…", text)
+
+
+def caption_complexes(caption):
+    title = _caption_title(caption)
+    return {_pk(n) for a, b in _PK.findall(title) for n in re.findall(_NUMBER, a or b, re.I)}
+
+
+def single_complex(caption, expected):
+    """Связь двух таблиц допускается только при полностью разобранном обозначении ПК."""
+    title = _caption_title(caption).strip().rstrip(".").strip()
+    tail = re.search(r"\(([^()]*)\)$", title)
+    if tail:
+        # Не отбрасываем ещё одно обозначение в основной части заголовка.
+        if re.search(r"\b(?:пуск\w*|ПК)(?![а-яё])", title[:tail.start()], re.I):
+            return False
+        title = tail[1].strip()
+    title = re.sub(r"\s*[–—-]\s*…\s*[–—-]\s*…$", "", title)
+    match = _PK.fullmatch(title)
+    if not match:
+        return False
+    values = re.findall(_NUMBER, match[1] or match[2], re.I)
+    if len(values) != 1:
+        return False
+    value = values[0]
+    if re.fullmatch(r"[IVX]+", value, re.I) and not re.fullmatch(r"X{0,3}(?:IX|IV|V?I{0,3})", value, re.I):
+        return False
+    return _pk(value) == expected
+
+
 def problem(t, periods):
     """Только для распознанной исходной таблицы. Отдельная арифметика не удостоверяет графы."""
     meta = t["fee_source"]
@@ -69,8 +105,7 @@ def problem(t, periods):
     if meta.get("conflict"):
         return meta["conflict"]
     cap = meta["caption"]
-    title = _CHAINAGE.sub("…", unicodedata.normalize("NFKC", cap))
-    complexes = {_pk(n) for a, b in _PK.findall(title) for n in re.findall(_NUMBER, a or b, re.I)}
+    complexes = caption_complexes(cap)
     if str(t.get("pk", "")).isdigit() and complexes - {str(t["pk"])}:
         return "пусковой комплекс в названии таблицы отличается от выбранного"
     if re.search(r"строительств|реконструкц", cap, re.I) and not re.search(r"эксплуатац", cap, re.I):

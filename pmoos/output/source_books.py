@@ -115,7 +115,8 @@ def _select(body, answer):
 def read(body, answer, raw):
     check = "check" in body
     ledger = body.get("check") == "mass_ledger"
-    mass = ledger or body.get("check") == "mass"
+    charge = body.get("check") == "mass_fee"
+    mass = ledger or charge or body.get("check") == "mass"
     fields = {"check", "shown_sha"} if check else {"nav"}
     if mass:
         fields.add("table")
@@ -127,7 +128,7 @@ def read(body, answer, raw):
     project = body["project"]
     book, root, index, initial = _select(body, answer)
     name = book["file"]
-    if check and (body["check"] not in ("mass", "mass_ledger", "noise") or body.get("shown_sha") != book["sha256"]):
+    if check and (body["check"] not in ("mass", "mass_ledger", "mass_fee", "noise") or body.get("shown_sha") != book["sha256"]):
         raise ValueError("Откройте страницу той же редакции перед сверкой.")
 
     def navigation(count, data):
@@ -161,12 +162,16 @@ def read(body, answer, raw):
             if (len(hits) != 1 or hits[0]["page"] != int(page) or not hits[0].get("mass")
                     or len(tables) != 1):
                 raise ValueError(problem)
-            if ledger:
+            if ledger or charge:
                 from ..pipeline.volnum import file_volume_token
-                from .mass_ledger_review import analyze
                 volume = file_volume_token(name.rsplit("/", 1)[-1])
+                if charge:
+                    from . import mass_fee
+                    checked = mass_fee.analyze(data, tables[0], result["pages"], volume)
+                    return dict(checked, volume=volume, number=str(body["number"]))
+                from .mass_ledger_review import analyze
                 evidence = analyze(data, tables[0], result["pages"], volume)
-                return dict(pages=result["pages"], ledger=evidence)
+                return dict(pages=result["pages"], ledger=evidence, book_volume=volume)
             return dict(pages=result["pages"], tables=tables)
 
         result = source_page.read_page(project, name, book["sha256"], int(page),

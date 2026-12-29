@@ -208,12 +208,19 @@ def _grid(page, records, start, end, header, edges):
     return ordered, layout, edges, bands, _ruling_check(page, bands, body)
 
 
+# Для поиска конкурирующей подписи учитываем и заголовки с текстом
+# на той же строке. Подтверждение самой таблицы по сетке остаётся строгим.
+_CANDIDATE = re.compile(
+    r"^[^\S\n]*(?:Таблица|Табл\.|(?:Продолжение|Окончание|Конец|Продолж\.|Прод\.)\s*табл(?:ицы|\.)?)"
+    r"\s*№?\s*0*7\s*\.\s*0*5(?!\d|[^\S\n]*\.[^\S\n]*\d)(?=$|[\s.,:–—-])", re.I | re.M)
+
+
 def _find(doc):
     from ..ingest.loaders import decode_garbled_text
     for page in doc:
         raw = page.get_text()
         _require(len(raw) < 250000)
-        if "7.5" in raw and any(_TABLE.fullmatch(s.strip()) for s in decode_garbled_text(raw).splitlines()):
+        for _ in _CANDIDATE.finditer(decode_garbled_text(raw)):
             yield page.number + 1
 
 

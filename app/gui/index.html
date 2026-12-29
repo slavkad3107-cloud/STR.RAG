@@ -3375,9 +3375,9 @@ function staffWasteValid(data,res){
     c.reference_boxes[1][1]>c.reference_boxes[0][1]&&t.rows.length===2&&
     [...t.rows,t.total].every(r=>Array.isArray(r.cell_boxes)&&r.cell_boxes.length&&r.cell_boxes.every(b=>box(b,t.page_size)));
 }
-function feeValid(a,d){
-  if(!d||d.number!==String(a.number)||d.volume!==a.fee_request?.volume||d.title?.token!==d.volume||
-     d.file!==a.oos_volume?.replaceAll("\\","/")||!/^[a-f0-9]{64}$/.test(d.sha256)||
+function feeValid(a,d,source=null){
+  if(!d||d.number!==String(a.number)||(!source&&d.volume!==a.fee_request?.volume)||d.title?.token!==d.volume||
+     d.file!==(source?source.file:a.oos_volume?.replaceAll("\\","/"))||!/^[a-f0-9]{64}$/.test(d.sha256)||
      !Number.isInteger(d.pages)||!d.source?.units_read||!Array.isArray(d.hits)||d.hits.length!==2||
      !Array.isArray(d.marks)||!Array.isArray(d.calc?.rows)||!d.calc.rows.length||
      !Array.isArray(d.review?.issues)||d.review.checked+d.review.dashes!==d.calc.rows.length)return false;
@@ -3436,27 +3436,58 @@ function feePanel(d){
       <div class="msg" id="feeAddress"></div>
     </div></div>`;
 }
-async function inspectFee(a){
-  if(!answerCurrent(a)||!a.fee_request)return;
+function massFeeValid(link,d){
+  const {source,t,g}=link,ref=d.from_mass;
+  if(!ref||d.volume!==link.volume||d.page!==t.start||d.pages!==source.pages||d.sha256!==source.sha256||d.file!==source.file||
+     d.title.code!==t.mark||ref.table!==t.number||ref.page!==t.start||ref.sheet!==t.sheet||
+     ref.mass!==t.total.mass||g.mark!==t.mark||g.mass!==ref.mass||g.source!==ref.table||
+     !/^\d+\.\d+$/.test(d.volume)||d.title.pk!==d.volume.split(".")[1]||
+     d.hits[0].page<=g.hits.at(-1).page||d.hits[0].page-d.hits[0].sheet!==ref.page-ref.sheet)return false;
+  const rows=d.calc.rows.filter(r=>typeof r.name==="string"&&
+    /^Лом бетонных изделий,\s*отходы бетона в кусковой форме$/i.test(r.name.trim().replace(/\s+/g," ")));
+  if(rows.length!==1||rows[0].number!==ref.row||rows[0].hazard!=="5"||!rows[0].rounded)return false;
+  const comparison=transferMass(ref.mass,rows[0].values[0]);
+  return comparison!==null&&ref.comparison===comparison;
+}
+function massFeeNote(link,d){
+  const {g,t}=link,ref=d.from_mass,row=d.calc.rows.find(r=>r.number===ref.row);
+  const entry=g.entries.find(e=>e.code===g.code);
+  const ledger=entry?"перечень "+g.table+" · "+entry.mass+" т":"перечень "+g.table+" · код не найден";
+  const checks=[];
+  if(!t.total.mass_matches||!t.total.volume_matches)checks.push("Итог расчёта расходится с суммой строк.");
+  if(t.summary&&!t.summary.matches)checks.push("Пояснение под таблицей отличается от итога.");
+  const product=t.rows.some(r=>r.density!==null&&r.difference!=="0");
+  if(product&&t.rows.length>1)checks.push("Есть расхождение при умножении объёма на плотность.");
+  const label=checks.length||product?"Проверьте массу до расчёта платы":
+    {exact:"Совпали напечатанные массы в расчёте и плате",rounded:"Массы совпадают после округления",
+     different:"Массы в расчёте и плате расходятся"}[ref.comparison];
+  const formula=t.rows.length===1?massFormula(t.rows[0]).replace("Совпало по напечатанным значениям.","Произведение совпало с массой строки."):"Сверьте объёмы и плотности по всем строкам демонтажа.";
+  return '<div id="massFeeNote" class="nextAction"><b>'+esc(label)+'</b><br>'+
+    esc("Таблица "+ref.table+" · "+ref.mass+" т, "+ledger+", плата 7.5 № "+row.number+" · "+row.values[0]+" т.")+
+    '<br>'+esc([...checks,formula].join(" "))+' Сверьте ведомость демонтажа. В 7.5 нет кода ФККО. Строка выбрана по полному названию и классу V.</div>';
+}
+async function inspectFee(a,link=null){
+  if(!answerCurrent(a)||(link ? !link.live() : !a.fee_request))return;
   const project=P,revision=a.revision,dlg=document.createElement("dialog");
   dlg.className="reviewSheet";dlg.setAttribute("aria-label","Плата за размещение отходов");
-  dlg.innerHTML=`<div class="actions"><b>№ ${esc(a.number)} · Плата за отходы · том ${esc(a.fee_request.volume)} · таблица 7.5</b>
+  dlg.innerHTML=`<div class="actions"><b>№ ${esc(a.number)} · Плата за отходы · ${link?"бетонный лом":"том "+esc(a.fee_request.volume)} · таблица 7.5</b>
     <button class="sec" id="feeSummary" hidden>Сверить сводку затрат 7.6</button>
-    <button class="sec" id="feeClose">К ответу</button></div>
+    <button class="sec" id="feeClose">${link?"К перечню отходов":"К ответу"}</button></div>
     <p id="feeStatus" class="msg" role="status">Ищу оба листа и сверяю графы с исходным PDF…</p>
     <div id="feeBody" hidden></div>`;
   document.body.appendChild(dlg);
   const el=id=>dlg.querySelector("#"+id),body=el("feeBody"),status=el("feeStatus");
-  const live=()=>dlg.open&&project===P&&revision===a.revision&&answerCurrent(a);
+  const live=()=>dlg.open&&project===P&&revision===a.revision&&answerCurrent(a)&&(!link||link.live());
   const close=()=>{dlg.close();dlg.remove();};
   el("feeClose").onclick=close;dlg.oncancel=e=>{e.preventDefault();close();};dlg.showModal();
   try{
-    const d=await api("source_review",{project,revision,number:String(a.number),action:"fee"});
+    const d=link?await link.read():await api("source_review",{project,revision,number:String(a.number),action:"fee"});
     if(!live()){if(dlg.open)close();return;}
-    if(!feeValid(a,d))throw new Error("Не удалось подтвердить строки и страницы платы. Проверьте оба листа в томе.");
+    if(!feeValid(a,d,link?.source)||(link&&!massFeeValid(link,d)))throw new Error("Не удалось подтвердить строки и страницы платы. Проверьте оба листа в томе.");
     status.textContent=`${d.file} · ${d.title.code} · ПК ${d.title.pk} · ${d.origin}. Ответ и том не изменены.`;
     body.innerHTML=feePanel(d);body.hidden=false;
-    el("feeSummary").onclick=()=>inspectCost(a,d,live);el("feeSummary").hidden=false;
+    if(link)body.querySelector(".feeGrid > div").insertAdjacentHTML("afterbegin",massFeeNote(link,d));
+    else{el("feeSummary").onclick=()=>inspectCost(a,d,live);el("feeSummary").hidden=false;}
     const rows=d.calc.rows,scroll=el("feeScroll"),canvas=el("feeCanvas"),mark=el("feeMark"),img=el("feeImage");
     let zoom=false,current,sequence=0;
     function show(i,row=null,summary=false){
@@ -3494,7 +3525,7 @@ async function inspectFee(a){
     el("feeTotal").onclick=()=>show(1,null,true);
     el("feeZoom").onclick=e=>{zoom=!zoom;e.currentTarget.textContent=zoom?"По ширине":"Увеличить";current();};
     el("feeFrame").onclick=e=>{mark.hidden=!mark.hidden;e.currentTarget.textContent=mark.hidden?"Показать рамку":"Скрыть рамку";};
-    const first=rows.find(x=>x.different);
+    const first=link?rows.find(x=>x.number===d.from_mass.row):rows.find(x=>x.different);
     if(first){
       select(first);
       const btn=el("feeRow"+rows.indexOf(first)),list=body.querySelector(".feeRows");
@@ -4581,6 +4612,7 @@ async function openMassLedger(a,source,t,file,book,owner){
   const valid=()=>dlg.open&&owner()&&P===base.project&&a.revision===base.revision;
   dlg.className="reviewSheet";dlg.setAttribute("aria-label","Бетонный лом в перечне отходов");
   dlg.innerHTML=`<div class="actions"><b>№ ${esc(a.number)} · Бетонный лом в перечне отходов</b>
+    <button type="button" class="act" id="ledgerFee" hidden>Сверить с платой 7.5</button>
     <button type="button" class="sec" id="ledgerBack">К расчёту массы</button></div>
     <div data-content role="status">Сверяю код, строки, продолжение таблицы и итоги по оригиналу…</div>`;
   const el=id=>dlg.querySelector("#"+id),out=dlg.querySelector("[data-content]");
@@ -4630,6 +4662,18 @@ async function openMassLedger(a,source,t,file,book,owner){
       <div class="pdfPageScroll" id="ledgerScroll" tabindex="0" aria-label="Лист перечня">
       <div class="pdfPageCanvas" id="ledgerCanvas"><img id="ledgerImage" alt="Оригинал перечня">
       <span class="pdfPageMark" id="ledgerFrame" aria-hidden="true"></span></div></div></div></div>`;
+    const pay=el("ledgerFee");
+    pay.hidden=!/^\d+\.\d+$/.test(d.book_volume);
+    const fees=openMassLedger.fees??=new Map();
+    const read=()=>{
+      if(!fees.has(key)){
+        const request=apiRaw("source_page",{...base,book,page:t.start,table:t.number,check:"mass_fee",
+          shown_sha:source.sha256},file||new Blob([]));
+        fees.set(key,request.finally(()=>fees.delete(key)));
+      }
+      return fees.get(key);
+    };
+    pay.onclick=()=>{if(valid())inspectFee(a,{source,t,g,volume:d.book_volume,live:valid,read});};
     let selected=r?String(g.entries.indexOf(r)):"head",large=false;
     const image=el("ledgerImage"),frame=el("ledgerFrame"),canvas=el("ledgerCanvas"),scroll=el("ledgerScroll");
     const buttons=[...dlg.querySelectorAll("[data-row]")];
