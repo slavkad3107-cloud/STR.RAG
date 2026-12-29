@@ -143,6 +143,9 @@ def data_reason(answer: dict) -> str:
 def response_reason(answer: dict) -> str:
     """Возвращает задачу для автора ответа, без изменения текста и статуса."""
     from ..answer_fields import unanswered
+    from ..pipeline.volume_assignment import mismatch
+    if issue := mismatch(answer):
+        return issue
     reason = data_reason(answer)
     if reason:
         return reason

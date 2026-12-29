@@ -19,14 +19,14 @@ WAS = "В ходе испытаний предусмотрены две конт
 SHALL = "В ходе испытаний предусмотрены три контрольные точки наблюдения."
 
 
-def correct(case):
+def correct(case, answer="Указано исходное положение по высоте."):
     source = server._corr_dir(case.project) / "Том 6.1.docx"
     doc = Document()
     doc.add_paragraph("Том 6.1")
     doc.add_heading("1. Введение", 1)
     doc.add_paragraph(WAS)
     doc.save(source)
-    card = review["start"](case, target_volumes=["6.1"], edit_was=WAS, edit_shall=SHALL,
+    card = review["start"](case, target_volumes=["6.1"], answer=answer, edit_was=WAS, edit_shall=SHALL,
                            edit_location="Том 6.1, раздел 1.", was_verified=True)
     server.api_source_review({}, review["choice"](card))
     return source
@@ -65,6 +65,15 @@ def refresh_card(case):
     with pytest.raises(ValueError):
         accept(case)
     server.api_save_check({}, dict(args(case), preview_id=plan["preview_id"], check_token=plan["check_tokens"]["7"]))
+
+
+def test_reviewed_reference_to_the_same_book_does_not_prove_a_value(case):
+    correct(case, answer="Высота 12,5 м.")
+    refresh_card(case)
+    before = saved(case)
+    with pytest.raises(ValueError, match="Только в исправляемом томе.*12,5 м"):
+        accept(case)
+    assert saved(case) == before
 
 
 def test_current_approval_rechecks_real_source_even_for_fresh_card(case):
@@ -172,6 +181,7 @@ def test_failed_combined_edit_never_commits_partial_approval(case, changes):
 @pytest.mark.parametrize("on", [True, False])
 def test_legacy_text_and_mark_change_are_one_write(case, monkeypatch, on):
     review["start"](case, location="стр. 1", status="accepted", target_volumes=["6.1"],
+                    answer="Указано исходное положение по высоте.",
                     force_apply={"6.1": True} if not on else {})
     before = saved(case)
     calls = []
@@ -245,7 +255,8 @@ def test_old_failed_answer_never_replaces_text_in_volume(case, invalid):
 
 
 def test_force_must_name_one_of_the_assigned_volumes(case):
-    card = review["start"](case, location="стр. 1", status="accepted", target_volumes=["6.1"])
+    card = review["start"](case, location="стр. 1", status="accepted", target_volumes=["6.1"],
+                           answer="Указано исходное положение по высоте.")
     before = saved(case)
     for action in (lambda: server.api_corr_force({}, dict(card, on=True, volume="6.3")),
                    lambda: server.api_answer_edit({}, dict(card, fields={"force_apply": {"6.1": True, "6.3": True}})),

@@ -429,9 +429,10 @@ def _value_text(text):
     text = mask_reference_numbers(text)
     text = mask_ids(text)
     # «Высота источника 27,8 м» — величина. «Источник №27» и «Источник 6001» — номера.
-    for m in reversed(list(re.finditer(r"\bисточник\w*\s+(?=[+−-]?\d)", text, re.I))):
+    for m in reversed(list(re.finditer(r"\b(?:источник\w*|ИЗА)\s+(?=[+−-]?\d)", text, re.I))):
         number = _NUMBER.match(text, m.end())
-        if number and _UNIT_AFTER_RX.match(text[number.end():number.end()+32]):
+        count = re.search(r"\b(?:количеств[оа]|числ[оа])\s+$", text[max(0, m.start()-36):m.start()], re.I)
+        if number and (count or _UNIT_AFTER_RX.match(text[number.end():number.end()+32])):
             text = text[:m.end()] + ": " + text[m.end():]
     return _mask_not_values(_STAMP.sub("\n", _DASH_VALUE.sub(": ", text)))
 
@@ -674,14 +675,12 @@ def _source_issues(answer: dict) -> list[str]:
         try:
             from .source_scope import reason, targets
             for source in sources:
-                if source.get("attribution") == "specialist" and (issue := reason(answer, source, preliminary=True)):
+                if issue := reason(answer, source, preliminary=True,
+                                   legacy=source.get("attribution") != "specialist"):
                     issues.append(issue)
             # В прежних карточках ссылки показывают и исходное положение
             # в томе. Уточнение адреса такой ссылки не меняет её назначения.
-            destinations = answer.get("source_target_files") or ()
-            if (answer.get("destination_choice") or "source_journal" in answer
-                    or any(s.get("attribution") == "specialist" for s in sources)):
-                destinations = targets(answer, [s.get("file") for s in sources])
+            destinations = targets(answer, [s.get("file") for s in sources])
             issues.extend(check_values(sources, final_answer_text(answer), answer.get("correction"),
                                        answer.get("edit_shall"), answer.get("volume_edits") or {},
                                        destinations, answer.get("remark") or ""))

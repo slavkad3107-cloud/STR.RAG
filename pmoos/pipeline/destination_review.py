@@ -12,7 +12,7 @@ from .volumes import volume_token
 
 STALE = "Состав томов или карточка изменились. Откройте «Выбрать тома» заново."
 _MISSING = "Для выбора томов нужен актуальный индекс целевого раздела. Проверьте раздел и индексацию."
-_FIELDS = ("oos_volume", "target_volumes", "review_volumes", "source_target_files", "destination_choice",
+_FIELDS = ("missing_basis_volumes", "volume_problem", "missing_volumes", "required_volumes", "oos_volume", "target_volumes", "review_volumes", "source_target_files", "destination_choice",
            "volume_edits", "edit_location", "edit_was", "edit_shall", "was_verified", "edit_was_src",
            "expert_fields", "status", "placements", "force_apply", "confirmed_requisites")
 
@@ -67,7 +67,15 @@ def inspect(project, answer, section, revision):
     if not items:
         raise ValueError(_MISSING)
     stamp = _digest([project, section, revision, items])
+    from .volume_assignment import roles, mismatch, availability, display
+    details = {}
+    issues = availability(project, [answer], section, details=details)
+    valid = [item["volume"] for item in items if item["eligible"]]
+    direct = answer.get("required_volumes") or roles(answer.get("remark"), valid, section)[0]
+    absent = [v for v in direct if v not in valid] if not answer.get("destination_choice") else []
+    prior_missing = [v for v in effective(answer) if v not in valid and v not in absent]
     return dict(items=items, section=section, stamp=stamp, targets=effective(answer),
+                missing=absent, prior_missing=prior_missing, conflict=mismatch(display(answer, issues, details)),
                 review=answer.get("review_volumes") or [], prior=summary(answer))
 
 
@@ -182,8 +190,15 @@ def apply(project, answer, section, body):
     if view["stamp"] != body.get("stamp"):
         raise ValueError(STALE)
     valid = [item["volume"] for item in view["items"] if item["eligible"]]
+    if view["missing"]:
+        raise ValueError("Сначала загрузите указанные в замечании тома " + ", ".join(view["missing"]) +
+                         " и обновите индекс. Выбирать соседнюю книгу вместо отсутствующей нельзя.")
     targets = _selection(body.get("targets"), valid)
     review = _selection(body.get("review"), valid)
+    from .volume_assignment import availability
+    candidate = dict(answer, target_volumes=targets, destination_choice={"targets": targets})
+    if issue := availability(project, [candidate], section).get(str(answer.get("number"))):
+        raise ValueError("Перед изменением назначения нужно " + issue + ".")
     if not set(targets) <= set(review):
         raise ValueError("Каждый исправляемый том должен входить в список для сверки.")
     before = {k: deepcopy(answer[k]) for k in _FIELDS if k in answer}
@@ -196,6 +211,8 @@ def apply(project, answer, section, body):
     clear_approvals(answer)
     chosen = dict(section=section, files=_snapshot(view["items"], review), targets=targets,
                   note=note.strip(), at=now)
+    for key in ("volume_problem", "missing_volumes", "missing_basis_volumes", "required_volumes"):
+        answer.pop(key, None)
     answer.update(destination_choice=chosen, target_volumes=targets, review_volumes=review,
                   status="draft", flags_stale=True, edited_at=now,
                   oos_volume=chosen["files"][targets[0]][0] if len(targets) == 1 else "")

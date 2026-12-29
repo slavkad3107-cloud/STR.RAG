@@ -103,6 +103,22 @@ def has_segment(answer):
     return bool(answer.get("sources") and _SEGMENT.search(_question(answer)))
 
 
+def scope_required(answer):
+    from .source_context import _tables
+    if has_segment(answer):
+        return True
+    sources = answer.get("sources") or []
+    if not sources or not next(_tables(_question(answer)), None):
+        return False
+    destinations = set(answer.get("target_volumes") or []) or volumes(answer)
+    for source in sources:
+        token = file_volume_token(str(source.get("file") or "")) if isinstance(source, dict) else ""
+        if token and token not in destinations and any(
+                "." in v and v.partition(".")[0] == token.partition(".")[0] for v in destinations):
+            return True
+    return False
+
+
 def reason(answer, source, context="", *, preliminary=False, legacy=False):
     """Известное несовпадение задания с цитатой. Отсутствие конфликта не доказывает совпадение."""
     from .source_context import _tables
@@ -117,13 +133,14 @@ def reason(answer, source, context="", *, preliminary=False, legacy=False):
     if needed and found - needed:
         return ("Участок не совпадает. В замечании — " + ", ".join(sorted(needed)) +
                 ", в документе — " + ", ".join(sorted(found)) + ". Проверьте другой источник.")
-    if legacy:
-        # Прежняя ссылка может показывать исходное состояние исправляемого тома.
-        return ""
     # Соседние книги одного раздела могут повторять всю нумерацию таблиц.
     # Не переносим таблицу из другой книги того же раздела без привязки к участку.
     token = file_volume_token(name) if name else ""
-    other = {v for v in volumes(answer) if "." in v and v.split(".")[0] == token.split(".")[0] and v != token}
+    destinations = set(answer.get("target_volumes") or []) or volumes(answer)
+    if legacy and token in destinations:
+        # Прежняя ссылка может показывать исходное состояние своего тома.
+        return ""
+    other = {v for v in destinations if "." in v and v.split(".")[0] == token.split(".")[0] and v != token}
     shared = wanted.intersection(_tables(text)) if other else set()
     if preliminary and not found and needed and source.get("chunk_id") and type(source.get("chunk_index")) is int:
         # Предварительный экран не видит заголовка вне цитаты. Полная сверка

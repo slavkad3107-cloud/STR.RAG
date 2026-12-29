@@ -873,6 +873,7 @@ def api_answers(q, body):
     from pmoos.output.fee_review import requested as fee_request
     from pmoos.output.wash_review import requested as wash_request
     from pmoos.pipeline.legacy_destination import effective, label, inferred
+    from pmoos.pipeline.volume_assignment import mismatch
     from pmoos.pipeline.destination_review import summary as destination_summary
     from pmoos.output.answer_pending import response_reason
     from pmoos.output.answer_changes import issues as change_issues
@@ -896,8 +897,12 @@ def api_answers(q, body):
     if q.get("citations") == "1":
         from pmoos.output.source_review import citation_report
         citations = citation_report(q["project"], answers)
+    from pmoos.pipeline.volume_assignment import availability, display
+    details = {}
+    missing_books = availability(q["project"], answers, stored.get("target"), details=details)
     for raw in answers:
         a, revision = _answer_card(raw, context)
+        a = display(a, missing_books, details)
         if citations and (extra := citations["issues"].get(str(a.get("number", "")))):
             a = dict(a, source_issues=[*extra, *(a.get("source_issues") or [])])
         review = card_review(a)
@@ -936,6 +941,9 @@ def api_answers(q, body):
                "manual_start": bool(raw.get("manual_start")),
                "edit_was_unverified": a.get("edit_was_unverified") or "",
                "oos_volume": label(a),
+               "volume_problem": mismatch(a),
+               "books_restored": bool(a.get("books_restored")),
+               "missing_volumes": a.get("missing_volumes") or [],
                "target_volumes": effective(a),
                "destination_from_remark": bool(inferred(a)),
                "review_volumes": list(a.get("review_volumes") or []),
@@ -1058,9 +1066,13 @@ def api_missing_docs(q, body):
         if q.get("selection") == "1":
             from pmoos.pipeline.project_search import selection as snapshot
             selection = snapshot(p, data)
+    from pmoos.pipeline.volume_assignment import availability, display
+    details = {}
+    missing_books = availability(p, data.get("answers", []), data.get("target"), details=details)
     items = []
     for stored in data.get("answers", []):
-        a = request_view(stored)
+        raw = request_view(stored)
+        a = display(raw, missing_books, details)
         n = str(a.get("number"))
         att = [str(x) for x in (a.get("attachments") or []) if str(x).strip()]
         miss = missing_text(a)
@@ -1080,7 +1092,7 @@ def api_missing_docs(q, body):
                       "full_remark": remark, "volume": oos_volume_label(a),
                       "location": describe(loc, table_note)
                       + (" [⚠ адрес правки не сходится с томом]" if a.get("location_struct") and not table_note else ""),
-                      "loaded": files, "revision": reask.revision(a, files), "proposal": jobs.get(n),
+                      "loaded": files, "revision": reask.revision(raw, files), "proposal": jobs.get(n),
                       "previous_job": a.get("reask_from") if a.get("status") == "draft" else None})
     return {"items": items, "total": len(items), "warnings": warnings, "running": B.answers_running(p),
             "loaded_total": sum(len(it["loaded"]) for it in items), "selection": selection}
@@ -2167,6 +2179,9 @@ def api_decide(q, body):
                 kept.append(n)
                 continue
             if status == st or (bulk and st == "accepted" and status != "proposed"):
+                if st == status == "accepted" and not bulk:
+                    from pmoos.output.source_review import require_current_sources
+                    require_current_sources(project, [raw])
                 decided.append(n)
                 continue
             if st in ("accepted", "edited"):

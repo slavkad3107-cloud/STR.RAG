@@ -94,9 +94,10 @@ def oos_volumes(project: str, target: str = "OOS") -> dict[str, str]:
     from ..versioning.selection import Excluded
     inactive = Excluded(inactive_files(project))
     out: dict[str, str] = {}
+    from .volume_assignment import ready_file
     for rel, fi in _state_files(project).items():
         name = Path(rel).name
-        if name in inactive:
+        if name in inactive or rel in inactive or not ready_file(fi):
             continue
         sec = (fi or {}).get("section", "")
         if sec == target or (target == "OOS" and re.search(r"оос|пмоос|мооос", name, re.I)):
@@ -109,27 +110,14 @@ def oos_volumes(project: str, target: str = "OOS") -> dict[str, str]:
 def target_volumes(remark_text: str, oos_map: dict[str, str], project: str | None = None) -> list[str]:
     """Тома ООС, к которым относится замечание. Названы явно — только они;
     иначе (общее по разделу) — все тома."""
-    if not oos_map:
-        return []
-    text = remark_text or ""
-    from .volnum import volume_numbers            # v0.62 (A-10): перечни, диапазоны, том без точки
-    found = [t for t in volume_numbers(text) if t in oos_map]
-    # «I пусковой комплекс» → том с ПК 1
-    for rom, num in _ROMAN.items():
-        if re.search(rf"\b{rom}\s+пусков", text):
-            for t in oos_map:
-                if pk_of(t, project) == num and t not in found:
-                    found.append(t)
-    if found:
-        return list(dict.fromkeys(found))
-    return list(oos_map)
+    from .volume_assignment import resolve
+    return resolve(remark_text, oos_map, project).available
 
 
 def ref_volumes(remark_text: str, oos_map: dict[str, str]) -> list[str]:
-    """Смежные тома, названные в замечании/основании (не тома ООС)."""
-    from .volnum import volume_numbers            # v0.62 (A-10): общий разборщик номера тома
-    toks = volume_numbers(remark_text or "")
-    return list(dict.fromkeys(t for t in toks if t not in oos_map))
+    """Тома для сверки. Отсутствующий адресат остаётся адресатом."""
+    from .volume_assignment import roles
+    return roles(remark_text, oos_map)[1]
 
 
 def pk_filter(hits: list[dict], pk: str | None, oos_files: set[str] | None = None,

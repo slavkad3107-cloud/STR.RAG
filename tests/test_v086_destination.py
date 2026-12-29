@@ -139,7 +139,9 @@ def test_placement_bound_to_actual_preview(books, delta):
     # При неверных параметрах запрос должен отклоняться и с такой цитатой.
     data = block.load_answers(c.project)
     data["answers"][0]["sources"] = [c.source]
-    data["answers"][0]["volume_edits"]["6.1"]["edit_shall"] = c.source["snippet"]
+    # Цитата из того же тома подтверждает исходное положение. Новое число
+    # в правке теперь требует независимого основания (отдельный тест отказа).
+    data["answers"][0]["volume_edits"]["6.1"]["edit_shall"] = "Уточнён перечень мероприятий."
     block._save(c.project, data)
     c.before = c.path.read_bytes()
     (directory/"Том 6.1.docx").write_bytes(b"edition 1")
@@ -249,3 +251,23 @@ def test_renamed_identical_file_rejected_even_without_sha_in_auto_citation(books
     # Учебный индекс 6.1 имеет те же байты, что и адресат 6.3.
     checked, = inspect_sources(c.project, [a], c.index, set())["7"]
     assert not checked["verified"] and "исправляемый том" in checked["reason"]
+
+
+def test_same_volume_number_cannot_validate_placement(books):
+    """Изначальный пример 0.86 с точной цитатой 12,5 м из исправляемой книги."""
+    c = books
+    data = block.load_answers(c.project)
+    data["answers"][0]["sources"] = [c.source]
+    data["answers"][0]["volume_edits"]["6.1"]["edit_shall"] = c.source["snippet"]
+    block._save(c.project, data)
+    directory = server._corr_dir(c.project)
+    (directory/"Том 6.1.docx").write_bytes(b"edition 1")
+    q = request(c)
+    candidate = dict(mode="replace", text="Точный текст найденного в томе абзаца.")
+    change = dict(number=7, volume_token="6.1", candidate=candidate, candidate_blocked=False)
+    preview = server._remember_placements(c.project, server._corr_revision(directory),
+                                         {"7": q["revision"]}, [dict(changes=[change])])
+    before = c.path.read_bytes()
+    with pytest.raises(ValueError, match="исправляемом томе"):
+        server.api_corr_accept({}, dict(q, volume="6.1", preview_id=preview, **candidate))
+    assert c.path.read_bytes() == before

@@ -2299,7 +2299,8 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
   }
   const withoutBasis = d.answers.filter(a => a.basis_missing && a.status !== "rejected");
   const unwritten = d.answers.filter(a => a.manual_start && !(a.answer||"").trim());
-  const noAi = d.answers.filter(a => !a.manual_start && !a.manual_input && (a.needs_ai || !(a.answer||"").trim())).length;
+  const routeIssues = d.answers.filter(a => a.volume_problem && a.status !== "rejected");
+  const noAi = d.answers.filter(a => (!a.volume_problem||a.books_restored) && !a.manual_start && !a.manual_input && (a.needs_ai || !(a.answer||"").trim())).length;
   const manualAi = d.answers.filter(a => a.manual_input && a.needs_ai).map(a => "№"+a.number);
   $("tab3").innerHTML = `
   <div class="card"><h3>Ответы на замечания экспертизы</h3>
@@ -2354,6 +2355,7 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
       <option value="all">Все замечания</option><option value="warn">Нужна проверка</option>
       ${Object.keys(window._previewChecks).length ? `<option value="preview">Отличия при проверке (${Object.keys(window._previewChecks).length})</option>` : ""}
       <option value="pending">Нужен результат или данные (${d.answers.filter(a=>a.pending_reason&&a.status!=="rejected").length})</option>
+      <option value="volumeProblem">Сверить назначение томов (${routeIssues.length})</option>
       <option value="withoutBasis">Без выбранных источников (${withoutBasis.length})</option>
       <option value="sources">Сверить источники (${d.answers.filter(a=>a.source_issues?.length&&a.status!=="rejected").length})</option>
       <option value="changes">Сверить ответ с правкой (${d.answers.filter(a=>a.change_issues?.length&&a.status!=="rejected").length})</option>
@@ -2414,6 +2416,7 @@ function filterAnswers(){
       pending:a.pending_reason&&a.status!=="rejected",
       preview:!!previewCheck(a),
       changes:a.change_issues?.length&&a.status!=="rejected",
+      volumeProblem:!!a.volume_problem&&a.status!=="rejected",
       withoutBasis:a.basis_missing&&a.status!=="rejected",
       sources:a.source_issues?.length&&a.status!=="rejected",
       empty:a.needs_ai||!(a.answer||"").trim(),edits:a.edit_shall||Object.keys(a.volume_edits||{}).length};
@@ -2647,6 +2650,7 @@ function blockedConfirm(a, list) {
     "— или исправьте «стало». Всё равно поставить отметку?";
 }
 function forceBox(a) {
+  if (a.volume_problem && !Object.values(a.force_apply||{}).some(Boolean)) return "";
   if (a.edition_blocked && !Object.values(a.force_apply||{}).some(Boolean)) return "";
   if ((globalThis._previewCh?.[String(a.number)]||[]).some(ch=>ch.placement_problem))
     return '<div class="warn">Отметка «Проверено — внести» не действует на место из прежней редакции. Сначала сверьте том.</div>';
@@ -5537,7 +5541,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
 function routeCard(a){
   const targets=a.target_volumes||[], review=a.review_volumes||[], history=a.destination_history||[];
   return `<section class="routeCard" aria-label="Тома для правки и сверки">
-    <div class="reviewBtns"><b>${a.destination_selected?"Править по выбору специалиста":"Тома-адресаты правки"} · ${esc(targets.join(", ")||"Нужно уточнить")}</b>
+    <div class="reviewBtns"><b>${a.volume_problem?"Предыдущее назначение приостановлено":a.destination_selected?"Править по выбору специалиста":"Тома-адресаты правки"} · ${esc(targets.join(", ")||"Нужно уточнить")}</b>
       ${a.status!=="rejected"&&!a.no_change?'<button type="button" class="sec" id="routeOpen">Выбрать тома</button>':""}</div>
     ${review.length?`<div>Сверить · ${esc(review.join(", "))}</div>`:""}
     ${a.destination_selected&&targets.length>1?'<p class="msg">Заполните «Где», «Было» и «Стало» отдельно для каждого тома ниже. Общая правка не переносится в эти тома.</p>':""}
@@ -5575,7 +5579,11 @@ async function chooseVolumes(a){
     const d=await api("destination",{...args,action:"inspect"});
     if(!current())return;
     if(!d.stamp||!Array.isArray(d.items)||!d.items.length)throw new Error("Сверьте индексацию томов и их редакции.");
+    const missing=(d.missing||[]).length>0;
     form.innerHTML=`<h3>Какие документы проверить и где внести изменения</h3>
+      ${missing?`<p class="warn">В комплекте недоступны тома ${d.missing.map(esc).join(", ")}. Проверьте раздел, загрузите эти книги и обновите индекс. Сохранённое назначение не изменено.</p>`:
+        d.prior_missing?.length?`<p class="warn">В прежнем назначении были тома ${d.prior_missing.map(esc).join(", ")}. Они недоступны. Загрузите их либо заново укажите, какие тома нужно править, и объясните выбор.</p>`:
+        d.conflict?`<p class="warn">Нужно ${esc(d.conflict)}. Выберите тома по подлиннику.</p>`:""}
       <p class="msg">«Сверить» оставляет том без изменений. «Править» включает его и в сверку. Проверьте раздел, номер тома и пусковой комплекс по титульному листу.</p>
       <div class="routeTable"><strong>Том и активная редакция</strong><strong>Сверить</strong><strong>Править</strong>
       ${d.items.map((row,i)=>`<div><b>${esc(row.volume)}</b><div class="msg">${esc(row.file)}</div>
@@ -5585,17 +5593,17 @@ async function chooseVolumes(a){
       <label>Основание выбора<textarea maxlength="2000" rows="2" id="routeNote" placeholder="Например, раздел и пусковой комплекс по титульному листу"></textarea></label>`;
     const note=el("routeNote"),items=d.items.map((row,i)=>{
       const read=el("route0_"+i),write=el("route1_"+i);
-      write.checked=row.eligible&&d.targets.includes(row.volume);
-      read.checked=write.checked||row.eligible&&d.review.includes(row.volume);
-      write.disabled=!row.eligible;read.disabled=write.checked||!row.eligible;
+      write.checked=!missing&&!d.conflict&&!d.prior_missing?.length&&row.eligible&&d.targets.includes(row.volume);
+      read.checked=write.checked||row.eligible&&(d.review.includes(row.volume)||d.targets.includes(row.volume));
+      write.disabled=missing||!row.eligible;read.disabled=missing||write.checked||!row.eligible;
       return {row,read,write};
     });
     const list=k=>items.filter(x=>x.row.eligible&&x[k].checked).map(x=>x.row.volume);
     const update=()=>{
       const review=list("read"),targets=list("write");
-      status.textContent=targets.length?"Править · "+targets.join(", ")+"\nСверить · "+review.join(", "):"Отметьте хотя бы один том для правки.";
+      status.textContent=missing?"Сначала проверьте недостающие книги.":targets.length?"Править · "+targets.join(", ")+"\nСверить · "+review.join(", "):"Отметьте хотя бы один том для правки.";
       el("routeBasis").hidden=busy||!targets.length||!!note.value.trim();
-      save.disabled=busy||!targets.length||!note.value.trim()||!targets.every(v=>review.includes(v));
+      save.disabled=missing||busy||!targets.length||!note.value.trim()||!targets.every(v=>review.includes(v));
       error.textContent="";
     };
     for(const {read,write} of items){
@@ -5852,7 +5860,11 @@ function showAns(i) {
     ${a.edition_blocked?`<div class="nextAction"><b>Сначала сверьте редакцию источника.</b>
       Изменения можно сохранить в черновике. До сверки нельзя принять ответ или внести правку в том.
       ${META.review_project ? "Для изменения редакции откройте рабочую сборку." : `<button type="button" class="sec" onclick="showTab(0);if($('tab0').classList.contains('on'))$('verReview')?.focus()">Открыть версии документов</button>`}</div>`:""}
-    ${a.change_issues?.length&&a.status!=="rejected"?`<div class="nextAction"><b>Сверьте ответ с правкой</b>
+    ${a.volume_problem&&a.status!=="rejected"?`<div class="nextAction" id="missingVolumes"><b>Проверьте комплект томов.</b>
+      Нужно ${esc(a.volume_problem.replace(/\.+$/,""))}. Согласование приостановлено.
+      ${a.no_change?"":'<button type="button" class="sec" id="reviewVolumes">Сверить назначение</button>'}
+      <p>Проверьте номер тома и действующую редакцию в «Данные». После индексации вернитесь к замечанию. Ручные правки сохраните отдельно.</p></div>` :
+      a.change_issues?.length&&a.status!=="rejected"?`<div class="nextAction"><b>Сверьте ответ с правкой</b>
       <ul>${a.change_issues.map(x=>`<li>${esc(x)}</li>`).join("")}</ul>
       ${a.response_reason?`<p>Также нужно ${esc(a.response_reason.replace(/\.+$/,""))}.</p>`:""}
       <p>Проверьте границы «Было» и текст «Стало» для каждого назначенного тома. Сохраните изменения и заново проверьте размещение.</p>
@@ -5970,6 +5982,7 @@ function showAns(i) {
   window._ansBase = readAnswerFields(a);
   beginInput(a);
   if($("routeOpen"))$("routeOpen").onclick=()=>chooseVolumes(a);
+  if(a.volume_problem&&$("reviewVolumes"))$("reviewVolumes").onclick=()=>chooseVolumes(a);
   if(a.wash_request&&$("washOpen"))$("washOpen").onclick=()=>inspectWash(a);
   if(a.fee_request&&$("feeOpen"))$("feeOpen").onclick=()=>inspectFee(a);
   if(a.diesel_request&&$("dieselOpen"))$("dieselOpen").onclick=()=>inspectDiesel(a);

@@ -121,13 +121,21 @@ def citation_report(project, answers):
 def current_source_problems(project: str, answers: list[dict], *, manual_plan=False) -> dict[str, str]:
     """Сверить все выбранные выдержки за один проход. Отказ относится к своему номеру."""
     from ..pipeline.source_context import current_issues
-    from ..pipeline.source_scope import has_segment
+    from ..pipeline.source_scope import scope_required
     from ..versioning.selection import problems as edition_problems
     blocked = edition_problems(project, answers)
     indexed = any(a.get("sources") for a in answers) and _indexed(project, answers)
+    from ..pipeline.volume_assignment import availability
     rows, problems, catalog = [], {}, {}
+    missing = availability(project, answers, working=manual_plan)
     for answer in answers:
         from .source_ledger import read
+        from ..pipeline.volume_assignment import mismatch
+        if problem := missing.get(str(answer.get("number"))) or mismatch(answer):
+            notes = current_issues(answer)
+            problems[str(answer.get("number", ""))] = "Сначала нужно " + problem + "." + (
+                " " + notes[0] if notes else "")
+            continue
         if answer.get("destination_choice"):
             from ..pipeline.destination_review import require_current, STALE as changed
             try:
@@ -156,7 +164,7 @@ def current_source_problems(project: str, answers: list[dict], *, manual_plan=Fa
         if not manual_plan and (why := missing_basis(answer, project)):
             problems[number] = f"№{number}. {why}"
             continue
-        explicit = indexed or has_segment(answer) or bool(answer.get("destination_choice"))
+        explicit = indexed or scope_required(answer) or bool(answer.get("destination_choice"))
         if "source_history" not in answer and not _specialist_positions(answer):
             if explicit and answer.get("sources"):
                 rows.append(dict(answer, number=str(answer.get("number", ""))))
@@ -372,7 +380,7 @@ def inspect(project, answer, ordinal, *, found=False):
         view["warning"] = str(exc)
     else:
         view["options"], choices = _choices(document, source, result, add_found=found)
-        from ..pipeline.source_scope import destination_hashes, has_segment, target_copies, with_context
+        from ..pipeline.source_scope import destination_hashes, scope_required, target_copies, with_context
         # Результат мог остаться в архиве до проверки переименованных копий.
         if (name in target_copies(answer, context[1])
                 or result.get("sha256") and result["sha256"] in destination_hashes(answer)):
@@ -381,7 +389,7 @@ def inspect(project, answer, ordinal, *, found=False):
             choices.clear()
             for item in view["options"]:
                 item["key"] = ""
-        if found or source.get("attribution") == "specialist" or has_segment(answer):
+        if found or source.get("attribution") == "specialist" or scope_required(answer):
             for option in view["options"]:
                 candidate = choices.get(option["key"])
                 if candidate and (message := with_context(answer, candidate, document)):

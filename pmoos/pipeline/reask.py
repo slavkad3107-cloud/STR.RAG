@@ -186,7 +186,13 @@ def _validate(number, item, candidate):
             str(candidate.get("remark", "")).split() != old["remark"].split()):
         raise ValueError("ИИ вернул ответ на другое замечание.")
     from ..answer_fields import answer_value
-    if candidate.get("needs_ai") or candidate.get("ai_error") or not answer_value(candidate):
+    from .volume_assignment import mismatch
+    if (old.get("destination_choice") and candidate.get("target_volumes")
+            and set(candidate["target_volumes"]) != set(old.get("target_volumes") or [])):
+        raise ValueError("Повторный ответ подготовлен для других томов. Сохранён выбор специалиста.")
+    if issue := mismatch(candidate):
+        raise ValueError("Для повторного ответа нужно " + issue + ".")
+    if candidate.get("needs_ai") or candidate.get("ai_error") or not answer_value({"answer": candidate.get("answer")}):
         raise ValueError("ИИ не подготовил ответ. Повторите запрос после проверки связи с моделью.")
     missing = set(item["docs"]) - set(candidate.get("supplement_files") or [])
     if missing:
@@ -319,6 +325,10 @@ def _draft(item, restoring):
         new.pop(field, None)
     if not restoring:
         new.pop("user_answer", None)
+        from ..answer_fields import answer_value
+        from .volume_assignment import mismatch
+        if mismatch(new) or new.get("needs_ai") or not answer_value(new):
+            raise ValueError("Проверьте назначение томов и текст. Запросите новый вариант ответа.")
         new.pop("expert_fields", None)
         if old.get("destination_choice"):
             # Новый ответ модели не отменяет выбор специалиста. Его прежний
@@ -363,6 +373,10 @@ def review(project, body):
     stamp = _digest([scope(project), job["id"], number, item, active])
     try:
         _check(project, job, number, item, data, restoring=restoring)
+        if not restoring:
+            from .volume_assignment import availability
+            if issue := availability(project, [new], data.get("target")).get(number):
+                raise ValueError("Сначала нужно " + issue + ".")
         if restoring and active.get("reask_stamp") != _content_stamp(active):
             raise ValueError(STALE)
         problem = ""

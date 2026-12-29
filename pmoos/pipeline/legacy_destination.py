@@ -70,10 +70,15 @@ def legacy(a):
 
 
 def effective(a):
+    if a.get("volume_problem") and not a.get("destination_choice"):
+        return list(a.get("target_volumes") or [])
     return [str(t).strip() for t in a.get("target_volumes") or [] if str(t).strip()] or legacy(a)
 
 
 def label(a):
+    from .volume_assignment import mismatch
+    if mismatch(a):
+        return "Требуется сверка томов"
     if adjacent_only(a):
         return "Уточнить том ООС"
     volumes = effective(a)
@@ -86,6 +91,9 @@ def label(a):
 
 def conflict(a):
     """Не выдавать старую правку со спорным адресом, даже если нашлась подходящая фраза."""
+    from .volume_assignment import mismatch
+    if issue := mismatch(a):
+        return issue
     if a.get("_legacy_route_problem"):
         return str(a["_legacy_route_problem"])
     if adjacent_only(a) and not a.get("no_change"):

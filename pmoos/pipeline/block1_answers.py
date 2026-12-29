@@ -1789,7 +1789,8 @@ def run_block1(project: str, cfg: Config | None = None, *,
         # ИИ МЁРТВ ЦЕЛИКОМ (все провайдеры упали на всём пакете) — дальше идти
         # бессмысленно: 06.09.2026 так «успешно» получились 39 пустых ответов
         # из 75. Останавливаемся с понятной причиной; готовое сохранено.
-        if pack_ans and all(a.get("needs_ai") for a in pack_ans):
+        attempted = [a for a in pack_ans if not a.get("volume_problem")]
+        if attempted and all(a.get("needs_ai") for a in attempted):
             err = next((a.get("error") for a in pack_ans if a.get("error")), "") \
                 or "провайдер не вернул ответ"
             _ans_progress(project, total, len(by_num),
@@ -1813,19 +1814,21 @@ def run_block1(project: str, cfg: Config | None = None, *,
     except Exception as e:  # noqa: BLE001
         print(f"[block1] повторная проверка «было»: {e}", flush=True)
     # v0.63, D-16: «Готово: 75 ответов» при части ответов без ИИ (заглушки) выглядело как полный успех
-    _no_ai = sum(1 for _a in by_num.values() if _a.get("needs_ai") and not manual(_a))
+    _absent = sum(bool(a.get("volume_problem")) for a in by_num.values())
+    _no_ai = sum(1 for _a in by_num.values() if _a.get("needs_ai") and not manual(_a) and not _a.get("volume_problem"))
     _manual = sum(1 for _a in by_num.values() if _a.get("needs_ai") and manual(_a))
     _empty = sum(1 for _a in out["answers"] if _a.get("manual_start") and
                  not str(_a.get("user_answer") or _a.get("answer") or "").strip())
     _summary = (f"Обработано замечаний: {len(by_num)}. Без текста ответа: {_empty}. "
                 "Сохранённые ручные правки проверьте отдельно." if _empty
-                else f"Готово: {len(by_num)} ответов.")
+                else (f"Обработано замечаний: {len(by_num)}." if _absent else f"Готово: {len(by_num)} ответов."))
     _ans_progress(project, total, len(by_num),
                   _summary + (
                       f" Из них без ответа ИИ: {_no_ai} — проверьте модель во вкладке СЕРВИС и нажмите "
                       f"«🔁 Дозаполнить» на вкладке ОТВЕТЫ." if _no_ai else "") + (
                       f" Сохранены ручные правки без ответа ИИ ({_manual}). "
-                      "Проверьте эти карточки отдельно." if _manual else ""), status="done")
+                      "Проверьте эти карточки отдельно." if _manual else "") + (
+                      f" Требуется сверка томов ({_absent}). Откройте карточки ответов." if _absent else ""), status="done")
     return out
 
 
@@ -1882,18 +1885,24 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
     # ТОМ-АДРЕСАТ И ПУСКОВОЙ КОМПЛЕКС (v0.55, проверка на ПРИМЕРЕ): том берётся из
     # текста замечания (не из первого чанка), фрагменты чужого ПК — вон/в конец,
     # плюс отдельный поиск ПО САМОМУ ТОМУ для дословного «было».
-    from .volumes import (oos_volumes, target_volumes, pk_of, pk_filter,
+    from .volume_assignment import resolve, ready_file
+    from .volumes import (oos_volumes, pk_of, pk_filter,
                           passport_text, volume_token, looks_like_toc)
     oos_map = oos_volumes(project, str(cfg.get("target_section", "OOS") or "OOS"))
     oos_files = set(oos_map.values())
     tv_by_idx: dict[int, list[str]] = {}
     vol_hits_by_idx: dict[int, dict[str, list[dict]]] = {}
+    assignments = {i: resolve(r.text, oos_map, project, _target0) for i, r in enumerate(remarks)}
+    for i, plan in assignments.items():
+        tv_by_idx[i] = plan.available
+        if plan.problem or oos_map:
+            # Ни первое совпадение, ни единственная оставшаяся часть перечня
+            # не определяют весь адрес замечания.
+            oos_by_num[str(remarks[i].number)] = (
+                oos_map[plan.available[0]] if not plan.problem and len(plan.available) == 1 else "")
     if oos_map:
         for _k, _r in enumerate(remarks):
-            tv = target_volumes(_r.text, oos_map, project)
-            tv_by_idx[_k] = tv
-            if len(tv) == 1:
-                oos_by_num[str(_r.number)] = oos_map[tv[0]]
+            tv = tv_by_idx[_k]
             pk = pk_of(tv[0], project) if len(tv) == 1 else None      # v0.62 (A-10): ПК — по титулу тома
             hits_per[_k] = pk_filter(hits_per[_k], pk, oos_files, project)
         # фрагменты тома-адресата: по одному запросу на (замечание, том). v0.58: у них свой бюджет (_select_context) —
@@ -1937,7 +1946,7 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
     # Имя тома может не содержать номера. Лучший фрагмент служит только для адреса
     # и цитаты «было». Не подмешиваем его в список источников проектных значений.
     for k, row in enumerate(oos_per):
-        if not row or tv_by_idx.get(k) or k >= len(hits_per):
+        if not row or tv_by_idx.get(k) or k >= len(hits_per) or assignments[k].problem:
             continue
         payload = row[0].get("payload") or {}
         if (payload.get("file") and not oos_map and len(oos_per) == len(remarks)
@@ -1948,15 +1957,26 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
     # ОБЯЗАТЕЛЬНЫЕ ИСТОЧНИКИ ИЗ «ОСНОВАНИЯ» (тестировщик №2, рек. 3): том,
     # названный в замечании («Раздел 3, Том 3.1.2, лист ТКР.АД-ВР19»), ищется
     # прицельно и попадает в контекст с меткой {ОСНОВАНИЕ …}
-    from .volumes import ref_volumes, _state_files
-    _all_files = {}
-    for _rel in _state_files(project):
+    from .volumes import _state_files
+    from ..versioning.versions import inactive_files
+    from ..versioning.selection import Excluded
+    inactive = Excluded(inactive_files(project))
+    _all_files = dict(oos_map)
+    for _rel, _info in _state_files(project).items():
+        if not ready_file(_info):
+            continue
         _tok = volume_token(_rel)
-        if _tok and _tok not in oos_map:
+        if _tok and _rel not in inactive and Path(_rel).name not in inactive:
             _all_files.setdefault(_tok, _rel)
     ref_by_idx: dict[int, list[str]] = {}
-    for _k, _r in enumerate(remarks):
-        ref_by_idx[_k] = [t for t in ref_volumes(_r.text, oos_map) if t in _all_files][:3]
+    for _k, plan in assignments.items():
+        ref_by_idx[_k] = [t for t in plan.references if t in _all_files][:3]
+        if plan.references:
+            from .volume_assignment import required_references
+            missing = [v for v in required_references(remarks[_k].text, plan.references) if v not in _all_files]
+            if missing:
+                plan.problem = (plan.problem + ". " if plan.problem else "") + (
+                    "проверить наличие основания и загрузить том " + ", ".join(missing))
     # ЛИСТЫ ИЗ ОСНОВАНИЯ (v0.58; Т9/Т11, №62, 66: «Том 3.4.3, листы ТКР.НО.ВР1-ВР4», «Том 3.1.3, лист ТКР.АД - ВР1») —
     # ищутся по штампу листа на страницах тома (а не по всему тому: поиск по тексту замечания приносил ведомость
     # документов стр. 3 и титул стр. 21, а FREGAT LED 58/10/18 и «Итого стволов 106» — нет). Том, у которого листы
@@ -2105,7 +2125,7 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
     _GAPS_CUR = None
     return {"hits_per": hits_per, "tv_by_idx": tv_by_idx, "vol_hits_by_idx": vol_hits_by_idx, "oos_map": oos_map,
             "oos_files": oos_files, "oos_by_num": oos_by_num, "passport": passport, "gaps": gaps,
-            "supplements": supplements}
+            "assignments": assignments, "active_books": list(_all_files), "supplements": supplements}
 
 
 def _location_item_reason(project: str, a: dict) -> str:
@@ -2455,10 +2475,17 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
     deliveries = [_delivery(i, job) for i, job in enumerate(jobs)]
     if progress:
         progress(0, len(remarks), "Генерация ответов ИИ (параллельно)…")
-    if before_send:
-        before_send()
-    results = batch_chat(cfg, jobs, processor=_process, module="module4",
-                         role="answer", json_mode=True)
+    assignments = _col.get("assignments") or {}
+    blocked = {i for i, plan in assignments.items() if plan.problem}
+    send = [i for i in range(len(jobs)) if i not in blocked]
+    results = [dict(ok=False) for _ in jobs]
+    if send:
+        if before_send:
+            before_send()
+        done = batch_chat(cfg, [jobs[i] for i in send], processor=_process, module="module4",
+                          role="answer", json_mode=True)
+        for i, response in zip(send, done, strict=True):
+            results[i] = response
 
     # JSON-повтор в ПАКЕТНОМ пути (v0.21): если вызов прошёл (ok), но JSON не
     # распарсился (пустой result) — один batch-повтор с жёсткой инструкцией,
@@ -2572,6 +2599,10 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         # контекст для проверки чисел/реквизитов «стало» — БЕЗ фрагментов исправляемого тома
         # (том не подтверждает «стало»; окрестность «было» проверяется отдельно в reverify)
         _oos_files = set(oos_map.values())
+        if plan := assignments.get(idx):
+            # Смежная книга может быть явно запрошена как основание. Совпадение
+            # участка и таблицы дополнительно проверяется по индексу.
+            _oos_files -= {oos_map[t] for t in plan.references if t in oos_map and t not in _tv_set}
         # v0.58: приложение тома, НАЗВАННОЕ в адресе замечания как данные («согласно данным расчёта … (приложение
         # 3.1)»), — источник значений для «стало» (Qог из прил. 3.1 в таблицу прил. 4.2, №12/34/57), не «текст с ошибкой»
         _ctx_full = "\n".join(source_context.read_quantity(part.text)
@@ -2793,6 +2824,11 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             "user_answer": None,
             "error": res.get("error"),
         })
+        if idx in blocked:
+            plan = assignments[idx]
+            answers[-1].update(volume_problem=plan.problem, required_volumes=plan.required,
+                               missing_basis_volumes=[t for t in plan.references if t not in _col.get("active_books", [])],
+                               missing_volumes=plan.missing)
         # v0.62, D-16: фактически ответившая модель (ответил запасной — и почему) и сбои прицельного поиска
         _ai = res.get("ai") or {}
         if _ai.get("model"):
@@ -2846,6 +2882,8 @@ def generation_notice(a: dict) -> dict:
     """Инструкция к незаполненной карточке. Не возвращаем сырой ответ сервиса."""
     from ..answer_fields import unanswered
     if not unanswered(a):
+        return {}
+    if a.get("volume_problem"):
         return {}
     error = a.get("error")
     reason = failure_reason(error) if error or a.get("needs_ai") else "Ответ ещё не подготовлен."
