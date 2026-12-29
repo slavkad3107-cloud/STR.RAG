@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
+import re
 import importlib.metadata as metadata
 import importlib.util
 import struct
@@ -58,24 +60,96 @@ def dependency_errors(path: Path) -> list[str]:
     return errors
 
 
-def release_errors(root: Path) -> list[str]:
-    """В рабочих деревьях манифеста нет. Для собранного выпуска сверяем поставленные файлы."""
-    manifest = root / "MANIFEST.sha256"
-    if not manifest.exists():
-        return []
-    checked = set()
+STAMP = "RELEASE.json"
+MANIFEST = "MANIFEST.sha256"
+_NAME = re.compile(r"STR\.RAG-v(\d+\.\d+\.\d+)", re.I)
+_PROGRAM = ("pmoos", "scripts", "app", "modules", "tests", "data")
+_REQUIRED = {"requirements.txt", "app/gui/server.py", "app/gui/index.html",
+             "pmoos/__init__.py", "scripts/check_install.py", "scripts/install_runtime.py",
+             "pmoos/output/source_outline.py", "СТРОЙРАГ.bat", "install.bat"}
+
+
+def _program_files(root: Path):
+    # Не заходим в профиль, окружение или папку других выпусков.
+    for folder in (root, *(root / d for d in _PROGRAM)):
+        if not folder.is_dir():
+            continue
+        paths = folder.iterdir() if folder == root else folder.rglob("*")
+        for p in paths:
+            if "__pycache__" in p.parts or not p.is_file():
+                continue
+            if (p.suffix.lower() in {".py", ".pyw", ".pyd", ".html", ".js", ".css", ".bat", ".cmd"}
+                    or (folder.name == "data" and p.suffix.lower() in {".yaml", ".yml"})
+                    or p.name.lower().startswith(("requirements", "readme", "manifest.", "manifest-", "release.", "release-"))):
+                yield p.relative_to(root).as_posix()
+
+
+def conflict_errors(root: Path) -> list[str]:
+    # Обычный дефис в имени файла допустим. Отдельно проверяем копии OneDrive
+    # с произвольным именем ПК рядом с одноимённым исходным модулем.
     errors = []
-    for line in manifest.read_text(encoding="utf-8").splitlines():
-        digest, sep, rel = line.partition("  ")
-        if not sep or not rel or len(digest) != 64 or ".." in Path(rel).parts or Path(rel).anchor:
-            return ["повреждён список файлов MANIFEST.sha256"]
-        path = root / rel
-        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            errors.append(f"нет файла или изменилось содержимое: {rel}")
-        checked.add(rel)
-    if not {"requirements.txt", "app/gui/server.py", "app/gui/index.html", "pmoos/__init__.py"} <= checked:
-        errors.append("неполный список файлов MANIFEST.sha256")
+    for rel in _program_files(root):
+        p = root / rel
+        stem = p.stem
+        if (re.search(r"-(?:desktop|laptop)-[a-z0-9-]+$| \(\d+\)$|conflicted copy", stem, re.I)
+                or (p.suffix.lower() in {".py", ".html"} and "-" in stem
+                    and p.with_name(stem.partition("-")[0] + p.suffix).is_file())):
+            errors.append(f"Возможная конфликтная копия OneDrive: {rel}")
     return errors
+
+
+def receipt(version: str, manifest: bytes) -> bytes:
+    """Привязка описи к выпуску, в том числе после переименования его папки."""
+    return (json.dumps({"version": version, "files": len(manifest.splitlines()),
+                        "sha256": hashlib.sha256(manifest).hexdigest()}, sort_keys=True) + "\n").encode()
+
+
+def _verify(root: Path) -> list[str]:
+    manifest = root / MANIFEST
+    stamp = root / STAMP
+    named = _NAME.fullmatch(root.name)
+    if not manifest.is_file() and not stamp.is_file():
+        if not named and not re.match(r"str\.rag-v\d+\.", root.name, re.I) and root.parent.name.lower() != "releases":
+            return conflict_errors(root)  # исходники без реквизитов выпуска
+    if not manifest.is_file() or not stamp.is_file():
+        return ["Выпуск неполный. Нужны оба файла MANIFEST.sha256 и RELEASE.json."]
+    raw = manifest.read_bytes()
+    checked = set()
+    base = root.resolve()
+    errors = []
+    for line in raw.decode("utf-8").splitlines():
+        digest, sep, rel = line.partition("  ")
+        if (not sep or not rel or not re.fullmatch("[0-9a-f]{64}", digest)
+                or any(c in rel for c in "\\:\0") or Path(rel).anchor
+                or any(part in {"", ".", ".."} or part.endswith((" ", ".")) for part in rel.split("/"))
+                or rel.casefold() in checked or rel in {STAMP, MANIFEST}):
+            return ["Повреждён список файлов MANIFEST.sha256 или повторяется путь."]
+        path = root / rel
+        checked.add(rel.casefold())
+        if (not path.resolve().is_relative_to(base) or path.is_symlink() or not path.is_file()
+                or hashlib.sha256(path.read_bytes()).hexdigest() != digest):
+            errors.append(f"нет файла или изменилось содержимое: {rel}")
+    if not {x.casefold() for x in _REQUIRED} <= checked:
+        errors.append("Неполный список файлов MANIFEST.sha256.")
+    version = re.search(r'(?m)^__version__\s*=\s*["\'](\d+\.\d+\.\d+)["\']\s*$',
+                        (root / "pmoos/__init__.py").read_text("utf-8"))
+    if not version or stamp.read_bytes() != receipt(version[1], raw):
+        errors.append("Версия программы или список файлов не совпадает с RELEASE.json.")
+    if root.name.lower().startswith("str.rag-v") and (not named or not version or named[1] != version[1]):
+        errors.append("Имя папки выпуска не совпадает с версией программы.")
+    errors.extend(conflict_errors(root))
+    for rel in _program_files(root):
+        if rel not in {STAMP, MANIFEST} and rel.casefold() not in checked:
+            errors.append(f"Файл из другой сборки вне описи: {rel}")
+    return errors
+
+
+def release_errors(root: Path) -> list[str]:
+    """Доступность и целостность проверяются до инициализации профиля."""
+    try:
+        return _verify(root)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return [f"Не удалось прочитать выпуск. Проверьте доступность файлов OneDrive. {exc}"]
 
 
 def main(argv=None) -> int:

@@ -121,14 +121,14 @@ def main(argv=None):
     if args.rollback and args.packages_only:
         parser.error("--packages-only не применяется с --rollback")
     try:
+        errors = release_errors(ROOT)
+        if python_error() or errors:
+            raise RuntimeError(python_error() or "\n".join(errors[:10]))
         root = data_root()
         with file_lock(root / "install.lock", timeout=1, what="окружение STR.RAG"):
             if args.rollback:
                 rollback(root)
                 return 0
-            errors = release_errors(ROOT)
-            if python_error() or errors:
-                raise RuntimeError(python_error() or "\n".join(errors[:10]))
             return update(root, offline=args.offline, wheels=args.wheelhouse, packages_only=args.packages_only)
     except (OSError, ValueError, RuntimeError) as e:
         print(f"Установка не завершена. Закройте STR.RAG и повторите. Ошибка: {e}")

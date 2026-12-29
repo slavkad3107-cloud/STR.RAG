@@ -26,6 +26,7 @@ from pathlib import Path
 APP = Path(__file__).resolve().parent.parent   # папка приложения (где pmoos/)
 sys.path.insert(0, str(APP))
 from pmoos import __version__, __codename__     # noqa: E402
+from scripts.check_install import STAMP, conflict_errors, receipt, release_errors  # noqa: E402
 
 # Поставляем только исходники и штатные ресурсы. Имя случайного документа,
 # копии ключей или выгрузки может быть любым, чёрного списка недостаточно.
@@ -96,26 +97,48 @@ def build() -> Path:
     folder = rel_dir / top                 # РАСПАКОВАННАЯ папка релиза (запускать из неё)
     zip_out = rel_dir / f"{top}.zip"        # zip рядом (перенос/архив)
 
-    # Не меняем рабочую папку до успешной проверки новой сборки и её ZIP.
-    with tempfile.TemporaryDirectory(prefix="_build-", dir=rel_dir) as work:
-        staged = Path(work) / top
-        archive = Path(work) / zip_out.name
-        count = _stage(showcase, staged, archive)
-        old = None
-        if folder.exists():
-            old = Path(tempfile.mkdtemp(prefix="_previous-", dir=rel_dir)) / top
-            folder.rename(old)
-        try:
-            staged.rename(folder)
+    # При повторной сборке сохраняем и папку, и соответствующий ей архив.
+    # Одиночный ZIP может быть последней исправной копией после синхронизации.
+    from pmoos.core.filelock import file_lock
+    with file_lock(rel_dir / (top + ".lock"), timeout=2, what="сборка выпуска"):
+        with tempfile.TemporaryDirectory(prefix="_build-", dir=rel_dir) as work:
+            staged = Path(work) / top
+            archive = Path(work) / zip_out.name
+            count = _stage(showcase, staged, archive)
+            old = None
+            if folder.exists() or zip_out.exists():
+                if not folder.is_dir() or not zip_out.is_file() or release_errors(folder):
+                    raise SystemExit("Предыдущий выпуск неполный или изменён. Сохраните его, выберите другую папку сборки.")
+                _verify_zip(folder, zip_out)
+                old = Path(tempfile.mkdtemp(prefix="_previous-", dir=rel_dir)) / top
+                folder.rename(old)
+                try:
+                    zip_out.rename(old.parent / zip_out.name)
+                except OSError:
+                    old.rename(folder)
+                    raise
             try:
-                archive.replace(zip_out)
-            except OSError:
-                folder.rename(staged)
+                staged.rename(folder)
+                try:
+                    _publish_zip(archive, zip_out)
+                except OSError:
+                    folder.rename(staged)
+                    raise
+            except OSError as exc:
+                if old is not None:
+                    try:
+                        if folder.exists() or zip_out.exists():
+                            raise FileExistsError("Путь снова занят")
+                        old.rename(folder)
+                        try:
+                            _publish_zip(old.parent / zip_out.name, zip_out)
+                        except OSError:
+                            folder.rename(old)
+                            raise
+                    except OSError as restore:
+                        raise SystemExit(f"Сборка остановлена. Проверьте прежний выпуск в {old.parent}. "
+                                         f"Ошибка возврата: {restore}") from exc
                 raise
-        except OSError:
-            if old is not None:
-                old.rename(folder)
-            raise
     size_mb = zip_out.stat().st_size / 2**20
     print(f"Собран релиз v{__version__} «{__codename__}» ({count} файлов):")
     print(f"  папка (запускать отсюда): {folder}\\СТРОЙРАГ.bat")
@@ -127,6 +150,9 @@ def build() -> Path:
 
 def _stage(showcase: Path | None, folder: Path, zip_out: Path) -> int:
     top = folder.name
+    conflicts = conflict_errors(APP)
+    if conflicts:
+        raise SystemExit("Проверьте исходники перед сборкой. " + "\n".join(conflicts[:8]))
     candidates = (APP / name for name in sorted(ROOT_FILES | DATA_FILES))
     sources = (p for d in sorted(SOURCE_DIRS) for p in (APP / d).rglob("*"))
     files = [p for p in sorted([*candidates, *sources])
@@ -205,13 +231,43 @@ def _stage(showcase: Path | None, folder: Path, zip_out: Path) -> int:
         for p in sorted(expected)
     ), encoding="utf-8")
     expected.add(manifest)
-    with zipfile.ZipFile(zip_out, "w", zipfile.ZIP_DEFLATED) as z:
-        for rel in sorted(expected):
-            z.write(folder / rel, f"{top}/{rel.as_posix()}")
-    with zipfile.ZipFile(zip_out) as z:
-        if z.testzip() is not None or len(z.namelist()) != len(expected):
-            raise RuntimeError("Архив выпуска не прошёл проверку.")
+    (folder / STAMP).write_bytes(receipt(__version__, (folder / manifest).read_bytes()))
+    expected.add(Path(STAMP))
+    problems = release_errors(folder)
+    if problems:
+        raise SystemExit("Проверка выпуска не пройдена. " + "\n".join(problems[:8]))
+    # Время выгрузки из Git и дата синхронизации не меняют архив.
+    with zipfile.ZipFile(zip_out, "w") as z:
+        for rel in sorted(expected, key=lambda x: x.as_posix()):
+            info = zipfile.ZipInfo(f"{top}/{rel.as_posix()}", (1980, 1, 1, 0, 0, 0))
+            info.create_system = 0
+            info.external_attr = 0x20
+            z.writestr(info, (folder / rel).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+    _verify_zip(folder, zip_out)
     return len(expected)
+
+
+def _publish_zip(staged: Path, dest: Path):
+    # На Windows rename не замещает файл, внезапно появившийся из облака.
+    if sys.platform == "win32":
+        staged.rename(dest)
+    else:
+        import os
+        os.link(staged, dest)
+        staged.unlink()
+
+
+def _verify_zip(folder: Path, archive: Path) -> None:
+    try:
+        with zipfile.ZipFile(archive) as z:
+            local = {f"{folder.name}/{p.relative_to(folder).as_posix()}": p
+                     for p in folder.rglob("*") if p.is_file() and "__pycache__" not in p.parts}
+            if (len(z.namelist()) == len(local) and set(z.namelist()) == set(local)
+                    and all(z.read(name) == path.read_bytes() for name, path in local.items())):
+                return
+    except (OSError, zipfile.BadZipFile, RuntimeError) as e:
+        raise SystemExit(f"Архив не прочитан. Поставку не заменяю. {e}") from e
+    raise SystemExit("Архив и папка не совпадают. Сохраните обе копии отдельно.")
 
 
 def bat_lf_problems(root: Path) -> list[str]:
@@ -226,4 +282,7 @@ def bat_lf_problems(root: Path) -> list[str]:
 
 
 if __name__ == "__main__":
-    build()
+    try:
+        build()
+    except (OSError, RuntimeError) as exc:
+        raise SystemExit(f"Сборка остановлена. Проверьте доступность папки и архивов. {exc}") from exc

@@ -178,6 +178,7 @@ def api_meta(q, body):
     prov = cfg.default_provider()
     return {
         "version": VERSION,
+        "profile_id": _profile_id(),
         "projects": list_projects(),
         "mode": _ai_mode(cfg), "ready": _readiness(),
         "keep_sources": bool(cfg.get("storage.keep_sources", False)),
@@ -3620,6 +3621,39 @@ def _owner_is_ours(pid: int) -> bool:
         return False
 
 
+def _profile_id() -> str:
+    """Сравниваем профиль процессов без передачи пути к данным в браузер."""
+    import hashlib
+    import os
+    from pmoos.paths import data_root
+    return hashlib.sha256(os.fsencode(os.path.normcase(data_root().resolve()))).hexdigest()
+
+
+def _instance_problem(port: int) -> str:
+    """Само наличие сервера STR.RAG ещё не означает, что запущен нужный выпуск."""
+    import http.client
+    from pmoos import VERSION
+    connection = http.client.HTTPConnection(HOST, port, timeout=3)
+    try:
+        connection.request("GET", "/api/meta")
+        response = connection.getresponse()
+        if response.status != 200:
+            return "не удалось проверить версию работающей программы"
+        meta = json.loads(response.read(2_000_000))
+        if not isinstance(meta, dict) or meta.get("error"):
+            return "не удалось проверить версию работающей программы"
+        if meta.get("version") != VERSION:
+            version = re.search(r"\bv(\d+\.\d+\.\d+)\b", str(meta.get("version", "")))
+            return "уже запущена версия " + version[1] if version else "версия работающей программы не подтверждена"
+        if meta.get("profile_id") != _profile_id():
+            return "у работающей программы другой или неподтверждённый каталог данных"
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        return "не удалось сверить версию или каталог данных"
+    finally:
+        connection.close()
+    return ""
+
+
 def _prev_instance_port(me: int) -> int | None:
     """D-10: прошлый экземпляр на ТОМ ЖЕ каталоге данных (session.pid) жив и слушает порт —
     его порт. Второй сервер не нужен (встроенная база однопроцессная), а его
@@ -3716,6 +3750,7 @@ def main(open_browser: bool = True):
     import socket
     import time
     import webbrowser
+    _START_MSG = None
     me = os.getpid()
     PORT = _parse_port(sys.argv) or PORT
     # D-10: сперва порт прошлого экземпляра на том же каталоге данных (он мог занять не первый порт)
@@ -3739,6 +3774,14 @@ def main(open_browser: bool = True):
                 finally:
                     close_note()
             if who == "ours":
+                problem = _instance_problem(port)
+                if problem:
+                    from pmoos import VERSION
+                    _START_MSG = (f"{VERSION} не открыт. На порту {port} {problem}.\n\n"
+                                  "Работающий экземпляр оставлен без изменений. Сохраните работу, "
+                                  "дождитесь конца операций, закройте окно сервера СтройРАГ и повторите запуск.", 0x30)
+                    _log(_START_MSG[0])
+                    return
                 # наш сервер уже РАБОТАЕТ и отвечает — второй не нужен
                 # (embedded-Qdrant однопроцессный), просто открываем браузер
                 if open_browser:
@@ -3749,18 +3792,15 @@ def main(open_browser: bool = True):
                 # D-10: молчит. Если по командной строке это НАШ сервер — он занят долгой
                 # операцией (запись томов, сдаточные…) или завис; снаружи не различить, поэтому
                 # НИКОГДА не убиваем (раньше taskkill /F обрывал работу на полуслове):
-                # открываем браузер и выходим. Чужую программу тоже не трогаем.
+                # Не открываем неподтверждённую версию. Чужую программу тоже не трогаем.
                 if busy_ours:
-                    if open_browser:
-                        _open_url(f"http://{HOST}:{port}/")
                     _log(f"сервер уже работает, но не ответил за 4 с (pid {owner}, порт {port}) — "
-                         "не трогаю" + (", открыт браузер" if open_browser else ""))
+                         "не трогаю, версия не проверена")
                     _START_MSG = (
                         "СТРОЙ.RAG уже запущен, но сейчас занят (не ответил за несколько секунд) — "
                         "например, записывает тома или сдаточные файлы.\n\n"
-                        "Ничего не прервано. Страница в браузере откроется, когда он освободится.\n\n"
-                        "Если долго не отвечает — закройте свёрнутое окно «STROY.RAG» на панели "
-                        "задач и снова запустите СТРОЙРАГ.bat.", 0x40)
+                        "Работа продолжается. Не закрывайте сервер во время записи. "
+                        "Когда операция завершится, снова запустите СТРОЙРАГ.bat.", 0x40)
                     return
             continue                       # чужой сервис — пробуем следующий порт
         PORT = port
