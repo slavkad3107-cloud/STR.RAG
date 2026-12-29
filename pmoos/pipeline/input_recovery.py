@@ -211,17 +211,25 @@ def handle(body, current):
             return dict(discarded=True)
         item = old["item"]
         valid = False
+        note = STALE
         try:
             data, answer, revision = current(project, item["number"])
             from ..output.issue_package import _check_requirements
-            _check_requirements(project_paths(project), data, for_decision=True)
             sheet, ok = _sheet(project, data)
-            valid = (ok and sheet == item["sheet"] and revision == item["revision"]
-                     and item["remark"] == answer.get("remark")
-                     and set(item["fields"].get("volume_edits", {})) <= set(answer.get("volume_edits") or {}))
+            unchanged = (ok and sheet == item["sheet"] and revision == item["revision"]
+                         and item["remark"] == answer.get("remark")
+                         and set(item["fields"].get("volume_edits", {})) <= set(answer.get("volume_edits") or {}))
+            if unchanged:
+                note = ("Не удалось сверить карточки с ведомостью. Сравните текст вручную. "
+                        "Автоматическая подстановка недоступна.")
+                if not data.get("remarks_file") and current_file(project_paths(project)["remarks_dir"]):
+                    note = ("У старого списка нет привязки к файлу замечаний. Сверьте номер и вопрос "
+                            "с оригиналом. До сверки доступно только копирование текста.")
+                _check_requirements(project_paths(project), data, for_decision=True)
+                valid = True
         except (ValueError, KeyError, OSError):
             pass
         if action == "restore" and (not valid or body.get("revision") != item["revision"]
                                     or body.get("number") != item["number"]):
             raise ValueError(STALE)
-        return dict(item=item, current=valid, note="" if valid else STALE)
+        return dict(item=item, current=valid, note="" if valid else note)

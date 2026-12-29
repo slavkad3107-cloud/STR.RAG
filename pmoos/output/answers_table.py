@@ -24,6 +24,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.section import WD_ORIENT
 
 from ..paths import project_paths
+from ..answer_fields import request_view, attachment_list
 from ..pipeline.calc_text import display as calc_display
 from ..pipeline import table_location
 from .answer_pending import data_reason, missing_text, pending_reason, response_reason
@@ -1224,6 +1225,7 @@ def _mark_answer(ans: str, a: dict) -> str:
 def _answer_texts(a: dict) -> str:
     """Все тексты ответа одной строкой (для пометок в колонке «Статус» и бейджей интерфейса). Из ответа — без
     причины в приставке программы (там пометок нет — см. _mark_answer)."""
+    a = request_view(a)
     parts = [_split_prefix(final_answer_text(a))[1], a.get("correction"), a.get("edit_location"), a.get("edit_shall"),
              calc_display(a.get("calc_task") or ""), a.get("missing_data")] + [str(x) for x in a.get("attachments") or []]
     for ed in (a.get("volume_edits") or {}).values():
@@ -1589,6 +1591,7 @@ def _with_corr(a: dict, vst: dict, *, meta: dict | None = None) -> dict:
         notes = corr_notes((vst or {}).get(str(a.get("number", ""))))
     except Exception:  # noqa: BLE001
         notes = []
+    a = request_view(a)
     result = dict(a, _corr_notes=notes) if notes else a
     warning = (meta or {}).get("edition_error") or (meta or {}).get("edition_warnings", {}).get(str(a.get("number", "")))
     if warning and (a.get("sources") or a.get("inactive_sources")):
@@ -1687,6 +1690,7 @@ def _edit_block(a: dict) -> str:
             parts.append(f"БЫЛО: «{a['edit_was']}»")
         if a.get("edit_shall"):
             parts.append(f"{proposed}: «{mark_text(plain_md(str(a['edit_shall'])), a)}»")
+    a = request_view(a)
     if a.get("attachments") and not (issue and issue.attachments):
         parts.append("ПРИЛОЖИТЬ: " + "; ".join(mark_text(str(x), a) for x in a["attachments"]))
     if missing_text(a):
@@ -2177,7 +2181,7 @@ def issue_attachment_titles(a: dict, rows: list[dict]) -> list[str]:
     titles = {}
     aliases = {}
     entities = [str(x) for x in a.get("unsupported_entities_att") or [] if str(x).strip()]
-    for raw in a.get("attachments") or []:
+    for raw in attachment_list(a.get("attachments")):
         title = str(raw).strip()
         key = _title_key(title)
         if not key or key in titles:
@@ -2216,7 +2220,7 @@ def _all_included(a: dict, attachments: list[dict]) -> bool:
     titles = {_title_key(item["title"]) for item in attachments}
     slots = {item["slot"] for item in attachments}
     return (len(titles) == len(slots) == len(attachments)
-            and all(_title_key(str(x)) in titles for x in a.get("attachments") or [] if str(x).strip()))
+            and all(_title_key(str(x)) in titles for x in attachment_list(a.get("attachments"))))
 
 
 def issue_needs_data(a: dict, attachments: list[dict]) -> bool:
@@ -2584,6 +2588,7 @@ def stale_notes(a: dict) -> list[str]:
         from .docx_writer import stale_normatives
     except Exception:  # noqa: BLE001
         return []
+    a = request_view(a)
     texts = [str(a.get(k) or "") for k in ("answer", "correction", "edit_shall")]
     texts.append(calc_display(a.get("calc_task") or ""))
     texts += [str((ed or {}).get("edit_shall") or "") for ed in (a.get("volume_edits") or {}).values() if isinstance(ed, dict)]
@@ -2676,6 +2681,7 @@ def foreign_notes(a: dict) -> list[str]:
         from .docx_writer import foreign_script
     except Exception:  # noqa: BLE001
         return []
+    a = request_view(a)
     texts = [str(a.get(k) or "") for k in ("answer", "correction", "edit_shall")]
     texts.extend((calc_display(a.get("calc_task") or ""), str(a.get("missing_data") or "")))
     texts += [str(x) for x in (a.get("attachments") or [])]

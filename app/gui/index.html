@@ -31,6 +31,10 @@ button.sec{background:#e7ecf3;color:#234;border:1px solid var(--line);border-rad
            padding:6px 12px;font:inherit;cursor:pointer;margin:2px 4px 2px 0}
 input[type=text],textarea,select.inp{font:inherit;padding:6px 8px;border:1px solid var(--line);
            border-radius:5px;width:100%}
+#ansDetail textarea{box-sizing:border-box;display:block;width:100%;resize:vertical;overflow-wrap:anywhere}
+#ansDetail :is(#edLoc,#edAtt,#edMiss,[id^=veLoc]){field-sizing:content;min-height:2.5em;max-height:40vh;line-height:1.4}
+#ansDetail #edMiss{min-height:5.5em}
+.requestText{white-space:pre-wrap;overflow-wrap:anywhere}
 table{border-collapse:collapse;width:100%;font-size:13.5px;background:#fff}
 th,td{border:1px solid var(--line);padding:5px 7px;text-align:left;vertical-align:top}
 th{background:#eef2f7;position:sticky;top:46px}
@@ -991,7 +995,7 @@ async function loadMissingDocs() {
     const lines=[
       it.status==="rejected"?"<b>Ответ отклонён. Сверьте необходимость запроса.</b>":"",
       docs.length?`<b>Приложения</b><br>${docs.map(esc).join("<br>")}`:"",
-      request?`<b>Запрос данных</b><br>${esc(request)}`:"",
+      request?`<b>Запрос данных</b><br><span class="requestText">${esc(request)}</span>`:"",
       action&&!request?`<b>Проверить</b><br>${esc(action)}`:esc(w.note||""),
       w.calc_task?`<details><summary>Задание расчётчику</summary><div class="calcTask">${esc(w.calc_task)}</div></details>`:""
     ];
@@ -1907,8 +1911,9 @@ async function viewInput(n) {
     <div class="remRows">${!ok?'<p class="warn">'+esc(previous.note||"Обновите список. Доступен только просмотр.")+'</p>':""}
     ${pairs.map((p,i)=>`<div class="card"><b>${esc(p.label)}</b>
     ${a?`<div class="mut">Сейчас в карточке</div><p style="white-space:pre-wrap">${display(value(p))}</p>`:""}
-    <div class="mut">В аварийной копии</div><p style="white-space:pre-wrap">${display(p.value)}</p></div>`).join("")}</div>
-    <div class="remFoot"><div data-note role="status">При подстановке изменятся только поля окна. Для записи в карточку нажмите «Сохранить правку».</div>
+    <div class="mut">В аварийной копии</div><p data-saved style="white-space:pre-wrap">${display(p.value)}</p>
+    ${!ok && p.value?`<button class="sec" type="button" data-copy-input="${i}">Копировать поле</button>`:""}</div>`).join("")}</div>
+    <div class="remFoot"><div data-note role="status">${ok?"При подстановке изменятся только поля окна. Для записи в карточку нажмите «Сохранить правку».":"Копирование не изменит ответ. Проверьте текст перед вставкой."}</div>
     <div class="row"><button class="sec" data-back>Закрыть</button><button class="sec" data-discard>Удалить эту копию</button>
     ${ok?'<button class="act" data-apply>Вернуть в редактор</button>':""}</div></div>`;
   document.body.append(dlg);
@@ -1916,6 +1921,18 @@ async function viewInput(n) {
   let busy=false;
   dlg.onclose=()=>dlg.remove();
   el("[data-back]").onclick=()=>dlg.close();
+  dlg.querySelectorAll("[data-copy-input]").forEach(b=>b.onclick=async()=>{
+    if(!active()||busy)return;
+    const note=el("[data-note]");
+    try {
+      await navigator.clipboard.writeText(pairs[Number(b.dataset.copyInput)].value);
+      note.textContent="Текст скопирован. Перед вставкой проверьте номер и содержание замечания.";
+    } catch {
+      const selection=window.getSelection();
+      selection.selectAllChildren(b.closest(".card").querySelector("[data-saved]"));
+      note.textContent="Текст выделен. Нажмите Ctrl+C для копирования.";
+    }
+  });
   el("[data-discard]").onclick=async()=>{
     if(!active()||busy||!confirm("Удалить только эту копию несохранённого ввода? Текст карточки останется прежним."))return;
     busy=true;
@@ -5567,7 +5584,12 @@ function showAns(i) {
   const check = previewCheck(a), quotes = check?.candidates ?? a.edit_was_candidates ?? [];
   const ws = a.edit_was_src || {};
   const massTarget=massLink(a);
-  const ta = (id, v, rows) => `<textarea id="${id}" rows="${rows}" style="width:100%">${esc(v||"")}</textarea>`;
+  const documents=a.attachments||[];
+  const byLine=documents.some(t=>/[;\r\n]/.test(t));
+  const multiline=documents.some(t=>/[\r\n]/.test(t));
+  const labels=multiline?documents.map(t=>t.replace(/\\/g,"\\\\").replace(/\r\n?|\n/g,"\\n")):documents;
+  // Парсер HTML снимает первый перевод строки после <textarea>. Дадим ему служебный.
+  const ta = (id, v, rows) => `<textarea id="${id}" rows="${rows}"${id==="edMiss"?' aria-describedby="requestHelp"':""}>\n${esc(v||"")}</textarea>`;
   $("ansDetail").innerHTML = `
     ${previewNotes(check)}
     <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${(a.target_volumes||[]).length > 1 ? ` <span class="mut">· тома ${esc(a.target_volumes.join(", "))}</span>` : (a.oos_volume ? ` <span class="mut">· ${esc(/^том\s/i.test(a.oos_volume)?a.oos_volume:"том "+a.oos_volume)}</span>` : "")}
@@ -5668,7 +5690,7 @@ function showAns(i) {
     ${massTarget?`<button type="button" class="sec" id="massHere">Сверить массу бетонного лома · PDF ${massTarget.page}</button>`:""}
     ${ws.file ? srcLine(ws, false) : "<div class='msg'>цитата в фрагментах контекста не найдена — проверьте текст «было» по тому</div>"}
     ${a.table_address_note?`<div class="warn" role="note">⚠ ${esc(a.table_address_note)}<br>Запись в том приостановлена. Прежняя отметка «Проверено» не снимает это ограничение.</div>`:""}
-    <label>ГДЕ ПРАВИТЬ (том, пункт, таблица): <input type="text" id="edLoc" value="${esc(ruSec(a.edit_location))}" style="width:100%"></label>
+    <label>ГДЕ ПРАВИТЬ (том, пункт, таблица): ${ta("edLoc",ruSec(a.edit_location),2)}</label>
     <h3>КАК ДОЛЖНО БЫТЬ</h3>${(a.ve_override||[]).length ? `<div class="mut">В ${a.ve_override.length > 1 ? "тома" : "том"} ${esc(a.ve_override.join(", "))} идут правки по томам (ниже), а не это поле.</div>` : ""}${ta("edShall", a.edit_shall, 5)}
     <div id="veTopWarn">${veTopWarn(a, a.edit_shall)}</div>
     <div class="mut">встанет в том: ${pl ? esc(pl) : placeHint(a)}</div>
@@ -5676,9 +5698,10 @@ function showAns(i) {
     ${((window._previewCh||{})[String(a.number)]||[]).length ? `<div class="mut" style="margin-top:4px"><b>ПРЕДПРОСМОТР ПРАВКИ</b> — было → станет (удалённое зачёркнуто красным, добавленное — зелёным; куда и как — в строке над текстом):</div>` +
       window._previewCh[String(a.number)].map(ch => previewBlock(ch, (window._placeCands||{})[String(a.number)])).join("") : ""}
     ${veEditor(a)}
-    <label>ПРИЛОЖИТЬ (документы через «;»): <input type="text" id="edAtt" value="${esc((a.attachments||[]).join("; "))}" style="width:100%"></label>
-    <label>НЕ ХВАТАЕТ ДАННЫХ: <input type="text" id="edMiss" value="${esc(a.missing_data)}" style="width:100%"></label>
-    ${a.pending_reason?`<div class="nextAction" role="status"><b>До согласования нужно ${esc(a.pending_reason.replace(/\.+$/,""))}.</b>
+    <label>ПРИЛОЖИТЬ (по одному документу в строке${byLine?"":" или через «;»"}): ${ta("edAtt",labels.join("\n"),2)}</label>
+    ${multiline?'<div class="mut">В названии документа \\n означает перенос, \\\\ означает один обратный слеш.</div>':""}<label for="edMiss">НЕ ХВАТАЕТ ДАННЫХ</label>
+    <div class="mut" id="requestHelp">Каждый запрос пишите с новой строки. Укажите документ, раздел и нужные сведения.</div>${ta("edMiss",a.missing_data,5)}
+    ${a.pending_reason?`<div class="nextAction" role="status"><b>${a.pending_reason.startsWith("получить недостающие данные:")?"До согласования получите недостающие данные.":"До согласования нужно "+esc(a.pending_reason.replace(/[.…]+$/,""))+"."}</b>
       ${META.review_project ? "Запишите, чего не хватает, и сохраните правку. Дополнительные документы можно загрузить в рабочей сборке." : "Сохраните изменения. Если нужны документы, добавьте их к этому номеру на вкладке «Загрузка» и повторите поиск."}
       После сверки с источником обновите ответ и перечень недостающих данных.</div>`:""}
     <div style="margin-top:8px">
@@ -5831,9 +5854,12 @@ async function saveAnsEdit() {
   if (Object.keys(ve).length) fields.volume_edits = ve;
   if (!Object.keys(fields).length) return toast("Поля не изменились. Решение по ответу осталось прежним.");
   if (!$("edAnswer").value.trim()) {
-    if (!a.manual_start || (a.answer||"").trim()) return toast("Сначала введите текст ответа.", true);
+    if ((a.answer||"").trim()) return toast("Сначала введите текст ответа.", true);
     delete fields.answer;
     if (!Object.keys(fields).length) return toast("Введите ответ или заполните другое поле.", true);
+  }
+  if ("attachments" in fields && (a.attachments||[]).some(t=>/[\r\n]/.test(t))) {
+    fields.attachments=fields.attachments.split("\n").map(t=>t.trim().replace(/\\(\\|n)/g,(_,ch)=>ch==="n"?"\n":"\\")).filter(Boolean);
   }
   const submitted = readAnswerFields(a);
   const unlock = busyStart("saveAnsEdit", "saveAnsEdit(");
@@ -5905,15 +5931,16 @@ function veOrig(a) {
 function veEditor(a) {
   const ve = veList(a);
   if (!ve.length) return "";
+  const initial = s => (/^[\r\n]/.test(s)?"\n":"") + esc(s);
   // одной строкой на поле без переносов между тегами: #ansDetail — white-space:pre-wrap (перенос дал бы пустую строку)
   return `<h3>ПРАВКИ ПО ТОМАМ <span class="mut">(в эти тома идёт их «стало», а не общее поле выше)</span></h3>` + ve.map(([t, e], i) => {
     const o = veOrig(a)[t];
     return `<details open style="margin:3px 0;padding:4px 6px;border-left:3px solid var(--b)" data-vetok="${esc(t)}">` +
       `<summary><b>том ${esc(t)}</b> ${e.was_verified ? '<span class="badge g">было подтверждено</span>' : (e.edit_was_unverified ? '<span class="badge w">было не найдено</span>' : "")} <span class="mut">где: ${esc(ruSec(e.edit_location)||"—")}</span></summary>` +
-      `<label>где: <input type="text" id="veLoc${i}" value="${esc(o.edit_location)}" style="width:100%"></label>` +
-      `<label>было (дословно из тома ${esc(t)}): <textarea id="veWas${i}" rows="2" style="width:100%">${esc(o.edit_was)}</textarea></label>` +
+      `<label>где: <textarea id="veLoc${i}" rows="2">${initial(o.edit_location)}</textarea></label>` +
+      `<label>было (дословно из тома ${esc(t)}): <textarea id="veWas${i}" rows="2" style="width:100%">${initial(o.edit_was)}</textarea></label>` +
       (e.edit_was_unverified && !e.edit_was ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${esc(String(e.edit_was_unverified))}» — впишите дословную цитату или оставьте пустым.</div>` : "") +
-      `<label>стало (идёт в том ${esc(t)}): <textarea id="veShall${i}" rows="3" style="width:100%">${esc(o.edit_shall)}</textarea></label></details>`;
+      `<label>стало (идёт в том ${esc(t)}): <textarea id="veShall${i}" rows="3" style="width:100%">${initial(o.edit_shall)}</textarea></label></details>`;
   }).join("");
 }
 /* значения полей формы по томам: {том: {edit_location, edit_was, edit_shall}} */

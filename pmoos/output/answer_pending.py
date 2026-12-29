@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from ..answer_fields import request_text
+
 _EMPTY = re.compile(r"(?:нет|не требуется|не требуются|не выявлено|отсутствуют|отсутствует|[-–—])\.?")
 _CALC = re.compile(r"^(?:для (?:подготовки )?ответа )?(?:требуется|необходим[оа]?|нужен|нужно)\s*[:—-]?\s*"
                    r"(?:(?:выполнить|провести) )?(?:пересчет|(?:пере)?расчет)\b")
@@ -67,7 +69,7 @@ def _fold(text: str) -> str:
 
 
 def missing_text(answer: dict) -> str:
-    text = _clean(answer.get("missing_data"))
+    text = _clean(request_text(answer.get("missing_data")))
     return "" if _EMPTY.fullmatch(_fold(text)) else text
 
 

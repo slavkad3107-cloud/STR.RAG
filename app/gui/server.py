@@ -809,8 +809,14 @@ def _answer_card(raw, context):
             except (OSError, ValueError):
                 stats[filename] = None
             stamps[filename] = stats[filename]
-    value = json.dumps([project, a, volumes.get(number), sources, stamps], ensure_ascii=False,
-                       sort_keys=True, separators=(",", ":"))
+    identity = [project, a, volumes.get(number), sources, stamps]
+    # Разные старые форматы могут совпасть после преобразования в текст.
+    # Сохраняем редакции обычных карточек, у преобразованных сверяем и оригинал.
+    original = {key: raw[key] for key in ("missing_data", "attachments")
+                if key in raw and raw[key] != a.get(key)}
+    if original:
+        identity.append(original)
+    value = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     revision = hashlib.sha256(value.encode("utf-8")).hexdigest()
     if str(a.get("user_answer") or "").strip():
         a = dict(a, answer=a["user_answer"])
@@ -1025,6 +1031,7 @@ def api_missing_docs(q, body):
     from pmoos.pipeline import block1_answers as B, reask
     from pmoos.pipeline.supplement_index import inventory
     from pmoos.output.answer_pending import missing_text, pending_reason
+    from pmoos.answer_fields import request_view
     from pmoos.output.gaps import distinct_needs, work_for_answer
     from pmoos.output.answers_table import mark_text, oos_volume_label, ru_sections
     p = q["project"]
@@ -1037,7 +1044,8 @@ def api_missing_docs(q, body):
             from pmoos.pipeline.project_search import selection as snapshot
             selection = snapshot(p, data)
     items = []
-    for a in data.get("answers", []):
+    for stored in data.get("answers", []):
+        a = request_view(stored)
         n = str(a.get("number"))
         att = [str(x) for x in (a.get("attachments") or []) if str(x).strip()]
         miss = missing_text(a)
@@ -1932,7 +1940,8 @@ def _answer_edit_locked(body, before, guard=None):
         raise ValueError("Текстовые поля ответа должны содержать строки.")
     if "answer" in fields and not fields["answer"].strip():
         raise ValueError("Ответ не может быть пустым. Введите текст или отклоните предложение.")
-    if "attachments" in fields and not isinstance(fields["attachments"], (str, list)):
+    if "attachments" in fields and not (isinstance(fields["attachments"], str)
+            or isinstance(fields["attachments"], list) and all(isinstance(s, str) for s in fields["attachments"])):
         raise ValueError("Укажите приложения списком или строкой.")
     fa_req = fields.pop("force_apply", {})
     if not isinstance(fa_req, dict) or any(
@@ -1943,11 +1952,13 @@ def _answer_edit_locked(body, before, guard=None):
     if "*" in fa_req and len(fa_req) > 1:
         raise ValueError("Выберите либо все тома, либо отдельные тома.")
     _check_force_targets(before, fa_req)
-    if fa_req and "volume_edits" in fields:
+    if (fa_req or "revision" in body) and "volume_edits" in fields:
         sent = fields["volume_edits"]
-        allowed = _force_volumes(before)
+        # При обычной правке допустимые тома проверяются после основного адреса.
+        allowed = _force_volumes(before) if fa_req else None
         if not isinstance(sent, dict) or any(
-            tok not in allowed or not isinstance(row, dict) or not row
+            not isinstance(tok, str) or not tok.strip() or tok != tok.strip()
+            or (allowed is not None and tok not in allowed) or not isinstance(row, dict) or not row
             or any(k not in _VE_FIELDS or not isinstance(v, str) for k, v in row.items())
             for tok, row in sent.items()
         ):

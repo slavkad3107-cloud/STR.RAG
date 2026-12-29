@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ..paths import project_paths
+from ..answer_fields import request_view
 from ..pipeline import table_location
 
 # тип нехватки → как это назвать в ведомости (порядок = приоритет определения)
@@ -88,6 +89,7 @@ def work_for_answer(a: dict) -> dict[str, Any]:
     from .answers_table import calc_real, mark_text
 
     # Для старых полей «Нет.» важно проверить и сам итоговый текст.
+    a = request_view(a)
     raw = str(a.get("missing_data") or "").strip() if missing_text(a) else ""
     requests = [mark_text(text, a) for text in distinct_needs((raw, requested_text(a)))]
     request = "\n".join(requests)
@@ -126,7 +128,8 @@ def collect_gaps(project: str, *, answers: list[dict] | None = None) -> dict[str
     tasks: list[dict] = []
     if answers is None:
         answers = (load_answers(project) or {}).get("answers", [])
-    for a in answers:
+    for raw in answers:
+        a = request_view(raw)
         need: list[str] = []
         # выдуманные организации/реквизиты в названиях документов — «____ (уточнить)» (приёмка Т7, Б5);
         # Т8, C4: и в «не хватает данных» — там печатались как есть («данные из Протокола № 0456/23-01» при

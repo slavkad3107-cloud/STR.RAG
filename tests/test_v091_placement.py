@@ -208,7 +208,11 @@ def test_volume_was_cannot_reapply_after_answer_edit(own, edit):
     if edit:
         answer = block.load_answers(P)["answers"][0]["answer"] + " Уточнена маркировка."
         assert server.api_answer_edit({}, dict(card(), fields={"answer": answer}))["ok"]
-        assert block.load_answers(P)["answers"][0]["answer"] == answer
+        saved = block.load_answers(P)["answers"][0]
+        assert saved["answer"] == answer and saved["status"] == "draft"
+        assert not server.api_corr_preview({}, Q)["accepted"]
+        # Согласуем только ответ. Прежнее место в изменённом томе по-прежнему недействительно.
+        assert server.api_decide({}, dict(card(), numbers=["31"], status="accepted", confirm_flags=True))["count"] == 1
     check_word(updated, "manual")
 
 

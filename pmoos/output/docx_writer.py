@@ -34,6 +34,7 @@ from docx.shared import Pt, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 
 from ..paths import project_paths
+from ..answer_fields import request_view, request_text
 from ..pipeline.calc_text import display as calc_display
 from ..pipeline import table_location
 from ..organization_names import _QNAME_RX, _QNAME_STR_RX, named_organization
@@ -69,7 +70,8 @@ def _add_corrections(doc: Document, answers: list[dict]) -> None:
     if not answers:
         doc.add_paragraph("Принятых корректировок нет.")
         return
-    for a in answers:
+    for raw_answer in answers:
+        a = request_view(raw_answer)
         num = a.get("number", "?")
         add_heading(doc, f"Замечание №{num}", level=2)
 
@@ -2557,7 +2559,8 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: 
             insert_on = False
     from .source_review import missing_basis
     unconfirmed = {}
-    for a in answers:
+    for raw_answer in answers:
+        a = request_view(raw_answer)
         num = a.get("number", "?")
         if why := missing_basis(a, project):
             unconfirmed[num] = why
@@ -2915,7 +2918,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: 
         if a.get("answer_overclaims"):
             # ответ сам помечен «ПРАВКА НЕ ЗАВЕРШЕНА» (заглушки, нет данных) — незавершённая правка в том не идёт
             # ни заменой, ни через принятое место (Т8: 6.2 №45, 6.3 №60 вставлялись «✓ вставлено»)
-            md_ = str(a.get("missing_data") or "").strip()
+            md_ = request_text(a.get("missing_data"))
             e["hint"] = "ответ помечен «ПРАВКА НЕ ЗАВЕРШЕНА»" + (f" (не хватает: {md_[:120]})" if md_ else "") + \
                 " — дополнить и внести вручную" + _dry_place(ix, was, shall, remark, used)
             plan.append(e)

@@ -602,8 +602,23 @@ def test_t8_sections_shown_in_russian(data_dir, tmp_path):
     assert s == ("раздел: ООС; файл: OOS.pdf; стр./место: стр. 22\nраздел: АР; файл: Раздел ПД №6_ООС_том 6.2.pdf; "
                  "стр./место: стр. 3\nраздел: прочее; файл: x.pdf; стр./место: —")
     assert _sources_ru({}) == "—"
-    html = HTML.read_text(encoding="utf-8")
-    assert "где: ${esc(ruSec(e.edit_location)" in html and "esc(ruSec(a.edit_location))" in html
+    # Проверяем результат настоящей отрисовки обеих подписей и полей, независимо
+    # от того, вызывается экранирование в шаблоне или внутри функции поля.
+    import runpy
+    run = runpy.run_path(str(Path(__file__).with_name("test_v063_d_ui.py")))["_run"]
+    html = run(tmp_path, r"""
+      P = "Тест";
+      const address="Том 6.2, раздел OOS\n<пункт> & OOSX";
+      _replies.answers={project:P, answers:[{number:"35", answer:"Текст", remark:"Вопрос", status:"draft",
+        edit_location:address,volume_edits:{"6.2":{edit_location:address}}}]};
+      await renderAnswers("35");
+      out.form=_el("ansDetail").innerHTML;
+    """)["form"]
+    expected = "Том 6.2, раздел ООС\n&lt;пункт&gt; &amp; OOSX"
+    assert "где: " + expected in html
+    for field in ("edLoc", "veLoc0"):
+        match = re.search(fr'<textarea id="{field}"[^>]*>(.*?)</textarea>', html, re.S)
+        assert match and match[1].removeprefix("\n") == expected
     node = shutil.which("node")
     if not node:
         pytest.skip("node не установлен")

@@ -24,6 +24,7 @@ from typing import Any
 
 from ..config import Config, load_config
 from ..paths import project_paths
+from ..answer_fields import attachment_list, request_text, request_view
 from ..ingest.remarks import load_remarks, Remark
 from ..ingest.sections import source_section_codes
 from ..retrieval.hybrid import HybridRetriever
@@ -884,7 +885,7 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
     if refs:
         return (f"внести в «стало» ссылки, заявленные в ответе («{refs}»), — в «стало» их нет; "
                 "или убрать это заявление из ответа")
-    atts = [str(x).strip() for x in (a.get("attachments") or []) if str(x).strip()]
+    atts = attachment_list(a.get("attachments"))
     if atts and _has_claim(said, _DOCS_ADDED_RX):
         # Т9, №43: ответ говорит «добавлены документы …», а они в перечне «что приложить» — у программы их нет
         return ("приложить документы, которые ответ называет добавленными («" + "; ".join(atts[:3])[:160] +
@@ -915,7 +916,7 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
     ents = [x for x in ents if not _b_soft_records([x])]
     if ents:
         return _b_soft_join("подтвердить источник ссылок/реквизитов в «стало»: " + "; ".join(ents[:4]), soft)
-    md = (a.get("missing_data") or "").strip()
+    md = request_text(a.get("missing_data"))
     if not _is_replacement(a):
         nums = [str(x) for x in (a.get("unsupported_numbers") or []) if "расчётное" not in str(x)]
         if nums:
@@ -948,7 +949,7 @@ def not_ready_reason(a: dict, _parts: tuple | None = None) -> str:
 def overclaim_text(a: dict, reason: str) -> str:
     """Ответ с приставкой «ПРАВКА НЕ ЗАВЕРШЕНА — требуется: …» (формат прежний; без повторов приставки)."""
     draft = _draft_answer(a.get("answer") or "")
-    md = re.sub(r"\s+", " ", (a.get("missing_data") or "")).strip(" .;")
+    md = re.sub(r"\s+", " ", request_text(a.get("missing_data"))).strip(" .;")
     md = re.sub(r"(?:раздел\w*|пол[ея])\s+(?:attachments|missing_data|edit_\w+)", "перечень приложений", md, flags=re.I)
     need = reason.strip(" .;") + (f"; не хватает данных: {md}" if md and md.lower() not in reason.lower() else "")
     if len(need) > 400:                       # режем по границе предложения, а не слова
@@ -1010,6 +1011,11 @@ def ready_state(a: dict) -> dict:
 
 def _ws(s) -> str:
     return re.sub(r"\s+", " ", str(s or "")).strip()
+
+
+def _edit_lines(value) -> list[str]:
+    """Сравнение границ абзацев независимо от формата перевода строки."""
+    return [_ws(line) for line in str(value or "").strip().splitlines()]
 
 
 def _expert_answer(a: dict) -> bool:
@@ -1575,12 +1581,8 @@ def _normalize_answer(data: dict) -> dict:
     for key in ("answer", "correction", "missing_data",
                 "edit_location", "edit_was", "edit_shall"):
         v = out.get(key)
-        out[key] = _as_text(v)
-    att = out.get("attachments")
-    if isinstance(att, str):
-        att = [x.strip() for x in att.split(";") if x.strip()]
-    out["attachments"] = [_as_text(x) for x in att if _as_text(x)] \
-        if isinstance(att, list) else []
+        out[key] = request_text(v) if key == "missing_data" else _as_text(v)
+    out["attachments"] = attachment_list(out.get("attachments"))
     c = str(out.get("confidence", "") or "").strip().lower()
     c = _CONF_MAP.get(c, c)
     out["confidence"] = c if c in _CONF_VALUES else ("low" if not out.get("answer") else "medium")
@@ -3498,21 +3500,33 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
         a["expert_fields"] = ["answer"]
     from ..output.source_review import missing_basis
     needed_source = missing_basis(a, project)
-    _before = {k: a.get(k) for k in _EDIT_FIELDS + ("attachments",)}
+    view = request_view(a)
+    _before = {k: view.get(k) for k in _EDIT_FIELDS + ("attachments",)}
     for k in _EDIT_FIELDS:
         if k in fields:
             a[k] = str(fields.get(k) or "").strip()
     if "attachments" in fields:
         att = fields.get("attachments") or []
         if isinstance(att, str):
-            att = [x.strip() for x in _re.split(r"[;\n]", att) if x.strip()]
+            previous = _before["attachments"] or []
+            if any("\n" in name or "\r" in name for name in previous):
+                # Если границы записи неясны, нужен явный список от редактора.
+                raise ValueError("Есть многострочное название приложения. Передайте документы списком.")
+            if any(";" in name for name in previous):
+                att = [s.strip() for s in att.splitlines() if s.strip()]
+            else:
+                att = attachment_list(att)
         a["attachments"] = [str(x) for x in att]
 
     def _same(x, y) -> bool:
         if isinstance(x, list) or isinstance(y, list):
             return [str(v).strip() for v in (x or [])] == [str(v).strip() for v in (y or [])]
         return _re.sub(r"\s+", " ", str(x or "")).strip() == _re.sub(r"\s+", " ", str(y or "")).strip()
+    # Границы строк сохраняем, но форматирование не превращает текст ИИ
+    # в авторский, не подтверждает адрес и не снимает требование генерации.
     _changed_f = [k for k in _before if k in fields and not _same(_before[k], a.get(k))]
+    layout = [k for k in _EDIT_FIELDS if k in fields and k not in _changed_f
+              and _edit_lines(_before[k]) != _edit_lines(a.get(k))]
     if ("edit_was" in fields and not a.get("edit_was") and "edit_was" not in _changed_f
             and (a.get("edit_was_unverified") or a.get("edit_was_candidates"))):
         # Видимое поле уже пусто, но перепроверка могла бы вернуть скрытый старый фрагмент.
@@ -3522,9 +3536,15 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     # правила только верхнее «стало» — правка эксперта до тома не доходила, флаги по правкам по томам не снимались).
     # fields["volume_edits"] = {"6.1": {"edit_shall": …, "edit_was": …, "edit_location": …}} — только присланные поля,
     # сливаются с существующими; изменённое пишется в expert_fields как «volume_edits.6.1.edit_shall»
-    _ve_changed, _ve_fields = _merge_volume_edits(a, fields.get("volume_edits"), _same, warnings)
+    if renew_approval and fields.get("volume_edits"):
+        # Сверяем адреса уже с учётом только что введённого «где».
+        invalid = set(fields["volume_edits"]) - _edit_targets(a)
+        if invalid:
+            raise ValueError(f"№{number}. Не сохранено. Том {', '.join(sorted(invalid))} не выбран "
+                             "для правки. Скопируйте ввод и проверьте адресатов.")
+    _ve_changed, _ve_fields = _merge_volume_edits(a, fields.get("volume_edits"), _same, warnings, layout=layout)
     _changed_f += _ve_fields
-    if not _changed_f:
+    if not _changed_f and not layout:
         if force_changes and any(force_changes.values()):
             raise ValueError("Текст не изменился. Сначала примите ответ, затем поставьте отметку отдельно.")
         return dict(a, warnings=warnings, unchanged=True)
@@ -3576,7 +3596,7 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     # первая правка по тому): эксперт поправил правку по тому, а верхнее поле он не трогал и оно совпадало со старой
     # правкой — идёт вслед, иначе в таблицах ответов печаталось бы старое «стало» ИИ с его метками
     for tok, old_shall in _ve_changed.items():
-        if "edit_shall" not in _changed_f and old_shall.strip() and _same(a.get("edit_shall"), old_shall):
+        if "edit_shall" not in _changed_f + layout and old_shall.strip() and _same(a.get("edit_shall"), old_shall):
             a["edit_shall"] = str(((a.get("volume_edits") or {}).get(tok) or {}).get("edit_shall") or "")
             _changed_f.append("edit_shall")
             break
@@ -3625,7 +3645,9 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
             warnings.append("верхнее «стало» осталось текстом ИИ и в тома не идёт (в тома уходят ваши правки по "
                             "томам) — сверьте его с правками по томам или очистите")
     pending = bool(a.get("needs_ai")) and "answer" not in _changed_f
-    a["status"] = "draft" if archive_return or pending or was_draft or unfinished else "edited"
+    # «Сохранить правку» не означает «Принять». В том числе при наличии
+    # всех исходных томов, когда нет предупреждений о неполной проверке.
+    a["status"] = "draft" if renew_approval or layout or pending or was_draft or unfinished else "edited"
     a["user_answer"] = a.get("answer", "")
     a["needs_ai"] = pending
     a["edited_at"] = datetime.now().isoformat(timespec="seconds")
@@ -3716,7 +3738,8 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
 _VE_EDIT_FIELDS = ("edit_shall", "edit_was", "edit_location")
 
 
-def _merge_volume_edits(a: dict, sent, same, warnings: list[str]) -> tuple[dict[str, str], list[str]]:
+def _merge_volume_edits(a: dict, sent, same, warnings: list[str], *,
+                        layout: list[str] | None = None) -> tuple[dict[str, str], list[str]]:
     """Слить присланные правки по томам с ответом (Т9): только поля _VE_EDIT_FIELDS и только присланные; том — из
     адресатов ответа, при отсутствии адреса — из прежних правок (чужой том — предупреждение). → ({том: прежнее «стало»} у томов, где
     «стало» изменено; [имена изменённых полей «volume_edits.<том>.<поле>»])."""
@@ -3746,6 +3769,9 @@ def _merge_volume_edits(a: dict, sent, same, warnings: list[str]) -> tuple[dict[
             old = str(ed.get(k) or "")
             if same(old, new) and not (k == "edit_was" and not new and (
                     ed.get("edit_was_unverified") or ed.get("edit_was_candidates"))):
+                if layout is not None and _edit_lines(old) != _edit_lines(new):
+                    ed[k] = new
+                    layout.append(ve_field(tok, k))
                 continue
             if k == "edit_shall":
                 shall_changed[tok] = old
