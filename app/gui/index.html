@@ -60,6 +60,7 @@ tr:hover td{background:#f7fafd}
        -webkit-box-orient:vertical;overflow:hidden}
 .split{display:flex;gap:12px;align-items:flex-start}
 .split>.l{flex:1;min-width:340px}.split>.r{flex:1.4}
+#answerList{position:relative}
 #ansDetail{white-space:normal;background:#fff;border:1px solid var(--line);
            border-radius:8px;padding:12px;font-size:14px;max-height:70vh;overflow:auto}
 #toast{position:fixed;right:16px;bottom:16px;background:#223;color:#fff;padding:10px 16px;
@@ -560,11 +561,19 @@ async function api(name, body, q) {
   }
   const qs = new URLSearchParams(Object.assign({}, q, name.match(/^(info|index_state|registry|answers|answers_state|uprza|corr_list|corr_report|versions|gen_state|missing_docs)$/) ? {project: P} : {})).toString();
   const options=body === undefined ? {} : {method: "POST", body: JSON.stringify(body)};
+  // Подтверждённое завершение ввода иногда совпадает с перезагрузкой окна.
+  // Только короткий запрос с ключом и etag, даже при уходе со страницы.
+  if(name==="answer_input" && body?.action==="discard")options.keepalive=true;
   let d,r;
   try {
     r = await fetch(`/api/${name}${qs ? "?" + qs : ""}`,options);
     d = await r.json();
   } catch(e) {
+    if(name==="answer_edit"){
+      const error=new Error("Программа не подтвердила запись. Сверьте текст с последней редакцией.");
+      error.deliveryUnknown=true;
+      throw error;
+    }
     if(name!=="answer_input" || !["save","discard"].includes(body?.action) || r?.ok===false) throw e;
     const err=new Error("Связь с программой прервалась. Проверьте копию ввода.");
     err.deliveryUnknown=true;
@@ -1768,16 +1777,25 @@ function inputNote(s,text,failed=false){
 function inputSlot(){
   return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
 }
-function inputFields(a) {
-  const x=answerChanges(a,false), v=veChanges(window._ansBase?.volume_edits||{},veRead(a));
-  if(Object.keys(v).length)x.volume_edits=v;
+function inputFields(a,submitted) {
+  const x=answerChanges(a);
+  // Пока нет подтверждения, на диске возможны обе версии. Например,
+  // после отправки Б пользователь мог вернуться к прежнему значению А.
+  if(submitted){
+    const later=answerChanges(a,true,submitted);
+    for(const [k,v] of Object.entries(later)){
+      if(k!=="volume_edits"){x[k]=v;continue;}
+      const edits=x.volume_edits??={};
+      for(const [t,change] of Object.entries(v))edits[t]={...edits[t],...change};
+    }
+  }
   return x;
 }
-function beginInput(a) {
+function beginInput(a,revision=a.revision) {
   const meta=window._inputMeta;
   window._inputSession=null;
   if(!meta?.scope || !a.revision) return;
-  const s=window._inputSession={a,project:P,scope:meta.scope,sheet:meta.sheet,tail:Promise.resolve(),etag:"",key:"",v:0};
+  const s=window._inputSession={a,revision,project:P,scope:meta.scope,sheet:meta.sheet,tail:Promise.resolve(),etag:"",key:"",v:0};
   const el=$("ansDetail");
   el.oninput=e=>{
     if(window._inputSession===s && e.target?.matches?.("textarea,input")) captureInput(s);
@@ -1823,8 +1841,8 @@ async function persistInput(s,request) {
 }
 function captureInput(s,immediate=false) {
   if(!s||s!==window._inputSession||s.project!==P||window._ans?.[window._ansSel]!==s.a||!window._ansBase) return;
-  const fields=inputFields(s.a);
-  const item={number:String(s.a.number),remark:s.a.remark,revision:s.a.revision,sheet:s.sheet,fields};
+  const fields=inputFields(s.a,s.submitted);
+  const item={number:String(s.a.number),remark:s.a.remark,revision:s.revision,sheet:s.sheet,fields};
   const v=++s.v;
   if(s.timer)clearTimeout(s.timer);
   const send=()=>{
@@ -1842,7 +1860,10 @@ function captureInput(s,immediate=false) {
       }
       if(!s.key)s.key=inputSlot();
       const saved=await persistInput(s,{project:s.project,scope:s.scope,key:s.key,etag:s.etag,action:"save",item});
-      if(s.v===v)inputNote(s,"Копия ввода сохранена в "+saved.date.slice(11,19)+". Изменения ещё не записаны в карточку.");
+      s.savedVersion=v;
+      if(s.v===v)inputNote(s,s.a._uncertain
+        ?"Копия ввода сохранена. Запись в карточку не подтверждена. Откройте последнюю редакцию и сверьте её с копией."
+        :"Копия ввода сохранена в "+saved.date.slice(11,19)+". Изменения ещё не записаны в карточку.",!!s.a._uncertain);
     }).catch(e=>inputNote(s,"Сохранение копии не подтверждено. Сохраните правку кнопкой. "+e.message,true));
   };
   inputNote(s,"Сохраняю ввод для восстановления…");
@@ -1978,6 +1999,7 @@ function resetAnswerView() {
   window._ansEpoch = (window._ansEpoch || 0) + 1;
   window._ansFor = ""; window._ans = []; window._ansSel = -1;
   window._ansBase = null; window._requestedAnswer = null; window._saveWarn = {};
+  window._ansFilterState=null;
   clearAnswerPreview();
   if ($("tab3")) $("tab3").innerHTML = "";
 }
@@ -1986,8 +2008,7 @@ function readAnswerFields(a) {
           edit_shall: $("edShall").value, attachments: $("edAtt").value, missing_data: $("edMiss").value,
           volume_edits: veRead(a)};
 }
-function answerChanges(a, withVolumes=true) {
-  const base = window._ansBase;
+function answerChanges(a, withVolumes=true, base=window._ansBase) {
   if (!base || !a || !$("edAnswer")) return {};
   const current = readAnswerFields(a), fields = {};
   for (const [k,v] of Object.entries(current)) {
@@ -2000,9 +2021,14 @@ function answerChanges(a, withVolumes=true) {
   return fields;
 }
 function answerDirty() {
-  return Object.keys(answerChanges((window._ans || [])[window._ansSel])).length > 0;
+  const a=window._ans?.[window._ansSel];
+  return !!a?._uncertain || Object.keys(answerChanges(a)).length > 0;
 }
 function answerCanLeave() {
+  if(window._answerPosting){
+    toast("Дождитесь подтверждения записи карточки. Можно продолжать ввод.",true);
+    return false;
+  }
   if (window._volume?.dirty || window._volume?.busy) {
     if ($("genVolume")) $("genVolume").open=true;
     toast("Сохраните содержание тома или отмените ввод.", true);
@@ -2013,16 +2039,33 @@ function answerCanLeave() {
     toast("В карточке титула остались изменения. Сохраните их или отмените ввод.", true);
     return false;
   }
-  if (!answerDirty()) return true;
-  toast("Есть несохранённый текст. Нажмите «Сохранить правку» или «Отменить ввод».", true);
+  if (!answerDirty()) {
+    if($("ansLeaveNote"))$("ansLeaveNote").hidden=true;
+    return true;
+  }
+  const active=window._ans?.[window._ansSel];
+  const message=active?._uncertain
+    ?"Сверьте сохранённый текст. Нажмите «Открыть последнюю редакцию»."
+    :"Есть несохранённый текст. Нажмите «Сохранить правку» или «Отменить ввод».";
+  const notice=$("ansLeaveNote");
+  if(notice){notice.hidden=false;notice.textContent=message;}
+  const rect=notice?.getBoundingClientRect?.();
+  if(!rect || rect.bottom<0 || rect.top>window.innerHeight)toast(message,true);
   return false;
 }
 window.addEventListener?.("beforeunload", e => {
   if (window._volume?.dirty || window._volume?.busy) { e.preventDefault(); e.returnValue = ""; }
   if (window._cover?.dirty || window._cover?.busy) { e.preventDefault(); e.returnValue = ""; }
-  if (answerDirty()) { e.preventDefault(); e.returnValue = ""; captureInput(window._inputSession,true); }
+  if (answerDirty() || window._answerPosting) {
+    e.preventDefault(); e.returnValue = "";
+    if(answerDirty())captureInput(window._inputSession,true);
+  }
 });
-function answerCurrent(a) {
+function answerCurrent(a,editing=false) {
+  if(!editing && a?._awaitingDisplay){
+    toast("Дождитесь обновления ответа перед сверкой и согласованием.",true);
+    return false;
+  }
   if (!a || a !== (window._ans||[])[window._ansSel] || window._ansFor !== P || !a.revision) {
     toast("Карточка устарела. Откройте замечание заново.", true);
     return false;
@@ -2030,21 +2073,47 @@ function answerCurrent(a) {
   return true;
 }
 async function resetAnsEdit() {
+  if(window._answerPosting)return toast("Дождитесь подтверждения записи карточки.",true);
   const a = (window._ans||[])[window._ansSel];
+  if(a?._uncertain){
+    const s=window._inputSession;
+    if(!confirm(s?"Открыть последнюю редакцию для сверки? Программа попробует сохранить ввод отдельно.":
+      "Автосохранение недоступно. Скопируйте ввод вручную перед сверкой. Открыть последнюю редакцию и закрыть этот редактор?"))return;
+    if(s){
+      captureInput(s,true);
+      const v=s.v;
+      await s.tail;
+      if(v!==s.v || window._inputSession!==s)return;
+      if(s.savedVersion!==v && !confirm("Не удалось сохранить копию. Скопируйте текст вручную. Всё равно открыть последнюю редакцию?"))return;
+      s.closed=true;
+      window._inputSession=null;
+    }
+    // Устаревший редактор больше не доступен, решение возможно только после GET.
+    a._uncertain=false;
+    window._ansBase=readAnswerFields(a);
+    return showAns(window._ansSel);
+  }
   if (!a || (answerDirty() && !confirm("Отменить несохранённый ввод и открыть последнюю редакцию?"))) return;
+  window._ansEpoch=(window._ansEpoch||0)+1;
+  // Убираем отменённый ввод до ожидания сервера, иначе на это время он
+  // становится видимой «сохранённой» версией и подменяет базу сравнения.
+  for(const p of inputPairs(window._ansBase||{})){
+    const el=inputElement(a,p);
+    if(el && p.value!=null)el.value=p.value;
+  }
   const before=JSON.stringify(readAnswerFields(a));
   if(window._inputSession){
-    const cleanup=finishInput(window._inputSession);
-    beginInput(a);
+    const prior=window._inputSession;
+    const cleanup=finishInput(prior);
+    beginInput(a,prior.revision);
     await cleanup;
   }
-  if(!answerCurrent(a))return;
+  if(!answerCurrent(a,true))return;
   if(before!==JSON.stringify(readAnswerFields(a))){
     captureInput(window._inputSession,true);
     return toast("Пока отменяли прежний ввод, появились изменения. Новый текст оставлен в редакторе.",true);
   }
-  // Пока обновляется список, последующий ввод должен остановить перерисовку.
-  window._ansBase = readAnswerFields(a);
+  // Последующий ввод остановит перерисовку в renderAnswers.
   await renderAnswers(a.number);
 }
 async function checkCitations(button) {
@@ -2058,10 +2127,68 @@ async function checkCitations(button) {
     button.disabled=false;
   }
 }
-async function renderAnswers(number, preview, citations=false) {
+// Снимаем состояние непосредственно перед заменой списка. Пока отвечал сервер,
+// специалист мог перейти к другому вопросу или допечатать поисковый запрос.
+function answerViewState(d) {
+  const q=$("ansQuery"), f=$("ansFilter"), meta=window._inputMeta;
+  if(window._ansFor!==P || !q || !f || meta?.scope!==d.recovery?.scope || meta?.sheet!==d.recovery?.sheet) return null;
+  const last=window._ans?.[window._ansSel], focus=document.activeElement;
+  return {query:q.value,filter:f.value||"all",last,
+          cursor:focus===q?[q.selectionStart,q.selectionEnd,q.selectionDirection]:null,focusFilter:focus===f,
+          listTop:$("answerList")?.scrollTop||0,detailTop:$("ansDetail")?.scrollTop||0};
+}
+function restoreAnswerView(view,target,reopening) {
+  const q=$("ansQuery"), f=$("ansFilter");
+  const explicit=target!=null, last=view?.last;
+  window._ansFilterState={query:"",filter:"all"};
+  if(view){
+    q.value=view.query;
+    f.value=view.filter;
+    if(!f.value)f.value="all"; // после закрытия предпросмотра его фильтр исчезает
+    filterAnswers();
+    if($("answerList"))$("answerList").scrollTop=view.listTop;
+  }
+  const key=explicit?String(target):last==null?null:String(last.number);
+  if(key!=null){
+    const hits=window._ans.filter(a=>String(a.number)===key);
+    const a=hits[0], i=window._ans.indexOf(a);
+    if(hits.length!==1 || (!explicit && last.remark!==a.remark) ||
+       (explicit && reopening && (!view || reopening.remark!==a.remark))){
+      $("ansDetail").textContent=hits.length>1?"Номер повторяется. Сверьте ведомость замечаний.":
+        "Замечание изменилось или отсутствует. Выберите его заново.";
+      if(explicit)toast($("ansDetail").textContent,true);
+    } else {
+      const row=$("ansRow"+i);
+      if(explicit && row.hidden){
+        q.value=""; f.value="all"; filterAnswers();
+      }
+      if(!row.hidden){
+        showAns(i);
+        if(explicit)row.scrollIntoView({block:"center"});
+        else {
+          const list=$("answerList");
+          if(list && row.offsetParent && (row.offsetTop<list.scrollTop || row.offsetTop+row.offsetHeight>list.scrollTop+list.clientHeight))
+            list.scrollTop=Math.max(0,row.offsetTop-(list.clientHeight-row.offsetHeight)/2);
+          if(a.revision && last.revision===a.revision)$("ansDetail").scrollTop=view.detailTop;
+        }
+      } else {
+        $("ansDetail").textContent="Замечание №"+key+" больше не соответствует фильтру. Выберите другое замечание или сбросьте фильтр.";
+      }
+    }
+  }
+  if(view?.cursor){
+    q.focus({preventScroll:true});q.setSelectionRange?.(...view.cursor);
+  } else if(view?.focusFilter)f.focus({preventScroll:true});
+}
+async function renderAnswers(number, preview, citations=false, reopening=null) {
   if (!answerCanLeave()) return;
+  const currentRow=window._ans?.[window._ansSel];
+  const choice=window._ansChoice;
+  // Переход из выпуска или архива должен открыть указанный номер даже под фильтром.
+  const target=window._requestedAnswer ?? (number!=null && (!currentRow || String(number)!==String(currentRow.number))?number:null);
+  window._requestedAnswer=null;
   const project = P, epoch = window._ansEpoch = (window._ansEpoch || 0) + 1;
-  const current = () => project === P && epoch === window._ansEpoch && !answerDirty();
+  const current = () => project === P && epoch === window._ansEpoch && !window._answerPosting && !answerDirty();
   // Не меняем открытую карточку во время обновления. Специалист может
   // продолжить ввод до прихода ответа, ниже это проверяет current().
   const pane = $("tab3");
@@ -2088,6 +2215,7 @@ async function renderAnswers(number, preview, citations=false) {
   const stRu = {proposed:"⚠ новый", draft:"черновик", accepted:"принят", edited:"правка", rejected:"отклонён"};
   const task = await api("ai_task").catch(() => ({value: ""}));
   if (!current()) return;
+  const view=answerViewState(d);
   clearAnswerPreview();
   if (preview) {
     const revisions = preview.revisions || {};
@@ -2168,10 +2296,11 @@ async function renderAnswers(number, preview, citations=false) {
       <option value="empty">Без ответа или с заглушкой</option><option value="edits">Есть правка тома</option>
     </select><span class="mut" id="ansCount">Всего ${d.answers.length} · с пометками ${d.answers.filter(flagged).length}</span>
     <button class="sec" id="sourceReopen" hidden onclick="reopenSources()"></button>
+    <div class="warn" id="ansLeaveNote" role="alert" hidden></div>
     <div class="msg">Принятие текста и внесение правки в том проверяются отдельно. Фильтр влияет только на отображение.</div>
   </div>
-  <div class="split">
-    <div class="l card tscroll" style="max-height:78vh;overflow:auto;flex:1;padding-top:0">
+  <div class="split" id="answerPanels">
+    <div class="l card tscroll" style="max-height:78vh;overflow:auto;flex:1;padding-top:0" id="answerList">
       <table><thead><tr><th>№</th><th>Замечание</th><th>Ответ</th><th style="width:104px">Статус</th><th style="width:110px">Правка</th></tr></thead>
       <tbody>${d.answers.map((a,i) => `
         <tr id="ansRow${i}" onclick="showAns(${i})" style="cursor:pointer">
@@ -2187,18 +2316,12 @@ async function renderAnswers(number, preview, citations=false) {
     </div>
   </div>`;
   window._inputMeta=d.recovery;window._inputSession=null;
-  window._ans = d.answers; window._ansSel = -1; window._ansBase = null; window._ansFor = project;
-  if (number != null) window._requestedAnswer = String(number);
+  window._ans = d.answers.map(a=>({...a})); window._ansSel = -1; window._ansBase = null; window._ansFor = project;
   d.answers.forEach((a,i) => {
     const pl = window._placement[String(a.number)];
     if (pl && $("ansPl"+i)) $("ansPl"+i).textContent = pl.slice(0, 60);
   });
-  if (window._requestedAnswer!=null) {
-    const idx=d.answers.findIndex(a=>String(a.number)===window._requestedAnswer);
-    window._requestedAnswer=null;
-    if(idx>=0) { showAns(idx); $("ansRow"+idx).scrollIntoView({block:"center"}); }
-    else toast("Ответ отсутствует в текущей редакции.",true);
-  }
+  restoreAnswerView(view,choice===window._ansChoice?target:null,reopening);
   if (!d.answers.length) answersRestoreBox();            // круг 2 (R-D63-07): ответов нет, а в резервной копии они есть
   pollStates();
 }
@@ -2207,7 +2330,13 @@ async function renderAnswers(number, preview, citations=false) {
    Сервер отдаёт пометки и отклонённого ответа: бейдж отклонённого их не показывает (в документах их нет),
    а принятие такого ответа спрашивает подтверждение (decideSel) */
 function filterAnswers(){
-  if (!answerCanLeave()) return;
+  if (!answerCanLeave()) {
+    const applied=window._ansFilterState;
+    if(applied){ $("ansQuery").value=applied.query; $("ansFilter").value=applied.filter; }
+    return;
+  }
+  window._ansChoice=(window._ansChoice||0)+1;
+  window._ansFilterState={query:$("ansQuery").value,filter:$("ansFilter").value};
   const q=$("ansQuery").value.toLocaleLowerCase().trim(), f=$("ansFilter").value;
   let count=0;
   window._ans.forEach((a,i)=>{
@@ -2229,6 +2358,8 @@ function filterAnswers(){
   $("sourceReopen").hidden=!held.length;
   $("sourceReopen").textContent=`Вернуть в черновики для сверки (${held.length})`;
   if(window._ansSel>=0 && $("ansRow"+window._ansSel).hidden) {
+    $("ansRow"+window._ansSel).classList.remove("sel");
+    window._inputSession=null;
     window._ansSel=-1; window._ansBase=null; $("ansDetail").textContent="Выберите замечание из отфильтрованного списка.";
   }
 }
@@ -2240,7 +2371,7 @@ function sourceReopenRows() {
 }
 async function reopenSources(){
   if(!answerCanLeave()||window._ansFor!==P) return;
-  const rows=sourceReopenRows(), project=P, query=$("ansQuery").value;
+  const rows=sourceReopenRows(), project=P;
   const filter=$("ansFilter").value;
   if(!rows.length) return;
   const numbers=rows.map(a=>String(a.number)), revisions=Object.fromEntries(rows.map(a=>[String(a.number),a.revision]));
@@ -2250,8 +2381,6 @@ async function reopenSources(){
       ...(filter==="changes"?{reopen_changes:true}:{reopen_sources:true})});
     if(P!==project) return;
     toast(r.message); await renderAnswers(null, null, filter==="sources");
-    if(P!==project||!$("ansFilter")) return;
-    $("ansQuery").value=query; $("ansFilter").value=filter; filterAnswers();
   } catch(e) {err(e);}
 }
 function flagCls(a) { return flagged(a) ? "w" : a.status === "accepted" ? "g" : a.status === "proposed" ? "w" : ""; }
@@ -5490,18 +5619,10 @@ async function changeSourceSet(a, i, restore){
     return result;
   });
   if(!saved||project!==P || !answerCurrent(a))return;
-  const q=$("ansQuery").value,f=$("ansFilter").value;
   invalidateIssue();clearAnswerPreview();await renderAnswers(a.number);
   if(project!==P)return;
   const row=window._ans?.[window._ansSel];
   if(!row||String(row.number)!==String(a.number))return;
-  if(q||f!=="all"){
-    const idx=window._ansSel;
-    $("ansQuery").value=q;$("ansFilter").value=f;filterAnswers();
-    if(window._ansSel<0){
-      $("ansQuery").value=String(row.number);$("ansFilter").value="all";filterAnswers();showAns(idx);
-    }
-  }
   $("selectedSources")?.scrollIntoView({block:"start"});
   toast((restore?"Цитата возвращена на сверку. ":"Цитата исключена из ответа. ")+"Сохранён черновик. Проверьте размещение перед согласованием.");
   await checkSourceSet(row);
@@ -5575,7 +5696,18 @@ async function returnPlacement(a,volume) {
 }
 function showAns(i) {
   if (!answerCanLeave() || (window._ansFor && window._ansFor !== P) || !window._ans[i] || !$("ansRow"+i)) return;
-  if(i!==window._ansSel)pairedPages=new WeakMap();
+  window._ansChoice=(window._ansChoice||0)+1;
+  if(window._ans[i]._awaitingDisplay){
+    const pending=window._ans[i];
+    $("ansRow"+window._ansSel)?.classList.remove("sel");
+    window._ansSel=-1; window._ansBase=null; window._inputSession=null;
+    $("ansDetail").textContent="Открываю последнюю редакцию замечания №"+pending.number+"…";
+    return renderAnswers(pending.number,null,false,pending);
+  }
+  if(i!==window._ansSel){
+    pairedPages=new WeakMap();
+    $("ansDetail").scrollTop=0;
+  }
   const a = window._ans[i];
   window._ansSel = i;
   document.querySelectorAll("[id^=ansRow]").forEach(r => r.classList.remove("sel"));
@@ -5706,7 +5838,7 @@ function showAns(i) {
       После сверки с источником обновите ответ и перечень недостающих данных.</div>`:""}
     <div style="margin-top:8px">
       <button class="act" onclick="saveAnsEdit()">💾 Сохранить правку</button>
-      <button class="sec" onclick="resetAnsEdit()">Отменить ввод</button>
+      <button id="resetAnswerInput" class="sec" onclick="resetAnsEdit()">Отменить ввод</button>
       <button class="act" onclick="decideSel('accepted')" ${a.edition_blocked || a.pending_reason || a.basis_missing || a.source_issues?.length || a.needs_ai || a.flags_stale || a.checks_failed_note || !(a.answer||"").trim() || a.status==="accepted" ? "disabled" : ""}>✅ Принять</button>
       <button class="sec" onclick="decideSel('rejected')">✖ Отклонить</button>
     </div>
@@ -5844,10 +5976,23 @@ function forceToast(on, where, fr) {
              : `Отметка «Проверено — внести» (${where}) снята.`) +
     (fr && fr.flags_stale ? " ⚠ Пометки ответа не перепроверены (тома не загружены или сбой) — нажмите «🔎 Проверить размещение»." : "");
 }
+function requireAnswerReload(a) {
+  a._uncertain=true;
+  a._awaitingDisplay=true;
+  const button=$("resetAnswerInput");
+  if(button)button.textContent="Открыть последнюю редакцию";
+  const el=$("inputState");
+  if(el){
+    el.className="warn";
+    el.textContent=window._inputSession?"Проверьте последнюю редакцию перед дальнейшей работой.":
+      "Автосохранение недоступно. Скопируйте ввод вручную и откройте последнюю редакцию для сверки.";
+  }
+}
 async function saveAnsEdit() {
   if (window._ansSel < 0) return;
   const a = window._ans[window._ansSel];
-  if (!answerCurrent(a)) return;
+  if(a._uncertain)return toast("Сначала откройте последнюю редакцию и сверьте её с копией ввода.",true);
+  if (!answerCurrent(a,true)) return;
   const fields = answerChanges(a, false);
   const ve = window._ansBase?.volume_edits ? veChanges(window._ansBase.volume_edits,veRead(a))
     : veChanges(veOrig(a), veRead(a));
@@ -5867,28 +6012,50 @@ async function saveAnsEdit() {
   try {
     const s=window._inputSession;
     const tracked=s?{track_input:true,scope:s.scope,sheet:s.sheet}:{};
-    const r = await api("answer_edit", {project: P, number: a.number, revision: a.revision, fields,...tracked});
-    if (!answerCurrent(a)) return;
+    let r;
+    // Ответ на GET, отправленный до записи, уже не может заменить редактор.
+    window._ansEpoch=(window._ansEpoch||0)+1;
+    window._answerPosting=true;
+    if(s)s.submitted=submitted;
+    try{
+      r = await api("answer_edit", {project:P, number:a.number, revision:s?.revision??a.revision, fields,...tracked});
+      if(s && !r?.saved_revision){
+        const error=new Error("Не удалось сверить записанную редакцию. Откройте последнюю редакцию для проверки.");
+        error.deliveryUnknown=true;
+        throw error;
+      }
+    }catch(e){
+      if(e.deliveryUnknown){
+        requireAnswerReload(a);
+      }else if(s)s.submitted=null;
+      if(s)captureInput(s,true);
+      throw e;
+    }finally{window._answerPosting=false;}
+    if (!answerCurrent(a,true)) return;
+    // Новая редакция пригодна только для продолжающегося ввода. Прежняя
+    // карточка вместе с прежними пометками не может представлять её при принятии.
+    a._awaitingDisplay=true;
+    if(s)inputNote(s,"Запись подтверждена. Обновляю карточку для сверки…");
     if (JSON.stringify(readAnswerFields(a)) !== JSON.stringify(submitted)) {
       if(s && s===window._inputSession && r.saved_revision){
-        a.revision=r.saved_revision;
         window._ansBase=submitted;
-        beginInput(a);
+        beginInput(a,r.saved_revision);
         const next=window._inputSession;
         captureInput(next,true);
         await next.tail;
         if(next.etag)await finishInput(s);
         return toast("Предыдущая правка записана. Новый ввод остался в редакторе. Сохраните его отдельно.",true);
       }
+      requireAnswerReload(a);
       return toast("Сохранилась предыдущая правка. Скопируйте новый ввод и откройте последнюю редакцию.", true);
     }
     window._ansBase = submitted;
     if(s){
-      if(r.saved_revision)a.revision=r.saved_revision;
       const cleanup=finishInput(s);
-      beginInput(a);
+      beginInput(a,r.saved_revision??s.revision);
+      inputNote(window._inputSession,"Запись подтверждена. Обновляю карточку для сверки…");
       await cleanup;
-      if(!answerCurrent(a)||answerDirty())return;
+      if(!answerCurrent(a,true)||answerDirty())return;
     }
     const w = (r && r.warnings) || [];
     window._saveWarn = window._saveWarn || {};
@@ -6349,6 +6516,7 @@ async function decideSel(status) {
 async function decideAll(status) {
   if (!answerCanLeave() || window._ansFor !== P) return;
   const project = P;
+  if(window._ans.some(a=>a._awaitingDisplay))return toast("Сначала обновите список ответов.",true);
   // «Принять все» — только ответы БЕЗ пометок проверки (Т8, C3: раньше принимались и с выдумками/незавершёнными
   // правками, и «⚠НЕ ПРОВЕРЕН» пропадал из таблицы). Сервер (bulk) повторяет то же правило.
   const cand = (window._ans||[]).filter(a => (a.answer||"").trim() && a.status === "proposed" && !a.needs_ai);
