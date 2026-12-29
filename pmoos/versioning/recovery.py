@@ -191,7 +191,7 @@ def _assess(project, root):
     data = _read_registry(root, project)
     index = _json(root / "index_state.json", {})
     files = index.get("files")
-    if (index.get("status") != "done" or index.get("error")
+    if (index.get("status") != "done" or index.get("error") or index.get("edition_conflict")
             or not isinstance(files, dict) or not files or index.get("project") not in (None, "", project)):
         raise ValueError(_BAD)
     names = _names(files)

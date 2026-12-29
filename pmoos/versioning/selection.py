@@ -210,6 +210,9 @@ def _distinct_volumes(files):
 
 def require_ready(index, *, allow_rollback=False):
     """После отката доступен прежний корпус. Новое согласование требует готового индекса."""
+    if index.get("edition_conflict"):
+        from ..index.registry_sync import edition_notice
+        raise EditionError(edition_notice(index["edition_conflict"]))
     if not index.get("error") and index.get("status") in (None, "done"):
         return
     if (allow_rollback and index.get("status") == "error" and not index.get("pid")

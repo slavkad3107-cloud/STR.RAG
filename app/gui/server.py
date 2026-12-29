@@ -2867,7 +2867,7 @@ def _import_base_note(name: str) -> str:
                         "компьютера (база сейчас занята) — сверка выполнится сама, когда база освободится.")
             if rep.get("done"):
                 _log(f"загрузка объекта «{name}» из zip: {rep['message']}")
-                return "" if rep.get("clean") else rep["message"]
+                return "" if rep.get("clean") and not rep.get("text_only") else rep["message"]
             return ""
         msg = (f"Объект загружен, но базы поиска в zip нет: {n} "
                f"{RG._plural(n, 'документ', 'документа', 'документов')} придётся загрузить и проиндексировать заново "

@@ -599,6 +599,12 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
         state.update({"files": {}, "done_files": 0, "total_chunks": 0, "done_chunks": 0})
         write_state(project, state)
 
+    if state.get("edition_conflict") and (not reindex or not files):
+        from .registry_sync import pause_editions
+        pause_editions(state, state["edition_conflict"])
+        write_state(project, state)
+        return state
+
     # Нет файлов — не грузим модель (2 ГБ), сразу понятное сообщение.
     if not files:
         _finish_counts(state, 0)
@@ -815,6 +821,7 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
                     pass
                 print(f"[indexer] переиндексация с нуля: коллекция "
                       f"{'удалена' if dropped else 'отсутствовала'}", flush=True)
+                state.pop("edition_conflict", None)
                 state["files"] = {}          # снять отметки «done/skipped» — обработать всё заново
                 state["done_files"] = 0
                 state["total_chunks"] = 0
@@ -829,7 +836,27 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
             # круг 3 (R2-01): реестр из zip ещё не сверен с базой либо файл реестра был повреждён — привести реестр к
             # тому, что действительно лежит в базе, прежде чем решать, какие файлы «уже проиндексированы»
             _sync_registry_with_base(project, state, store)
-            known_shas = store.existing_doc_shas(project)
+            from . import registry_sync as rs
+            if rs.pending(state) or state.get("edition_conflict"):
+                store.close()
+                if state.get("edition_conflict"):
+                    rs.pause_editions(state, state["edition_conflict"])
+                else:
+                    state.update(status="paused", pid=0, message="Сверка с базой не завершена. Исходники сохранены.")
+                write_state(project, state)
+                return state
+            if not reindex and any(i.get("status") == "done" for i in state["files"].values()):
+                docs = rs.base_documents(store, project)
+                rs.legacy_signatures(project, state)
+                problems = rs.find_conflicts(state["files"], docs)
+                if problems:
+                    store.close()
+                    rs.pause_editions(state, problems)
+                    write_state(project, state)
+                    return state
+                known_shas = {i["doc_sha"] for i in docs.values() if i.get("doc_sha")}
+            else:
+                known_shas = store.existing_doc_shas(project)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         err = str(e)
@@ -966,6 +993,8 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
                 chunks, vectors = prepare_chunks(rel, section, sha, pages)
             if chunks:
                 try:
+                    for chunk in chunks:
+                        chunk["payload"]["raw_sha"] = raw_sha
                     store.upsert_chunks(project, chunks, vectors)
                 except Exception:
                     # откат частичной записи (OOM/сбой между пачками): иначе
@@ -980,7 +1009,7 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
 
             state["files"][rel] = {"status": "done", "chunks": len(chunks),
                                    "section": section, "version": ver,
-                                   "raw_sha": raw_sha}
+                                   "raw_sha": raw_sha, "doc_sha": sha}
             if not chunks:
                 # v0.62, D-07: текст не извлечён (скан не распознан, пустой файл) — не «готово», а «пусто»
                 state["files"][rel].update(status="empty", reason=EMPTY_REASON)
@@ -1030,6 +1059,7 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
             write_state(project, state)
 
         _finish_counts(state, len(files))
+        text_only = set()
         if not reindex and not cfg.get("storage.keep_sources", False) and not problem_files(state):
             # Перед очисткой уже учтённых загрузок проверяем реальные точки поиска.
             # Наличие записи done со старым числом фрагментов ещё не доказывает,
@@ -1041,6 +1071,14 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
             may_clean = any(not supplement_number(path.name) for path in files)
             if may_clean and (reused or any(i.get("status") == "skipped" for i in state["files"].values())):
                 actual = base_documents(store, project)
+                from .registry_sync import find_conflicts, pause_editions
+                text_only = {name for name, info in actual.items() if not info.get("raw_sha")}
+                problems = find_conflicts(state["files"], actual, strict=True)
+                if problems:
+                    store.close()
+                    pause_editions(state, problems)
+                    write_state(project, state)
+                    return state
                 if not expected or expected != {name: info["chunks"] for name, info in actual.items()}:
                     store.close()
                     state.update(status="paused", message="Состав поиска расходится с реестром. "
@@ -1084,7 +1122,25 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
             state["message"] += (" Исходники сохранены. Файлы изменились во время индексации или недоступны, "
                                  "в поиске использована проверенная редакция.")
         else:
-            cleaned = _cleanup_sources(files, state, cfg)
+            # Нормализованный текст может совпасть при различии сканов, подписей и графики.
+            # Такие копии не представлены отдельными фрагментами, поэтому сохраняем их.
+            cleanup = []
+            kept = 0
+            for path in files:
+                rel = str(path.relative_to(upload_dir))
+                item = state["files"].get(rel, {})
+                owner = _raw_sha_owner(state, item.get("raw_sha")) if item.get("status") == "skipped" else rel
+                if owner in text_only:
+                    kept += 1
+                elif owner:
+                    cleanup.append(path)
+            cleaned = _cleanup_sources(cleanup, state, cfg)
+            if kept:
+                state["message"] += (" В старой базе подтверждён только текст. "
+                                     f"Для сверки сохранены исходники — {kept}.")
+            if len(cleanup) + kept != len(files) and not cfg.get("storage.keep_sources", False):
+                state["message"] += (" Сохранены файлы с совпадающим текстом, но разными исходниками — "
+                                     f"{len(files) - len(cleanup) - kept}. Проверьте графику и подписи.")
         if cleaned:
             state["message"] += f" Исходники удалены ({cleaned})."
         write_state(project, state)
@@ -1129,8 +1185,13 @@ def start_background(project: str, *, object_type: str | None = None,
     paths = project_paths(project)
     upload_dir = paths["uploads"]; upload_dir.mkdir(parents=True, exist_ok=True)
     files = _iter_source_files(upload_dir)
+    st0 = read_state(project)
+    if st0.get("edition_conflict") and (not reindex or not files):
+        from .registry_sync import pause_editions
+        pause_editions(st0, st0["edition_conflict"])
+        write_state(project, st0)
+        return 0
     if not files:
-        st0 = read_state(project)
         if st0.get("current_file") and st0.get("status") in ("running", "error", "paused"):
             return 0  # сохранить имя документа для очистки частично записанных фрагментов
         from .reindex_guard import EMPTY_UPLOADS
@@ -1412,9 +1473,13 @@ def _sync_registry_with_base(project: str, state: dict, store) -> None:
         return
     keep = {k: state.get(k) for k in ("status", "pid", "total_files", "done_files", "current_file")}   # ход этого запуска
     try:
+        RS.legacy_signatures(project, state)
         rep = RS.reconcile(state, RS.base_documents(store, project))
     except Exception as e:  # noqa: BLE001
         print(f"[indexer] список документов не сверен с базой поиска: {e}", flush=True)
+        return
+    if state.get("edition_conflict"):
+        write_state(project, state)
         return
     print(f"[indexer] {rep['message']}", flush=True)
     if not rep["clean"] or rep.get("lost_copy") or rep.get("restored"):

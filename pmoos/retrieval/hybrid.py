@@ -613,6 +613,7 @@ class HybridRetriever:
         self.reranker = reranker or Reranker(cfg)
         self._corpus_cache: dict[str, _Corpus] = {}
         self._corpus_stamps: dict[str, tuple | None] = {}
+        self._corpus_editions: dict[str, tuple] = {}
 
     # ---- BM25 corpus -----------------------------------------------------
     def close(self) -> None:
@@ -834,12 +835,20 @@ class HybridRetriever:
         кэшируются на диск (root/bm25_corpus.pkl); инвалидация — по числу точек
         в коллекции (store.count): индекс не менялся → читаем с диска без scroll.
         """
+        from ..index.registry_sync import check_search, edition_key, matching_points
+        state = check_search(project)
+        editions = edition_key(state)
         fp = self._corpus_file(project)
         if project in self._corpus_cache:
             # Новый индекс может иметь то же число точек. Повторное открытие поиска
             # должно увидеть новую редакцию, даже если объект ретривера остался в памяти.
             stamps = self._corpus_stamps
-            if project not in stamps or (stamps[project] and stamps[project] == self._corpus_stamp(fp)):
+            # Непосредственно переданный корпус в памяти не имеет файловой метки.
+            # Эта ветка допустима только пока у объекта нет реестра на диске.
+            if project not in stamps and not state:
+                return self._corpus_cache[project]
+            if (self._corpus_editions.get(project) == editions
+                    and stamps.get(project) and stamps[project] == self._corpus_stamp(fp)):
                 return self._corpus_cache[project]
             self._corpus_cache.pop(project, None)
             getattr(self, "_inactive_cache", {}).pop(project, None)
@@ -860,7 +869,8 @@ class HybridRetriever:
                     data = pickle.load(f)
                 if (data.get("count") == count and isinstance(data.get("ids"), list)
                         and len(data["ids"]) == len(data["texts"]) == len(data["payloads"]) == count
-                        and (not data.get("tokens") or len(data["tokens"]) == count)):
+                        and (not data.get("tokens") or len(data["tokens"]) == count)
+                        and matching_points(state, data["payloads"], complete=True)):
                     toks = data.get("tokens")
                     if toks:  # ре-интернируем токены из старого pkl (см. _tok)
                         toks = [[_sys.intern(t) for t in row] for row in toks]
@@ -871,6 +881,8 @@ class HybridRetriever:
 
         if corp is None:  # промах кэша / индекс изменился → читаем Qdrant и сохраняем
             corp = self._scroll_corpus(project)
+            if not matching_points(state, corp.payloads):
+                raise ValueError("В поиске другая редакция документов. Сверьте резервные копии проекта и базы.")
             if corp.ids and len(corp.ids) == count:
                 try:
                     fp.parent.mkdir(parents=True, exist_ok=True)
@@ -887,6 +899,7 @@ class HybridRetriever:
         # заново) — освобождаем десятки-сотни МБ на большой базе. pkl уже записан.
         corp.tokens = None
         self._corpus_stamps[project] = stamp
+        self._corpus_editions[project] = editions
         self._corpus_cache[project] = corp
         return corp
 
@@ -909,6 +922,9 @@ class HybridRetriever:
         hits = self.store.search(project, qv,
                                  top=base + (min(int(getattr(self, "_grid_n", 0)), GRID_FETCH_MAX) if grid_on else 0),
                                  sections=sections, exclude_sections=exclude_sections)
+        from ..index.registry_sync import check_search, matching_points
+        if hits and not matching_points(check_search(project), (h.get("payload") or {} for h in hits)):
+            raise ValueError("В поиске другая редакция документов. Сверьте резервные копии проекта и базы.")
         grid: list[dict] = []
         if grid_on:
             grid = [h for h in hits if _is_grid(h.get("payload"))]
@@ -1076,6 +1092,8 @@ class HybridRetriever:
         chunks — набор (file, chunk_index): искать только среди них (v0.58: приложение тома, лист по штампу).
         grid_pages — [(файл, первая стр., последняя стр.)]: страницы приложения, названного в замечании; среди равных
         по оценке таблиц сетки первой идёт таблица с этих страниц (_grid_near_text). На текстовые находки не влияет."""
+        from ..index.registry_sync import check_search
+        check_search(project)
         top = top or int(self.cfg.get("retrieval.top_k", 8))
         self._files_filter = set(files) if files else None
         # v0.63: таблицы по линиям сетки повторяют текст своих страниц — мест текстовых находок не занимают.

@@ -31,20 +31,146 @@ def base_documents(store, project: str) -> dict:
     docs: dict = {}
     offset = None
     while True:
-        points, offset = c.scroll(collection_name=name, with_payload=["file", "section", "doc_sha"],
+        points, offset = c.scroll(collection_name=name, with_payload=["file", "section", "doc_sha", "raw_sha"],
                                   with_vectors=False, limit=1000, offset=offset)
         for p in points:
             pl = p.payload or {}
             f = pl.get("file")
             if not f:
                 continue
-            d = docs.setdefault(str(f), {"chunks": 0, "section": "", "doc_sha": ""})
+            d = docs.setdefault(str(f), {"chunks": 0})
+            for key in ("section", "doc_sha", "raw_sha"):
+                value = str(pl.get(key) or "")
+                if d.setdefault(key, value) != value:
+                    d["mixed"] = True
             d["chunks"] += 1
-            d["section"] = d["section"] or str(pl.get("section") or "")
-            d["doc_sha"] = d["doc_sha"] or str(pl.get("doc_sha") or "")
         if offset is None:
             break
     return docs
+
+
+def _digest(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def edition_problem(expected, actual):
+    """Сравниваем отдельно байты исходника и извлечённый текст каждой редакции."""
+    if actual.get("mixed"):
+        return "mixed"
+    if not expected:
+        return ""
+    for key in ("raw_sha", "doc_sha"):
+        a, b = expected.get(key), actual.get(key)
+        if a and b and a != b:
+            return "different"
+    if not all(_digest(side.get(key)) for side in (expected, actual) for key in ("raw_sha", "doc_sha")):
+        return "unknown"
+    return ""
+
+
+def edition_notice(problems):
+    parts = []
+    for key, label in (("different", "Разные редакции файлов"),
+                       ("mixed", "Фрагменты разных редакций или с неполными отметками"),
+                       ("unknown", "Нельзя подтвердить редакцию по старым данным")):
+        names = [name for name, why in problems.items() if why == key]
+        if names:
+            parts.append(f"{label} — {_names(names)}.")
+    return " ".join(parts + ["Поиск приостановлен. Исходники сохранены. Сверьте резервные копии проекта и базы "
+                             "поиска. Перед полной переиндексацией проверьте наличие всех исходников."])
+
+
+def pause_editions(state, problems):
+    state.update(status="paused", pid=0, current_file="", edition_conflict=problems,
+                 message=edition_notice(problems))
+
+
+def check_search(project):
+    """Не выдавать из памяти, BM25 или векторного поиска результаты смешанной базы."""
+    from .reindex_guard import read_state_strict
+    state = read_state_strict(project)
+    if state.get("edition_conflict"):
+        raise ValueError(edition_notice(state["edition_conflict"]))
+    if pending(state):
+        raise ValueError("Дождитесь сверки перенесённой базы поиска со списком документов.")
+    legacy_signatures(project, state)
+    return state
+
+
+def edition_key(state):
+    """Отдельно от метки файла BM25. Сам реестр тоже можно заменить."""
+    return tuple(sorted((n, r.get("chunks"), r.get("doc_sha"), r.get("raw_sha"))
+                        for n, r in (state.get("files") or {}).items() if _done(r)))
+
+
+def matching_points(state, payloads, *, complete=False):
+    """Поиск и локальный кэш не должны подмешивать фрагменты другой редакции."""
+    from collections import Counter
+    files = state.get("files") or {}
+    if not files:
+        return True
+    seen = Counter()
+    for payload in payloads:
+        name = payload.get("file")
+        info = files.get(name)
+        if not info or info.get("status") != "done":
+            return False
+        for key in ("doc_sha", "raw_sha"):
+            wanted = info.get(key)
+            value = payload.get(key)
+            if value and wanted and value != wanted:
+                return False
+            if key == "doc_sha" and wanted and not value:
+                return False
+        if not any(_digest(info.get(key)) and payload.get(key) == info[key]
+                   for key in ("doc_sha", "raw_sha")):
+            return False
+        seen[name] += 1
+    return not complete or seen == {n: row["chunks"] for n, row in files.items() if _done(row)}
+
+
+def text_only_match(entry, doc):
+    return bool(entry and not doc.get("raw_sha") and not doc.get("mixed")
+                and _digest(doc.get("doc_sha")) and doc["doc_sha"] == entry.get("doc_sha"))
+
+
+def find_conflicts(files, docs, *, strict=False):
+    """После импорта обе стороны должны подтвердить именно одну редакцию."""
+    result = {}
+    for rel, info in docs.items():
+        old = _find(files, rel)
+        problem = edition_problem(old if _done(old) else None, info)
+        if (problem == "unknown" and text_only_match(old, info) and _digest(old.get("raw_sha"))):
+            continue
+        if problem and (problem != "unknown" or strict):
+            result[rel] = problem
+    return result
+
+
+def legacy_signatures(project, state):
+    """Старые подписи текста записывались без подпапки. Не выбирать между тёзками."""
+    from ..versioning.versions import load_content_sigs
+    from collections import Counter
+    groups = [state.get("files"), (state.get("zip_registry") or {}).get("files")]
+    names = {norm_rel(n) for files in groups if isinstance(files, dict) for n in files}
+    counts = Counter(n.rsplit("/", 1)[-1].casefold() for n in names)
+    if not any(_done(row) and not row.get("doc_sha") for files in groups
+               if isinstance(files, dict) for row in files.values()):
+        return
+    sigs = load_content_sigs(project)
+    if not isinstance(sigs, dict):
+        return
+    for files in groups:
+        if not isinstance(files, dict):
+            continue
+        for name, row in files.items():
+            short = name.replace("\\", "/").rsplit("/", 1)[-1]
+            if not _done(row) or row.get("doc_sha") or counts[short.casefold()] != 1:
+                continue
+            sig = sigs.get(short)
+            if (isinstance(sig, dict) and _digest(sig.get("doc_sha"))
+                    and sig.get("sha256", sig["doc_sha"]) == sig["doc_sha"]):
+                row["doc_sha"] = sig["doc_sha"]
 
 
 def snapshot(state: dict) -> dict:
@@ -86,6 +212,8 @@ def reconcile(state: dict, base_docs: dict) -> dict:
                 listed.setdefault(norm_rel(rel), rel)
     new_files: dict = {}
     confirmed, extra, changed = [], [], []
+    conflicts = {}
+    text_only = []
     for rel in sorted(base_docs):
         info = base_docs[rel]
         ent = None
@@ -94,10 +222,23 @@ def reconcile(state: dict, base_docs: dict) -> dict:
             if _done(e):
                 ent = dict(e)
                 break
+        # Документы старой базы могут не иметь отпечатка исходных байтов.
+        # При реальном импорте это не позволяет связать их с данными архива.
+        issue = edition_problem(ent, info)
+        if issue == "unknown" and text_only_match(ent, info):
+            text_only.append(rel)
+            issue = ""
+        if issue and ("doc_sha" in info or "raw_sha" in info or info.get("mixed")):
+            conflicts[rel] = issue
+            new_files[rel] = ent or dict(status="done", chunks=info["chunks"], section=info.get("section"))
+            continue
         if ent is None:
             ent = {"status": "done", "section": info.get("section") or "UNKNOWN", "version": "",
                    "note": ("есть в базе поиска, в списке документов не было" if listed else
                             "запись восстановлена по базе поиска")}
+            for key in ("doc_sha", "raw_sha"):
+                if _digest(info.get(key)):
+                    ent[key] = info[key]
             extra.append(rel)
         elif int(ent.get("chunks") or 0) != int(info["chunks"]):
             changed.append((rel, int(ent.get("chunks") or 0), int(info["chunks"])))
@@ -122,7 +263,18 @@ def reconcile(state: dict, base_docs: dict) -> dict:
     # списке» лишь поэтому. Это успешное восстановление, а не расхождение
     rep["restored"] = not listed
     rep["clean"] = rep["restored"] or not (missing or extra or changed)
+    if conflicts:
+        rep.update(clean=False, editions=conflicts)
+        pause_editions(state, conflicts)
+        rep["message"] = state["message"]
+        for key in ("zip_registry", "imported_without_base", "registry_lost"):
+            state.pop(key, None)
+        return rep
     rep["message"] = message(rep)
+    if text_only:
+        rep["text_only"] = text_only
+        rep["message"] += (" Сверен только текст документов — " + _names(text_only)
+                           + ". Байты исходников старая база не подтверждает. Сохраните оригиналы.")
     state["status"] = "done" if n or not missing else "idle"
     state["message"] = rep["message"]
     if rep["clean"]:
@@ -235,6 +387,7 @@ def apply(project: str, cfg=None, store=None) -> dict:
         return {"done": False, "why": "сверять нечего"}
     if st.get("status") == "running":
         return {"done": False, "why": "идёт индексация"}
+    legacy_signatures(project, st)
     rep = reconcile(st, docs)
     I.write_state(project, st)
     return dict(rep, done=True)

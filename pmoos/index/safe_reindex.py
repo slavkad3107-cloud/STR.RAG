@@ -257,17 +257,19 @@ def _build(project, cfg, dim, prepared: Path, rows):
         draft.ensure_collection(project)
         for rel, raw, section, ver, pages, chunks, vectors in rows:
             sha = doc_fingerprint(pages)
-            info = {"section": section, "version": ver, "raw_sha": raw, "chunks": 0}
+            info = {"section": section, "version": ver, "raw_sha": raw, "doc_sha": sha, "chunks": 0}
             docs[rel] = info
             signatures[Path(rel).name] = dict(content_signature(pages), doc_sha=sha)
             if sha in seen:
                 info.update(status="skipped", reason="дубликат (sha256)")
                 continue
+            for chunk in chunks:
+                chunk["payload"]["raw_sha"] = raw
             expected_ids.update(c["id"] for c in chunks)
             draft.upsert_chunks(project, chunks, vectors)
             seen.add(sha)
             info.update(status="done", chunks=len(chunks))
-            expected[rel] = {"chunks": len(chunks), "section": section, "doc_sha": sha}
+            expected[rel] = {"chunks": len(chunks), "section": section, "doc_sha": sha, "raw_sha": raw}
     finally:
         draft.close()
     # Не доверяем счётчику в памяти клиента, в том числе если upsert принял лишь часть пакета.
@@ -296,7 +298,7 @@ def replace_local(project, store, state, rows, object_type, scheme, verify_uploa
         verify_uploads()
         new = dict(state, files=docs, object_type=object_type, section_scheme=scheme, current_file="",
                    status="done", pid=0, message="Переиндексация завершена. Коллекция проверена.")
-        for flag in ("registry_lost", "zip_registry", "registry_rep", "imported_without_base"):
+        for flag in ("registry_lost", "zip_registry", "registry_rep", "imported_without_base", "edition_conflict", "registry_mismatch"):
             new.pop(flag, None)
         _update_counts(new)
         with _WRITE_LOCK, switch_lock():

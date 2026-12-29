@@ -268,6 +268,13 @@ def test_real_hybrid_search_beyond_global_pool(case, monkeypatch):
     """Поиск по files отрезал 97-ю строку ещё до фильтрации, а совпадений по словам нет."""
     doc = case.add(FILE)
     base = [_hit(f"Общий-{i}.txt", str(i), OTHER) for i in range(96)] + [doc]
+    # И реестр, и имитируемая выдача содержат те же 97 документов одной редакции.
+    index = json.loads(case.paths["index_state"].read_bytes())
+    for item in base:
+        payload = item["payload"]
+        info = index["files"].setdefault(payload["file"], dict(status="done", chunks=1, section="POS"))
+        info["doc_sha"] = payload["doc_sha"]
+    case.paths["index_state"].write_text(json.dumps(index), "utf-8")
     corpus = SimpleNamespace(n_grid=0, by_index={(FILE, 0): dict(doc, pos=96)},
                              bm25=SimpleNamespace(get_scores=lambda q: [0]*len(base)),
                              texts=[x["text"] for x in base], ids=[x["id"] for x in base],
