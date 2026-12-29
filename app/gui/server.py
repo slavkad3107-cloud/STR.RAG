@@ -392,6 +392,37 @@ def api_index_inspect(q, body):
     return inspect_project(project)
 
 
+def _upload_rows(project, previous, state):
+    """Обновлять список открытой вкладки после обработки, без повторного обхода при простое."""
+    import hashlib
+    from pmoos.ingest.uploads import list_uploads
+    from pmoos.paths import project_paths, check_directory
+    path = project_paths(project)["uploads"]
+
+    def stamp():
+        check_directory(path)
+        try:
+            info = path.stat()
+            return info.st_ino, info.st_mtime_ns
+        except FileNotFoundError:
+            return None
+
+    try:
+        before = stamp()
+        status = state.get("status")
+        # При завершении перечитать и при прежней метке каталога.
+        token = (project, before, status, state.get("updated_at") if status != "running" else None)
+        revision = hashlib.sha256(repr(token).encode()).hexdigest()
+        if revision == previous:
+            return dict(upload_revision=revision)
+        rows = list_uploads(project)
+        if before == stamp():
+            return dict(upload_revision=revision, uploads=rows)
+    except (OSError, ValueError):
+        pass
+    return dict(upload_warning="Список загрузок пока недоступен. Повторяю проверку.")
+
+
 def api_index_state(q, body):
     from pmoos.index.indexer import read_state, write_state
     p = q["project"]
@@ -401,6 +432,8 @@ def api_index_state(q, body):
     from pmoos.index.indexer import display_counts
     out = {k: st.get(k) for k in ("status", "message", "object_type", "current_file", "reindex_blocked")}
     out.update(display_counts(st))
+    if "uploads" in q:
+        out.update(_upload_rows(p, q["uploads"], st))
     if st.get("status") == "done" and "batch_files" in st:
         out["batch_files"] = st["batch_files"]
     try:                                        # v0.62, D-07: файлы с ошибкой и без текста — на вкладку БАЗА
@@ -1857,6 +1890,7 @@ def api_source_page(q, raw):
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK
     with _ANSWERS_LOCK:
         _, answer = _citation_card(q)
+        original_answer = answer
         ordinal = int(q.get("ordinal", "-1"))
         if "lookup" in q:
             if q.get("pool") != "found":
@@ -1883,9 +1917,13 @@ def api_source_page(q, raw):
         raise ValueError("Неизвестный вид проверки страницы.")
     if review and issue_sources._sha(q.get("shown_sha")) != sha:
         raise ValueError("Редакция изменилась. Откройте страницу ещё раз.")
+    options = {}
+    if review == "noise":
+        from pmoos.output.noise_request import guard
+        options["noise_guard"] = guard(q, original_answer, name, sha)
     result = source_page.read_page(q["project"], name, sha, int(q.get("page", "0")),
                                    raw=raw or None, noise=review == "noise", waste=review == "waste",
-                                   mass=review == "mass", tkr=review == "tkr")
+                                   mass=review == "mass", tkr=review == "tkr", **options)
     with _ANSWERS_LOCK:
         _citation_card(q)
         source_lookup.recheck(q, ordinal)
@@ -3947,6 +3985,15 @@ def _parse_port(argv: list[str]) -> int | None:
 _START_MSG: tuple[str, int] | None = None
 
 
+def _preload_word():
+    # При первом входе «Ответы» и «Загрузка» одновременно импортируют разные
+    # части python-docx. Завершаем взаимные импорты до запуска потоков сервера.
+    try:
+        import docx.enum.text  # noqa: F401
+    except Exception as exc:
+        _log(f"Не удалось загрузить модуль Word при запуске ({type(exc).__name__}). Проверьте установку.")
+
+
 def main(open_browser: bool = True):
     global PORT, _START_MSG
     import os
@@ -4015,6 +4062,7 @@ def main(open_browser: bool = True):
                       "СТРОЙРАГ.bat снова.", 0x10)
         return
     _initialize_profile()
+    _preload_word()
     threading.Thread(target=startup_background, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     if open_browser:

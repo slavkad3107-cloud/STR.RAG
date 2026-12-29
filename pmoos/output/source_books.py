@@ -177,7 +177,9 @@ def read(body, answer, raw):
         result = source_page.read_page(project, name, book["sha256"], int(page),
                                        raw=raw or None, mass=True, mass_guard=verify)
     elif check:
-        result = source_page.read_page(project, name, book["sha256"], int(page), raw=raw or None, noise=True)
+        from .noise_request import guard
+        result = source_page.read_page(project, name, book["sha256"], int(page), raw=raw or None, noise=True,
+                                       noise_guard=guard(body, answer, name, book["sha256"]))
     else:
         result = source_page.read_page(project, name, book["sha256"], int(page), raw=raw or None,
                                        navigation=navigation if body.get("nav") != "0" else None)

@@ -371,6 +371,9 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .noiseCompare td{overflow-wrap:anywhere}
 .noiseCompare td:last-child{vertical-align:middle}
 #noiseText,#readNoiseText{display:block;width:100%;margin-top:8px;font:inherit}
+.noiseDraft textarea{display:block;width:100%;margin-top:6px;resize:vertical;font:inherit;field-sizing:content;max-height:46vh}
+.noiseDraft select{max-width:100%;min-width:0;flex:1 1 190px}
+.noiseDraft p{margin:6px 0}
 .reviewSheet #readSourceImage{max-height:clamp(195px,calc(92vh - 295px),72vh);line-height:0}
 .wasteList{max-height:clamp(225px,92vh - 292px,58vh);overflow:auto;padding-right:6px;margin:10px 0}
 @media(min-width:851px){.reviewSheet #sourceImage{max-height:clamp(255px,92vh - 298px,72vh)}}
@@ -808,7 +811,7 @@ async function switchProject() {
   }
   if (old !== P || $("prj").value !== next || !answerCanLeave(true)) { $("prj").value=P; return; }
   P = next; localStorage.setItem("strrag_prj", P);
-  resetAnswerView();
+  resetAnswerView({projectChanged:true});
   remarksPath = "";
   upRemarks.latest = null; upRemarks.busy="";
   window._placeWarn = ""; window._placeMissing = {};                    // проверка R_D, R-D-06: предупреждения размещения — от прежнего объекта
@@ -887,7 +890,7 @@ async function reloadProjects(selectName, origin=P) {
     return;
   }
   P = META.projects.includes(selectName) ? selectName : (META.projects[0] || "");
-  resetAnswerView();
+  resetAnswerView({projectChanged:true});
   $("prj").value = P; localStorage.setItem("strrag_prj", P);
   remarksPath = "";
   upRemarks.latest = null; upRemarks.busy="";
@@ -965,8 +968,29 @@ async function importProject(f) {
 }
 
 /* ── ЗАГРУЗКА ── */
+function resetUploadView(){
+  window._upReport="";
+  window._dirFiles=[];
+  window._missView=null;
+  $("tab0").replaceChildren();
+}
 function renderUpload() {
   const i = window._info || {uploads: [], remarks: []};
+  const org=$("orgInp");
+  if(org && org.dataset.project===P && $("uploadRows")){
+    if(i.header_revision && (org.disabled || org.value===org.defaultValue || org.defaultValue===(i.organization||""))){
+      if(org.disabled || org.value===org.defaultValue)org.value=i.organization||"";
+      org.defaultValue=i.organization||"";
+      org.dataset.revision=i.header_revision;
+      org.disabled=false;
+    }
+    $("uploadRows").dataset.revision="";
+    $("uploadRows").innerHTML='<tr><td colspan="2">Обновляю список загрузок…</td></tr>';
+    pollStates();
+    loadVersions();
+    loadMissingDocs();
+    return;
+  }
   $("tab0").innerHTML = `
   <div class="card"><h3>Файлы проектной документации</h3>
     <p class="msg">${META.keep_sources ? "Загруженные копии сохранятся для просмотра и повторного поиска." : "После индексации копии могут быть удалены из загрузок. Храните оригиналы отдельно."} После загрузки перейдите в раздел «База».</p>
@@ -985,9 +1009,7 @@ function renderUpload() {
       <div id="dirBox"></div>
     </div>
     <table><thead><tr><th>Файл</th><th style="width:90px">Размер</th></tr></thead>
-    <tbody>${i.uploads.map(f =>
-      `<tr><td>${esc(f.name)}</td><td>${f.kb} КБ</td></tr>`).join("") ||
-      "<tr><td colspan=2>файлов пока нет</td></tr>"}</tbody></table>
+    <tbody id="uploadRows"><tr><td colspan="2">Обновляю список загрузок…</td></tr></tbody></table>
   </div>
   <div class="card"><h3>Организация (видна в шапке)</h3>
     <input type="text" id="orgInp" data-project="${esc(P)}" data-revision="${esc(i.header_revision)}"
@@ -1011,29 +1033,49 @@ function renderUpload() {
       <span class="mut" id="verHint">После индексации можно сверить состав базы до первого поиска. Восстановление пустого реестра требует вашего подтверждения.</span></div>
   </div>`;
   const dz = $("drop");
+  $("dirInp").oninput=()=>{ $("dirBox").replaceChildren();window._dirFiles=[]; };
   dz.ondragover = e => { e.preventDefault(); dz.classList.add("hov"); };
   dz.ondragleave = () => dz.classList.remove("hov");
   dz.ondrop = e => { e.preventDefault(); dz.classList.remove("hov"); upFiles(e.dataTransfer.files); };
   $("verReview").onclick=()=>reviewVersions();
+  pollStates();
   loadVersions();
   loadMissingDocs();
 }
 let missingSeq=0;
 async function loadMissingDocs() {
   const box=$("missBox"), project=P, seq=++missingSeq;
+  const old=box?._missView;
   window._missView=null;
   if (!box) return;
   if (!project) { box.textContent="Объект не выбран"; return; }
   const current=()=>project===P && seq===missingSeq && $("missBox")===box;
+  const pending=box._pendingSelection;
+  const saved=pending?.saved||new Map(), priorFilter=pending?.priorFilter??box.querySelector("#missFilter")?.value;
+  // Метка доступности тома может измениться при переиндексации той же карточки.
+  const identity=it=>JSON.stringify([it.number,it.revision,it.full_remark,it.loaded,it.proposal?.job,it.proposal?.state]);
+  if(old?.project===project)box.querySelectorAll("[data-miss-row]").forEach(row=>{
+    const item=old.items[+row.dataset.missRow];
+    if(item?.revision)saved.set(identity(item),{
+      checked:row.querySelector("[data-repeat]").checked,
+      expanded:[...row.querySelectorAll("details")].map(el=>el.open)
+    });
+  });
+  // Сохранённая строка могла измениться в «Ответах». Не показываем прежний
+  // запрос и его кнопки до сверки. При двух быстрых переходах выбор остаётся.
+  box._pendingSelection={saved,priorFilter};
+  box._missView=null;
+  box.textContent="Обновляю запросы по замечаниям…";
   let d;
   try { d=await api("missing_docs"); }
   catch(e) { if(current()) box.textContent="Не удалось обновить список. "+e.message; return; }
   if(!current()) return;
+  box._pendingSelection=null;
   if(!d.items.length) {
     box.textContent=[...(d.warnings||[]),"В текущих ответах нет запросов на дозагрузку или заданий на проверку."].join(" ");
     return;
   }
-  window._missView={project,seq,items:d.items,current};
+  box._missView=window._missView={project,seq,items:d.items,current};
   const states={pending:"Идёт поиск",ready:"Новый вариант",failed:"Не получен ответ",stale:"Карточка изменилась",
                 stopped:"Запрос прерван",chosen:"Выбран черновик",restored:"Прежний текст возвращён"};
   const result=(it,i)=>{
@@ -1116,6 +1158,17 @@ async function loadMissingDocs() {
     });
     updateCount();
   };
+  if(priorFilter!==undefined){
+    filter.value=priorFilter;
+    box.querySelectorAll("[data-miss-row]").forEach(row=>{
+      const state=saved.get(identity(d.items[+row.dataset.missRow]));
+      if(!state)return;
+      const cb=row.querySelector("[data-repeat]");
+      if(!cb.disabled)cb.checked=state.checked;
+      row.querySelectorAll("details").forEach((el,k)=>el.open=!!state.expanded[k]);
+    });
+    filter.onchange();
+  }
   if(d.running) setTimeout(()=>{if(current() && $("tab0").classList.contains("on") && !document.querySelector("dialog[open]")) loadMissingDocs();},4000);
 }
 
@@ -1447,9 +1500,11 @@ async function reviewVersions(){
 async function loadVersions() {
   const box = $("verBox");
   if (!box) return;
-  const project=P, epoch=window._ansEpoch;
-  const current=()=>project===P && epoch===window._ansEpoch && box===$("verBox");
+  const project=P, epoch=window._ansEpoch, request=box._request={};
+  const current=()=>project===P && epoch===window._ansEpoch && box===$("verBox") && request===box._request;
   if (!P) { box.textContent = "объект не выбран"; return; }
+  box.textContent="Обновляю список редакций…";
+  if($("verHint"))$("verHint").textContent="Дождитесь обновления списка редакций.";
   let d;
   try { d = await api("versions"); } catch (e) {
     if(current()){
@@ -1496,8 +1551,8 @@ async function loadVersions() {
   });
 }
 async function upFiles(files) {
-  const project=P, epoch=window._ansEpoch;
-  const current=()=>project===P && epoch===window._ansEpoch;
+  const project=P;
+  const input=$("fileInp"),current=()=>project===P && input===$("fileInp");
   const acc = {n: 0, bad: [], conv: 0};
   for (const f of files) {
     if(!current()) return;
@@ -1507,27 +1562,34 @@ async function upFiles(files) {
   }
   if(!current()) return;
   upBusy(null);
+  input.value="";
   upSummary(acc, `Добавлено файлов: ${acc.n}. Дальше — вкладка БАЗА.`);
   await refreshHeader(); if(current()) renderUpload();
 }
 async function upUrl() {
+  const input=$("urlInp");
   try {
     const r = await api("fetch_url", {project: P, url: $("urlInp").value});
+    if(input!==$("urlInp"))return;
     const acc = {n: 0, bad: [], conv: 0};
     upCollect(acc, r);
     upSummary(acc, "Скачано: " + (r.saved || []).join(", "));
-    await refreshHeader(); renderUpload();
+    await refreshHeader(); if(input===$("urlInp"))renderUpload();
   } catch (e) { err(e); }
 }
 async function upDir() {
   // сначала ПОКАЗЫВАЕМ содержимое папки и даём выбрать (07.09: «попадают
   // не выбранные файлы») — копируются только отмеченные
   const path = $("dirInp").value.trim();
+  const target=$("dirBox"), session=window._dirFiles=[];
+  target.replaceChildren();
   if (!path) return toast("Укажите путь к папке.", true);
   try {
     const r = await api("copy_folder", {project: P, path, list: true});
     const box = $("dirBox");
+    if(box!==target||session!==window._dirFiles||path!==$("dirInp").value.trim())return;
     if (!r.files.length) { box.innerHTML = "<span class='msg'>папка пуста</span>"; return; }
+    box.dataset.path=path;
     window._dirFiles = r.files;
     box.innerHTML = `<div class="msg">В папке файлов: ${r.files.length}, поддерживаемых: ${r.supported}.
         Отметьте, что забрать (файлы подпапок помечены 📁):</div>
@@ -1553,13 +1615,17 @@ function dirMark(mode) {
   });
 }
 async function upDirCopy() {
+  const box=$("dirBox"),path=$("dirInp").value.trim(),selection=window._dirFiles;
+  if(path!==box.dataset.path)return toast("Откройте список файлов заново.",true);
   const files = [...document.querySelectorAll("[data-dfi]")].filter(cb => cb.checked)
     .map(cb => window._dirFiles[+cb.dataset.dfi].rel);
   if (!files.length) return toast("Ничего не отмечено.", true);
   try {
-    const r = await api("copy_folder", {project: P, path: $("dirInp").value.trim(), files});
+    const r = await api("copy_folder", {project: P, path, files});
+    if(box!==$("dirBox"))return;
+    if(selection===window._dirFiles)box.replaceChildren();
     toast(`Скопировано файлов: ${r.copied}`);
-    await refreshHeader(); renderUpload();
+    await refreshHeader(); if(box===$("dirBox"))renderUpload();
   } catch (e) { err(e); }
 }
 async function saveOrg() {
@@ -2052,7 +2118,8 @@ function clearAnswerPreview() {
   window._placement = {}; window._placeCands = {}; window._previewCh = {};
   window._placeMissing = {}; window._placeWarn = "";
 }
-function resetAnswerView() {
+function resetAnswerView({projectChanged=false}={}) {
+  if(projectChanged)resetUploadView();
   if(window._answerTask?.project!==P)window._answerTask=null;
   if($("toast")?._forAnswer)$("toast").style.opacity=0;
   window._inputMeta=null;window._inputSession=null;
@@ -2255,7 +2322,10 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
   const target=window._requestedAnswer ?? (number!=null && (!currentRow || String(number)!==String(currentRow.number))?number:null);
   window._requestedAnswer=null;
   const project = P, epoch = window._ansEpoch = (window._ansEpoch || 0) + 1;
-  const current = () => project === P && epoch === window._ansEpoch && !window._answerPosting && !answerDirty();
+  // Между запросом списка и ответом уже могли открыть источник прежней карточки.
+  // Перерисовка под диалогом отвязала бы окно от карточки посреди сверки.
+  const current = () => project === P && epoch === window._ansEpoch && !window._answerPosting &&
+    !answerDirty() && !window.document?.querySelector?.("dialog[open][data-source-review]");
   // Не меняем открытую карточку во время обновления. Специалист может
   // продолжить ввод до прихода ответа, ниже это проверяет current().
   const pane = $("tab3");
@@ -3086,6 +3156,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
   if(!answerCurrent(a))return;
   const args={project:P,number:String(a.number),revision:a.revision}, dlg=document.createElement("dialog");
   dlg.className="reviewSheet";dlg.setAttribute("aria-label","Тома проекта");
+  dlg.setAttribute("data-source-review","");
   dlg.innerHTML=`<div class="actions"><b>Тома проекта · замечание № ${esc(a.number)}</b>
     <button class="sec" type="button" id="bookClose">${start?"К исходной странице":"К ответу"}</button></div>
     <div class="bookLayout"><aside>
@@ -5146,6 +5217,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   const dlg=document.createElement("dialog");
   dlg.className="reviewSheet";
   dlg.setAttribute("aria-label",reading?"Проверка таблиц тома":"Проверка источника № "+display);
+  dlg.setAttribute("data-source-review","");
   const title=reading?"сверка по оригиналу":(found?"результат поиска ":"источник ")+display;
   dlg.innerHTML=`<div class="actions"><b>Замечание № ${esc(a.number)} · ${esc(title)}</b>
     <div id="pairActions" class="reviewBtns">
@@ -5343,6 +5415,68 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   waste.onclick=()=>checkPage("waste");
   mass.onclick=()=>checkPage("mass");
   tkr.onclick=()=>checkPage("tkr");
+  function bindRequest(data,request,valid,editor){
+    const text=data.noise_request,ticket=data.noise_ticket;
+    const input=editor.input;
+    if(!input||typeof text!=="string"||!text.trim()||/[\r\n]/.test(text)||!/^[a-f0-9]{64}$/.test(ticket))return;
+    const box=document.createElement("section");
+    box.className="nextAction noiseDraft";
+    box.innerHTML=`<label><b>Короткий запрос расчётчику</b><textarea id="noiseRequest" rows="9" readonly></textarea></label>
+      <p class="msg">Переносится одна строка в «Не хватает данных». Проверьте и отредактируйте её в ответе перед сохранением.</p>
+      <div class="reviewBtns"><button type="button" class="act" id="noiseAppend">Добавить строку</button>
+        <select id="noiseReplaceLine" aria-label="Какую строку заменить"><option value="">Выбрать строку для замены</option></select>
+        <button type="button" class="sec" id="noiseReplace" disabled>Заменить строку…</button></div>
+      <p id="noiseStatus" role="status"></p>`;
+    ownIds(box);
+    report.prepend(box);
+    const preview=el("noiseRequest"),add=el("noiseAppend"),pick=el("noiseReplaceLine");
+    const replace=el("noiseReplace"),status=el("noiseStatus");
+    preview.value=text;
+    const lines=editor.before.split("\n");
+    lines.forEach((v,i)=>{if(v.trim())pick.add(new Option((i+1)+". "+v,String(i)));});
+    const same=v=>v.trim().replace(/\s+/g," ");
+    let busy=false,done=lines.some(v=>same(v)===same(text));
+    function controls(){
+      add.disabled=busy||done;
+      replace.disabled=busy||done||!pick.value;
+      pick.disabled=busy||done;
+      replace.hidden=pick.hidden=pick.options.length===1;
+    }
+    const ready=()=>valid()&&!panel.hidden&&!pair.open()&&!saving&&!window._answerPosting&&!a._uncertain&&
+      editor.epoch===window._ansEpoch&&editor.session===window._inputSession&&answerCurrent(a)&&
+      input===$("edMiss")&&!input.disabled&&!input.readOnly&&input.value===editor.before&&
+      Number(pages.value)===request.page&&shown.page===request.page&&file===editor.file&&preview.value===text;
+    const stale="Карточка, ввод или страница изменились. Повторите сверку. Запрос не перенесён.";
+    async function transfer(overwrite){
+      if(done||busy)return;
+      if(!ready()){status.textContent=stale;return;}
+      const choice=pick.value,n=Number(choice);
+      if(overwrite&&(!choice||!lines[n]?.trim()||
+          !confirm("Заменить только строку "+(n+1)+" в поле «Не хватает данных»?\n\n"+lines[n]+"\n\nНовый запрос\n"+text)))return;
+      busy=true;controls();
+      status.textContent="Повторно сверяю карточку, редакцию PDF и таблицы…";
+      try{
+        const check=await apiRaw("source_page",request,file||new Blob([]));
+        if(!ready()||pick.value!==choice||check.missing||check.page!==data.page||check.pages!==data.pages||
+           check.sha256!==data.sha256||check.file!==data.file||check.noise_request!==text||check.noise_ticket!==ticket){
+          status.textContent=stale;return;
+        }
+        const edited=lines.slice();
+        if(overwrite)edited[n]=text;
+        const before=editor.before;
+        input.value=overwrite?edited.join("\n"):before+(before&&!before.endsWith("\n")?"\n":"")+text;
+        done=true;
+        input.dispatchEvent(new Event("input",{bubbles:true}));
+        status.textContent=(overwrite?"Заменена строка "+(n+1):"Запрос добавлен")+" в «Не хватает данных». Вернитесь к ответу и сохраните изменения.";
+      }catch(e){if(valid())status.textContent="Запрос не перенесён. "+e.message;}
+      finally{busy=false;controls();}
+    }
+    pick.onchange=controls;
+    add.onclick=()=>transfer(false);
+    replace.onclick=()=>transfer(true);
+    if(done)status.textContent="Такой запрос уже есть в карточке.";
+    controls();
+  }
   async function checkPage(kind){
     const isWaste=kind==="waste",isMass=kind==="mass",isTkr=kind==="tkr";
     if(!current()||!shown||saving||check.disabled||waste.disabled||mass.disabled)return;
@@ -5361,6 +5495,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     dlg.scrollTop=0;el("noiseBack").focus({preventScroll:true});
     try{
       const request={...args,page:at,check:kind,shown_sha:snapshot.sha256};
+      const editor={input:$("edMiss"),before:$("edMiss")?.value,epoch:window._ansEpoch,session:window._inputSession,file};
       if(reading&&isMass)request.table=reading.table;
       const data=await apiRaw("source_page",request,file||new Blob([]));
       if(!valid())return;
@@ -5376,6 +5511,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       }
       ownIds(report);
       bindRows(data,isWaste||isMass,isMass,isTkr);
+      if(kind==="noise"&&data.noise_request)bindRequest(data,request,valid,editor);
       const ledger=el("massLedger");
       if(isMass&&ledger&&data.tables.length===1)ledger.onclick=()=>{
         if(!valid()||Number(pages.value)!==at){
@@ -9075,11 +9211,30 @@ async function pollStartup() {
     }
   } catch (e) {}
 }
+function applyUploadRows(rows,s){
+  if(!rows || rows!==$("uploadRows") || !$("tab0")?.classList?.contains("on"))return;
+  if(s.upload_warning){
+    rows.dataset.revision="";
+    rows.innerHTML=`<tr><td colspan="2">${esc(s.upload_warning)}</td></tr>`;
+    return;
+  }
+  if(!Array.isArray(s.uploads))return;
+  rows.dataset.revision=s.upload_revision||"";
+  rows.innerHTML=s.uploads.map(f=>`<tr><td>${esc(f.name)}</td><td>${esc(f.kb)} КБ</td></tr>`).join("")||
+    '<tr><td colspan="2">файлов пока нет</td></tr>';
+  if(window._infoProject===P && window._info)window._info.uploads=s.uploads;
+}
 async function pollStates() {
   pollStartup();
   if (!P) return;
+  const project=P, epoch=window._ansEpoch, order=window._pollOrder=(window._pollOrder||0)+1;
+  const current=()=>P===project&&epoch===window._ansEpoch&&order>=(window._pollShown||0);
+  const rows=$("tab0")?.classList?.contains("on")?$("uploadRows"):null;
   try {
-    const s = await api("index_state");
+    const s = await api("index_state",undefined,rows?{uploads:rows.dataset?.revision||"-"}:{});
+    if(!current())return;
+    window._pollShown=order;
+    applyUploadRows(rows,s);
     if ($("idxBar")) {
       if(s.status==="running"&&$("indexInspection"))$("indexInspection").hidden=true;
       const t = s.total_files || 0, dn = s.done_files || 0;
@@ -9114,6 +9269,7 @@ async function pollStates() {
         `для неё в загрузках должны лежать исходные файлы ВСЕХ документов объекта (программа сверит и, если каких-то нет, покажет список и спросит).</div>` : "";
     }
     const a = await api("answers_state");
+    if(!current())return;
     if ($("ansBar")) {
       const t = a.total || 0, dn = a.done || 0;
       $("ansBar").style.width = (t ? Math.round(dn/t*100) : 0) + "%";
@@ -9146,8 +9302,8 @@ async function pollStates() {
         renderData();
       }
     }
-  } catch (e) { pollFail(e); return; }
-  pollFail(null);
+  } catch (e) { if(current()){window._pollShown=order;pollFail(e);} return; }
+  if(current())pollFail(null);
 }
 /* v0.63, D-17 (остаток): раньше сбой опроса глотался молча — программа закрыта или упала, а страница показывала
    последнее состояние («идёт… 12/75») сколько угодно. Два сбоя подряд — строка под вкладками; опрос ожил — строка

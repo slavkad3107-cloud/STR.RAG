@@ -172,7 +172,8 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
               *, noise: bool = False, waste: bool = False, staff: bool = False,
               staff_pos: bool = False, staff_waste: bool = False, mass: bool = False,
               tkr: bool = False, diesel: bool = False, fee: bool = False, wash: bool = False,
-              wash_fee: bool = False, fee_summary: bool = False, navigation=None, mass_guard=None) -> dict:
+              wash_fee: bool = False, fee_summary: bool = False, navigation=None, mass_guard=None,
+              noise_guard=None) -> dict:
     """Номер физической страницы начинается с 1. Копия из браузера остаётся в памяти."""
     if sum(map(bool, (noise, waste, mass, tkr, staff, staff_pos, staff_waste, diesel,
                       fee, wash, wash_fee, fee_summary, navigation))) > 1:
@@ -236,6 +237,8 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
             else:
                 from .noise_review import analyze
             result = analyze(raw, page)
+            if noise and noise_guard is not None:
+                result = noise_guard(result, raw)
             if mass and mass_guard is not None:
                 # Тот же проверенный буфер под блокировкой PDF, без повторного чтения файла.
                 result = mass_guard(result, raw)
