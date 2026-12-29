@@ -48,7 +48,8 @@ def data_root() -> Path:
     """Корневой каталог данных (вне приложения)."""
     env = os.environ.get("PMOOS_DATA_DIR", "").strip()
     root = Path(env).expanduser() if env else (Path.home() / ".pmoos-rag")
-    root.mkdir(parents=True, exist_ok=True)
+    if not _READ_EXISTING.get():
+        root.mkdir(parents=True, exist_ok=True)
     return root
 
 

@@ -375,6 +375,15 @@ def api_index(q, body):
     return {"ok": True}
 
 
+def api_index_inspect(q, body):
+    """Проверка по кнопке. Не запускает фоновое восстановление и не изменяет проект."""
+    from pmoos.index.index_audit import inspect_project
+    project = q.get("project")
+    if not isinstance(project, str) or not project.strip() or (_review_project() and project != _review_project()):
+        return dict(status="unknown", note="Откройте нужный проект перед проверкой.")
+    return inspect_project(project)
+
+
 def api_index_state(q, body):
     from pmoos.index.indexer import read_state, write_state
     p = q["project"]
@@ -3150,7 +3159,7 @@ ROUTES_JSON = {
     "meta": api_meta, "project_new": api_project_new, "info": api_info,
     "org": api_org, "target": api_target, "ai_task": api_ai_task,
     "fetch_url": api_fetch_url, "copy_folder": api_copy_folder,
-    "index": api_index, "index_state": api_index_state,
+    "index": api_index, "index_state": api_index_state, "index_inspect": api_index_inspect,
     "registry": api_registry, "collect": api_collect,
     "reg_set": api_reg_set, "reg_choose": api_reg_choose,
     "answers_ctl": api_answers_ctl, "answers_state": api_answers_state,

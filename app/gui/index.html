@@ -235,6 +235,11 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .ledgerRows th:nth-child(n+3){text-align:right}
 .ledgerRows .basis{display:block;color:#405a68;font-variant-numeric:tabular-nums;margin-top:3px}
 .ledgerRows .marked{background:#fff4d9}
+.indexInspection{padding:14px 0;overflow-wrap:anywhere}
+.indexInspection .feeSums{grid-template-columns:repeat(auto-fit,minmax(170px,1fr));margin:12px 0}
+.indexInspection summary{cursor:pointer;font-weight:600;margin:8px 0}
+.indexInspection .auditRows td:nth-child(2){width:auto}
+.indexInspection .auditRows td:first-child{width:55%;white-space:normal;overflow-wrap:anywhere;padding:7px}
 .ledgerRows button{width:100%;padding:7px}
 .ledgerRows button[aria-pressed=true]{background:#19638a;color:white}
 .feePick{cursor:pointer;display:block;width:100%;text-align:left;background:transparent;color:#174e68;border:0;padding:9px;font:inherit}
@@ -501,7 +506,10 @@ body.review #ansDetail .reviewWarnings li {margin:5px 0}
 <nav id="nav"></nav>
 <div id="reviewNote" hidden role="status"><b>Отдельная копия для сверки</b>
   Исходные ответы открыты как черновики. Ваши правки сохраняются только в этой копии.
-  Состав документов зафиксирован. Облачный ИИ отключён.</div>
+  Состав документов зафиксирован. Облачный ИИ отключён.
+  <button class="sec" type="button" id="checkReviewIndex" data-panel="reviewInspection" onclick="verifyIndexCopy(this)">Проверить базу</button>
+</div>
+<div class="card indexInspection" id="reviewInspection" style="padding:14px 18px" role="status" hidden></div>
 <div id="pollWarn" class="warn" style="display:none;padding:6px 14px;background:#fff3ea"></div>
 <main id="main"></main>
 <div id="toast" role="status" aria-live="polite"></div>
@@ -1494,6 +1502,51 @@ async function saveOrg() {
 }
 
 /* ── БАЗА (индексация) ── */
+async function verifyIndexCopy(button) {
+  const id=button.dataset.panel||"indexInspection",panel=$(id),project=P;
+  if(button.disabled||!panel||!project)return;
+  const valid=()=>P===project&&button.isConnected&&panel===$(id)&&!panel.hidden;
+  button.disabled=true;
+  panel.hidden=false;
+  panel.textContent="Сверяю реестр, оригиналы и поиск. Для большого проекта это займёт некоторое время…";
+  try{
+    const report=await api("index_inspect",undefined,{project});
+    if(!valid())return;
+    if(!report||!report.status)throw new Error("Нет результата проверки. Повторите после окончания загрузки.");
+    const note=s=>String(s||"").replace(/Счётчик прогресса done_chunks/,"Старый счётчик фрагментов")
+      .replace(/Счётчик прогресса done_files/,"Старый счётчик документов");
+    const items=(report.issues||[]).concat(report.notices||[]);
+    if(report.problems>report.issues?.length)items.push("Ещё замечаний "+(report.problems-report.issues.length)+". Сверьте список документов.");
+    const more=items.length?"<ul>"+items.map(s=>"<li>"+esc(note(s))+"</li>").join("")+"</ul>":"";
+    const time=report.checked_at?" · "+esc(report.checked_at):"";
+    if(!["checked","review"].includes(report.status)){
+      panel.innerHTML="<b>Проверка не завершена"+time+"</b><p>"+esc(report.note)+"</p>"+more;
+      return;
+    }
+    const v=report.vectors;
+    const verified=report.status==="checked"&&v.status==="match"&&report.originals===report.files&&!report.notices.length;
+    const label=verified?"Состав и редакции совпадают":report.status==="checked"?"Сверены текстовые фрагменты":"Нужна ручная сверка";
+    const numbers=[["Оригиналы",report.originals+" из "+report.files],["Текстовый поиск",report.verified+" из "+report.files],
+      ["Фрагменты",Number(report.chunks).toLocaleString("ru-RU")],["Векторный поиск",v.status==="match"?v.count+" из "+report.chunks:
+      v.status==="missing"?"Нет в папке":"Не подтверждён"]];
+    const docs=report.rows.length?'<details><summary>Документы · '+report.rows.length+'</summary>'+
+      '<div class="feeRows ledgerRows auditRows"><table><thead><tr><th>Файл</th><th>Оригинал</th><th>Текст</th><th>Фрагменты</th></tr></thead><tbody>'+
+      report.rows.map(row=>'<tr><td>'+esc(row.file)+'</td><td>'+esc(row.original)+'</td><td>'+(row.confirmed?'Сверен':'Не подтверждён')+'</td><td>'+row.count+'</td></tr>').join("")+
+      '</tbody></table></div></details>':"";
+    panel.innerHTML='<b>'+esc(label)+time+'</b><div class="feeSums">'+numbers.map(([key,n])=>'<div>'+esc(key)+'<strong>'+esc(String(n))+'</strong></div>').join("")+
+      '</div><p>'+esc(v.note)+'</p>'+more+docs+'<span class="msg">Результат на момент проверки. После переноса или изменения файлов проверьте снова.</span>';
+  }catch(e){if(valid())panel.textContent="Проверка не завершена. "+e.message;}
+  finally{
+    if(button.isConnected)button.disabled=false;
+    if(valid()){
+      const close=document.createElement("button");
+      close.className="sec";close.type="button";close.textContent="Скрыть результат";
+      close.onclick=()=>{panel.hidden=true;panel.replaceChildren();button.focus();};
+      panel.prepend(close,document.createTextNode(" "));
+    }
+  }
+}
+
 function renderIndex() {
   const ot = (window._info||{}).object_type || "площадной";
   $("tab1").innerHTML = `
@@ -1515,6 +1568,9 @@ function renderIndex() {
     <div class="msg" id="idxMsg">—</div>
     <div id="reidxBox">${reindexBlockHtml(window._reidx)}</div>
     <button class="sec" onclick="showLog('index', 'idxLog')" title="журнал индексации: ход и причина сбоя">📄 Журнал</button>
+    <button class="sec" type="button" id="checkIndex" onclick="verifyIndexCopy(this)">Проверить базу</button>
+    <div class="msg">Сверка оригиналов, текста и локальной базы поиска. Без переиндексации и изменения документов.</div>
+    <div id="indexInspection" class="indexInspection" role="status" hidden></div>
     <div id="idxLog"></div>
   </div>
   <div class="card"><h3>Найденные данные (после индексации — подробно в ДАННЫХ)</h3>
@@ -1523,6 +1579,7 @@ function renderIndex() {
   pollStates();
 }
 async function idx(action, extra) {
+  if($("indexInspection"))$("indexInspection").hidden=true;
   const body = Object.assign({project: P, action}, extra || {});
   if ($("otSel") && (action === "start" || action === "reindex")) body.object_type = $("otSel").value;
   try {
@@ -8414,6 +8471,7 @@ async function pollStates() {
   try {
     const s = await api("index_state");
     if ($("idxBar")) {
+      if(s.status==="running"&&$("indexInspection"))$("indexInspection").hidden=true;
       const t = s.total_files || 0, dn = s.done_files || 0;
       const progressOk=Number.isSafeInteger(t)&&Number.isSafeInteger(dn)&&dn>=0&&dn<=t;
       $("idxBar").style.width = (progressOk&&t ? Math.round(dn/t*100) : 0) + "%";

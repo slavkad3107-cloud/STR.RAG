@@ -197,7 +197,7 @@ def _plain(text):
 
 
 @lru_cache(maxsize=1)
-def _corpus(path: Path, sha: str):
+def _corpus(path: Path, sha: str, *, check_tokens=False):
     """Ключ включает полное содержимое. После чтения не храним поисковые токены."""
     _check(sha and path.stat().st_size <= 512 * 1024**2)
     raw = path.read_bytes()
@@ -207,6 +207,10 @@ def _corpus(path: Path, sha: str):
     _check(type(count) is int and count > 0 and all(
         isinstance(data.get(k), list) and len(data[k]) == count for k in ("texts", "ids", "payloads")))
     _check(not data.get("tokens") or isinstance(data["tokens"], list) and len(data["tokens"]) == count)
+    if check_tokens and data.get("tokens") is not None:
+        tokens = data["tokens"]
+        _check(isinstance(tokens, list) and len(tokens) == count and
+               all(isinstance(row, list) and all(type(t) is str for t in row) for row in tokens))
     groups = defaultdict(list)
     for cid, text, pl in zip(data["ids"], data["texts"], data["payloads"]):
         _check(isinstance(pl, dict))
