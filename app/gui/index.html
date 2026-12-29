@@ -459,6 +459,16 @@ dialog.oldAnswers{width:min(1140px,96vw);height:90vh}
  #genVolume .volHead{display:none}
  .volRow label span{display:block;font-size:14px;color:#254457;font-weight:600}
 }
+#reviewNote {padding:10px 18px;background:#e8f4f2;color:#123e40;border-bottom:1px solid #b5d7d2;line-height:1.55}
+#reviewNote b {margin-right:12px}
+body.review :is(#nb0,#nb1,#nb6,#modeTag,header>button,[data-cdel],
+  [onclick*="remInp"],[onclick*="corrInp"],[onclick^="ansCtl("],[onclick^="decideAll("],
+  #tab3 details:has(#aiTask),#tab3 .bar,#ansMsg) {display:none!important}
+body.review #hdrInfo a {color:inherit;text-decoration:none;pointer-events:none}
+body.review #prj:disabled, body.review #tgt:disabled {opacity:1;color:#10384d;-webkit-text-fill-color:#10384d;background:#f3f8fa}
+body.review #ansDetail .reviewWarnings {margin:8px 0;padding:9px 12px;border:1px solid #e8cdac;background:#fffbf5;border-radius:6px}
+body.review #ansDetail .reviewWarnings summary {cursor:pointer;color:#84470e}
+body.review #ansDetail .reviewWarnings li {margin:5px 0}
 </style>
 </head>
 <body>
@@ -475,6 +485,9 @@ dialog.oldAnswers{width:min(1140px,96vw);height:90vh}
   <span class="mut" id="hdrInfo">—</span>
 </header>
 <nav id="nav"></nav>
+<div id="reviewNote" hidden role="status"><b>Отдельная копия для сверки</b>
+  Исходные ответы открыты как черновики. Ваши правки сохраняются только в этой копии.
+  Состав документов зафиксирован. Облачный ИИ отключён.</div>
 <div id="pollWarn" class="warn" style="display:none;padding:6px 14px;background:#fff3ea"></div>
 <main id="main"></main>
 <div id="toast" role="status" aria-live="polite"></div>
@@ -603,6 +616,10 @@ function readyLine() {
 }
 function showTab(i) {
   if (!answerCanLeave()) return;
+  if (META.review_project && [0,1,6].includes(i)) {
+    toast("В этой копии используются сохранённые документы. Для смены объекта или модели запустите рабочую сборку.");
+    return;
+  }
   TABS.forEach((_,k) => {
     $("nb"+k).classList.toggle("on", k===i);
     $("tab"+k).classList.toggle("on", k===i);
@@ -634,13 +651,24 @@ async function boot() {
     return;
   }
   $("prj").innerHTML = META.projects.map(p => `<option>${esc(p)}</option>`).join("");
-  P = localStorage.getItem("strrag_prj") || META.projects[0] || "";
-  if (META.projects.includes(P)) $("prj").value = P; else P = META.projects[0] || "";
+  if (META.review_project) {
+    if (!META.mode?.local_only || META.projects.length !== 1 || META.projects[0] !== META.review_project) {
+      $("main").textContent = "Не удалось подтвердить объект или локальный режим. Закройте окно и проверьте папку сверки.";
+      return;
+    }
+    P = META.review_project;
+    document.body.classList.add("review");
+    $("reviewNote").hidden = false;
+  } else {
+    P = localStorage.getItem("strrag_prj") || META.projects[0] || "";
+    if (!META.projects.includes(P)) P = META.projects[0] || "";
+  }
+  $("prj").value = P;
   $("tgt").innerHTML = META.targets.map(t =>
     `<option value="${t.code}"${t.code===META.target?" selected":""}>${esc(t.label)}</option>`).join("");
   buildTabs();
   await refreshHeader();
-  showTab(0);
+  showTab(META.review_project ? 3 : 0);
   setInterval(pollStates, 2500);
   setInterval(pollGen, 3000);
 }
@@ -655,8 +683,8 @@ async function refreshHeader() {
   }
   $("modeTag").textContent = modeName(META.mode);
   $("modeTag").classList.toggle("cloud", !META.mode?.local_only);
-  $("prj").disabled=!P;
-  $("tgt").disabled=!P;
+  $("prj").disabled=!P || !!META.review_project;
+  $("tgt").disabled=!P || !!META.review_project;
   document.querySelectorAll("header button").forEach(b=>{ if (["delProject()","exportProject()"].includes(b.getAttribute("onclick"))) b.disabled=!P; });
   if (!P) { $("hdrInfo").textContent = "создайте объект («+ Новый»)"; return; }
   try {
@@ -672,7 +700,7 @@ async function refreshHeader() {
     if (P !== project || window._headerRequest !== request) return;
     window._info = null;
     window._infoProject = null;
-    $("hdrInfo").innerHTML = '<button class="sec" onclick="refreshHeader().then(()=>{if(answerCanLeave())showTab(0)})">Загрузить данные объекта заново</button>';
+    $("hdrInfo").innerHTML = '<button class="sec" onclick="refreshHeader().then(()=>{if(!META.review_project&&answerCanLeave())showTab(0)})">Загрузить данные объекта заново</button>';
     err(e);
   }
 }
@@ -1948,6 +1976,7 @@ async function renderAnswers(number, preview, citations=false) {
   const manualAi = d.answers.filter(a => a.manual_input && a.needs_ai).map(a => "№"+a.number);
   $("tab3").innerHTML = `
   <div class="card"><h3>Ответы на замечания экспертизы</h3>
+    ${META.review_project ? '<div class="msg">Выберите номер, откройте том и сверьте ответ с исходным листом. Для согласования нужен выбранный источник. Кнопка «Сохранить правку» оставляет текст на проверке.</div>' : ""}
     ${d.correction_warning ? `<div class="warn">${esc(d.correction_warning)}</div>` : ""}
     <button class="sec" onclick="$('remInp').click()">📄 Файл замечаний…</button>
     <button class="sec" onclick="openAnswerArchive()">Архив ответов</button>
@@ -1965,6 +1994,7 @@ async function renderAnswers(number, preview, citations=false) {
     <button class="sec" onclick="checkPlacement()" title="куда встанет каждая правка в загруженных томах (ВЫГРУЗКА)">🔎 Проверить размещение правок</button>
     ${d.citations?`<div class="nextAction" role="status" id="citationResult">
       ${!d.citations.total?"Нет выбранных цитат для проверки. Предложения поиска и отклонённые ответы пропущены.":
+        !d.citations.available && META.review_project?"База сверки недоступна. Закройте программу и проверьте, все ли файлы загрузились из OneDrive.":
         !d.citations.available?"В этом архиве нет поисковой базы. Подтвердить текст цитат нельзя. Проверьте документы на вкладке «База».":
         `<b>Цитаты с подтверждённым текстом и местом — ${d.citations.matched} из ${d.citations.total}.</b>
         ${d.citations.affected?`Требуют сверки — ${d.citations.affected} из ${d.answers.length} карточек.
@@ -1979,7 +2009,7 @@ async function renderAnswers(number, preview, citations=false) {
     ${unwritten.length ? `<div class="nextAction">Ответ не написан для ${unwritten.length} из ${d.answers.length} замечаний.
       Выберите строку, введите ответ и нажмите «Сохранить правку». После загрузки документов можно запустить поиск.
       ${unwritten.some(a=>a.manual_input)?"Карточки с ручными правками поиск пропустит.":""}</div>` : ""}
-    ${noAi ? `<div class="warn">⚠ Без ответа ИИ: ${noAi} (показаны варианты-заглушки). Проверьте модель во вкладке СЕРВИС и нажмите
+    ${noAi && !META.review_project ? `<div class="warn">⚠ Без ответа ИИ: ${noAi} (показаны варианты-заглушки). Проверьте модель во вкладке СЕРВИС и нажмите
          <button class="act" onclick="ansCtl('start')">🔁 Дозаполнить ${noAi} ответов</button></div>` : ""}
     ${manualAi.length ? '<div class="msg">Ручные правки без ответа ИИ сохранены. Проверьте отдельно '+esc(manualAi.join(", "))+".</div>" : ""}
     <div class="bar"><i id="ansBar"></i></div>
@@ -5124,16 +5154,18 @@ function showAns(i) {
   $("ansDetail").innerHTML = `
     ${previewNotes(check)}
     <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${(a.target_volumes||[]).length > 1 ? ` <span class="mut">· тома ${esc(a.target_volumes.join(", "))}</span>` : (a.oos_volume ? ` <span class="mut">· ${esc(/^том\s/i.test(a.oos_volume)?a.oos_volume:"том "+a.oos_volume)}</span>` : "")}
-      <span class="badge ${flagCls(a)}">${a.pending_reason&&a.status!=="rejected"?"Ответ не готов":esc(answerStatusName(a.status))}${flagged(a) ? " · ⚠ " + esc(a.review_flags.map(v=>v.replace(/^⚠\s*/,"")).join(" · ")) : ""}</span></h3>
+      <span class="badge ${flagCls(a)}">${a.pending_reason&&a.status!=="rejected"?"Ответ не готов":esc(answerStatusName(a.status))}${flagged(a) && !META.review_project ? " · ⚠ " + esc(a.review_flags.map(v=>v.replace(/^⚠\s*/,"")).join(" · ")) : ""}</span></h3>
     ${a.flags_stale && window._checkTokens?.[String(a.number)] ? `<div class="nextAction"><b>Сверьте результат выше.</b>
       <button class="act" onclick="savePreviewCheck()">Сохранить проверку этой карточки</button>
       <div class="msg">Сохранятся пометки и показанные изменения. Решение о принятии останется за вами.</div></div>` :
       a.flags_stale ? `<div class="nextAction"><b>Нужна повторная проверка.</b> Сохраните изменения и проверьте размещение. Если том ещё не загружен, добавьте его во вкладке «Выгрузка».
       <button class="sec" onclick="checkPlacement()">Проверить размещение правок</button></div>` : ""}
-    ${flagged(a) ? `<div class="warn">⚠ Пометки проверки (так же помечено в сдаточных документах; «Принять все» такой ответ не принимает): ${esc(a.review_flags.join("; "))}.</div>` : ""}
+    ${flagged(a) && META.review_project ? `<details class="reviewWarnings"><summary>Что проверить перед согласованием (${a.review_flags.length})</summary>
+      <ul>${a.review_flags.map(v=>`<li>${esc(v)}</li>`).join("")}</ul></details>` :
+      flagged(a) ? `<div class="warn">⚠ Пометки проверки (так же помечено в сдаточных документах; «Принять все» такой ответ не принимает): ${esc(a.review_flags.join("; "))}.</div>` : ""}
     ${a.edition_blocked?`<div class="nextAction"><b>Сначала сверьте редакцию источника.</b>
       Изменения можно сохранить в черновике. До сверки нельзя принять ответ или внести правку в том.
-      <button type="button" class="sec" onclick="showTab(0);if($('tab0').classList.contains('on'))$('verReview')?.focus()">Открыть версии документов</button></div>`:""}
+      ${META.review_project ? "Для изменения редакции откройте рабочую сборку." : `<button type="button" class="sec" onclick="showTab(0);if($('tab0').classList.contains('on'))$('verReview')?.focus()">Открыть версии документов</button>`}</div>`:""}
     ${a.change_issues?.length&&a.status!=="rejected"?`<div class="nextAction"><b>Сверьте ответ с правкой</b>
       <ul>${a.change_issues.map(x=>`<li>${esc(x)}</li>`).join("")}</ul>
       ${a.response_reason?`<p>Также нужно ${esc(a.response_reason.replace(/\.+$/,""))}.</p>`:""}
@@ -5230,7 +5262,7 @@ function showAns(i) {
     <label>ПРИЛОЖИТЬ (документы через «;»): <input type="text" id="edAtt" value="${esc((a.attachments||[]).join("; "))}" style="width:100%"></label>
     <label>НЕ ХВАТАЕТ ДАННЫХ: <input type="text" id="edMiss" value="${esc(a.missing_data)}" style="width:100%"></label>
     ${a.pending_reason?`<div class="nextAction" role="status"><b>До согласования нужно ${esc(a.pending_reason.replace(/\.+$/,""))}.</b>
-      Сохраните изменения. Если нужны документы, добавьте их к этому номеру на вкладке «Загрузка» и повторите поиск.
+      ${META.review_project ? "Запишите, чего не хватает, и сохраните правку. Дополнительные документы можно загрузить в рабочей сборке." : "Сохраните изменения. Если нужны документы, добавьте их к этому номеру на вкладке «Загрузка» и повторите поиск."}
       После сверки с источником обновите ответ и перечень недостающих данных.</div>`:""}
     <div style="margin-top:8px">
       <button class="act" onclick="saveAnsEdit()">💾 Сохранить правку</button>
@@ -5937,7 +5969,8 @@ async function renderExport() {
   const disabled = view.revision ? "" : "disabled";
   $("tab4").innerHTML = `
   <div class="card"><h3>📝 Проверка и выпуск томов</h3>
-    <div class="msg">Добавьте исходные тома раздела в Word или PDF. Номер тома должен быть в имени файла, например «Том 8.1.docx». В том вносятся только надёжные правки
+    ${META.review_project ? '<div class="warn">Проверочная копия использует рабочие Word-файлы, полученные из PDF. Перед выпуском сверьте вёрстку, подписи и таблицы с оригиналом.</div>' : ""}
+    <div class="msg">${META.review_project ? "Список томов зафиксирован." : "Добавьте исходные тома раздела в Word или PDF."} Номер тома должен быть в имени файла, например «Том 8.1.docx». В том вносятся только надёжные правки
       из ПРИНЯТЫХ ответов: найденное дословно «БЫЛО» заменяется на «СТАЛО» (жёлтая заливка + № замечания).
       Всё остальное программа в том не вносит, а собирает в отдельный файл «…_РУЧНЫЕ_ПРАВКИ.docx» — с причиной,
       местом и страницей PDF.</div>

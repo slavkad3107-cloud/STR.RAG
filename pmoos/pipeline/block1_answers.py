@@ -2970,7 +2970,13 @@ def _save(project: str, data: dict) -> Path:
 def _save_locked(project: str, data: dict) -> Path:
     import os
     p = project_paths(project)["answers"]
-    p.parent.mkdir(parents=True, exist_ok=True)
+    review = os.getenv("STRRAG_REVIEW_PROJECT")
+    if review:
+        from ..core.review_profile import live_manifest, validate_answers
+        validate_answers(project, live_manifest(p.parents[2], project), data)
+        load_answers(project)
+    else:
+        p.parent.mkdir(parents=True, exist_ok=True)
     # атомарно (tmp+replace, tmp уникален для процесса И потока, замена с повторами):
     # «Стоп»/чтение из GUI не должны оставить answers.json битым (ревью); v0.59c: имя tmp с номером потока — два потока
     # одного процесса (пути без замка) не переименуют один и тот же tmp
@@ -2983,6 +2989,8 @@ def _save_locked(project: str, data: dict) -> Path:
             pass  # Сохранить возможность восстановления повреждённых старых ответов.
     try:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        if review:
+            load_answers(project)
         _backup_answers(p)
         _replace_atomic(tmp, p)
     finally:
@@ -3067,8 +3075,22 @@ def reset_answers(project: str) -> None:
     _save(project, {"answers": [], "reset_at": datetime.now().isoformat()})
 
 
+def _read_answer_copy(project: str, p: Path):
+    import os
+    if not os.getenv("STRRAG_REVIEW_PROJECT"):
+        return json.loads(p.read_text(encoding="utf-8"))
+    from ..core.review_profile import live_manifest, read_object, validate_answers
+    manifest = live_manifest(p.parents[2], project)
+    data = read_object(p.read_bytes(), p.name)
+    validate_answers(project, manifest, data)
+    return data
+
+
 def load_answers(project: str) -> dict[str, Any]:
+    import os
     p = project_paths(project)["answers"]
+    if os.getenv("STRRAG_REVIEW_PROJECT"):
+        return _read_answer_copy(project, p)
     if not p.exists():
         return {}
     try:
@@ -4239,12 +4261,12 @@ def answers_backup_info(project: str) -> dict:
         out["missing"] = True
     else:
         try:
-            out["answers"] = _answers_count(json.loads(p.read_text(encoding="utf-8")))
+            out["answers"] = _answers_count(_read_answer_copy(project, p))
             out["empty"] = out["answers"] == 0
         except ValueError as e:
             out["broken"], out["why"] = True, str(e)[:90]
     try:
-        d = json.loads(bak.read_text(encoding="utf-8"))
+        d = _read_answer_copy(project, bak)
         if isinstance(d, dict):
             out.update(backup=True, count=_answers_count(d),
                        when=datetime.fromtimestamp(bak.stat().st_mtime).strftime("%d.%m.%Y %H:%M"))
@@ -4282,7 +4304,7 @@ def restore_answers_backup(project: str) -> dict:
         tmp = p.with_name(p.name + f".restore.{os.getpid()}.tmp")
         try:
             shutil.copy2(bak, tmp)
-            json.loads(tmp.read_text(encoding="utf-8"))     # копия легла целиком
+            _read_answer_copy(project, tmp)  # проверяем именно перенесённые байты, включая принадлежность копии
             if p.exists():
                 shutil.copy2(p, kept)                       # прежний файл — сохранить (вдруг пригодится)
             _replace_atomic(tmp, p)

@@ -170,6 +170,53 @@ def _readiness():
                 for p in ("C:/Program Files", "C:/Program Files (x86)")))}
 
 
+def _review_project() -> str:
+    import os
+    return os.environ.get("STRRAG_REVIEW_PROJECT", "")
+
+
+def _review_folder():
+    """Проверка от выпадения профиля при синхронизации, без создания каталога."""
+    import os
+    from pmoos.paths import check_directory, project_slug
+    from pmoos.core.review_profile import live_manifest, read_object
+    project = _review_project()
+    folder = os.environ.get("PMOOS_DATA_DIR", "")
+    if not folder or project_slug(project) != project:
+        raise ValueError("Недоступен проверочный профиль.")
+    profile = Path(folder)
+    check_directory(profile)
+    root = profile / "projects" / project
+    check_directory(root.parent)
+    check_directory(root)
+    if (not root.is_dir() or not (root / "answers.json").is_file()
+            or {p.name for p in root.parent.iterdir() if p.is_dir()} != {project}):
+        raise ValueError("Недоступны данные объекта для сверки. Проверьте синхронизацию.")
+    live_manifest(profile, project)
+    registry = read_object((profile / "projects.json").read_bytes(), "projects.json")
+    inventory = read_object((root / "inventory.json").read_bytes(), "inventory.json")
+    if registry != {project: project} or inventory.get("project") != project:
+        raise ValueError("Объект изменился. Откройте проверочную копию заново.")
+
+
+def _review_request(name, params):
+    """Проверочная копия предназначена для правки ответов с неизменным комплектом исходников."""
+    project = _review_project()
+    if not project:
+        return
+    if not isinstance(params, dict) or params.get("project", project) != project:
+        raise ValueError("Открыта проверочная копия другого объекта. Обновите страницу.")
+    if name in {"project_import", "project_new", "project_delete", "project_export",
+                "fetch_url", "copy_folder", "index", "version_set", "version_recovery",
+                "upload", "remarks_upload", "remarks_review", "answers_ctl", "corr_upload",
+                "corr_delete", "ai_select", "ai_probe", "object_type", "org", "target"}:
+        raise ValueError("В этой копии доступны сверка и правка ответов по сохранённым томам. "
+                         "Для смены проекта, документов или модели откройте рабочую сборку.")
+    if (name == "decide" and params.get("status", "accepted") != "proposed"
+            and (params.get("bulk") or len(params.get("numbers") or []) > 1)):
+        raise ValueError("В проверочной копии согласуйте каждое замечание отдельно.")
+
+
 def api_meta(q, body):
     from pmoos import VERSION
     from pmoos.projects import list_projects
@@ -179,7 +226,8 @@ def api_meta(q, body):
     return {
         "version": VERSION,
         "profile_id": _profile_id(),
-        "projects": list_projects(),
+        "review_project": _review_project(),
+        "projects": [_review_project()] if _review_project() else list_projects(),
         "mode": _ai_mode(cfg), "ready": _readiness(),
         "keep_sources": bool(cfg.get("storage.keep_sources", False)),
         "targets": [{"code": t["code"], "label": f"{t['short']} — {t['name']}"}
@@ -3200,6 +3248,13 @@ class Handler(BaseHTTPRequestHandler):
                    json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
     def _route(self, method: str):
+        if not _review_project():
+            return self._serve(method)
+        from pmoos.paths import existing_project_only
+        with existing_project_only():
+            return self._serve(method)
+
+    def _serve(self, method: str):
         # ЗАЩИТА ОТ DNS-REBINDING (ревью): чужой сайт, чей домен резолвится в
         # 127.0.0.1, для браузера same-origin — без проверки Host он мог бы
         # читать данные и запускать reindex. Принимаем только локальные Host.
@@ -3236,6 +3291,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not q.get("project", "").strip():
                     raise ValueError("не выбран объект/проект — создайте его "
                                      "кнопкой «+ Новый»")
+            if _review_project():
+                _review_folder()
+            _review_request(name, q)
             if name in ROUTES_BIN:
                 ctype, data = ROUTES_BIN[name](q, None)
                 return self._send(200, ctype, data)
@@ -3279,6 +3337,7 @@ class Handler(BaseHTTPRequestHandler):
                                 continue
                         else:
                             raise
+                _review_request(name, body)
                 res = ROUTES_JSON[name](q, body)
                 _log_api_ok(name, q, body, res)
                 return self._json(res)
@@ -3321,6 +3380,8 @@ def startup_background():
         close_stale_sessions()
     except Exception:  # noqa: BLE001
         pass
+    if _review_project():
+        return
     try:
         from pmoos.core.keysync import sync_keys_from_transfer
         from pmoos.core.local_ai import local_only
@@ -3645,6 +3706,8 @@ def _instance_problem(port: int) -> str:
         if meta.get("version") != VERSION:
             version = re.search(r"\bv(\d+\.\d+\.\d+)\b", str(meta.get("version", "")))
             return "уже запущена версия " + version[1] if version else "версия работающей программы не подтверждена"
+        if (meta.get("review_project") or "") != _review_project():
+            return "запущена программа в другом режиме работы"
         if meta.get("profile_id") != _profile_id():
             return "у работающей программы другой или неподтверждённый каталог данных"
     except (OSError, http.client.HTTPException, ValueError, RecursionError):

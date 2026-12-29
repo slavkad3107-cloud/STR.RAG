@@ -88,7 +88,7 @@ def runtime(kit: Path, app: Path, wheels: str, cache: Path, env: dict) -> Path:
         return exe
 
 
-def prepare(kit: Path, work: Path, expected: str) -> tuple[Path, Path, dict]:
+def prepare(kit: Path, work: Path, expected: str, *, review: bool = False) -> tuple[Path, Path, dict]:
     meta = json.loads((kit / "Поставка.json").read_bytes())
     version = meta["version"]
     if version != expected or not re.fullmatch(r"\d+\.\d+\.\d+", version):
@@ -98,14 +98,29 @@ def prepare(kit: Path, work: Path, expected: str) -> tuple[Path, Path, dict]:
     app = work / top
     if json.loads((app / "RELEASE.json").read_bytes())["version"] != version:
         raise ValueError("Ожидалась другая версия. Сверьте номер на ярлыке.")
-    profile = kit.parent / "Данные СтройРАГ"
-    profile_check(profile, meta["profile"])
+    spec = meta.get("review") if review else meta
+    if not isinstance(spec, dict) or not spec.get("profile"):
+        raise ValueError("Для этого комплекта не настроена папка данных для сверки.")
+    profile = kit.parent / ("Сверка СтройРАГ" if review else "Данные СтройРАГ")
+    profile_check(profile, spec["profile"])
+    if review:
+        if spec["profile"] == meta.get("profile"):
+            raise ValueError("Для сверки необходим отдельный профиль.")
+        print("Проверяю объект, замечания и исходные файлы в папке сверки…", flush=True)
     env = dict(os.environ, PMOOS_DATA_DIR=str(profile), PYTHONDONTWRITEBYTECODE="1",
                HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", PYTHONIOENCODING="utf8")
     cache = Path(os.environ["LOCALAPPDATA"]) / "STRRAG" / "runtime"
     sys.path.insert(0, str(app))
+    if review:
+        env["STRRAG_LOCAL_ONLY"] = "1"
     exe = runtime(kit, app, meta["wheels"], cache, env)
-    profile_check(profile, meta["profile"])
+    profile_check(profile, spec["profile"])
+    env.pop("STRRAG_REVIEW_PROJECT", None)
+    env.pop("STRRAG_REVIEW_MANIFEST", None)
+    if review:
+        from pmoos.core.review_profile import review_check
+        env.update(STRRAG_REVIEW_PROJECT=review_check(profile, spec),
+                   STRRAG_REVIEW_MANIFEST=spec["manifest"])
     return app, exe, env
 
 
@@ -113,7 +128,7 @@ def profile_check(profile: Path, expected: str) -> None:
     marker = profile / "Профиль.txt"
     if (not marker.is_file() or not isinstance(expected, str) or not expected.strip()
             or marker.read_text("utf8").strip() != expected):
-        raise ValueError("Рабочий профиль не найден или отличается. Проверьте папку «Данные СтройРАГ» "
+        raise ValueError(f"Рабочий профиль не найден или отличается. Проверьте папку «{profile.name}» "
                          "рядом с папкой запуска. Новая пустая база не создана.")
     # При потере реестра имеющиеся объекты нельзя показывать как пустой список.
     projects = profile / "projects"
@@ -130,15 +145,18 @@ def main():
     parser.add_argument("--expected", required=True, help="номер версии, указанный на ярлыке")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--no-browser", action="store_true")
-    parser.add_argument("--port", type=int, default=8875)
+    parser.add_argument("--review", action="store_true", help="открыть подготовленную копию для сверки")
+    parser.add_argument("--port", type=int)
     args = parser.parse_args()
     if sys.version_info[:2] != (3, 11) or struct.calcsize("P") != 8 or os.name != "nt":
         raise RuntimeError("Для этого автономного комплекта нужен Python 3.11 x64 на Windows.")
+    if args.port is None:
+        args.port = 8895 if args.review else 8875
     if not 1 <= args.port <= 65526:
         raise ValueError("Укажите порт в диапазоне от 1 до 65526.")
     kit = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory(prefix="STRRAG-") as work:
-        app, exe, env = prepare(kit, Path(work), args.expected)
+        app, exe, env = prepare(kit, Path(work), args.expected, review=args.review)
         print(f"Проверен {app.name}. Профиль {env['PMOOS_DATA_DIR']}", flush=True)
         if args.check:
             return 0
