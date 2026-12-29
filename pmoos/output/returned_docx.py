@@ -390,8 +390,16 @@ def _edit_span(para, before, after):
     parts = list(para.iter(w+"t"))
     if (not parts or "".join(t.text or "" for t in parts) != before or "\t" in after
             or any(elem.tag not in (w+"r", w+"pPr") for elem in _edit_children(para))
-            or any(child.tag not in (w+"t", w+"rPr") for run in para.findall(w+"r") for child in run)):
+            or any(child.tag not in (w+"t", w+"rPr", w+"softHyphen") for run in para.findall(w+"r") for child in run)):
         return None
+    breaks = list(para.iter(w+"softHyphen"))
+    if breaks:
+        from .docx_compare import _soft_word, soft_prefix_unchanged
+        if len(breaks) != 1 or not _soft_word(breaks[0]):
+            return None
+        offset = sum(len(t.text or "") for t in parts[:parts.index(breaks[0].getnext())])
+        if not soft_prefix_unchanged(offset, before, after):
+            return None
     # Участок между общими началом и концом должен лежать в одном w:t.
     left = 0
     while left < min(len(before), len(after)) and before[left] == after[left]:

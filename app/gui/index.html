@@ -533,9 +533,17 @@ async function api(name, body, q) {
     body = {...body, revision: active.revision};
   }
   const qs = new URLSearchParams(Object.assign({}, q, name.match(/^(info|index_state|registry|answers|answers_state|uprza|corr_list|corr_report|versions|gen_state|missing_docs)$/) ? {project: P} : {})).toString();
-  const r = await fetch(`/api/${name}${qs ? "?" + qs : ""}`,
-    body === undefined ? {} : {method: "POST", body: JSON.stringify(body)});
-  const d = await r.json();
+  const options=body === undefined ? {} : {method: "POST", body: JSON.stringify(body)};
+  let d,r;
+  try {
+    r = await fetch(`/api/${name}${qs ? "?" + qs : ""}`,options);
+    d = await r.json();
+  } catch(e) {
+    if(name!=="answer_input" || !["save","discard"].includes(body?.action) || r?.ok===false) throw e;
+    const err=new Error("Связь с программой прервалась. Проверьте копию ввода.");
+    err.deliveryUnknown=true;
+    throw err;
+  }
   if (d && d.error) throw new Error(d.error);
   return d;
 }
@@ -1703,8 +1711,40 @@ function beginInput(a) {
 }
 async function removeInput(s){
   if(!s.etag) return;
-  await api("answer_input",{project:s.project,scope:s.scope,key:s.key,etag:s.etag,action:"discard"});
+  try {
+    await api("answer_input",{project:s.project,scope:s.scope,key:s.key,etag:s.etag,action:"discard"});
+  } catch(e) {
+    // При неизвестном результате удаления не затираем оставшуюся копию.
+    // Для следующего ввода выделяется отдельный ключ.
+    if(e.deliveryUnknown){
+      s.key="";
+      s.etag="";
+      throw new Error("Удаление копии не подтверждено. Проверьте незавершённый ввод после обновления.");
+    }
+    throw e;
+  }
   s.etag="";
+}
+async function persistInput(s,request) {
+  // Повторяем только ту же аварийную копию. Сервер возвращает её прежнюю
+  // метку при полном совпадении. Карточку и решения здесь не записываем.
+  s.unconfirmed=request;
+  for(let attempt=0;attempt<2;attempt++){
+    try {
+      const saved=await api("answer_input",request);
+      if(!saved?.etag || saved.key!==request.key || !saved.date)
+        throw new Error("Сервер не подтвердил копию ввода.");
+      s.etag=saved.etag;
+      s.unconfirmed=null;
+      return saved;
+    } catch(e) {
+      if(!e.deliveryUnknown) {
+        s.unconfirmed=null;
+        throw e;
+      }
+      if(attempt || s.closed || s.project!==P || window._inputSession!==s) throw e;
+    }
+  }
 }
 function captureInput(s,immediate=false) {
   if(!s||s!==window._inputSession||s.project!==P||window._ans?.[window._ansSel]!==s.a||!window._ansBase) return;
@@ -1716,16 +1756,19 @@ function captureInput(s,immediate=false) {
     s.timer=0;
     s.tail=s.tail.then(async()=>{
       if(s.closed)return;
+      if(s.unconfirmed){
+        await persistInput(s,s.unconfirmed);
+        if(s.closed)return;
+      }
       if(!Object.keys(fields).length) {
         await removeInput(s);
         if(s.v===v)inputNote(s,"Изменений нет.");
         return;
       }
       if(!s.key)s.key=inputSlot();
-      const saved=await api("answer_input",{project:s.project,scope:s.scope,key:s.key,etag:s.etag,action:"save",item});
-      s.etag=saved.etag;
+      const saved=await persistInput(s,{project:s.project,scope:s.scope,key:s.key,etag:s.etag,action:"save",item});
       if(s.v===v)inputNote(s,"Копия ввода сохранена в "+saved.date.slice(11,19)+". Изменения ещё не записаны в карточку.");
-    }).catch(e=>inputNote(s,"Копия ввода не записана. Сохраните правку кнопкой. "+e.message,true));
+    }).catch(e=>inputNote(s,"Сохранение копии не подтверждено. Сохраните правку кнопкой. "+e.message,true));
   };
   inputNote(s,"Сохраняю ввод для восстановления…");
   const now=Date.now();

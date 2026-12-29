@@ -47,6 +47,20 @@ def _check(exe: Path, app: Path, env: dict) -> bool:
         return False
 
 
+def wheel_archive(kit: Path, wheels: str) -> Path:
+    """Старые комплекты автономны. Новые могут использовать общий архив той же версии."""
+    if not re.fullmatch("[a-f0-9]{64}", wheels):
+        raise ValueError("Неверная запись о библиотеках.")
+    bundled = kit / "Библиотеки_Python311_Win64.zip"
+    if bundled.exists():
+        return bundled
+    shared = kit.parent / "Библиотеки" / (wheels + ".zip")
+    if not shared.is_file():
+        raise ValueError(f"В OneDrive откройте папку «Библиотеки» рядом с «{kit.name}» "
+                         f"и скачайте архив {shared.name} на этот компьютер.")
+    return shared
+
+
 def runtime(kit: Path, app: Path, wheels: str, cache: Path, env: dict) -> Path:
     from scripts.check_install import release_errors
     errors = release_errors(app)
@@ -69,7 +83,7 @@ def runtime(kit: Path, app: Path, wheels: str, cache: Path, env: dict) -> Path:
           flush=True)
     with tempfile.TemporaryDirectory(dir=cache) as tmp:
         folder = Path(tmp)
-        checked_unpack(kit / "Библиотеки_Python311_Win64.zip", wheels, folder)
+        checked_unpack(wheel_archive(kit, wheels), wheels, folder)
         venv = Path(tempfile.mkdtemp(prefix="env-", dir=cache))
         exe = venv / "Scripts/python.exe"
         offline = {k: v for k, v in env.items() if not k.startswith("PIP_")}

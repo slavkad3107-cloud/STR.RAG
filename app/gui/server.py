@@ -3229,19 +3229,64 @@ ROUTES_JSON["missing_docs"] = api_missing_docs
 ROUTES_JSON["reask"] = api_reask
 
 
+class _ClientDisconnected(Exception):
+    """Соединение прервано до передачи тела целиком."""
+
+
+class _RequestIncomplete(ValueError):
+    """Даже если начало содержит правильный JSON, без хвоста запрос не выполняем."""
+
+
+def _client_gone(exc: OSError) -> bool:
+    import errno
+    return (isinstance(exc, (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, TimeoutError))
+            or exc.errno in (errno.EPIPE, errno.ECONNABORTED, errno.ECONNRESET)
+            or getattr(exc, "winerror", None) in (10053, 10054))
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "STRRAG"
+
+    def _length(self):
+        value = self.headers.get("Content-Length", "0").strip()
+        if (not re.fullmatch(r"[0-9]{1,10}", value) or self.headers.get("Transfer-Encoding")
+                or (hasattr(self.headers, "get_all") and len(self.headers.get_all("Content-Length", [])) > 1)):
+            raise _RequestIncomplete("Не удалось определить размер данных. Повторите отправку.")
+        return int(value)
+
+    def _receive(self, n: int, name: str) -> bytes:
+        try:
+            raw = self.rfile.read(n) if n else b""
+        except OSError as exc:
+            if not _client_gone(exc):
+                raise
+            raise _ClientDisconnected from exc
+        if raw is None or len(raw) != n:
+            detail = {"source_page": "Чтение PDF прервано.", "corr_attachment": "Загрузка приложения прервана.",
+                      "corr_compare": "Загрузка DOCX прервана."}
+            message = detail.get(name, "Передача данных прервана.")
+            raise _RequestIncomplete(message + (" Выберите сохранённый файл ещё раз." if name in ROUTES_RAW
+                                               else " Изменения не записаны. Повторите сохранение."))
+        return raw
 
     def log_message(self, fmt, *args):   # тихий лог в консоль сервера
         sys.stderr.write("[gui] " + fmt % args + "\n")
 
     def _send(self, code: int, ctype: str, data: bytes):
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+        # Карточка уже могла сохраниться. При перезагрузке страницы нет получателя
+        # для повторного ответа. Не скрываем ошибки чтения файлов или самого обработчика.
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError as exc:
+            if not _client_gone(exc):
+                raise
+            self.close_connection = True
+            self.log_message("Окно закрыло соединение при получении ответа HTTP %s", code)
 
     def _json(self, obj, code=200):
         self._send(code, "application/json; charset=utf-8",
@@ -3298,7 +3343,7 @@ class Handler(BaseHTTPRequestHandler):
                 ctype, data = ROUTES_BIN[name](q, None)
                 return self._send(200, ctype, data)
             if name in ROUTES_RAW:
-                n = int(self.headers.get("Content-Length") or 0)
+                n = self._length()
                 if name == "corr_compare":
                     from pmoos.output.returned_docx import check_size
                     check_size(n)
@@ -3310,21 +3355,15 @@ class Handler(BaseHTTPRequestHandler):
                     check_size(n)
                 if n > 3_000_000_000:
                     raise ValueError("файл слишком большой")
-                raw = self.rfile.read(n) if n else b""
-                if name == "source_page" and len(raw) != n:
-                    raise ValueError("Чтение PDF прервано. Выберите сохранённый файл ещё раз.")
-                if name == "corr_attachment" and len(raw) != n:
-                    raise ValueError("Загрузка приложения прервана. Выберите сохранённый файл ещё раз.")
-                if name == "corr_compare" and len(raw) != n:
-                    raise ValueError("Загрузка DOCX прервана. Выберите сохранённый файл ещё раз.")
+                raw = self._receive(n, name)
                 res = ROUTES_RAW[name](q, raw)
                 _log_api_ok(name, q, None, res)
                 return self._json(res)
             if name in ROUTES_JSON:
                 body = {}
                 if method == "POST":
-                    n = int(self.headers.get("Content-Length") or 0)
-                    raw = self.rfile.read(n) if n else b"{}"
+                    n = self._length()
+                    raw = self._receive(n, name) or b"{}"
                     try:
                         body = json.loads(raw)
                     except UnicodeDecodeError:
@@ -3342,6 +3381,13 @@ class Handler(BaseHTTPRequestHandler):
                 _log_api_ok(name, q, body, res)
                 return self._json(res)
             return self._json({"error": f"нет эндпоинта {name}"}, 404)
+        except _ClientDisconnected:
+            self.close_connection = True
+            self.log_message("Окно закрыло соединение до конца запроса. Действие отменено.")
+            return
+        except _RequestIncomplete as err:
+            self.close_connection = True
+            return self._json({"error": str(err)}, 400)
         except Exception as e:  # noqa: BLE001 — ошибка уходит в интерфейс
             _log_api_error(name, q, body, e)        # v0.63, D-08: и в журнал программы (раньше — только на страницу)
             return self._json({"error": _err_text(e)}, 500)

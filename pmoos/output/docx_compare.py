@@ -25,7 +25,8 @@ _UNSAFE = {_W + s for s in (
     "moveToRangeStart", "moveToRangeEnd", "rPrChange", "pPrChange", "tcPrChange", "trPrChange",
     "cellIns", "cellDel", "cellMerge", "fldSimple", "fldChar", "instrText", "delInstrText",
     "sdt", "sym", "object", "subDoc", "softHyphen",
-)} | {_MC + "AlternateContent"}
+)} | {_MC + "AlternateContent", "{http://schemas.openxmlformats.org/officeDocument/2006/math}oMath",
+      "{http://schemas.openxmlformats.org/officeDocument/2006/math}oMathPara"}
 _SPECIAL = {_W + "tab": "\t", _W + "br": "\n", _W + "cr": "\n", _W + "noBreakHyphen": "\u2011"}
 _TAGS = tuple(set(_SHAPE) | _HIDDEN | _STYLES | _UNSAFE | set(_SPECIAL) | {_T, _W + "altChunk"})
 _TITLE = re.compile(r"^\s*(?:том\s*№?\s*\d|(?:наименование\s+)?объект(?:а)?\s*[:«])", re.I)
@@ -39,6 +40,8 @@ class _Block:
     unsafe: bool = False
     para_id: str | None = None
     cells: tuple[tuple[int, int, int], ...] = ()
+    soft: int = 0
+    soft_runs: tuple = ()
 
 
 @dataclass(slots=True)
@@ -66,6 +69,20 @@ def _xml(package: ZipFile, name: str, limit: int):
     return tree.getroot()
 
 
+_VISIBILITY = _HIDDEN | {_W + "color", _W + "w"}
+
+
+def _obscures(node) -> bool:
+    val = node.get(_VAL, "")
+    if node.tag in _HIDDEN:
+        return _enabled(node)
+    if node.tag == _W + "color":
+        return val.upper() == "FFFFFF"
+    if node.tag == _W + "w":
+        return not val.isdecimal() or len(val) > 3 or int(val) < 20
+    return False
+
+
 def _hidden_styles(package: ZipFile) -> tuple[set[str], bool]:
     """Учитываем невидимый текст, заданный в том числе через базовый стиль."""
     if "word/styles.xml" not in package.namelist():
@@ -78,7 +95,7 @@ def _hidden_styles(package: ZipFile) -> tuple[set[str], bool]:
         name = style.get(_W + "styleId", "")
         if style.get(_W + "default") in ("1", "true", "on"):
             defaults.add(name)
-        if any(_enabled(node) for node in style.iter(*_HIDDEN)):
+        if any(_obscures(node) for node in style.iter(*_VISIBILITY)):
             hidden.add(name)
         base = style.find(_W + "basedOn")
         if base is not None:
@@ -89,7 +106,59 @@ def _hidden_styles(package: ZipFile) -> tuple[set[str], bool]:
             break
         hidden.update(new)
     props = root.find(_W + "docDefaults")
-    return hidden, bool(defaults & hidden) or (props is not None and any(_enabled(n) for n in props.iter(*_HIDDEN)))
+    return hidden, bool(defaults & hidden) or (props is not None and any(_obscures(n) for n in props.iter(*_VISIBILITY)))
+
+
+def _soft_word(node) -> bool:
+    """Узкий случай OCR — мягкий перенос внутри одного слова и одного фрагмента."""
+    prev, nxt = node.getprevious(), node.getnext()
+    return (not len(node) and not node.attrib and not node.text
+            and node.getparent().tag == _W + "r" and node.getparent().getparent().tag == _P
+            and prev is not None and prev.tag == _T and nxt is not None and nxt.tag == _T
+            and bool(prev.text) and prev.text[-1].isalpha()
+            and bool(nxt.text) and nxt.text[0].isalpha())
+
+
+def soft_prefix_unchanged(offset: int, before: str, after: str) -> bool:
+    """Перенос и всё до конца разделённого слова должны остаться перед правкой."""
+    if offset <= 0 or offset >= len(before):
+        return False
+    start = end = offset
+    while start and before[start - 1].isalpha():
+        start -= 1
+    if start and not before[start - 1].isspace():
+        return False
+    while end < len(before) and before[end].isalpha():
+        end += 1
+    return end < len(before) and before[end].isspace() and after.startswith(before[:end + 1])
+
+
+def _soft_runs(para):
+    """Границы фрагментов, пробелы и свойства печати вокруг ручной правки."""
+    allowed = {_W + tag for tag in ("r", "pPr", "bookmarkStart", "bookmarkEnd")}
+    if any(n.tag not in allowed for n in para):
+        return ()
+    result = []
+    for run in para.findall(_W + "r"):
+        if any(n.tag not in (_T, _W + "softHyphen", _W + "rPr") for n in run):
+            return ()
+        props = tuple(etree.tostring(n, with_tail=False)
+                      for rpr in run.findall(_W + "rPr") for n in rpr
+                      if n.tag != _W + "highlight" or n.get(_VAL) != "yellow")
+        for t in run.findall(_T):
+            result.append((props, t.get("{http://www.w3.org/XML/1998/namespace}space"), t.text or ""))
+    return tuple(result)
+
+
+def _same_soft_runs(a, b) -> bool:
+    if not a or len(a) != len(b):
+        return False
+    changed = 0
+    for old, new in zip(a, b):
+        if old[:2] != new[:2]:
+            return False
+        changed += old[2] != new[2]
+    return changed <= 1
 
 
 def _read(path: Path, *, reference_count: int | None = None,
@@ -132,7 +201,7 @@ def _read(path: Path, *, reference_count: int | None = None,
     tables = []
     boxes = []
     table_no = box_no = body_no = unsafe_depth = field_depth = move_depth = 0
-    tags = _TAGS + (_W + "color",) if for_reference else _TAGS
+    tags = _TAGS + (_W + "color", _W + "w")
     for event, node in etree.iterwalk(body, events=("start", "end"), tag=tags):
         tag = node.tag
         start = event == "start"
@@ -163,6 +232,9 @@ def _read(path: Path, *, reference_count: int | None = None,
             else:
                 block, pieces = paragraphs.pop()
                 block.text = "".join(pieces)
+                if block.soft and not block.unsafe:
+                    block.soft_runs = _soft_runs(node)
+                    block.unsafe = not block.soft_runs
         elif tag == _TABLE:
             if start:
                 table_no += 1
@@ -185,6 +257,13 @@ def _read(path: Path, *, reference_count: int | None = None,
                 boxes.append([box_no, 0])
             else:
                 boxes.pop()
+        elif tag == _W+"softHyphen" and paragraphs and not for_reference and _soft_word(node):
+            if start:
+                current, pieces = paragraphs[-1]
+                if current.soft:
+                    current.unsafe = True
+                else:
+                    current.soft = sum(map(len, pieces))
         elif tag in _UNSAFE:
             unsafe_depth += 1 if start else -1
             if start:
@@ -205,13 +284,11 @@ def _read(path: Path, *, reference_count: int | None = None,
             continue
         elif tag == _T and paragraphs:
             paragraphs[-1][1].append(node.text or "")
-        elif tag == _W + "color" and paragraphs and node.get(_VAL, "").upper() == "FFFFFF":
-            paragraphs[-1][0].unsafe = True
         elif tag in _SPECIAL and paragraphs and node.getparent().tag == _W + "r":
             paragraphs[-1][1].append(_SPECIAL[tag])
         elif tag == _W + "altChunk":
             raise ValueError("Сверка DOCX со вставленным внешним документом не поддерживается.")
-        elif ((tag in _HIDDEN and _enabled(node)) or (tag in _STYLES and node.get(_VAL) in hidden)
+        elif ((tag in _VISIBILITY and _obscures(node)) or (tag in _STYLES and node.get(_VAL) in hidden)
               or (tag in (_W + "vMerge", _W + "hMerge") and node.get(_VAL) != "restart")):
             if tag == _W + "tblStyle" and tables:
                 tables[-1].hidden = True
@@ -266,7 +343,7 @@ def _check_contexts(before, after, changes, owners, old_counts):
     подписи строки или неразобранное изменение лишают соседние ячейки опоры.
     """
     exact = {i for i, result in owners.items() if result["match"]}
-    uncertain = (changes - exact) | {i for i, (a, b) in enumerate(zip(before, after)) if a.unsafe != b.unsafe}
+    uncertain = (changes - exact) | {i for i, (a, b) in enumerate(zip(before, after)) if a.unsafe != b.unsafe or a.soft != b.soft}
     uncertain_tables = {t for i in uncertain for t, _, _ in before[i].cells}
     changed_headers = {t for i in exact for t, r, _ in before[i].cells if r == 1}
     changed_labels = {(t, r) for i in exact for t, r, c in before[i].cells if c == 1}
@@ -275,13 +352,13 @@ def _check_contexts(before, after, changes, owners, old_counts):
         if any(t in uncertain_tables or (r != 1 and t in changed_headers)
                or (c != 1 and (t, r) in changed_labels) for t, r, c in block.cells):
             owners[i].update(match=False, reason="Изменились подписи или другие ячейки таблицы. Сверьте строку и графу.")
-        elif old_counts[block.text] > 1:
+        elif block.soft or old_counts[block.text] > 1:
             for step in (-1, 1):
                 j = i + step
                 while 0 <= j < len(before) and not before[j].text.strip() and j not in uncertain:
                     j += step
                 if j in uncertain:
-                    owners[i].update(match=False, reason="Изменилось окружение повторяющегося абзаца. Сверьте место.")
+                    owners[i].update(match=False, reason="Изменилось окружение абзаца. Сверьте место.")
                     break
     # В конверсии PDF число и идентификатор его строки могут быть разделены
     # десятками абзацев. Учитываем и изменения, отклонённые на предыдущем шаге.
@@ -364,7 +441,9 @@ def compare_docx(original: Path, returned: Path, rows: list[dict]) -> dict:
             result["reason"] = owners[i]["reason"]
             continue
         owners[i] = result
-        if a.unsafe or b.unsafe:
+        if (a.unsafe or b.unsafe or a.soft != b.soft
+                or a.soft and ("_target_index" not in row or not soft_prefix_unchanged(a.soft, a.text, b.text)
+                               or not _same_soft_runs(a.soft_runs, b.soft_runs))):
             result["reason"] = "В этом месте есть скрытый текст, поле, исправления Word или сложная разметка."
         elif i not in changes:
             result["reason"] = "В выбранном месте текст не изменился."
