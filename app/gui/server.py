@@ -923,7 +923,8 @@ def api_answers(q, body):
         try:
             recovery = overview(q["project"], stored)
         except (OSError, ValueError):
-            recovery = {"warning": "Аварийная копия недоступна. Сохраняйте правки кнопкой."}
+            recovery = {"warning": "Аварийная копия недоступна. Скопируйте ввод отдельно. "
+                                   "До проверки объекта история запроса и запись его изменений могут быть недоступны."}
     # v0.59c (ревизия R, apply): тексты томов для заглушек карточки — один раз на запрос и только если есть ответы без
     # списка перепроверки (у перепроверенных сущности берутся из unsupported_entities_shall)
     texts = _card_texts(q["project"]) if any("unsupported_entities_shall" not in a for a in answers) else None
@@ -1934,6 +1935,24 @@ def api_source_page(q, raw):
         _citation_card(q)
         source_lookup.recheck(q, ordinal)
     return result
+
+
+def api_answer_requests(q, body):
+    """История одного поля текущей карточки. Изменения идут через штатный редактор."""
+    from pmoos.paths import existing_project_only
+    from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, answer_write_lock, load_answers
+    from pmoos.pipeline.input_recovery import verify_editor
+    from pmoos.pipeline.request_history import preview
+    required = {"project", "number", "revision", "scope", "sheet"}
+    if (not isinstance(body, dict) or set(body) not in (required, required | {"selected"})
+            or not all(isinstance(v, str) and v.strip() for v in body.values())):
+        raise ValueError("Откройте карточку и выберите сохранённый запрос.")
+    project = body["project"]
+    with _ANSWERS_LOCK, existing_project_only(), answer_write_lock(project):
+        data = load_answers(project)
+        verify_editor(project, data, body)
+        raw = _verify_card(body, data, body["number"])
+        return preview(project, data, raw, body.get("selected"))
 
 
 def api_answer_archive(q, body):
@@ -3349,6 +3368,7 @@ def api_correction_page(q, body):
 ROUTES_BIN = {"scan": api_scan, "page_scan": api_page_scan, "correction_page": api_correction_page}
 ROUTES_JSON["answer_edit"] = api_answer_edit
 ROUTES_JSON["answer_archive"] = api_answer_archive
+ROUTES_JSON["answer_requests"] = api_answer_requests
 ROUTES_JSON["destination"] = api_destination
 ROUTES_JSON["source_review"] = api_source_review
 ROUTES_RAW["source_page"] = api_source_page

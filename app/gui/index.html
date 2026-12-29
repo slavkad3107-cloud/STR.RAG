@@ -488,6 +488,12 @@ dialog.remReview{color:#193545;border:1px solid var(--line);border-radius:14px;w
 .askRow .msg,.askRow .warn{margin:5px 0 0 24px}.askRow button{margin:5px 0 0 24px}
 .remReview .askRow:has(:checked){background:#e6f4f3}
 @media(max-height:610px){.remReview[open]{display:block}.remReview .remRows{max-height:50vh}}
+#requestVersions{width:100%;margin-top:5px;font:inherit;color:inherit;padding:7px 10px;background:white;border:1px solid #aebfc9;border-radius:6px}
+#requestHistory{margin:4px 0 8px}
+.requestPair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.requestPair pre{font:inherit;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;min-height:6em;padding:12px;margin:6px 0;border:1px solid var(--line);border-radius:8px;background:#f8fafb}
+.requestPair pre:empty::before{content:"Пустое поле";color:var(--mut);font-style:italic}
+@media(max-width:680px){.requestPair{grid-template-columns:minmax(0,1fr)}}
 dialog.oldAnswers{width:min(1140px,96vw);height:90vh}
 .oldAnswers .remTop .row{justify-content:space-between;margin:5px 0}
 .oldPane{display:grid;grid-template-columns:220px minmax(0,1fr);flex:1;min-height:0;border-top:1px solid var(--line)}
@@ -1946,6 +1952,132 @@ function inputFields(a,submitted) {
   }
   return x;
 }
+function showRequestHistory(a){
+  const session=window._inputSession,input=$("edMiss"),epoch=window._ansEpoch;
+  if(!session&&window._inputMeta?.warning)return toast(window._inputMeta.warning,true);
+  if(!answerCurrent(a)||window._answerPosting||a._uncertain||!session||session.a!==a||
+     session.revision!==a.revision||!input||!session.sheet)
+    return toast("Дождитесь сохранения или откройте карточку заново.",true);
+  const original=input.value,version=session.v,detail=JSON.stringify(readAnswerFields(a));
+  const pending=original!==window._ansBase?.missing_data;
+  const args={project:P,number:String(a.number),scope:session.scope,sheet:session.sheet,revision:a.revision};
+  const dlg=document.createElement("dialog");
+  dlg.className="remReview";dlg.id="requestHistoryDialog";dlg.dataset.sourceReview="";
+  dlg.setAttribute("aria-labelledby","requestHeading");
+  dlg.innerHTML=`<div class="remTop">
+    <h2 id="requestHeading">История запроса · №${esc(String(a.number))}</h2>
+    <div class="mut">В списке указано время замены запроса. Текст мог ввести специалист или предложить программа.</div>
+    <label for="requestVersions">Предыдущая редакция</label>
+    <select id="requestVersions" disabled></select></div>
+    <div class="remRows"><div class="requestPair">
+      <div><b>Сейчас в редакторе</b><pre id="requestNow"></pre></div>
+      <div><b>Ранее в карточке</b><pre id="requestThen"></pre></div>
+    </div><p class="mut" id="requestHint"></p></div>
+    <div class="remFoot"><div id="requestStatus" role="status" aria-live="polite"></div>
+      <div class="row"><button id="requestRestore" type="button" class="act" disabled>Вернуть в черновик</button>
+      <button id="requestClose" type="button" class="sec" autofocus>Закрыть</button></div></div>`;
+  document.body.appendChild(dlg);
+  const el=id=>dlg.querySelector("#"+id);
+  const list=el("requestVersions"),restore=el("requestRestore"),status=el("requestStatus");
+  const now=el("requestNow"),then=el("requestThen"),hint=el("requestHint");
+  const stale="Карточка, источник или ввод изменились. Закройте окно и откройте историю заново.";
+  const valid=()=>dlg.open&&P===args.project&&window._ansEpoch===epoch&&session===window._inputSession&&
+    session.revision===args.revision&&version===session.v&&!window._answerPosting&&!a._uncertain&&
+    input===$("edMiss")&&!input.disabled&&!input.readOnly&&input.value===original&&answerCurrent(a)&&
+    JSON.stringify(readAnswerFields(a))===detail;
+  const normalize=v=>v.replace(/\r\n?/g,"\n").trim();
+  const equal=(x,y)=>normalize(x).split("\n").map(v=>v.trim().replace(/\s+/g," ")).join("\n")===
+    normalize(y).split("\n").map(v=>v.trim().replace(/\s+/g," ")).join("\n");
+  function compare(left,right){
+    const l=left.split("\n"),r=right.split("\n");
+    let start=0,end=0;
+    while(start<Math.min(l.length,r.length)&&l[start]===r[start])start++;
+    while(end<Math.min(l.length,r.length)-start&&l[l.length-1-end]===r[r.length-1-end])end++;
+    for(const [box,lines] of [[now,l],[then,r]]){
+      const cut=lines.length-end;
+      box.textContent=lines.slice(0,start).join("\n");
+      if(start&&start<lines.length)box.append("\n");
+      if(cut>start){
+        const mark=document.createElement("mark");
+        if(box===then)mark.className="added";
+        mark.textContent=lines.slice(start,cut).join("\n")+(end?"\n":"");
+        box.append(mark);
+      }
+      if(end)box.append(lines.slice(cut).join("\n"));
+    }
+    return start+1;
+  }
+  dlg.onclose=()=>dlg.remove();
+  el("requestClose").onclick=()=>dlg.close();
+  dlg.showModal();
+  now.textContent=original;
+  let chosen=null,busy=false;
+  async function load(id){
+    if(busy||!valid())return;
+    busy=true;restore.disabled=list.disabled=true;
+    restore.textContent="Вернуть в черновик";
+    chosen=null;hint.textContent=then.textContent="";
+    status.textContent="Проверяем историю запроса…";
+    try{
+      const data=await api("answer_requests",id?{...args,selected:id}:args);
+      if(!valid()||(id&&list.value!==id))throw new Error(stale);
+      list.replaceChildren();
+      for(const [i,row] of data.items.entries()){
+        const date=new Date(row.at).toLocaleString("ru-RU");
+        list.add(new Option((data.items.length-i)+" · "+date+(i===0?" · последняя замена":""),row.id));
+      }
+      if(!data.selected){
+        list.add(new Option("Нет записей",""));
+        status.textContent="Для этой карточки и редакции ведомости пока нет предыдущих запросов. История ведётся с версии 0.173 при сохранении изменений.";
+        return;
+      }
+      const selected=data.selected;
+      list.value=selected.id;
+      if(!list.value||(id&&id!==selected.id)||typeof selected.text!=="string")throw new Error(stale);
+      chosen=selected;
+      const text=normalize(chosen.text),line=compare(original,text);
+      const same=equal(original,text);
+      hint.textContent=(same?"":("Первое отличие в строке "+line+". Сверьте выделенный фрагмент. "))+
+        (chosen.structured?"Старый список переносится в виде текста. ":"")+
+        (text?"":"В этой редакции поле было пустым.");
+      list.disabled=data.items.length<2;
+      if(pending||normalize(data.current)!==normalize(original)){
+        status.textContent="В поле есть несохранённый ввод. Для возврата сначала сохраните его или отмените ввод.";
+      }else if(same){
+        status.textContent="Запрос совпадает с текущим с учётом переносов строк.";
+      }else{
+        status.textContent="Изменится только поле «Не хватает данных». Проверьте текст и сохраните правку отдельно.";
+        restore.textContent=text?"Вернуть в черновик":"Очистить поле в черновике";
+        restore.disabled=false;
+      }
+    }catch(e){if(dlg.open)status.textContent=e.message;}
+    finally{busy=false;}
+  }
+  list.onchange=()=>load(list.value);
+  restore.onclick=async()=>{
+    if(!chosen||busy||restore.disabled||pending)return;
+    const id=chosen.id,text=normalize(chosen.text);
+    restore.disabled=true;
+    if(!valid()||id!==list.value||then.textContent!==text||now.textContent!==original){status.textContent=stale;return;}
+    if(!confirm((text?"Вернуть выбранный запрос":"Вернуть пустое поле")+" в черновик №"+args.number+"? Другие поля останутся без изменений.")){
+      restore.disabled=false;return;
+    }
+    busy=list.disabled=true;
+    status.textContent="Повторно сверяем карточку и выбранную запись…";
+    try{
+      const data=await api("answer_requests",{...args,selected:id});
+      if(!valid()||list.value!==id||data.selected?.id!==id||data.selected.text!==chosen.text||
+          normalize(data.current)!==normalize(original)||then.textContent!==text||now.textContent!==original)
+        throw new Error(stale);
+      input.value=text;
+      input.dispatchEvent(new Event("input",{bubbles:true}));
+      dlg.close();input.focus();
+      toast("Запрос возвращён в черновик. Проверьте текст и нажмите «Сохранить правку».");
+    }catch(e){if(dlg.open)status.textContent="Запрос не перенесён. "+e.message;}
+  };
+  load();
+}
+
 function beginInput(a,revision=a.revision) {
   const meta=window._inputMeta;
   window._inputSession=null;
@@ -6283,6 +6415,7 @@ function showAns(i) {
     <label>ПРИЛОЖИТЬ (по одному документу в строке${byLine?"":" или через «;»"}): ${ta("edAtt",labels.join("\n"),2)}</label>
     ${multiline?'<div class="mut">В названии документа \\n означает перенос, \\\\ означает один обратный слеш.</div>':""}<label for="edMiss">НЕ ХВАТАЕТ ДАННЫХ</label>
     <div class="mut" id="requestHelp">Каждый запрос пишите с новой строки. Укажите документ, раздел и нужные сведения.</div>${ta("edMiss",a.missing_data,5)}
+    <button id="requestHistory" class="sec" type="button" aria-haspopup="dialog">История запроса</button>
     ${a.pending_reason?`<div class="nextAction" role="status"><b>${a.pending_reason.startsWith("получить недостающие данные:")?"До согласования получите недостающие данные.":"До согласования нужно "+esc(a.pending_reason.replace(/[.…]+$/,""))+"."}</b>
       ${META.review_project ? "Запишите, чего не хватает, и сохраните правку. Дополнительные документы можно загрузить в рабочей сборке." : "Сохраните изменения. Если нужны документы, добавьте их к этому номеру на вкладке «Загрузка» и повторите поиск."}
       После сверки с источником обновите ответ и перечень недостающих данных.</div>`:""}
@@ -6299,6 +6432,7 @@ function showAns(i) {
   }
   window._ansBase = readAnswerFields(a);
   beginInput(a);
+  if($("requestHistory"))$("requestHistory").onclick=()=>showRequestHistory(a);
   if($("routeOpen"))$("routeOpen").onclick=()=>chooseVolumes(a);
   if(a.volume_problem&&$("reviewVolumes"))$("reviewVolumes").onclick=()=>chooseVolumes(a);
   if(a.wash_request&&$("washOpen"))$("washOpen").onclick=()=>inspectWash(a);
@@ -6485,6 +6619,10 @@ async function saveAnsEdit() {
       throw e;
     }finally{window._answerPosting=false;}
     if (!answerCurrent(a,true)) return;
+    const w = (r && r.warnings) || [];
+    window._saveWarn = window._saveWarn || {};
+    window._saveWarn[String(a.number)] = w;
+    if(w.length&&$("ansSaveWarn"))$("ansSaveWarn").innerHTML=saveWarnHtml(w);
     // Новая редакция пригодна только для продолжающегося ввода. Прежняя
     // карточка вместе с прежними пометками не может представлять её при принятии.
     a._awaitingDisplay=true;
@@ -6510,9 +6648,6 @@ async function saveAnsEdit() {
       await cleanup;
       if(!answerCurrent(a,true)||answerDirty())return;
     }
-    const w = (r && r.warnings) || [];
-    window._saveWarn = window._saveWarn || {};
-    window._saveWarn[String(a.number)] = w;            // предупреждения — в карточке до следующего сохранения
     if (r.unchanged) toast(w[0] || "Нет изменений. Решение осталось прежним.", w.length > 0);
     else if (r.status==="draft") toast("Сохранён черновик. Проверьте ответ и размещение правки, затем примите ответ отдельно.", true);
     else toast(w.length ? `Правка сохранена. ${w[0]}${w.length > 1 ? ` (+${w.length - 1})` : ""}` : "Правка сохранена.", w.length > 0);

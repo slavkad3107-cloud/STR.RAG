@@ -3038,6 +3038,8 @@ def _merge_batch(project, remarks, by_num, cfg, object_type, *, partial, remarks
     }
     if archived:
         out["superseded_answers"] = archived
+    if "request_history" in previous:
+        out["request_history"] = previous["request_history"]
     if remarks_file:
         out["remarks_file"] = remarks_file
     _am: dict[str, int] = {}                    # v0.62, D-16: какие модели фактически ответили (запасные — с пометкой)
@@ -3617,6 +3619,9 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
         if view.get("recovery_note"):
             a["recovery_note"] = view["recovery_note"]
     _before = {k: view.get(k) for k in _EDIT_FIELDS + ("attachments",)}
+    if "missing_data" in fields:
+        from copy import deepcopy
+        request_before = deepcopy(a)
     for k in _EDIT_FIELDS:
         if k in fields:
             a[k] = str(fields.get(k) or "").strip()
@@ -3642,6 +3647,15 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     _changed_f = [k for k in _before if k in fields and not _same(_before[k], a.get(k))]
     layout = [k for k in _EDIT_FIELDS if k in fields and k not in _changed_f
               and _edit_lines(_before[k]) != _edit_lines(a.get(k))]
+    if "missing_data" in fields:
+        if "missing_data" in _changed_f or "missing_data" in layout:
+            from .request_history import remember
+            a["request_revision"] = remember(project, data, request_before)
+        elif "missing_data" in request_before:
+            # Соседняя правка в старой форме не преобразует список запросов в строку.
+            a["missing_data"] = request_before["missing_data"]
+        else:
+            a.pop("missing_data", None)
     if ("edit_was" in fields and not a.get("edit_was") and "edit_was" not in _changed_f
             and (a.get("edit_was_unverified") or a.get("edit_was_candidates"))):
         # Видимое поле уже пусто, но перепроверка могла бы вернуть скрытый старый фрагмент.
@@ -3845,13 +3859,19 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     if before_write is not None:
         before_write()
     _save(project, data)
-    dec = project_paths(project)["decisions"]
-    with dec.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(_audit_entry(data, str(number), a["status"], a["user_answer"]),
-                           ensure_ascii=False) + "\n")
-        for tok, on in (force_changes or {}).items():
-            action = ("отмечено" if on else "снято") + f" «Проверено — внести», том {tok}"
-            f.write(json.dumps(_audit_entry(data, str(number), "force_apply", action), ensure_ascii=False) + "\n")
+    try:
+        dec = project_paths(project)["decisions"]
+        with dec.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(_audit_entry(data, str(number), a["status"], a["user_answer"]),
+                               ensure_ascii=False) + "\n")
+            for tok, on in (force_changes or {}).items():
+                action = ("отмечено" if on else "снято") + f" «Проверено — внести», том {tok}"
+                f.write(json.dumps(_audit_entry(data, str(number), "force_apply", action), ensure_ascii=False) + "\n")
+    except (OSError, ValueError):
+        # Файл ответов уже заменён. Отказ журнала не должен превращать
+        # успешное сохранение в отказ и уничтожать ввод, сделанный за это время.
+        warnings.insert(0, "Карточка сохранена. Запись в журнал решений не подтверждена. "
+                        "Проверьте доступ и свободное место перед согласованием.")
     # предупреждения — в ответе вызова (интерфейс их показывает), в answers.json не сохраняются
     return dict(a, warnings=warnings)
 

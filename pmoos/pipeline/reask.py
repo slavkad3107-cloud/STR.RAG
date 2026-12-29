@@ -399,6 +399,10 @@ def review(project, body):
         # Возврат на один шаг не должен отрезать путь к первому ручному варианту.
         new["reask_from"] = item["before"]["reask_from"]
         new["reask_previous"] = item["before"]["reask_previous"]
+    from ..answer_fields import request_text
+    if B._edit_lines(request_text(active.get("missing_data"))) != B._edit_lines(request_text(new.get("missing_data"))):
+        from .request_history import remember
+        new["request_revision"] = remember(project, data, active)
     if new.get("reask_from"):
         new["reask_stamp"] = _content_stamp(new)
     data.setdefault("superseded_answers", []).append(deepcopy(active))
