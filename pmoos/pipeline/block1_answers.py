@@ -65,7 +65,24 @@ _NUM_UNIT_LINE_RX = re.compile(
     r"[^.;\n]{0,50})", re.I)
 
 
-def _data_sheet(selected, passport_lines: str, limit: int = 25) -> str:
+def _sheet_fragments(frag, fields):
+    """Соседние ячейки отделяем только при собственных числах с единицами."""
+    if fields is None:
+        yield frag
+        return
+    cells = frag.split("|")
+    if not all(_NUM_UNIT_LINE_RX.search(cell) for cell in cells):
+        cells = [frag]
+    for cell in cells:
+        topics = _indicators(cell)
+        for key, pattern in _SHORT_INDICATORS.items():
+            if pattern.search(cell):
+                topics.add(key)
+        if not topics or topics.intersection(fields):
+            yield cell.strip()
+
+
+def _data_sheet(selected, passport_lines: str, limit: int = 25, *, fields=None) -> str:
     """ЛИСТ ИСХОДНЫХ ДАННЫХ (узел 4, Opus): предложения с числом и единицей из фрагментов
     проекта (кроме тома-адресата) с адресом источника — вместо сырых фрагментов как
     единственный разрешённый источник чисел для «стало»."""
@@ -75,12 +92,17 @@ def _data_sheet(selected, passport_lines: str, limit: int = 25) -> str:
         pl = part.address
         src = f"[{n}] [{pl.get('file', '')}, {pl.get('loc', '')}]"
         for m in _NUM_UNIT_LINE_RX.finditer(part.text):
-            frag = source_context.complete_match(part.text, *m.span(1))
-            key = (src, frag.casefold())
-            if len(frag) < 8 or key in seen:
-                continue
-            seen.add(key)
-            lines.append(f"- {frag} {src}")
+            excerpt = source_context.complete_match(part.text, *m.span(1))
+            # Не выделяем посторонний показатель отдельной подсказкой.
+            # Полный исходный фрагмент с адресом остаётся доступен для чтения.
+            for frag in _sheet_fragments(excerpt, fields):
+                key = (src, frag.casefold())
+                if len(frag) < 8 or key in seen:
+                    continue
+                seen.add(key)
+                lines.append(f"- {frag} {src}")
+                if len(lines) >= limit:
+                    break
             if len(lines) >= limit:
                 break
         if len(lines) >= limit:
@@ -95,10 +117,53 @@ def _data_sheet(selected, passport_lines: str, limit: int = 25) -> str:
     return "\n".join(lines)
 
 
-_PASSPORT_TOPIC_RX = re.compile(
-    r"численн|работающ|работник|рабочих|персонал|протяж[её]н|длин\w*\s+(?:трасс|участк|дорог)|"
-    r"продолжительн|срок\w*\s+(?:строит|реконстр|производства)|площад\w*\s+(?:участк|отвод|землеотвод)|"
-    r"пусков\w+\s+комплекс", re.I)
+_SHORT_INDICATORS = {
+    "workers": re.compile(r"\bчисленност\w*[\s|,:—–-]*\d+\s*чел(?:овек\w*)?\b", re.I),
+    "length_route": re.compile(r"\bпротяж[её]нност\w*[\s|,:—–-]*\d+(?:[.,]\d+)?\s*км\b", re.I),
+    "duration": re.compile(r"\bсрок\w*\s+работ[\s|,:—–-]*\d+(?:[.,]\d+)?\s*мес\w*\b", re.I),
+}
+_PASSPORT_TOPICS = {
+    "length_route": re.compile(
+        r"\b(?:протяж[её]нност\w*|длин[аыуеой]+)\s+(?:\w+\s+){0,4}"
+        r"(?:трасс\w*|(?:авто)?дорог\w*|реконструируем\w*\s+участк\w*|участк\w*\s+реконструкц\w*)\b", re.I),
+    "duration": re.compile(
+        r"\b(?:срок\w*|продолжительност\w*)\s+(?:строительств\w*|реконструкц\w*|"
+        r"(?:производства\s+)?строительн\w*\s+работ\w*|производства\s+работ\w*\b(?!\s+(?:техник|машин)))", re.I),
+    "workers": re.compile(
+        r"\bчисленност\w*\s*[,—–:-]?\s*(?:\d+\s*)?чел\b|"
+        r"\bсколько\s+человек\s+(?:буд\w*\s+)?(?:занят\w*|работа\w*)\s+на\s+строительств\w*|"
+        r"\b(?:численност\w*|число|количеств\w*|состав\w*)\s+(?:\w+\s+){0,2}"
+        r"(?:работник\w*|сотрудник\w*|строител(?:ей|и)|персонал\w*|рабочих|работающ\w*)\b"
+        r"(?!\s+(?:сут|дн|час|смен|машин|насос|механизм|единиц|установ|автомобил|двигател|экскаватор|источник|техник|агрегат))", re.I),
+    "area_plot": re.compile(
+        r"\bплощад\w*\s+(?:земельн\w*\s+участк\w*|участк\w*\s+(?:земле)?отвод\w*|"
+        r"(?:полос\w*\s+)?(?:земле)?отвод\w*)\b", re.I),
+}
+_ALL_INDICATORS = re.compile(
+    r"\b(?:технико[- ]экономическ\w+\s+показател\w*|(?:показател|параметр)\w*\s+(?:по\s+)?пусков\w+\s+комплекс\w*)", re.I)
+
+
+def _indicators(text):
+    if _ALL_INDICATORS.search(text):
+        return set(_PASSPORT_TOPICS)
+    return {key for key, pattern in _PASSPORT_TOPICS.items() if pattern.search(text)}
+
+
+def _answer_passport(project, values, fields, targets, oos_map):
+    """Отбираем до форматирования, чтобы не терять адреса и варианты при расхождении."""
+    if not values or not fields:
+        return ""
+    from .volumes import passport_text, pk_of
+    assigned = {token: oos_map[token] for token in targets if token in oos_map}
+    allowed = {pk_of(t, project) for t in assigned} if targets else set(values)
+    chosen = {}
+    for pk, row in values.items():
+        if pk and pk in allowed:
+            if subset := {key: value for key, value in row.items() if key in fields}:
+                chosen[pk] = subset
+    return passport_text(project, assigned or oos_map, values=chosen)
+
+
 _DONE_RX = re.compile(
     r"\b(?:внесен[ыоа]?|уточнен[ыоа]?|пересчитан[ыоа]?|указан[ыоа]?|добавлен[ыоа]?|дополнен[ыоа]?|"
     r"откорректирован[ыоа]?|исправлен[ыоа]?|приведен[ыоа]?|актуализирован[ыоа]?|заменен[ыоа]?|"
@@ -1887,7 +1952,7 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
     # плюс отдельный поиск ПО САМОМУ ТОМУ для дословного «было».
     from .volume_assignment import resolve, ready_file
     from .volumes import (oos_volumes, pk_of, pk_filter,
-                          passport_text, volume_token, looks_like_toc)
+                          passport as project_passport, volume_token, looks_like_toc)
     oos_map = oos_volumes(project, str(cfg.get("target_section", "OOS") or "OOS"))
     oos_files = set(oos_map.values())
     tv_by_idx: dict[int, list[str]] = {}
@@ -1953,7 +2018,7 @@ def collect_context_hits(project: str, cfg: Config, remarks: list, src_codes: li
                 and payload.get("section") == _target):
             item = dict(row[0], payload=dict(payload, _tag="ТОМ-АДРЕСАТ без номера"))
             vol_hits_by_idx.setdefault(k, {})[""] = [item]
-    passport = passport_text(project, oos_map)
+    passport = project_passport(project)
     # ОБЯЗАТЕЛЬНЫЕ ИСТОЧНИКИ ИЗ «ОСНОВАНИЯ» (тестировщик №2, рек. 3): том,
     # названный в замечании («Раздел 3, Том 3.1.2, лист ТКР.АД-ВР19»), ищется
     # прицельно и попадает в контекст с меткой {ОСНОВАНИЕ …}
@@ -2371,7 +2436,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
     mem_k = _num_setting(cfg, "memory.k", 2, int)
     from .answer_task import answer_suffix
     task = answer_suffix(cfg, project)
-    jobs, ctx_sources = [], []
+    jobs, ctx_sources, job_passports = [], [], []
     for r, hits in zip(remarks, hits_per):
         if checked_corpus is not None:
             from ..ingest.supplements import supplement_number
@@ -2404,16 +2469,13 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
             _vb = ("ТОМА-АДРЕСАТЫ ПРАВКИ: " + ", ".join(f"том {t} ({oos_map[t]})" for t in _tv)
                    + (" — правка нужна В КАЖДОМ томе (заполни volume_edits)" if len(_tv) > 1 else "")
                    + "\n")
-        if passport and _PASSPORT_TOPIC_RX.search(r.text or ""):
-            # справка нужна только замечаниям про численность/длину/сроки/площадь и
-            # только по ПК своего тома (тестировщик №4: «6,35 км» разошлось по 16
-            # ответам, в тексте появился несуществующий «Паспорт проекта»)
-            _pl = [ln for ln in passport.splitlines()
-                   if not _tv or any(f"(том {t})" in ln for t in _tv)]
-            if _pl:
-                _vb += ("СЛУЖЕБНАЯ СПРАВКА ПО ПУСКОВЫМ КОМПЛЕКСАМ (значение · источник; в тексте ответа "
-                        "ссылайся на сам источник, слов «паспорт проекта» и «справка» не пиши):\n"
-                        + "\n".join(_pl) + "\n")
+        fields = _indicators(r.text or "")
+        selected_passport = _answer_passport(project, passport, fields, _tv, oos_map)
+        job_passports.append(selected_passport)
+        if selected_passport:
+            _vb += ("СЛУЖЕБНАЯ СПРАВКА ПО ПУСКОВЫМ КОМПЛЕКСАМ (значение · источник; в тексте ответа "
+                    "ссылайся на сам источник, слов «паспорт проекта» и «справка» не пиши):\n"
+                    + selected_passport + "\n")
         _unnum = (vol_hits_by_idx.get(len(jobs)) or {}).get("") or []
         if _unnum:
             old = _unnum[0]
@@ -2424,20 +2486,16 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                     + str((old.get("payload") or {}).get("file") or "") + "\n"
                     + (old.get("text") or "")[:2200] + "\n")
         _cat0 = getattr(r, "category", "") or _classify_remark(r.text)
-        _own_pk = None
-        if len(_tv) == 1:
-            from .volumes import pk_of as _pk_of3
-            _own_pk = _pk_of3(_tv[0], project)
+        own_pks = {pk_of(t, project) for t in _tv} - {None}
         # Не приписываем числа соседнего листа основному. Служебная подсказка
         # использует уже отобранные фрагменты с теми же номерами и границами.
         _hits_sheet = [(card["n"], part) for card, win in zip(srcs, windows)
                        if not card["tag"].startswith(_TAG_VOL)
                        for part in win.parts
-                       if (not _own_pk or pk_of(volume_token(part.address.get("file", "")), project)
-                           in (None, _own_pk))
+                       if (not own_pks or pk_of(volume_token(part.address.get("file", "")), project)
+                           in own_pks | {None})
                        and part.address.get("file", "") not in set(oos_map.values())]
-        _pl_lines = "\n".join(ln for ln in passport.splitlines() if not _own_pk or f"ПК {_own_pk} " in ln) if passport else ""
-        _sheet = _data_sheet(_hits_sheet, _pl_lines)
+        _sheet = _data_sheet(_hits_sheet, selected_passport, fields=fields)
         if _sheet:
             _vb += ("ЛИСТ ИСХОДНЫХ ДАННЫХ (числа для «стало» — ТОЛЬКО отсюда и из фрагментов {ПО ТЕМЕ}, {ОСНОВАНИЕ …} "
                     "и {ПРИЛОЖЕНИЕ …}; числа другого пускового комплекса не брать):\n" + _sheet + "\n")
@@ -2610,7 +2668,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
                               if card["tag"].startswith(_TAG_APP) or (
                                   not card["tag"].startswith(_TAG_VOL)
                                   and part.address.get("file", "") not in _oos_files)) \
-            + "\n" + passport
+            + "\n" + job_passports[idx]
         from .volumes import requisite_pools     # v0.63 (B, п. 3): и база проекта, и том-адресат — свидетели реквизита
         # v0.63, круг 7: сбой защитной проверки при получении ответа — не «чисто» и не потеря всей пачки ответов: ответ
         # помечается «проверка не выполнена» (checks_failed), остальные замечания пачки обрабатываются

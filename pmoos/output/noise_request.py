@@ -65,7 +65,7 @@ def _draft(address, pk, remark, page, report, hints):
         return ""
     for t in tables:
         hits = [h for h in hints.get("tables", []) if h["number"] == t["number"]]
-        if (len(hits) != 1 or hits[0]["repeated"] or hits[0]["page"] != t["start"]
+        if (len(hits) != 1 or hits[0]["repeated"] or hits[0].get("partial_title") or hits[0]["page"] != t["start"]
                 or not (1 <= t["start"] <= page <= t["end"] <= report["pages"])
                 or t["end"] - t["start"] > 1 or t["issues"]
                 or any("повторяется" in w for w in t["warnings"])
@@ -90,6 +90,48 @@ def _busy(project):
     from ..index.indexer import is_running
     from ..pipeline.block1_answers import answers_running
     return is_running(project) or answers_running(project)
+
+
+def verified_subject(project, answer):
+    """Проверить все запрошенные подписи в оригинале перед решением специалиста."""
+    from . import source_page
+    try:
+        body = dict(project=project, number=str(answer["number"]), revision="subject")
+        books = source_books.catalog(body, answer)["books"]
+        selected = [b for b in books if b["target"]]
+        if len(selected) != 1 or selected[0]["copy"] or selected[0].get("relation") != "same":
+            return ""
+        book = selected[0]
+        name, remark = book["file"], answer["remark"]
+        address = _address(remark, name)
+        if not address or volumes(answer) != {address[0]}:
+            return ""
+        wanted = address[-1]
+        current, _, index, _ = source_books._snapshot(body, answer)
+        if not any(b["book"] == book["book"] for b in current):
+            return ""
+        context = issue_sources._index(project, index, set())
+        issue_sources._document(project, name, context)
+
+        def verify(count, data):
+            nav = book_tables.hints(remark, name, context[2][name], count, data)
+            hits = nav.get("tables") or []
+            if (nav.get("table_status") or len(hits) != len(wanted)
+                    or {h["number"] for h in hits} != wanted
+                    or any(h["repeated"] or h.get("partial_title") or not _JOINT.search(h["title"])
+                           or "шум" not in h["title"].lower()
+                           or re.search(r"выброс|рассеив|атмосфер|загрязн|воздух", h["title"], re.I) for h in hits)):
+                return ""
+            pages = ", ".join(str(p) for p in sorted({h["page"] for h in hits}))
+            numbers = ", ".join(h["number"] for h in hits)
+            return f"Том {address[0]}, табл. {numbers} (PDF {pages}). В подписях указан расчёт шума."
+
+        page = source_page.read_page(project, name, book["sha256"], 1, navigation=verify)
+        if page.get("navigation") and source_books._snapshot(body, answer)[0] == current:
+            return page["navigation"]
+    except (ValueError, KeyError, TypeError, OSError, AttributeError):
+        pass
+    return ""
 
 
 def guard(body, answer, name, sha):

@@ -5066,10 +5066,11 @@ def _close_num(a: str, b: str) -> bool:
         return a == b
 
 
-def passport_text(project: str, oos_map: dict[str, str] | None = None, *, for_answer: bool = True) -> str:
+def passport_text(project: str, oos_map: dict[str, str] | None = None, *,
+                  for_answer: bool = True, values: dict | None = None) -> str:
     from ..data import registry as R
     labels = {m["key"]: m["label"] for m in R.INDICATORS}
-    pp = passport(project)
+    pp = passport(project) if values is None else values
     if not pp:
         return ""
     oos_map = oos_map or {}

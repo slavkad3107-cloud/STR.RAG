@@ -139,6 +139,22 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .filters select{padding:7px;font:inherit;border:1px solid var(--line);border-radius:6px}
 .nextAction{border-left:3px solid #d48731;background:#fff5e7;padding:9px 12px;margin:8px 0}
 #toast{pointer-events:none}
+body:not(:has(#tab3.on)) #toast[data-answer-bound]{display:none}
+#missBox{max-width:100%;overflow-x:auto}
+@media(max-width:850px){
+  #missBox table,#missBox tbody,#missBox [data-miss-row]:not([hidden]),#missBox [data-miss-row] td{display:block;width:100%;box-sizing:border-box}
+  #missBox thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  #missBox [data-miss-row]{border:1px solid var(--line);border-radius:8px;margin:10px 0;white-space:normal}
+  #missBox [data-miss-row] td{white-space:normal;overflow-wrap:anywhere;border:0}
+  #missBox [data-miss-row] td:first-child{background:#edf5fa;font-weight:600}
+  #missBox [data-miss-row] td:nth-child(3)::before{content:"Что нужно";display:block;font-weight:600}
+  #missBox [data-miss-row] td:nth-child(5):empty{display:none}
+  #missBox select,#missBox button{max-width:100%;white-space:normal}
+}
+#topicReview{padding:10px 12px;border:1px solid #d5a35b;border-radius:8px;background:#fff9ed;margin:10px 0}
+#topicReview [data-topic-field]{border-top:1px solid #e8d8bc;margin-top:8px;padding-top:7px;overflow-wrap:anywhere}
+#topicReview button{margin-right:6px;max-width:100%;white-space:normal}
+#topicReview .topicQuote{font-weight:600;color:#754616}
 @media(max-width:850px){.steps{grid-template-columns:1fr}.split{flex-direction:column}.split .l,.split .r{width:100%;min-width:0}header #modeTag{margin-left:0}main{padding:8px}}
 .reviewSheet{width:min(1350px,96vw);max-height:92vh;padding:0 20px 20px;border:0;border-radius:12px;color:#183748}
 .reviewSheet::backdrop{background:#102e41aa}
@@ -618,6 +634,7 @@ async function apiRaw(name, q, blob) {   // загрузка файлов сыр
 }
 function toast(t, isErr) {
   const el = $("toast");
+  if(el.dataset)delete el.dataset.answerBound;
   el._forAnswer=null;
   el._warning=!!isErr;
   el.textContent = t;
@@ -1119,7 +1136,7 @@ async function loadMissingDocs() {
       <td class="msg" style="overflow-wrap:anywhere">${it.full_remark&&it.full_remark!==it.remark?
         `<details><summary>${esc(it.remark)}…</summary>${esc(it.full_remark)}</details>`:esc(it.remark)}
         ${it.volume||it.location?`<details><summary>Том и место правки</summary>${esc([it.volume,it.location].filter(Boolean).join(" · "))}</details>`:""}</td>
-      <td class="msg" style="overflow-wrap:anywhere">${describe(it)}</td>
+      <td class="msg" style="overflow-wrap:anywhere">${(it.request_warnings||[]).map(t=>`<div class="warn">До отправки запроса проверьте его тему. ${esc(t)}</div>`).join("")}${describe(it)}</td>
       <td class="msg" style="overflow-wrap:anywhere">${it.loaded.map(esc).join("<br>")}
         <input type="file" data-missn="${esc(it.number)}" multiple hidden>
         <button class="sec nowrap" type="button" data-pick="${i}" ${d.running?"disabled":""}>Загрузить…</button></td>
@@ -1500,8 +1517,10 @@ async function reviewVersions(){
 async function loadVersions() {
   const box = $("verBox");
   if (!box) return;
-  const project=P, epoch=window._ansEpoch, request=box._request={};
-  const current=()=>project===P && epoch===window._ansEpoch && box===$("verBox") && request===box._request;
+  // Сохранение черновика может закончиться уже на вкладке загрузки.
+  // Список редакций принадлежит объекту, а не сеансу редактирования ответа.
+  const project=P, request=box._request={project};
+  const current=()=>project===P && box===$("verBox") && request===box._request;
   if (!P) { box.textContent = "объект не выбран"; return; }
   box.textContent="Обновляю список редакций…";
   if($("verHint"))$("verHint").textContent="Дождитесь обновления списка редакций.";
@@ -2119,6 +2138,8 @@ function clearAnswerPreview() {
   window._placeMissing = {}; window._placeWarn = "";
 }
 function resetAnswerView({projectChanged=false}={}) {
+  const versions=$("verBox");
+  if(versions?._request && (projectChanged || versions._request.project!==P))versions._request=null;
   if(projectChanged)resetUploadView();
   if(window._answerTask?.project!==P)window._answerTask=null;
   if($("toast")?._forAnswer)$("toast").style.opacity=0;
@@ -2431,6 +2452,7 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
       <option value="withoutBasis">Без выбранных источников (${withoutBasis.length})</option>
       <option value="sources">Сверить источники (${d.answers.filter(a=>a.source_issues?.length&&a.status!=="rejected").length})</option>
       <option value="changes">Сверить ответ с правкой (${d.answers.filter(a=>a.change_issues?.length&&a.status!=="rejected").length})</option>
+      <option value="topic">Сверить тему ответа (${d.answers.filter(a=>a.topic_checks?.length&&a.status!=="rejected").length})</option>
       <option value="held">Согласованы с пометками</option><option value="new">Ожидают решения</option>
       <option value="empty">Без ответа или с заглушкой</option><option value="edits">Есть правка тома</option>
     </select><span class="mut" id="ansCount">Всего ${d.answers.length} · с пометками ${d.answers.filter(flagged).length}</span>
@@ -2488,13 +2510,15 @@ function filterAnswers(){
       pending:a.pending_reason&&a.status!=="rejected",
       preview:!!previewCheck(a),
       changes:a.change_issues?.length&&a.status!=="rejected",
+      topic:a.topic_checks?.length&&a.status!=="rejected",
       volumeProblem:!!a.volume_problem&&a.status!=="rejected",
       withoutBasis:a.basis_missing&&a.status!=="rejected",
       sources:a.source_issues?.length&&a.status!=="rejected",
       empty:a.needs_ai||!(a.answer||"").trim(),edits:a.edit_shall||Object.keys(a.volume_edits||{}).length};
     const id=q.match(/^(?:№|#)?\s*(\d{1,3})$/);
     const show=!!cond[f] && (id ? String(a.number)===id[1] :
-      [a.number,a.remark,a.answer,a.missing_data,a.pending_reason,...(a.source_issues||[]),...(a.change_issues||[])].some(x=>String(x??"").toLocaleLowerCase().includes(q)));
+      [a.number,a.remark,a.answer,a.missing_data,a.pending_reason,...(a.source_issues||[]),...(a.change_issues||[]),
+       ...(a.topic_checks||[]).map(h=>h.quote+" "+h.message)].some(x=>String(x??"").toLocaleLowerCase().includes(q)));
     $("ansRow"+i).hidden=!show;
     if(show)count++;
   });
@@ -5421,7 +5445,11 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     if(!input||typeof text!=="string"||!text.trim()||/[\r\n]/.test(text)||!/^[a-f0-9]{64}$/.test(ticket))return;
     const box=document.createElement("section");
     box.className="nextAction noiseDraft";
-    box.innerHTML=`<label><b>Короткий запрос расчётчику</b><textarea id="noiseRequest" rows="9" readonly></textarea></label>
+    const topics=(a.topic_checks||[]).filter(h=>h.kind==="noise");
+    box.innerHTML=`${topics.length?`<div id="noiseTopic" class="warn"><b>На странице — расчёт шума.</b>
+      В сохранённой карточке проверьте ${topics.map(h=>`«${esc(h.label)}» — «${esc(h.quote)}»`).join(", ")}.
+      Перенос запроса не меняет текст ответа.</div>`:""}
+      <label><b>Короткий запрос расчётчику</b><textarea id="noiseRequest" rows="9" readonly></textarea></label>
       <p class="msg">Переносится одна строка в «Не хватает данных». Проверьте и отредактируйте её в ответе перед сохранением.</p>
       <div class="reviewBtns"><button type="button" class="act" id="noiseAppend">Добавить строку</button>
         <select id="noiseReplaceLine" aria-label="Какую строку заменить"><option value="">Выбрать строку для замены</option></select>
@@ -5953,6 +5981,80 @@ async function returnPlacement(a,volume) {
   } catch(e) { if (P===project) err(e); }
   finally {unlock();}
 }
+function topicPanel(a){
+  if(!a.topic_checks?.length||a.status==="rejected")return "";
+  return `<section id="topicReview" aria-label="Сверка темы ответа">
+    <b>Сверьте тему с замечанием</b>
+    <div class="msg">Показаны фрагменты сохранённой версии. После правки сохраните карточку для повторной проверки.</div>
+    ${a.topic_checks.map((h,i)=>`<div data-topic-field="${esc(h.field)}">
+      <button type="button" class="sec" data-topic-go="${i}" title="Перейти к фрагменту">${esc(h.label)} ↗</button>
+      <span class="topicQuote">«${esc(h.quote)}»</span>
+      <div>${esc(h.message)}${h.required?" До согласования исправьте текст.":""}</div></div>`).join("")}
+    <div class="msg" role="status" id="topicStatus"></div>
+  </section>`;
+}
+function revealTopicField(field,start,end){
+  field.setSelectionRange(start,end);
+  if(field.scrollHeight<=field.clientHeight)return;
+  // В Chrome setSelectionRange меняет выделение, но может оставить видимым
+  // начало длинного ответа. Измеряем строку в невидимой копии той же ширины.
+  const style=getComputedStyle(field),mirror=document.createElement("div");
+  mirror.style.cssText="position:fixed;visibility:hidden;left:0;top:0;pointer-events:none;border:0;box-sizing:border-box;white-space:pre-wrap;";
+  for(const key of ["font","lineHeight","letterSpacing","wordSpacing","wordBreak","overflowWrap","padding","tabSize","textIndent"])
+    mirror.style[key]=style[key];
+  mirror.style.width=field.clientWidth+"px";
+  const span=document.createElement("span");
+  span.textContent=field.value.slice(start,end);
+  mirror.append(field.value.slice(0,start),span,field.value.slice(end));
+  document.body.appendChild(mirror);
+  try{
+    const r=span.getBoundingClientRect();
+    field.scrollTop=Math.max(0,r.top-mirror.getBoundingClientRect().top-Math.max(0,(field.clientHeight-r.height)/2));
+  }finally{mirror.remove();}
+}
+function revealTaskQuote(field,start,end){
+  const walk=document.createTreeWalker(field,NodeFilter.SHOW_TEXT),range=document.createRange();
+  let node,count=0;
+  while((node=walk.nextNode())){
+    const after=count+node.length;
+    if(count<=start&&start<after)range.setStart(node,start-count);
+    if(end<=after){
+      range.setEnd(node,end-count);
+      const sel=window.getSelection();
+      sel.removeAllRanges();sel.addRange(range);
+      const rect=range.getBoundingClientRect(),editor=$("ansDetail").parentElement;
+      const view=editor.getBoundingClientRect();
+      editor.scrollTop+=rect.top-view.top-editor.clientHeight/2;
+      return;
+    }
+    count=after;
+  }
+}
+function bindTopics(a){
+  const box=$("topicReview");
+  if(!box)return;
+  box.querySelectorAll("[data-topic-go]").forEach(b=>b.onclick=()=>{
+    if(!answerCurrent(a,true))return;
+    const hit=a.topic_checks[+b.dataset.topicGo],status=$("topicStatus");
+    const id={answer:"edAnswer",missing_data:"edMiss",edit_was:"edWas",edit_shall:"edShall",calc_task:"calcReview"};
+    let dest=$(id[hit.field]);
+    if(hit.volume){
+      const row=[...$("ansDetail").querySelectorAll("[data-vetok]")].find(el=>el.dataset.vetok===hit.volume);
+      dest=row?.querySelector(hit.field==="edit_shall"?"textarea[id^=veShall]":"textarea[id^=veWas]");
+    }
+    if(!dest){status.textContent="Откройте сохранённую редакцию для сверки.";return;}
+    const quote=hit.quote.replace(/\r\n?/g,"\n");
+    const pos=(dest.value??dest.textContent).lastIndexOf(quote);
+    if(pos<0){status.textContent="Фрагмент изменён. Сохраните карточку и проверьте её заново.";return;}
+    status.textContent="";
+    for(let node=dest.parentElement;node;node=node.parentElement)if(node.tagName==="DETAILS")node.open=true;
+    if(hit.field==="calc_task")dest.querySelector("span[hidden] + a")?.click();
+    dest.focus({preventScroll:true});
+    dest.scrollIntoView({block:"center"});
+    if(dest.setSelectionRange)revealTopicField(dest,pos,pos+quote.length);
+    else revealTaskQuote(dest,pos,pos+quote.length);
+  });
+}
 function showAns(i) {
   if (!answerCanLeave() || (window._ansFor && window._ansFor !== P) || !window._ans[i] || !$("ansRow"+i)) return;
   window._ansChoice=(window._ansChoice||0)+1;
@@ -6017,6 +6119,7 @@ function showAns(i) {
       a.edition_blocked || (a.manual_start && !(a.answer||"").trim()) ? "" :
       flagged(a) ? `<div class="nextAction"><b>${a.status==="accepted" ? "Текст принят. Остались вопросы к выпуску." : "Перед согласованием"}</b> Сверьте «${esc(a.review_flags[0])}» с источником. После исправления проверьте размещение правки.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>
+    ${a.topic_checks?.length?topicPanel(a):""}
     ${a.wash_request?`<div class="staffSource"><button class="act" id="washOpen">Сверить осадок от мойки</button>
       Том ${esc(a.wash_request.volume)} · одна установка, число дней, масса и объём
       ${!a.fee_request&&/табл/i.test(a.edit_location||"")?`<div class="warn">В сохранённом месте правки указана таблица. Отдельно сверьте формулу и итоговый абзац об осадке в п. 5.1.</div>`:""}</div>`:""}
@@ -6068,7 +6171,7 @@ function showAns(i) {
     ${checkFailNote(a)}
     ${a.unchecked_reqs ? `<div class="warn">⚠ Реквизиты проверены не полностью: в тексте слишком много номеров и записей — программа сверила с источниками не все. Проверьте по источникам${a.unchecked_shall ? "; «стало» с таким текстом в том вносится только вручную («Проверено — внести» не сработает)" : ""}.</div>` : ""}
     ${Object.keys(a.unsupported_numbers_side||{}).length ? `<div class="warn">⚠ Числа без источника ${a.unsupported_numbers_side.calc_task ? "в задании расчётчику: " + esc(a.unsupported_numbers_side.calc_task.join("; ")) : ""}${a.unsupported_numbers_side.correction ? " в описании правки: " + esc(a.unsupported_numbers_side.correction.join("; ")) : ""} — проверить по тому/изысканиям.</div>` : ""}
-    ${a.calc_task ? `<div class="warn">📐 Задание расчётчику · проверьте исходные данные и расчёт<div class="calcTask">${longText(a.calc_task, 600)}</div></div>` : ""}
+    ${a.calc_task ? `<div class="warn">📐 Задание расчётчику · проверьте исходные данные и расчёт<div class="calcTask" tabindex="-1" id="calcReview">${longText(a.calc_task, 600)}</div></div>` : ""}
     ${(a.calc_numbers||[]).length ? `<div class="warn">⚠ В расчётном ответе ИИ подставил числа без расчёта: ${esc(a.calc_numbers.join("; "))} — правка в том не вносится.</div>` : ""}
     ${a.no_change ? `<div class="warn">⚠ «Стало» совпадает с «было» — менять нечего, проверьте ответ.</div>` : ""}
     ${notReadyWarn(a)}
@@ -6132,6 +6235,7 @@ function showAns(i) {
   if(a.staff_request&&$("staffOpen"))$("staffOpen").onclick=()=>inspectStaff(a);
   // правят верхнее «стало» у ответа с правками по томам — заметное предупреждение сразу (Т9, п. 1)
   $("edShall").addEventListener("input", () => { $("veTopWarn").innerHTML = veTopWarn(a, $("edShall").value); });
+  if(a.topic_checks?.length)bindTopics(a);
   $("ansDetail").querySelectorAll("[data-wascand]").forEach(b => b.onclick = () => {
     $("edWas").value = (quotes[+b.dataset.wascand] || {}).quote || "";
     captureInput(window._inputSession,true);
@@ -6341,6 +6445,7 @@ async function saveAnsEdit() {
     else if (r.status==="draft") toast("Сохранён черновик. Проверьте ответ и размещение правки, затем примите ответ отдельно.", true);
     else toast(w.length ? `Правка сохранена. ${w[0]}${w.length > 1 ? ` (+${w.length - 1})` : ""}` : "Правка сохранена.", w.length > 0);
     $("toast")._forAnswer={project:P,number:a.number};
+    if($("toast").dataset)$("toast").dataset.answerBound="1";
     await renderAnswers(a.number);
   } catch (e) { err(e); } finally { unlock(); }
 }

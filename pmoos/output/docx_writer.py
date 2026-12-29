@@ -8479,7 +8479,7 @@ def _placed_text(e: dict) -> str:
                if e["location"] else ""))
 
 
-def _require_volume_answers(answers: list[dict]) -> None:
+def _require_volume_answers(answers: list[dict], project=None) -> None:
     """Ранние версии могли принять заглушку, сохранив ошибку генерации.
 
     У старых самостоятельных правок тома поля ответа могло не быть.
@@ -8488,6 +8488,9 @@ def _require_volume_answers(answers: list[dict]) -> None:
         if a.get("needs_ai") or a.get("error"):
             raise ValueError(f"№{a.get('number')}. Вместо ответа осталась ошибка подготовки. "
                              "Введите ответ специалиста, проверьте и согласуйте его заново.")
+        from .answer_topic import reason as topic_reason
+        if topic := topic_reason(a, project):
+            raise ValueError(f"№{a.get('number')}. До внесения правки нужно {topic}")
 
 
 def _correction_sources(sources: list) -> list[Path]:
@@ -8518,7 +8521,7 @@ def _preview_plan(project, sources, checked_data):
     data = _load_answers(project) if checked_data is None else checked_data
     answers = [a for a in data.get("answers", [])
                if a.get("status") in ("accepted", "edited")]
-    _require_volume_answers(answers)
+    _require_volume_answers(answers, project)
     _PLAN_PROJECT["all_tv"] = (project, _all_target_tokens(data))   # R-D-07: тома-адресаты всех ответов
     srcs = _correction_sources(sources)
     result = {"volumes": [], "total": 0, "accepted": len(answers),
@@ -8805,7 +8808,7 @@ def write_corrected_volumes(project: str, sources: list, *,
     if verified_answers is not None and verified_answers != revision:
         raise RuntimeError("За время проверки изменились ответы. Повторите запись после проверки.")
     approved = [a for a in data.get("answers", []) if a.get("status") in ("accepted", "edited")]
-    _require_volume_answers(approved)
+    _require_volume_answers(approved, project)
     require_current_sources(project, approved, manual_plan=True)
     # Сервер перепроверяет ответы перед вызовом. За время сборки (на крупных томах — минуты)
     # эксперт может снять подтверждение или исправить текст в другой вкладке.

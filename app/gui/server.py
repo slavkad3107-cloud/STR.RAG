@@ -897,6 +897,7 @@ def api_answer_input(q, body):
 
 
 def api_answers(q, body):
+    from pmoos.output.answer_topic import findings as topic_checks
     from pmoos.pipeline.calc_text import display as calc_display
     from pmoos.pipeline.table_location import other_struct, reason as table_reason
     from pmoos.pipeline.input_recovery import overview
@@ -957,6 +958,7 @@ def api_answers(q, body):
             | {"revision": revision, "needs_ai": bool(a.get("needs_ai")),
                "error": failure_reason(a["error"]) if a.get("error") else "",
                "generation_notice": generation_notice(a),
+               "topic_checks": topic_checks(a),
                "recovery_note": a.get("recovery_note") or "",
                "unsupported_refs": bool(a.get("unsupported_refs")),
                "low_support": bool(a.get("low_support")),
@@ -1083,6 +1085,7 @@ def api_answers(q, body):
 
 def api_missing_docs(q, body):
     """Дозагрузка по ответам, включая текущие предложения и прерванные запросы."""
+    from pmoos.output.answer_topic import findings
     from pmoos.pipeline.table_location import describe, reason as table_reason
     from pmoos.pipeline import block1_answers as B, reask
     from pmoos.pipeline.supplement_index import inventory
@@ -1118,9 +1121,12 @@ def api_missing_docs(q, body):
         files = sorted(loaded.get(n, []))
         remark = a.get("remark") or ""
         table_note = table_reason(p, a) if not selection else ""
+        topic_notes = [item["message"] for item in findings(a)
+                       if item["field"] == "missing_data"] if not selection and miss else []
         loc = mark_text(ru_sections(a.get("edit_location") or ""), a, numbers=False)
         items.append({"number": n, "remark": remark if selection else remark[:160], "status": a.get("status"),
                       "attachments": att, "missing_data": miss, "requires": need, "pending_reason": task,
+                      "request_warnings": topic_notes,
                       "work": work, "attachment_labels": [mark_text(x, a) for x in distinct_needs(att)] if work else att,
                       "full_remark": remark, "volume": oos_volume_label(a),
                       "location": describe(loc, table_note)
@@ -2681,7 +2687,7 @@ def _corr_write_do(q, body):
         from pmoos.output.source_review import require_current_sources
         from pmoos.pipeline.block1_answers import load_answers, reverify_answers_locked
         approved = [a for a in load_answers(p).get("answers", []) if a.get("status") in ("accepted", "edited")]
-        _require_volume_answers(approved)
+        _require_volume_answers(approved, p)
         require_current_sources(p, approved, manual_plan=True)
         source_keys = _source_keys(srcs)
         rv = reverify_answers_locked(p)

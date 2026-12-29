@@ -146,6 +146,9 @@ def issues(a, *, working=False):
                 results.append(reason)
         draft = block._draft_answer(text)
         results.extend(_road_claims(draft, edits, a.get("remark") or ""))
+        from .answer_topic import reason as topic_reason
+        if topic := topic_reason(a):
+            results.append(topic)
         # В ведомость и дозагрузку идёт первое действие. Новая сверка
         # не должна вытеснять задание на уточнение длины участка.
         for token, was, shall in edits:

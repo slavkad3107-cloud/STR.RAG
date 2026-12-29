@@ -185,7 +185,11 @@ def evaluate(data, rep, files, excluded, context, checked_sources, current, avai
         flags.extend(current_issues(a))
         unfinished = table.pending_reason(a)
         if unfinished:
-            flags.append("До согласования нужно " + unfinished + ".")
+            flags.append("До согласования нужно " + unfinished.rstrip(".") + ".")
+        elif n in accepted:
+            from .answer_topic import reason as topic_reason
+            if topic := topic_reason(a, project):
+                flags.append("До согласования нужно " + topic)
         if pending_reason:
             flags.insert(0, pending_reason)
         answer = final_answer_text(a)

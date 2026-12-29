@@ -147,16 +147,24 @@ def _visible(page, numbers):
                 or re.search(r"\.{3}|…|\s\d{1,5}$|[\x00-\x1f\u202a-\u202e\u2066-\u2069]", title)
                 or not clear(below)):
             continue
+        following = i + 2
         if title.endswith("-") and i+2 < len(lines):
             word, next_line, ok = lines[i+2]
             if (ok and re.fullmatch("[а-яё]{2,30}", word) and clear(next_line)
                     and -2 <= next_line["bbox"][1]-below["bbox"][3] <= 12
                     and below["bbox"][0] <= next_line["bbox"][0]+2 <= below["bbox"][2]):
                 title = title[:-1]+word
+                following += 1
         title = re.sub(r"(?<=\s)œ(?=\s|$)", "–", title)
-        yield dict(number=match[1], page=page.number+1, title=title[:140],
-                   box=[x/page.rect.width, y/page.rect.height,
-                        right/page.rect.width, bottom/page.rect.height])
+        hit = dict(number=match[1], page=page.number+1, title=title[:140],
+                   box=[x/page.rect.width, y/page.rect.height, right/page.rect.width, bottom/page.rect.height])
+        # Закладка полезна и при оборванном названии, но по ней нельзя
+        # устанавливать единственную тему таблицы для согласования.
+        extra = lines[following][0] if following < len(lines) else ""
+        if (len(title) > 140 or title.endswith("-") or re.match("[а-яё]", extra)
+                or re.search(r"\b(?:и\b|выброс|рассеив|атмосфер|воздух|загрязн)", extra, re.I)):
+            hit["partial_title"] = True
+        yield hit
 
 
 def hints(remark, name, rows, count, data):
