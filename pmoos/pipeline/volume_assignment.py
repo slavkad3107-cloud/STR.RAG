@@ -73,6 +73,11 @@ class Assignment:
     problem: str = ""
 
 
+def _missing_message(missing):
+    label = "недостающий том" if len(missing) == 1 else "недостающие тома"
+    return f"загрузить и проиндексировать {label} " + ", ".join(missing)
+
+
 def resolve(text, books, project=None, section="OOS"):
     from .volumes import pk_of, _ROMAN
     wanted, refs, excluded = roles(text, books, section)
@@ -81,7 +86,7 @@ def resolve(text, books, project=None, section="OOS"):
     available = [v for v in wanted if v in eligible]
     problem = ""
     if missing:
-        problem = "загрузить и проиндексировать недостающие тома " + ", ".join(missing)
+        problem = _missing_message(missing)
     complexes = list(dict.fromkeys(_ROMAN.get(m[1].upper(), m[1]) for m in _PC.finditer(text or "")))
     if complexes:
         scheme = {v: pk_of(v, project) for v in eligible}
@@ -210,7 +215,7 @@ def availability(project, answers, section=None, *, details=None, working=False)
         if details is not None:
             details[str(a.get("number"))] = missing
         if missing:
-            issues[str(a.get("number"))] = "загрузить и проиндексировать недостающие тома " + ", ".join(missing)
+            issues[str(a.get("number"))] = _missing_message(missing)
         if basis:
             number = str(a.get("number"))
             prefix = issues[number] + ". " if number in issues else ""

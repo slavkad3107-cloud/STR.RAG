@@ -43,7 +43,8 @@ def _storage(root, project):
     return name, meta, db, (_stamp(meta), _stamp(db))
 
 
-def _vectors(root, project, corpus):
+def _read_points(root, project, visit):
+    """Единственное чтение локальной коллекции без создания клиента и записи файлов."""
     name, meta, db, initial = _storage(root, project)
     registered = (recovery._json(meta, {}).get("collections") or {}).get(name)
     if not registered and not initial[1]:
@@ -55,14 +56,11 @@ def _vectors(root, project, corpus):
     size = registered["vectors"]["size"]
     if type(size) is not int or size < 1:
         raise ValueError("Не удалось проверить размерность векторов.")
-    if not corpus:
+    if visit is None:
         return dict(status="partial", note="Есть локальная база, но нет проверенного текста для сравнения.")
     # Обычный клиент открывает коллекцию для записи. Читаем только неизменяемый
     # снимок SQLite, точки разбирает ограниченный загрузчик установленного клиента.
     from qdrant_client.local.persistence import load_point
-    expected = {str(cid): (text, pl) for rows in corpus.values() for cid, text, pl in rows}
-    if len(expected) != sum(map(len, corpus.values())):
-        raise ValueError("В текстовом поиске повторяются номера фрагментов.")
     count = 0
     with closing(sqlite3.connect(db.as_uri()+"?mode=ro&immutable=1", uri=True, timeout=1)) as con:
         con.execute("PRAGMA query_only=ON")
@@ -79,19 +77,76 @@ def _vectors(root, project, corpus):
                     or not all(type(v) in (int, float) and math.isfinite(v) for v in vector)
                     or not any(vector)):
                 raise ValueError("Не удалось подтвердить размерность или состав вектора.")
-            pair = expected.pop(str(point.id), None)
-            pl = point.payload or {}
-            if pair is None or pl.get("text") != pair[0] or any(
-                pl.get(k) != pair[1].get(k)
-                for k in ("project", "file", "section", "loc", "chunk_index", "doc_sha", "raw_sha")
-            ):
-                raise ValueError("Векторная база расходится с текстовым поиском. Проверьте копии обеих редакций.")
+            visit(str(point.id), point.payload or {})
             count += 1
     if _storage(root, project)[-1] != initial:
         raise ValueError(_STALE)
-    if expected:
-        raise ValueError("Векторная база содержит не все фрагменты текстового поиска.")
     return dict(status="match", count=count, note=f"Сверены фрагменты и размерность векторов ({size}).")
+
+
+def _vectors(root, project, corpus):
+    expected = {str(cid): (text, pl) for rows in corpus.values() for cid, text, pl in rows}
+    if len(expected) != sum(map(len, corpus.values())):
+        raise ValueError("В текстовом поиске повторяются номера фрагментов.")
+
+    def compare(cid, pl):
+        pair = expected.pop(cid, None)
+        if pair is None or pl.get("text") != pair[0] or any(
+            pl.get(k) != pair[1].get(k)
+            for k in ("project", "file", "section", "loc", "chunk_index", "doc_sha", "raw_sha")
+        ):
+            raise ValueError("Векторная база расходится с текстовым поиском. Проверьте копии обеих редакций.")
+
+    result = _read_points(root, project, compare if corpus else None)
+    if expected and result["status"] == "match":
+        raise ValueError("Векторная база содержит не все фрагменты текстового поиска.")
+    return result
+
+
+def local_snapshot(root, project, *, required):
+    """После импорта до первого запроса отдельного файла BM25 может ещё не быть."""
+    from ..config import load_config
+    config = load_config()
+    if getattr(config, "unread", ""):
+        raise ValueError("Настройки недоступны. Проверьте режим хранения и повторите проверку.")
+    if config.get("qdrant.mode", "embedded") != "embedded":
+        if not required:
+            return None
+        raise ValueError("Сверьте режим хранения. До первого поиска доступна проверка только локальной базы.")
+    name, meta, db, initial = _storage(root, project)
+    if not required and not initial[1] and name not in (recovery._json(meta, {}).get("collections") or {}):
+        return None
+    result = (name, docs._hash(meta), docs._hash(db))
+    if _storage(root, project)[-1] != initial:
+        raise ValueError(_STALE)
+    return result
+
+
+def local_documents(root, project, files):
+    """Подготовить строки в памяти. Принадлежность каждого фрагмента далее проверяет _document."""
+    corpus, seen = {}, set()
+    indexed = {docs._relative(name): value for name, value in files.items()}
+
+    def collect(cid, pl):
+        name = docs._relative(pl.get("file"))
+        row = indexed.get(name)
+        if (not isinstance(row, dict) or pl.get("project") != project or cid in seen
+                or not docs._sha(pl.get("raw_sha")) or not docs._sha(pl.get("doc_sha"))
+                or docs._sha(pl["raw_sha"]) != docs._sha(row.get("raw_sha"))
+                or docs._sha(pl["doc_sha"]) != docs._sha(row.get("doc_sha"))):
+            raise ValueError("Локальная база относится к другой редакции или объекту. Сверьте комплект документов.")
+        seen.add(cid)
+        corpus.setdefault(name, []).append((cid, pl.get("text"), pl))
+
+    try:
+        result = _read_points(root, project, collect)
+    except Exception as exc:
+        raise ValueError(_safe_message(exc)) from exc
+    if result["status"] != "match" or not corpus:
+        raise ValueError("Не найден полный состав локальной базы. Сверьте папку проекта и завершение индексации.")
+    result["local_text"] = True
+    result["note"] = "Текст прочитан из локальной базы без кэша текстового поиска. " + result["note"]
+    return corpus, result
 
 
 def _safe_message(exc):
@@ -158,7 +213,7 @@ def _inspect(project):
     if not files:
         return dict(status="empty", note="В реестре ещё нет документов. Проверьте, завершена ли индексация.")
     storage = _storage(root, project)[-1]
-    stamp, hashes, originals = recovery._snapshot(root, project, files)
+    stamp, hashes, originals = recovery._snapshot(root, project, files, audit=True)
     if (_read(root / "index_state.json") != index or _read(root / "inventory.json") != inventory
             or _read(root / "versions.json") != versions):
         raise ValueError(_STALE)
@@ -184,13 +239,18 @@ def _inspect(project):
         notices.append("Нет файла content_sigs.json. Используются только отпечатки из реестра и фрагментов.")
     cache = root / "bm25_corpus.pkl"
     corpus = {}
+    local = None
     if hashes[cache.name]:
         try:
             corpus = docs._corpus(cache, hashes[cache.name], check_tokens=True)
         except Exception:
             errors.append("Файл текстового поиска bm25_corpus.pkl повреждён или недоступен.")
     else:
-        errors.append("Нет файла текстового поиска bm25_corpus.pkl. Текстовые фрагменты не сверены.")
+        try:
+            corpus, local = local_documents(root, project, files)
+            notices.append("Отдельный кэш текстового поиска ещё не создан. Проверены фрагменты локальной базы.")
+        except ValueError as exc:
+            errors.append(str(exc))
     context = root, files, corpus, set(), signatures or {}
     ready = {name for name, row in files.items() if row.get("status") == "done"}
     raw_owners = {docs._sha(files[n].get("raw_sha")) for n in ready} - {""}
@@ -275,10 +335,10 @@ def _inspect(project):
         if key and files[key].get("chunks") != old:
             errors.append(f"{key} · В прежнем списке было другое число фрагментов ({old}).")
     try:
-        vectors = _vectors(root, project, corpus)
+        vectors = local or _vectors(root, project, corpus)
     except Exception as exc:
         vectors = dict(status="unverified", note=_safe_message(exc))
-    if (recovery._snapshot(root, project, files)[0] != stamp or _stamp(registry) != initial
+    if (recovery._snapshot(root, project, files, audit=True)[0] != stamp or _stamp(registry) != initial
             or _read(registry) != owners or docs._root(project) != root or _storage(root, project)[-1] != storage):
         raise ValueError(_STALE)
     ok = not errors and bool(ready) and len(ready) == verified and vectors["status"] in ("missing", "match")

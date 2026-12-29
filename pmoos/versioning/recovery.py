@@ -64,9 +64,16 @@ def _original(root, file):
     return path
 
 
-def _snapshot(root, project, names):
+def _snapshot(root, project, names, *, audit=False):
     # Состав подтверждается по байтам. Дата, размер или совпадение имён недостаточны.
     keys = {k: docs._hash(root / k) for k in _CORE}
+    # Диагностика с готовым кэшем проверяет коллекцию отдельно.
+    # При восстановлении фиксируем обе редакции до окончательной записи.
+    missing = not keys["bm25_corpus.pkl"]
+    if missing or not audit:
+        from ..index.index_audit import local_snapshot
+        if local := local_snapshot(root, project, required=missing):
+            keys["local"] = local
     originals = {name: (docs._hash(docs._upload(root, name)), docs._hash(_original(root, name)))
                  for name in names}
     return _digest([project, keys, originals]), keys, originals
@@ -192,8 +199,13 @@ def _assess(project, root):
     index = _json(root / "index_state.json", {})
     files = index.get("files")
     if (index.get("status") != "done" or index.get("error") or index.get("edition_conflict")
+            or index.get("registry_lost") or index.get("state_broken") or index.get("imported_without_base")
+            or isinstance(index.get("zip_registry"), dict)
             or not isinstance(files, dict) or not files or index.get("project") not in (None, "", project)):
         raise ValueError(_BAD)
+    mismatch = index.get("registry_mismatch") or {}
+    if not isinstance(mismatch, dict) or any(mismatch.get(k) for k in ("missing", "extra", "changed")):
+        raise ValueError("Список документов расходится с базой. Откройте «База» и проверьте состав индекса.")
     names = _names(files)
     stamp, keys, originals = _snapshot(root, project, names)
     if _json(root / "index_state.json") != index or _read_registry(root, project) != data:
@@ -203,11 +215,24 @@ def _assess(project, root):
     if inventory.get("project") not in (project, None, ""):
         raise ValueError("Состав документов относится к другому объекту.")
     object_type = index.get("object_type") or inventory.get("object_type") or (data or {}).get("object_type") or ""
-    try:
-        corpus = docs._corpus(root / "bm25_corpus.pkl", keys["bm25_corpus.pkl"])
-    except Exception as exc:
-        raise ValueError("Корпус поиска отсутствует или повреждён. Сверьте резервную копию индекса.") from exc
     valid, errors, notices = [], [], []
+    if keys["bm25_corpus.pkl"]:
+        try:
+            corpus = docs._corpus(root / "bm25_corpus.pkl", keys["bm25_corpus.pkl"], check_tokens=True)
+        except Exception as exc:
+            raise ValueError("Корпус поиска повреждён. Сверьте резервную копию индекса.") from exc
+        if keys.get("local"):
+            from ..index.index_audit import _vectors, _safe_message
+            try:
+                status = _vectors(root, project, corpus)
+            except Exception as exc:
+                raise ValueError(_safe_message(exc)) from exc
+            if status["status"] != "match":
+                raise ValueError("Состав локальной базы не подтверждён. Сверьте комплект проекта.")
+    else:
+        from ..index.index_audit import local_documents
+        corpus, result = local_documents(root, project, files)
+        notices.append(result["note"])
     refs = _references(root)
     registered = (data or {}).get("groups") or {}
     if registered:
@@ -228,6 +253,10 @@ def _assess(project, root):
             rel = docs._relative(name)
             base = rel.rsplit("/", 1)[-1]
             sha = docs._sha(info["raw_sha"])
+            signature = signatures.get(base, {})
+            if not isinstance(signature, dict) or (signature.get("raw_sha") and
+                                                   docs._sha(signature["raw_sha"]) != sha):
+                raise ValueError("Отпечаток исходника в content_sigs.json отличается от реестра.")
             if any(value and value != sha for value in originals[name]):
                 raise ValueError("Сохранённый оригинал изменился после индексации.")
             _, _, text_sha, _ = docs._document(project, rel, context)
@@ -241,7 +270,7 @@ def _assess(project, root):
             detail = str(exc) if isinstance(exc, ValueError) else "Проверьте поля и состояние файла."
             errors.append(f"{name} · {detail}")
     for key, count, label in (("total_chunks", counts, "фрагменты"), ("total_files", len(names), "файлы")):
-        if key in index and index[key] != count:
+        if key in index and (type(index[key]) is not int or index[key] != count):
             errors.append(f"Не совпадает состав базы ({label}). В индексе {index[key]}, при проверке {count}.")
     for key, count in (("done_chunks", counts), ("done_files", len(names))):
         if key in index and index[key] != count:
@@ -330,19 +359,27 @@ def _save(root, project, view, body, busy):
     # При отсутствии прежнего файла зафиксировано именно отсутствие, без вымышленного содержимого.
     (backup / "versions.after.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
     (backup / "review.json").write_text(json.dumps(view, ensure_ascii=False, indent=2), "utf-8")
-    check, fingerprints, _ = _snapshot(root, project, names)
-    if busy():
-        raise ValueError(BUSY)
-    previous = _read_registry(root, project)
-    if (check != view["stamp"] or (previous and previous["groups"])
-            or docs._hash(backup / "versions.before.json") != fingerprints["versions.json"]
-            or _json(backup / "versions.after.json") != data):
-        raise ValueError(STALE)
-    versions._save_versions(path, data)
+
+    def verify(temp):
+        check, fingerprints, _ = _snapshot(root, project, names)
+        if busy() or docs._root(project) != root:
+            raise ValueError(BUSY)
+        if (check != view["stamp"] or docs._hash(backup / "versions.before.json") != fingerprints["versions.json"]
+                or _json(backup / "versions.after.json") != data or _json(backup / "review.json") != view
+                or _json(temp) != data or docs._hash(path) != fingerprints["versions.json"]):
+            raise ValueError(STALE)
+
+    versions._save_versions(path, data, before_replace=verify)
     return dict(ok=True, files=view["files"], groups=len(groups), inactive=inactive, affected=affected, backup=name)
 
 
 def recover(body, busy):
+    from ..paths import existing_project_only
+    with existing_project_only():
+        return _recover(body, busy)
+
+
+def _recover(body, busy):
     project, action = body.get("project"), body.get("action")
     if not _present(project) or action not in ("inspect", "apply"):
         raise ValueError("Выберите объект и действие с реестром.")
@@ -350,6 +387,8 @@ def recover(body, busy):
     if busy():
         raise ValueError(BUSY)
     view = _assess(project, root)
+    if busy() or docs._root(project) != root:
+        raise ValueError(BUSY)
     if action == "inspect":
         return view
     if not view["available"]:

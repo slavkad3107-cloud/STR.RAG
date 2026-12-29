@@ -213,7 +213,7 @@ def _read_versions(path):
     return load(path, None)[0]
 
 
-def _save_versions(path, data):
+def _save_versions(path, data, *, before_replace=None):
     from tempfile import NamedTemporaryFile
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
@@ -229,6 +229,10 @@ def _save_versions(path, data):
         except FileNotFoundError:
             original = None
         for attempt in range(5):
+            if before_replace is not None:
+                # Подготовка файла и ожидание при занятом реестре занимают время.
+                # Перед каждой попыткой заново сверяем проверенную редакцию.
+                before_replace(temp)
             try:
                 temp.replace(path)
                 break

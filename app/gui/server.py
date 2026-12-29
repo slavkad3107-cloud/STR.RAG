@@ -2978,14 +2978,15 @@ def api_versions(q, body):
 
 def api_version_recovery(q, body):
     """Проверка по запросу. Простой просмотр вкладки не восстанавливает реестр."""
-    from pmoos.index.indexer import is_running
-    from pmoos.pipeline.block1_answers import answers_running
     from pmoos.versioning.recovery import recover
     if not isinstance(body, dict) or not isinstance(body.get("project"), str):
         raise ValueError("Выберите объект.")
     project = body["project"]
 
     def busy():
+        # Импорт модуля ответов тоже обращается к каталогу профиля.
+        from pmoos.index.indexer import is_running
+        from pmoos.pipeline.block1_answers import answers_running
         return is_running(project) or answers_running(project) or (_JOBS.get(project) or {}).get("running")
 
     with _single("version_recovery", project, "Идёт проверка реестра этого объекта. Дождитесь окончания."):

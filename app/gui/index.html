@@ -161,6 +161,7 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .versionOption input,.versionReview input[type=checkbox]{accent-color:#147465;width:17px;height:17px;flex-shrink:0}
 .versionOption small,.versionReview .versionFile{display:block;color:#4f6473;overflow-wrap:anywhere}
 .versionReview .versionFile{padding:7px;border-top:1px solid var(--line)}
+.versionReview .versionFile small{display:block;margin-top:3px}
 .versionReview textarea{display:block;font:inherit;width:100%;margin:6px 0 12px;padding:8px;scroll-margin-bottom:125px}
 .versionReview .versionReason{margin-top:14px;padding:12px;background:#f3f7fa;border-radius:8px}
 .versionReview .versionCheck{display:flex;align-items:flex-start;gap:6px;font-weight:500;cursor:pointer}
@@ -1007,7 +1008,7 @@ function renderUpload() {
       генерация используют только её. Список появляется после индексации.</div>
     <div id="verBox" class="msg">…</div>
     <div class="actions"><button type="button" class="sec" id="verReview">Проверить реестр редакций</button>
-      <span class="mut" id="verHint">Сверить состав базы и восстановить пустой реестр.</span></div>
+      <span class="mut" id="verHint">После индексации можно сверить состав базы до первого поиска. Восстановление пустого реестра требует вашего подтверждения.</span></div>
   </div>`;
   const dz = $("drop");
   dz.ondragover = e => { e.preventDefault(); dz.classList.add("hov"); };
@@ -1460,7 +1461,8 @@ async function loadVersions() {
   if(!current())return;
   const multi = (d.groups || []).filter(g => g.multi);
   const single = (d.groups || []).length - multi.length;
-  if($("verHint"))$("verHint").textContent=d.recovered?"Реестр восстановлен · "+d.recovered.slice(0,10):"Проверить состав базы и восстановить пустой реестр.";
+  if($("verHint"))$("verHint").textContent=d.recovered?"Реестр восстановлен · "+d.recovered.slice(0,10):
+    (d.groups||[]).length?"Можно сверить состав базы с выбранными редакциями.":"После индексации можно сверить состав базы до первого поиска. Восстановление пустого реестра требует вашего подтверждения.";
   if (!multi.length) {
     box.textContent = (d.groups || []).length
       ? `Документов с несколькими редакциями нет (томов: ${single}).`
@@ -1597,7 +1599,7 @@ async function verifyIndexCopy(button) {
     const v=report.vectors;
     const verified=report.status==="checked"&&v.status==="match"&&report.originals===report.files&&!report.notices.length;
     const label=verified?"Состав и редакции совпадают":report.status==="checked"?"Сверены текстовые фрагменты":"Нужна ручная сверка";
-    const numbers=[["Оригиналы",report.originals+" из "+report.files],["Текстовый поиск",report.verified+" из "+report.files],
+    const numbers=[["Оригиналы",report.originals+" из "+report.files],[v.local_text?"Текст в базе":"Текстовый поиск",report.verified+" из "+report.files],
       ["Фрагменты",Number(report.chunks).toLocaleString("ru-RU")],["Векторный поиск",v.status==="match"?v.count+" из "+report.chunks:
       v.status==="missing"?"Нет в папке":"Не подтверждён"]];
     const docs=report.rows.length?'<details><summary>Документы · '+report.rows.length+'</summary>'+
@@ -5581,7 +5583,7 @@ async function chooseVolumes(a){
     if(!d.stamp||!Array.isArray(d.items)||!d.items.length)throw new Error("Сверьте индексацию томов и их редакции.");
     const missing=(d.missing||[]).length>0;
     form.innerHTML=`<h3>Какие документы проверить и где внести изменения</h3>
-      ${missing?`<p class="warn">В комплекте недоступны тома ${d.missing.map(esc).join(", ")}. Проверьте раздел, загрузите эти книги и обновите индекс. Сохранённое назначение не изменено.</p>`:
+      ${missing?`<p class="warn">${d.missing.length===1?"В комплекте недоступен том":"В комплекте недоступны тома"} ${d.missing.map(esc).join(", ")}. Проверьте раздел, загрузите ${d.missing.length===1?"эту книгу":"эти книги"} и обновите индекс. Сохранённое назначение не изменено.</p>`:
         d.prior_missing?.length?`<p class="warn">В прежнем назначении были тома ${d.prior_missing.map(esc).join(", ")}. Они недоступны. Загрузите их либо заново укажите, какие тома нужно править, и объясните выбор.</p>`:
         d.conflict?`<p class="warn">Нужно ${esc(d.conflict)}. Выберите тома по подлиннику.</p>`:""}
       <p class="msg">«Сверить» оставляет том без изменений. «Править» включает его и в сверку. Проверьте раздел, номер тома и пусковой комплекс по титульному листу.</p>
@@ -5842,12 +5844,17 @@ function showAns(i) {
   const documents=a.attachments||[];
   const byLine=documents.some(t=>/[;\r\n]/.test(t));
   const multiline=documents.some(t=>/[\r\n]/.test(t));
+  const destinations=a.target_volumes||[];
+  const address=a.volume_problem?"Требуется сверка томов":
+    destinations.length>1?"тома "+destinations.join(", "):
+    destinations.length?"том "+destinations[0]:
+    a.oos_volume?(/^том\s/i.test(a.oos_volume)?a.oos_volume:"том "+a.oos_volume):"";
   const labels=multiline?documents.map(t=>t.replace(/\\/g,"\\\\").replace(/\r\n?|\n/g,"\\n")):documents;
   // Парсер HTML снимает первый перевод строки после <textarea>. Дадим ему служебный.
   const ta = (id, v, rows) => `<textarea id="${id}" rows="${rows}"${id==="edMiss"?' aria-describedby="requestHelp"':""}>\n${esc(v||"")}</textarea>`;
   $("ansDetail").innerHTML = `
     ${previewNotes(check)}
-    <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${(a.target_volumes||[]).length > 1 ? ` <span class="mut">· тома ${esc(a.target_volumes.join(", "))}</span>` : (a.oos_volume ? ` <span class="mut">· ${esc(/^том\s/i.test(a.oos_volume)?a.oos_volume:"том "+a.oos_volume)}</span>` : "")}
+    <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${address?' <span class="mut" title="'+esc(a.oos_volume||address)+'">· '+esc(address)+'</span>':""}
       <span class="badge ${flagCls(a)}">${a.pending_reason&&a.status!=="rejected"?"Ответ не готов":esc(answerStatusName(a.status))}${flagged(a) && !META.review_project ? " · ⚠ " + esc(a.review_flags.map(v=>v.replace(/^⚠\s*/,"")).join(" · ")) : ""}</span></h3>
     ${a.flags_stale && window._checkTokens?.[String(a.number)] ? `<div class="nextAction"><b>Сверьте результат выше.</b>
       <button class="act" onclick="savePreviewCheck()">Сохранить проверку этой карточки</button>
