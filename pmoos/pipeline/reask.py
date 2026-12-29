@@ -185,7 +185,8 @@ def _validate(number, item, candidate):
     if (str(candidate.get("number")) != number or
             str(candidate.get("remark", "")).split() != old["remark"].split()):
         raise ValueError("ИИ вернул ответ на другое замечание.")
-    if candidate.get("needs_ai") or candidate.get("ai_error") or not (candidate.get("answer") or "").strip():
+    from ..answer_fields import answer_value
+    if candidate.get("needs_ai") or candidate.get("ai_error") or not answer_value(candidate):
         raise ValueError("ИИ не подготовил ответ. Повторите запрос после проверки связи с моделью.")
     missing = set(item["docs"]) - set(candidate.get("supplement_files") or [])
     if missing:
@@ -290,12 +291,13 @@ def latest(project, data):
 
 
 def _summary(a):
+    from ..answer_fields import answer_value
     from .source_context import current_issues
     from ..output.answers_table import mark_text
     from ..output.gaps import work_for_answer
     fields = ("edit_location", "edit_was", "edit_shall", "volume_edits", "correction", "sources",
               "missing_data", "attachments", "status", "context_gaps", "ai_model")
-    return dict({k: a.get(k) for k in fields}, answer=a.get("user_answer") or a.get("answer") or "",
+    return dict({k: a.get(k) for k in fields}, answer=answer_value(a),
                 attachment_labels=[mark_text(str(x), a) for x in a.get("attachments") or []],
                 work=work_for_answer(a), source_issues=current_issues(a))
 

@@ -821,7 +821,7 @@ def _answer_card(raw, context):
     identity = [project, a, volumes.get(number), sources, stamps]
     # Разные старые форматы могут совпасть после преобразования в текст.
     # Сохраняем редакции обычных карточек, у преобразованных сверяем и оригинал.
-    original = {key: raw[key] for key in ("missing_data", "attachments")
+    original = {key: raw[key] for key in ("missing_data", "attachments", "answer", "user_answer", "needs_ai")
                 if key in raw and raw[key] != a.get(key)}
     if original:
         identity.append(original)
@@ -876,6 +876,8 @@ def api_answers(q, body):
     from pmoos.pipeline.destination_review import summary as destination_summary
     from pmoos.output.answer_pending import response_reason
     from pmoos.output.answer_changes import issues as change_issues
+    from pmoos.answer_fields import failure_reason
+    from pmoos.pipeline.block1_answers import generation_notice
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers
     from pmoos.output.answers_table import card_review
     out = []
@@ -913,8 +915,11 @@ def api_answers(q, body):
         out.append({k: a.get(k, "") for k in (
             "number", "remark", "answer", "status", "category", "oos_volume",
             "edit_location", "edit_was", "edit_shall", "missing_data",
-            "correction", "error", "confidence")}
+            "correction", "confidence")}
             | {"revision": revision, "needs_ai": bool(a.get("needs_ai")),
+               "error": failure_reason(a["error"]) if a.get("error") else "",
+               "generation_notice": generation_notice(a),
+               "recovery_note": a.get("recovery_note") or "",
                "unsupported_refs": bool(a.get("unsupported_refs")),
                "low_support": bool(a.get("low_support")),
                "source_issues": review.issues,
@@ -988,7 +993,8 @@ def api_answers(q, body):
                # v0.62, D-02/D-05: пометки не перепроверены после правки/отметки (томов нет или сбой)
                "flags_stale": bool(a.get("flags_stale")),
                # v0.62, D-16: какая модель фактически ответила (запасная — с причиной), сбои прицельного поиска
-               "ai_model": a.get("ai_model") or "", "ai_fallback": a.get("ai_fallback") or "",
+               "ai_model": a.get("ai_model") or "",
+               "ai_fallback": failure_reason(a["ai_fallback"]) if a.get("ai_fallback") else "",
                "context_gaps": [str(x) for x in (a.get("context_gaps") or [])],
                "calc_task": calc_display(a.get("calc_task") or ""),
                "calc_numbers": a.get("calc_numbers") or [],
@@ -1287,6 +1293,7 @@ def _force_map(raw) -> dict:
 # перепроверки флагов после отметки (до 30 с, вне замка) хоть одно из них изменилось — флаги, посчитанные по старому
 # «стало», в файл не сливаются (их уже пересчитала сама правка эксперта)
 _EXPERT_KEYS = ("sources", "source_history", "source_journal", "error", "generation_errors", "needs_ai",
+                "recovery_note",
                 "target_volumes", "destination_choice", "destination_history", "review_volumes",
                 "source_target_files", "oos_volume",
                 "answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
@@ -2129,6 +2136,11 @@ def api_decide(q, body):
                 nums.append(n)
                 decisions.append(dict(number=n, status="draft", expected=raw, reopen_sources=not changes,
                                       reopen_changes=changes))
+                continue
+            # Пустые предложения отдельно от текстов с замечаниями. Оба
+            # варианта остаются открыты, но в счётчиках это разные действия.
+            if st == "accepted" and status == "proposed" and not str(a.get("answer") or "").strip():
+                skipped.append(n)
                 continue
             reason = pending_reason(a) if st == "accepted" and not (bulk and status != "proposed") else ""
             if reason:

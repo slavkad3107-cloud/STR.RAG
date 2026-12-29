@@ -149,7 +149,8 @@ def collect_gaps(project: str, *, answers: list[dict] | None = None) -> dict[str
         # таком реквизите есть во всех сдаточных — и здесь отдельной строкой
         need += _requisite_needs(a)
         # ответ без опоры на источники — это тоже пробел: подтверждать нечем
-        if not need and (a.get("low_support") or a.get("sources_unverified")):
+        from ..answer_fields import unanswered
+        if not need and not unanswered(a) and (a.get("low_support") or a.get("sources_unverified")):
             need.append("Нет подтверждающих фрагментов в проектной документации — "
                         "требуется первичный документ/расчёт")
         if not need and not work["action"]:

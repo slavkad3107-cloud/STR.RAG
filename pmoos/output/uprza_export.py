@@ -43,11 +43,11 @@ def _answers(project: str) -> dict[str, Any]:
 
 def _answer_corpus(data: dict) -> str:
     """Склеить весь распознаваемый текст ответов/правок/источников проекта."""
+    from .common import final_answer_text
     parts: list[str] = []
     for a in data.get("answers", []):
-        parts.append(a.get("answer", "") or "")
+        parts.append(final_answer_text(a))
         parts.append(a.get("correction", "") or "")
-        parts.append(a.get("user_answer", "") or "")
         for s in a.get("sources", []) or []:
             parts.append(s.get("snippet", "") or "")
     return "\n".join(p for p in parts if p)

@@ -24,7 +24,8 @@ from typing import Any
 
 from ..config import Config, load_config
 from ..paths import project_paths
-from ..answer_fields import attachment_list, request_text, request_view
+from ..answer_fields import (answer_value, attachment_list, failure_reason, has_failure_note,
+                             request_text, request_view)
 from ..ingest.remarks import load_remarks, Remark
 from ..ingest.sections import source_section_codes
 from ..retrieval.hybrid import HybridRetriever
@@ -1082,7 +1083,10 @@ def recheck_overclaim(a: dict) -> bool:
         elif ans.startswith(_PREFIX) and _draft_answer(ans) == ans:
             a["answer_overclaims"] = True              # приставка без черновика — снять нечем, флаг по тексту
         else:
-            a["answer"] = _draft_answer(ans)
+            # Старые записи правки тома без поля ответа не превращаем
+            # при перепроверке в незаполненные карточки генерации.
+            if "answer" in a:
+                a["answer"] = _draft_answer(ans)
             a["answer_overclaims"] = False
             a.pop("overclaim_reason", None)
         # копия ответа в user_answer (её пишет edit_answer, по ней печатаются сдаточные документы) — вслед за
@@ -1790,7 +1794,7 @@ def run_block1(project: str, cfg: Config | None = None, *,
                 or "провайдер не вернул ответ"
             _ans_progress(project, total, len(by_num),
                           f"⛔ ИИ недоступен — остановлено после пакета "
-                          f"{p0 // pack_size + 1}: {str(err)[:220]}. Откройте СЕРВИС, "
+                          f"{p0 // pack_size + 1}. {failure_reason(err)} Откройте СЕРВИС, "
                           f"выберите рабочую модель и снова нажмите «① Сверить и найти ответы» — "
                           f"ответы без ИИ переспросятся.", status="error")
             return load_answers(project)
@@ -2499,7 +2503,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         sources_unverified = not used_sources or bool(source_issues)
         supplement_files, supplement_gaps = deliveries[idx]
 
-        answer_text = data.get("answer", "").strip()
+        answer_text = answer_value({"answer": data.get("answer")})
         # КОНТРАКТ «БЫЛО» (v0.55): цитата обязана встречаться в томе-адресате;
         # ИИ переставил слова — подставляем дословный фрагмент; нет — «место не
         # подтверждено» (такой ответ не станет заменой в томе)
@@ -2728,14 +2732,9 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
         # №10-6: категория из файла замечаний (если была колонка), иначе —
         # автоматическая классификация по тексту замечания
         category = (getattr(r, "category", "") or _classify_remark(r.text))
-        # ПУСТОГО ОТВЕТА НЕ БЫВАЕТ (замечание юзера 06.09.2026: «(пусто) — так
-        # быть не должно ни по одному замечанию: указывать, что данных нет, или
-        # предложить варианты»). Если ИИ не ответил — заглушка с причиной,
-        # найденными материалами и вариантами ответа; needs_ai=True — при
-        # следующем запуске «Найти ответы» такое замечание переспрашивается.
-        needs_ai = not answer_text
-        if needs_ai:
-            answer_text = _stub_answer(category, srcs, res.get("error"))
+        # При отказе причину и варианты действий показывает карточка. Они не
+        # принадлежат тексту ответа, не участвуют в расчётах и не идут в Word.
+        needs_ai = not answer_text.strip()
         answers.append({
             "number": r.number,
             "remark": r.text,
@@ -2818,7 +2817,7 @@ def _answer_pack(project: str, cfg: Config, object_type: str, remarks: list,
 _STUB_VARIANTS = {
     "Ввести данные": [
         "внести запрошенные данные в указанный пункт/таблицу тома по данным "
-        "раздела-источника (ПОС, ПЗ, ИОС, изыскания) — см. материалы выше;",
+        "раздела-источника (ПОС, ПЗ, ИОС, изыскания);",
         "если данных в ПД нет — запросить у заказчика / смежного раздела, до "
         "получения пометить место «◈ ВНЕСТИ» и отразить в ведомости недостающих данных.",
     ],
@@ -2834,7 +2833,7 @@ _STUB_VARIANTS = {
         "если норматив утратил силу — сослаться на действующий документ-замену.",
     ],
     "Правка по источникам": [
-        "исправить указанное место тома по данным материалов выше;",
+        "исправить указанное место тома по проверенным материалам;",
         "при расхождении данных между разделами — согласовать с разделом-источником "
         "(ПОС / ИОС / ПЗ) и внести единое значение во все тома;",
         "если замечание не подтверждается — дать мотивированное пояснение со ссылкой "
@@ -2843,17 +2842,26 @@ _STUB_VARIANTS = {
 }
 
 
+def generation_notice(a: dict) -> dict:
+    """Инструкция к незаполненной карточке. Не возвращаем сырой ответ сервиса."""
+    from ..answer_fields import unanswered
+    if not unanswered(a):
+        return {}
+    error = a.get("error")
+    reason = failure_reason(error) if error or a.get("needs_ai") else "Ответ ещё не подготовлен."
+    return {"reason": reason, "variants": _STUB_VARIANTS.get(a.get("category"))
+            or _STUB_VARIANTS["Правка по источникам"]}
+
+
 def _stub_answer(category: str, srcs: list[dict], error: str | None) -> str:
-    """Текст вместо пустого ответа: причина, что найдено в базе, варианты."""
-    reason = "ИИ не вернул ответ"
-    if error:
-        reason += f" ({str(error)[:220]})"
+    """Текстовая памятка для совместимости со старым форматом. Не писать в answer."""
+    reason = failure_reason(error).rstrip(".")
     L = [f"⚠ АВТОМАТИЧЕСКИЙ ОТВЕТ НЕ СФОРМИРОВАН: {reason}."]
     if srcs:
-        L.append("По базе проекта найдены материалы по теме замечания:")
-        L += [f"  — {s.get('file', '')} {s.get('loc', '')}".rstrip() for s in srcs[:5]]
+        L.append("Совпадения из поиска. Требуется сверка с оригиналом.")
+        L += [f"  — {s.get('file', '')} {s.get('loc', '')}".rstrip() for s in srcs]
     else:
-        L.append("Данных по теме замечания в базе проекта НЕ НАЙДЕНО.")
+        L.append("Совпадений НЕ НАЙДЕНО. Проверьте документы и индекс.")
     L.append("Варианты ответа (выберите и отредактируйте):")
     for i, v in enumerate(_STUB_VARIANTS.get(category) or _STUB_VARIANTS["Правка по источникам"],
                           start=1):
@@ -3021,7 +3029,7 @@ REVERIFY_KEEP_KEYS = ("sources", "source_history", "source_journal", "answer", "
                       "source_target_files", "oos_volume",
                       # v0.63, круг 3: подтверждения реквизитов («реквизит верен») — тоже решение эксперта: поставленное за
                       # время долгой перепроверки не затирается её итогом
-                      "confirmed_requisites", "error", "generation_errors")
+                      "confirmed_requisites", "error", "generation_errors", "recovery_note")
 
 
 def reverify_answers_locked(project: str) -> dict:
@@ -3471,7 +3479,11 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     # Старые вызовы edit_answer без смены согласования могли вручную
     # заполнить предложение с needs_ai без ошибки генерации. В интерфейсе
     # и CLI такие замены проходят отдельное согласование.
-    was_draft = (a.get("status") == "draft" or "source_history" in a or "destination_choice" in a or bool(a.get("error"))
+    old_notes = list(dict.fromkeys(str(a[k]) for k in ("user_answer", "answer") if has_failure_note(a.get(k))))
+    old_note = old_notes[0] if old_notes else ""
+    if has_failure_note(fields.get("answer")):
+        raise ValueError("Уберите служебную памятку и введите текст ответа специалиста.")
+    was_draft = (bool(old_note) or a.get("status") == "draft" or "source_history" in a or "destination_choice" in a or bool(a.get("error"))
                  or "source_selection_issues" in a or bool(a.get("source_issues"))
                  or (renew_approval and bool(a.get("needs_ai"))))
     if force_changes:
@@ -3492,7 +3504,7 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
             _require_answer(a if "answer" in a else dict(a, answer=a.get("edit_shall")))
     # В прежних версиях окончательный ответ эксперта мог храниться отдельно.
     # Изменение другого поля не должно подменить его исходной версией ИИ.
-    if str(a.get("user_answer") or "").strip():
+    if str(a.get("user_answer") or "").strip() and not has_failure_note(a["user_answer"]):
         a["answer"] = a["user_answer"]
     # КАКИЕ ПОЛЯ ЭКСПЕРТ ДЕЙСТВИТЕЛЬНО ИЗМЕНИЛ (Т8, B1): форма присылает все поля сразу, а перепроверке
     # нужно знать, чьё «стало» и чей ответ — числа эксперта не «догадка ИИ», его ответ программа не
@@ -3503,6 +3515,11 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     from ..output.source_review import missing_basis
     needed_source = missing_basis(a, project)
     view = request_view(a)
+    if old_note:
+        a.update(answer=view.get("answer", ""), user_answer=view.get("user_answer"),
+                 needs_ai=bool(view.get("needs_ai")))
+        if view.get("recovery_note"):
+            a["recovery_note"] = view["recovery_note"]
     _before = {k: view.get(k) for k in _EDIT_FIELDS + ("attachments",)}
     for k in _EDIT_FIELDS:
         if k in fields:
@@ -3653,11 +3670,17 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     a["user_answer"] = a.get("answer", "")
     a["needs_ai"] = pending
     a["edited_at"] = datetime.now().isoformat(timespec="seconds")
-    if "answer" in _changed_f and a.get("error"):
-        # Ошибка относится к исходному ответу генератора. Правка других полей
-        # не заменяет его, а после замены сохраняем причину в истории.
-        a.setdefault("generation_errors", []).append(dict(
-            error=a.pop("error"), answer=_before.get("answer"), replaced_at=a["edited_at"]))
+    if "answer" in _changed_f:
+        a.pop("recovery_note", None)
+    if old_note or ("answer" in _changed_f and a.get("error")):
+        # При первой правке отделяем памятку. Ошибка остаётся активной до
+        # замены самого ответа, но в историю попадает один раз.
+        history = a.setdefault("generation_errors", [])
+        error = a.pop("error", None) if "answer" in _changed_f else a.get("error")
+        if (old_note or not history or not has_failure_note(history[-1].get("answer"))
+                or history[-1].get("error") != error or _before.get("answer")):
+            for original in reversed(old_notes or [_before.get("answer")]):
+                history.append(dict(error=error, answer=original, replaced_at=a["edited_at"]))
     # ФЛАГИ ПО НОВОМУ ТЕКСТУ (ревью кода Т7: после ручной правки «стало» план брал старые
     # unsupported_entities_shall/shall_unverified — удалённая экспертом выдумка всё равно уводила
     # правку вручную, а новая не проверялась)
@@ -3822,7 +3845,7 @@ def _require_final_text(a: dict, *, working=False) -> None:
 
 def _require_answer(a: dict) -> None:
     number = a.get("number")
-    if a.get("needs_ai") or not str(a.get("user_answer") or a.get("answer") or "").strip():
+    if a.get("needs_ai") or not answer_value(a):
         raise ValueError(f"№{number}. Сначала введите непустой ответ.")
     _require_final_text(a)
     if a.get("flags_stale") or a.get("checks_failed") or a.get("error"):

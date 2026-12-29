@@ -20,6 +20,7 @@ from ..config import Config, load_config
 from ..paths import project_paths
 from ..core.ai_providers import batch_chat
 from ..core.json_utils import extract_json_safe
+from ..answer_fields import answer_value
 from ..normatives.engine import answer_text, check_text
 from .block1_answers import load_answers
 from .consistency import extract_entities
@@ -119,7 +120,7 @@ def run_block2(project: str, cfg: Config | None = None, *, progress=None) -> dic
         reviews.append({
             "number": a["number"],
             "remark": a["remark"],
-            "answer_reviewed": a.get("user_answer") or a.get("answer", ""),
+            "answer_reviewed": answer_value(a),
             "normatives": ncheck,
             "verdict": rev.get("verdict", ""),
             "calc_check": rev.get("calc_check", ""),
@@ -128,7 +129,7 @@ def run_block2(project: str, cfg: Config | None = None, *, progress=None) -> dic
             "claims_without_source": rev.get("claims_without_source", ""),
             "improvements": rev.get("improvements", ""),
             "risks": rev.get("risks", ""),
-            "entities": extract_entities(a.get("answer", "")).to_dict(),
+            "entities": extract_entities(answer_value(a)).to_dict(),
             "status": "proposed",
             "error": res.get("error"),
         })

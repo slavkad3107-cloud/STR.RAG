@@ -24,7 +24,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.section import WD_ORIENT
 
 from ..paths import project_paths
-from ..answer_fields import request_view, attachment_list
+from ..answer_fields import request_view, attachment_list, unanswered
 from ..pipeline.calc_text import display as calc_display
 from ..pipeline import table_location
 from .answer_pending import data_reason, missing_text, pending_reason, response_reason
@@ -1417,6 +1417,8 @@ def review_flags(a: dict, *, any_status: bool = False) -> list[str]:
 
 def _review_flags(a: dict, *, incomplete: bool, warning: bool) -> list[str]:
     out: list[str] = []
+    if unanswered(a):
+        out.append("ответ не подготовлен")
     from ..pipeline.legacy_destination import conflict
     if route := conflict(a):
         out.append(route)
@@ -1823,6 +1825,8 @@ def _answer_body(a: dict) -> str:
     ans = final_answer_text(a)
     corr = (a.get("correction") or "").strip()
     body = _mark_answer(ans, a) if ans else ""
+    if unanswered(a):
+        body = "Ответ не подготовлен. Требуется проверка специалистом."
     if corr and corr not in ans:
         lab = _corr_label(a)
         c = mark_text(corr, a)
@@ -2428,6 +2432,8 @@ def _issue_body(a: dict, issue: _Issue) -> str:
         if reason := table_location.separate(p["reason"], a, details):
             lines.append("Основания и исходные пометки\n" + reason)
     text = _mark_answer(final_answer_text(a), a)
+    if unanswered(a):
+        lines.append("Ответ не подготовлен. Требуется проверка специалистом.")
     if text:
         lines.append(text if issue.complete else "Черновик ответа для проверки\n«" + text + "»")
     corr = str(a.get("correction") or "").strip()

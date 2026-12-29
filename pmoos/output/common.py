@@ -51,9 +51,8 @@ def checked_answers(project: str, data: dict, *, examples: bool = False) -> list
 
 def final_answer_text(a: dict) -> str:
     """Итоговый текст ответа: правка пользователя приоритетнее предложения ИИ."""
-    if a.get("user_answer"):
-        return str(a["user_answer"]).strip()
-    return str(a.get("answer", "") or "").strip()
+    from ..answer_fields import answer_value
+    return answer_value(a)
 
 
 def source_ref(a: dict) -> str:

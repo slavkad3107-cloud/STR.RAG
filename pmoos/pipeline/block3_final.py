@@ -50,7 +50,8 @@ _USER = (
 def _digest(answers: list[dict], limit_chars: int = 220) -> str:
     rows = []
     for a in answers:
-        corr = (a.get("correction") or a.get("answer") or "")[:limit_chars]
+        from ..answer_fields import answer_value
+        corr = (a.get("correction") or answer_value(a))[:limit_chars]
         rows.append(f"№{a['number']} [{a.get('confidence','?')}]: {corr}"
                     + (f" | не хватает: {a['missing_data']}" if a.get("missing_data") else ""))
     return "\n".join(rows)
@@ -63,7 +64,8 @@ def _global_entity_contradictions(answers: list[dict]) -> list[str]:
     issues = []
     for a in answers:
         # or "": в старых answers.json (до v0.26) поля могли быть null — как в block2
-        text = (a.get("user_answer") or a.get("answer") or "") + " " + (a.get("correction") or "")
+        from ..answer_fields import answer_value
+        text = answer_value(a) + " " + (a.get("correction") or "")
         for m in re.finditer(r"(\d+[.,]?\d*)\s*(г/с|т/год|дБА|мг/м3|мг/м³|м3/сут|га)", text, re.I):
             unit = m.group(2).lower()
             val = m.group(1).replace(",", ".")

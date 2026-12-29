@@ -2336,7 +2336,7 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
     ${unwritten.length ? `<div class="nextAction">Ответ не написан для ${unwritten.length} из ${d.answers.length} замечаний.
       Выберите строку, введите ответ и нажмите «Сохранить правку». После загрузки документов можно запустить поиск.
       ${unwritten.some(a=>a.manual_input)?"Карточки с ручными правками поиск пропустит.":""}</div>` : ""}
-    ${noAi && !META.review_project ? `<div class="warn">⚠ Без ответа ИИ: ${noAi} (показаны варианты-заглушки). Проверьте модель во вкладке СЕРВИС и нажмите
+    ${noAi && !META.review_project ? `<div class="warn">⚠ Без ответа ИИ: ${noAi}. В карточках есть подсказки для ручной работы. Для повтора проверьте модель во вкладке СЕРВИС и нажмите
          <button class="act" onclick="ansCtl('start')">🔁 Дозаполнить ${noAi} ответов</button></div>` : ""}
     ${manualAi.length ? '<div class="msg">Ручные правки без ответа ИИ сохранены. Проверьте отдельно '+esc(manualAi.join(", "))+".</div>" : ""}
     <div class="bar"><i id="ansBar"></i></div>
@@ -5698,6 +5698,48 @@ async function changeSourceSet(a, i, restore){
   toast((restore?"Цитата возвращена на сверку. ":"Цитата исключена из ответа. ")+"Сохранён черновик. Проверьте размещение перед согласованием.");
   await checkSourceSet(row);
 }
+function answerHelp(a) {
+  const hint=a.generation_notice;
+  if (!hint?.reason) return "";
+  const hits=a.found_sources?.length||0;
+  return `<div id="answerHelp" class="nextAction">
+    <b>${esc(hint.reason)}</b> ${hits?
+      `Поиск дал ${hits} совпадений, в ответе выбрано ${a.sources?.length||0}. Проверьте том и страницу.
+       <button class="sec" type="button" id="showFound">Сверить найденное (${hits})</button>`:
+      (a.sources?.length?"Проверьте выбранные источники ниже.":"В карточке нет результатов поиска. Проверьте загрузку томов и индекс.")}
+    <details><summary style="cursor:pointer">Как подготовить ответ</summary>
+      <ol>${hint.variants.map(s=>`<li>${esc(s)}</li>`).join("")}</ol>
+      Можно заполнить ответ вручную. Место правки или запрос данных можно сохранить отдельно.
+      Для повтора с ИИ проверьте модель в «Сервисе» и доступ к ней.</details>
+    ${a.recovery_note?`<details><summary>Текст рядом со старой памяткой · сверьте перед переносом</summary>
+      <div style="white-space:pre-wrap">${esc(a.recovery_note)}</div></details>`:""}
+  </div>`;
+}
+function bindFoundFilter(a) {
+  const field=$("foundFilter"), panel=$("foundPanel");
+  if (!field || !panel || !a.found_sources?.length) return;
+  if ($("showFound")) $("showFound").onclick=()=>{
+    panel.open=true;
+    panel.scrollIntoView({block:"center"});
+    field.focus({preventScroll:true});
+  };
+  const rows=Array.from(panel.querySelectorAll("[data-review-found]"), b=>b.parentElement);
+  const lower=s=>String(s||"").toLocaleLowerCase("ru").replace(/ё/g,"е");
+  const values=a.found_sources.map(s=>lower([s.file,s.loc,s.section,s.snippet].join(" ")));
+  field.oninput=()=>{
+    const words=lower(field.value).trim().split(/\s+/);
+    let shown=0;
+    rows.forEach((row,i)=>{
+      row.hidden=!words.every(w=>values[i].includes(w));
+      if (!row.hidden) shown++;
+    });
+    $("foundCount").textContent=shown ? "Видно "+shown+" из "+rows.length : "Совпадений в списке нет. Измените фильтр.";
+    $("foundClear").disabled=!field.value;
+    $("foundList").scrollTop=0;
+  };
+  $("foundClear").onclick=()=>{field.value="";field.oninput();field.focus();};
+  field.oninput();
+}
 function srcLine(s, unverified,ordinal,found=false) {
   const img = `/api/page_scan?project=${encodeURIComponent(P)}&file=${encodeURIComponent(s.file||"")}&loc=${encodeURIComponent(s.loc||"")}`;
   return `<div style="margin:4px 0;padding:4px 6px;border-left:3px solid var(--line)">
@@ -5829,8 +5871,8 @@ function showAns(i) {
       Приложения 3.1 и 4.2 · том ${esc(a.diesel_request.volume)} · ИЗА ${a.diesel_request.sources.map(esc).join(", ")}</div>`:""}
     ${a.staff_request?`<div class="staffSource"><button class="act" id="staffOpen">Найти численность в ООС</button>
       Пункты ${a.staff_request.points.map(esc).join(" и ")} · по оригиналу тома ${esc(a.staff_request.volume)}</div>`:""}
-    ${a.needs_ai && a.error ? `<div class="warn">ПРИЧИНА ОТКАЗА ИИ: ${esc(a.error)}</div>` : ""}
-    ${a.ai_fallback ? `<div class="warn">Ответ дал запасной ИИ: ${esc(a.ai_model)} — ${esc(a.ai_fallback)}</div>` : (a.ai_model ? `<div class="mut">Ответ ИИ: ${esc(a.ai_model)}</div>` : "")}
+    ${answerHelp(a)}
+    ${a.generation_notice?.reason ? "" : a.ai_fallback ? `<div class="warn">Ответ дал запасной ИИ: ${esc(a.ai_model)} — ${esc(a.ai_fallback)}</div>` : (a.ai_model ? `<div class="mut">Ответ ИИ: ${esc(a.ai_model)}</div>` : "")}
     ${(a.context_gaps || []).length ? `<div class="warn">⚠ Поиск источников выполнен не полностью: ${a.context_gaps.map(esc).join("; ")} — переспросите замечание.</div>` : ""}
     ${a.basis_missing?`<div class="warn"><b>Нет выбранного источника</b><p>${esc(a.basis_missing)}</p>
       ${["accepted","edited"].includes(a.status)?"Старое решение сохранено. Для тома доступна только ручная сверка. Автоматическое внесение отключено.":"Черновик можно сохранить и продолжить позже."}</div>`:""}
@@ -5846,10 +5888,15 @@ function showAns(i) {
     <div class="mut">ИСТОЧНИКИ · сверьте фрагмент с индексом и страницей PDF</div>
     ${a.status!=="rejected"?lookupPanel():""}
     ${selectedSources(a)}
-    ${(a.found_sources||[]).length?`<details class="foundSources" ${a.sources_unverified?"open":""}>
+    ${(a.found_sources||[]).length?`<details class="foundSources" id="foundPanel" ${a.sources_unverified?"open":""}>
       <summary style="cursor:pointer;padding:9px 0"><b>Результаты поиска (${a.found_sources.length}) · выбрать источник</b></summary>
       <div class="msg">Сверьте текст и страницу с оригиналом. Можно добавить несколько ссылок по одной, без запроса к ИИ. Сначала сохраните изменения ответа.</div>
-      <div style="max-height:364px;overflow:auto">${a.found_sources.map((s,i)=>srcLine(s,false,i,true)).join("")}</div></details>`:""}
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0">
+        <input id="foundFilter" type="search" aria-label="Фильтр результатов поиска" placeholder="Файл, страница или слова из фрагмента" style="flex:1 1 270px;min-width:0">
+        <button type="button" id="foundClear" class="sec">Сбросить</button>
+        <span class="mut" id="foundCount" role="status"></span>
+      </div>
+      <div id="foundList" style="max-height:364px;overflow:auto;overflow-wrap:anywhere">${a.found_sources.map((s,i)=>srcLine(s,false,i,true)).join("")}</div></details>`:""}
     ${routeCard(a)}
     ${a.destination_from_remark?'<div class="msg">Том определён по тексту замечания. Сверьте поле «Где править» и пункт в подлиннике.</div>':""}
     ${filledBox(a)}${forceBox(a)}
@@ -6014,6 +6061,7 @@ function showAns(i) {
   if($("checkSourceSet"))$("checkSourceSet").onclick=()=>checkSourceSet(a);
   $("ansDetail").querySelectorAll("[data-exclude-source]").forEach(b=>b.onclick=()=>changeSourceSet(a,Number(b.dataset.excludeSource),false));
   $("ansDetail").querySelectorAll("[data-restore-source]").forEach(b=>b.onclick=()=>changeSourceSet(a,Number(b.dataset.restoreSource),true));
+  bindFoundFilter(a);
   $("ansDetail").querySelectorAll("[data-review-found]").forEach(b=>b.onclick=()=>inspectSource(a,Number(b.dataset.reviewFound),true));
   $("ansDetail").querySelectorAll("[data-scan]").forEach(b => b.onclick = async () => {
     if (!answerCurrent(a)) return;

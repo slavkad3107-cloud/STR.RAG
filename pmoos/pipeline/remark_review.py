@@ -66,9 +66,10 @@ def reuse(a, text):
     """Одно правило для показа и запуска. Ручное пересматривают отдельно."""
     if not a or (a.get("remark") or "").split() != text.split():
         return False
+    from ..answer_fields import answer_value
     return bool(manual(a) or a.get("status") in ("accepted", "edited") or (
         a.get("status") != "rejected" and not a.get("needs_ai")
-        and (a.get("answer") or "").strip()))
+        and answer_value(a)))
 
 
 def _index(data):
@@ -83,12 +84,13 @@ def _index(data):
 
 
 def differences(remarks, data):
+    from ..answer_fields import answer_value
     old = _index(data)
     rows = []
 
     def add(number, text, a, action):
         rows.append(dict(number=number, text=text, before=a.get("remark") or "",
-                         answer=a.get("user_answer") or a.get("answer") or "",
+                         answer=answer_value(a),
                          status=a.get("status") or "", manual=manual(a), action=action))
 
     for r in remarks:

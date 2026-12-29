@@ -229,6 +229,16 @@ def handle(body, current):
                 valid = True
         except (ValueError, KeyError, OSError):
             pass
+        from ..answer_fields import has_failure_note, request_view
+        if has_failure_note(item["fields"].get("answer")):
+            # В старой аварийной копии мог оказаться весь ответ службы.
+            # Оригинал на диске не меняем. Разрешаем только ручную сверку.
+            fields = dict(item["fields"])
+            fields["answer"] = request_view({"answer": fields["answer"]}).get("recovery_note", "")
+            item = dict(item, fields=fields)
+            valid = False
+            note = ("Старая памятка ИИ скрыта. Сверьте сохранившийся текст вручную. "
+                    "Исходная копия ввода осталась на диске.")
         if action == "restore" and (not valid or body.get("revision") != item["revision"]
                                     or body.get("number") != item["number"]):
             raise ValueError(STALE)

@@ -238,7 +238,8 @@ def registry_size() -> int:
 
 def answer_text(answer: dict) -> str:
     """Ответ и предлагаемые тексты по томам. Цитату «было» не проверяем как новую редакцию."""
-    parts = [answer.get("user_answer") or answer.get("answer"),
+    from ..answer_fields import answer_value
+    parts = [answer_value(answer),
              answer.get("correction"), answer.get("edit_shall")]
     edits = answer.get("volume_edits")
     if isinstance(edits, dict):

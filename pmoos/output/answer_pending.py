@@ -142,9 +142,14 @@ def data_reason(answer: dict) -> str:
 
 def response_reason(answer: dict) -> str:
     """Возвращает задачу для автора ответа, без изменения текста и статуса."""
+    from ..answer_fields import unanswered
     reason = data_reason(answer)
     if reason:
         return reason
+    if unanswered(answer):
+        if answer.get("sources") or answer.get("retrieved_sources"):
+            return "сверить найденные фрагменты с оригиналом и подготовить ответ"
+        return "проверить документы и поиск по проекту, затем подготовить ответ"
     parts = _parts(answer)
     if any(_CALC.search(p) for p in parts):
         return "выполнить расчёт и указать его результат со ссылкой на исходные данные"
