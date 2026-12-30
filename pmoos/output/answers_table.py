@@ -1219,7 +1219,8 @@ def _mark_answer(ans: str, a: dict) -> str:
     if not head:
         return mark_text(ans, a)
     # ревью v0.59b (F13): источник подставленного значения в сохранённой приставке — в общем виде
-    return _mark_unconfirmed(fkko_not_number(fill_source_legacy(head)), a) + mark_text(draft, a)
+    prefix = _mark_unconfirmed(fkko_not_number(fill_source_legacy(head)), a)
+    return prefix.rstrip() + head[len(head.rstrip()):] + mark_text(draft, a)
 
 
 def _answer_texts(a: dict) -> str:
@@ -1560,8 +1561,9 @@ def _delivery_statuses(project: str, answers: list[dict] | None) -> tuple[dict, 
     return vst, _fresh_statuses(vst, meta), meta
 
 
-def _delivery_rows(project: str) -> tuple[list[dict], str]:
-    rows = _answers(project).get("answers", [])
+def _delivery_rows(project: str, *, rows=None) -> tuple[list[dict], str]:
+    if rows is None:
+        rows = _answers(project).get("answers", [])
     _, fresh, meta = _delivery_statuses(project, rows)
     warning = str(meta.get("note") or "") if meta.get("broken") else ""
     return [table_location.report_copy(project, _with_corr(a, fresh, meta=meta)) for a in rows], warning

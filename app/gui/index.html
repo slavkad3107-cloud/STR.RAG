@@ -231,6 +231,11 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .filters select{padding:7px;font:inherit;border:1px solid var(--line);border-radius:6px}
 .nextAction{border-left:3px solid #d48731;background:#fff5e7;padding:9px 12px;margin:8px 0}
 #toast{pointer-events:none}
+#remName,#cardsForm,#exportForm{overflow-wrap:anywhere;min-width:0}
+#cardsForm .msg,#exportForm .msg{white-space:normal}
+@media(max-width:580px){
+  body:has(#tab4.on) #toast[data-startup]{display:none}
+}
 body:not(:has(#tab3.on)) #toast[data-answer-bound]{display:none}
 #missBox{max-width:100%;overflow-x:auto}
 @media(max-width:850px){
@@ -882,7 +887,7 @@ async function apiRaw(name, q, blob) {   // загрузка файлов сыр
 }
 function toast(t, isErr) {
   const el = $("toast");
-  if(el.dataset)delete el.dataset.answerBound;
+  if(el.dataset){delete el.dataset.answerBound;delete el.dataset.startup}
   el._forAnswer=null;
   el._warning=!!isErr;
   el.textContent = t;
@@ -3059,6 +3064,9 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
     ${d.correction_warning ? `<div class="warn">${esc(d.correction_warning)}</div>` : ""}
     <button class="sec" onclick="$('remInp').click()">📄 Файл замечаний…</button>
     <button class="sec" onclick="openAnswerArchive()">Архив ответов</button>
+    ${d.form_revision && d.answers.length ? `<button type="button" class="sec" onclick="makeAnswerForm('cards')"
+      title="Все сохранённые ответы и их источники в графах исходной ведомости">По форме замечаний · Word и Excel</button>` : ""}
+    <div id="cardsForm" role="status" aria-live="polite" data-revision="${esc(d.form_revision||"")}"></div>
     ${d.diesel_history||d.answers.some(a=>a.diesel_request)?'<button class="sec" onclick="dieselHistory()">Протоколы ДЭС</button>':""}
     <input type="file" id="remInp" hidden onchange="upRemarks(this.files[0])">
     <span class="msg" id="remName">${remarksPath ? "файл: " + esc(remarksPath.split(/[\\/]/).pop()) :
@@ -8466,6 +8474,12 @@ async function renderExport() {
     <div id="corrLog"></div>
   </div>
   <div class="card"><h3>Рабочие документы для проверки</h3>
+    <div class="nextAction">
+      <b>Ответы по форме замечаний</b>
+      <div class="msg">В двух новых файлах сохранятся исходные графы и порядок всех номеров. К ним добавятся сохранённые ответы и все использованные ссылки. Нужна одна таблица в PDF, DOCX или XLSX. Исходник останется без изменений.</div>
+      <button type="button" class="sec" onclick="makeAnswerForm('export')">Собрать форму · Word и Excel</button>
+      <div id="exportForm" role="status" aria-live="polite"></div>
+    </div>
     <p class="msg">В таблицу ответов входят все замечания, включая черновики и отклонённые ответы. Файлы сохраняются в папке out. Перед передачей используйте «Проверить комплект».</p>
     <button class="act" onclick="doExport('answers_docx')">📋 Таблица ответов (docx)</button>
     <button class="act" onclick="doExport('answers_xlsx')">📋 Таблица ответов (xlsx)</button>
@@ -9811,6 +9825,51 @@ function issueCard(ui,a,draft={}) {
   dlg.showModal();
   if(draft.slot!==undefined) el("issueAttachment"+files.findIndex(f=>f.slot===draft.slot))?.scrollIntoView({block:"center"});
 }
+async function makeAnswerForm(place) {
+  const project=P, cards=place==="cards", target=$(place+"Form");
+  if(!project || !target || !answerCanLeave()) return;
+  const expected=target.dataset.revision;
+  if(cards && (!expected || window._ansFor!==project || window._ans?.some(a=>a._awaitingDisplay)))
+    return toast("Дождитесь обновления карточек или заново откройте «Ответы».",true);
+  const unlock=busyStart("doExport","makeAnswerForm(");
+  if(!unlock)return;
+  const tab=window._tabChoice, epoch=window._ansEpoch, view=corrView;
+  const current=()=>project===P && tab===window._tabChoice && target===$(place+"Form") &&
+    (cards ? epoch===window._ansEpoch && project===window._ansFor : corrCurrent(view,project));
+  const dirty=()=>answerDirty() || window._answerPosting || (cards && window._ans?.some(a=>a._awaitingDisplay));
+  target.textContent="Сверяю номера, исходные графы и ссылки. Готовлю оба файла…";
+  try {
+    const r=await api("export",{project,kind:"answer_form",...(cards?{expected}:{})});
+    if(!current())return;
+    if(dirty()||r.project!==project||!r.revision){
+      target.textContent="Список изменился. Сохраните ввод и соберите форму заново.";
+      return;
+    }
+    target.innerHTML=`<div class="msg" style="overflow-wrap:anywhere">
+      <b>Для сверки · ${esc(r.source)}</b><br>
+      Замечаний ${esc(r.total)} · черновиков ${esc(r.drafts)} · без ссылок ${esc(r.missing)}.
+      Сверено с локальным индексом ${esc(r.confirmed)} из ${esc(r.sources)} выдержек. Совпадение текста не подтверждает выводы ответа и внесение правок.
+      ${r.legacy?'<div class="warn">У старых ответов не закреплена редакция. Номера и текст совпали с единственной ведомостью.</div>':""}
+      <div>Папка в результатах · ${esc(r.folder)}</div>
+      <button class="sec" type="button" data-form="docx">Открыть Word</button>
+      <button class="sec" type="button" data-form="xlsx">Открыть Excel</button>
+      <span class="warn"></span></div>`;
+    const buttons=target.querySelectorAll("button[data-form]");
+    for(const button of buttons)button.onclick=async()=>{
+      if(!current()||!target.contains(button)||!answerCanLeave())return;
+      const notice=target.querySelector("span.warn");
+      if(dirty())return notice.textContent="Обновите список и соберите форму заново.";
+      buttons.forEach(b=>b.disabled=true);
+      notice.textContent="Сверяю редакцию…";
+      try{
+        await api("export",{project,kind:"answer_form_open",revision:r.revision,format:button.dataset.form});
+        if(current())notice.textContent="";
+      }catch(e){if(current())notice.textContent=e.message}
+      finally{buttons.forEach(b=>b.disabled=false)}
+    };
+  }catch(e){if(current())target.textContent="Форма не создана. "+e.message}
+  finally{unlock()}
+}
 async function doExport(kind) {
   const unlock = busyStart("doExport", "doExport(");   // все сдаточные пишутся в одну папку out
   if (!unlock) return;
@@ -10936,7 +10995,10 @@ async function pollStartup() {
       window._startupDone = true;
       META=await api("meta");
       await refreshHeader();
-      if(!$("tab6")?.classList.contains("on"))toast(`Модели проверены: ${s.chosen || "—"}. ${s.note || ""}`, !s.chosen);
+      if(!$("tab6")?.classList.contains("on")){
+        toast(`Модели проверены: ${s.chosen || "—"}. ${s.note || ""}`, !s.chosen);
+        if(s.chosen && $("toast")?.dataset)$("toast").dataset.startup="1";
+      }
       if ($("tab6") && $("tab6").classList.contains("on")) renderService();
     }
   } catch (e) {}

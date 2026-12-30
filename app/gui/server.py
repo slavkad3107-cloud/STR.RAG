@@ -1093,7 +1093,8 @@ def api_answers(q, body):
                             "snippet": s.get("snippet") or s.get("text") or ""}
                            for s in srcs]})
     meta = context[3]
-    return {"answers": out, "project": q["project"],
+    from pmoos.output.answer_form import revision as form_revision
+    return {"answers": out, "project": q["project"], "form_revision": form_revision(stored),
             **({"citations": {k: v for k, v in citations.items() if k != "issues"}
                 | {"affected": len(citations["issues"])}} if citations is not None else {}),
             "diesel_history": (context[4].parent / "diesel_checks").exists(),
@@ -2334,6 +2335,18 @@ def api_export(q, body):
 
 def _export_do(q, body):
     p, kind = body["project"], body.get("kind")
+    if kind in ("answer_form", "answer_form_open"):
+        from pmoos.output import answer_form
+        from pmoos.paths import existing_project_only
+        from pmoos.pipeline.volumes import temporary_pk_scheme
+        if not isinstance(p, str) or not p.strip() or "path" in body:
+            raise ValueError("Откройте нужный объект и соберите форму заново.")
+        with (_single("corr_write", p, "Дождитесь окончания обработки томов."),
+              _corr_file_lock(p), existing_project_only(), temporary_pk_scheme()):
+            if kind == "answer_form":
+                return answer_form.build(p, expected=body.get("expected"))
+            path = answer_form.open_file(p, body.get("revision"), body.get("format"))
+            return api_open(q, {"path": str(path)})
     if kind == "answers_docx":
         from pmoos.output.answers_table import build_answers_table_docx as f
     elif kind == "answers_xlsx":

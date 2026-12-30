@@ -1,0 +1,319 @@
+"""Рабочая пара Word и Excel. В отличие от комплекта не даёт разрешения на выдачу."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from ..ingest.remark_form import Form, read_form
+from ..paths import check_directory, project_paths
+from ..pipeline.block1_answers import _ANSWERS_LOCK, answer_write_lock, load_answers
+from ..versioning.versions import inactive_files
+from . import answers_table as answers
+from . import issue_sources
+from . import print_layout
+from .common import cell_text, clean_ctrl, final_answer_text, set_default_font, set_repeat_header, shade_cell
+from .issue_package import _hash, _inputs
+
+CHANGED = "Ответы, ведомость или материалы проверки изменились. Обновите «Ответы» и соберите форму заново."
+_MISSING = "Пара файлов недоступна или изменена. Соберите форму заново."
+_TITLE = "Рабочая форма • Для сверки, не для передачи"
+_NAME = "Ответы_для_сверки"
+_ID = re.compile(r"[0-9]{8}_[0-9]{6}_[a-f0-9]{12}")
+
+
+def revision(data) -> str:
+    raw = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _status(item):
+    status = (
+        answers._status_ru(item)
+        .replace("источники ответа не подтверждены", "проверьте, подтверждают ли источники выводы ответа")
+        .replace("есть ссылки, не прошедшие сверку", "проверьте ссылки в самом тексте ответа")
+    )
+    return status[:1].upper() + status[1:] if status else "Проверьте статус ответа"
+
+
+def _response(item):
+    # Здесь остаётся только ответ с пометками. В обычной таблице есть также
+    # место, «было/стало», приложения и исходный план правки.
+    text = final_answer_text(item)
+    if not text or answers.unanswered(item):
+        text = "Ответ не подготовлен. Требуется проверка специалистом."
+    else:
+        text = answers._mark_answer(text, item)
+    lines = ["Рабочая форма · " + _status(item)]
+    if item.get("_corr_unapplied"):
+        lines.append("Внесение правки не подтверждено. " + item["_corr_unapplied"])
+    if item.get("error") or item.get("needs_ai"):
+        lines.append("Подготовка ответа не завершена.")
+    if item.get("status") == "rejected":
+        lines.append("Отклонённый текст приводится только для сверки.")
+    return "\n".join(lines) + "\n\n" + text
+
+
+def _references(item, checked):
+    sources = item.get("sources") or []
+    if (
+        not isinstance(sources, list)
+        or not all(isinstance(s, dict) for s in sources)
+        or len(checked) != len(sources)
+    ):
+        raise ValueError(f"№{item['number']}. Проверьте перечень источников ответа.")
+    if not sources:
+        return "Источники ответа не указаны."
+    lines = []
+    for i, (src, info) in enumerate(zip(sources, checked, strict=True), 1):
+        # Каждая ссылка отдельная. У разных цитат могут совпасть имя и страница.
+        section = str(src.get("section") or "Раздел не указан")
+        section = answers._SEC_RU_ALL.get(section, section)
+        name, place = info["file"] or "Файл не указан", info["loc"] or "Место не указано"
+        ref = f"{section} · {name} · {place}"
+        if info["verified"]:
+            note = "Выдержка сверена по индексу"
+            if "не хранится" in info.get("proof", ""):
+                note += ". Подлинник не загружен."
+        else:
+            reason = info.get("reason") or "Нет подтверждения выдержки."
+            note = {
+                "Выдержка не подтверждена в указанном месте этой редакции документа.": "Проверьте текст по этому адресу.",
+                "Выдержка обрывается внутри числа или обозначения.": "Сверьте число или знак целиком.",
+                "Указанное место не найдено в этом документе локального индекса.": "Место в индексе не найдено.",
+            }.get(reason, "Проверьте. " + reason)
+        label = f"[{src['n']}]" if src.get("n") is not None else f"{i}."
+        lines.append(f"{label} {ref} · {note}")
+    return "\n".join(lines)
+
+
+def _values(project, paths, data, form):
+    rows, warning = answers._delivery_rows(project, rows=data["answers"])
+    index_file = paths["index_state"]
+    index = json.loads(index_file.read_text("utf-8-sig")) if index_file.exists() else {}
+    if not isinstance(index, dict) or not isinstance(index.get("files", {}), dict):
+        raise ValueError("Проверьте список файлов на вкладке «База».")
+    checked = issue_sources.inspect_sources(project, data["answers"], index, inactive_files(project))
+    values = []
+    for original, a in zip(form.rows, rows, strict=True):
+        refs = checked[original[0]]
+        text = _response(a)
+        if warning:
+            text = warning + "\n" + text
+        values.append((*original, text, _references(a, refs)))
+    for row in [form.headers, *values]:
+        for value in row:
+            if len(value.encode("utf-16-le")) > 2 * 32767 or clean_ctrl(value) != value:
+                raise ValueError(
+                    f"Строка «{row[0][:48]}» содержит недопустимые знаки или превышает размер ячейки Excel. "
+                    "Форма не создана, исходные данные сохранены."
+                )
+    sources = [src for group in checked.values() for src in group]
+    return values, dict(
+        total=len(rows),
+        missing=sum(not group for group in checked.values()),
+        sources=len(sources),
+        confirmed=sum(bool(s["verified"]) for s in sources),
+        drafts=sum(a.get("status") == "draft" for a in rows),
+    )
+
+
+def _note(project, form, stats):
+    note = (
+        f"{project} · {form.name} · Замечаний {stats['total']} · Черновиков {stats['drafts']}. "
+        f"Сверено с локальным индексом {stats['confirmed']} из {stats['sources']} выдержек. Без ссылок {stats['missing']}. "
+        "Совпадение текста не подтверждает выводы ответа, внесение правок или готовность к выдаче."
+    )
+    if form.legacy:
+        note += " Ранее редакция не закреплена. Номера и текст сверены с единственной ведомостью."
+    return note
+
+
+def _widths(n):
+    if n == 4:
+        return [14, 89, 94, 76]
+    if n == 6:
+        return [13, 44, 32, 31, 89, 64]
+    extra = n - 4
+    details = [min(50, 72 // extra)] * extra
+    return [13, 273 - 13 - 77 - 64 - sum(details), *details, 77, 64]
+
+
+def _word(path, project, form: Form, values, stats):
+    from docx import Document
+    from docx.oxml import OxmlElement
+    from docx.enum.section import WD_ORIENT
+    from docx.shared import Mm, Pt, RGBColor
+
+    doc = Document()
+    set_default_font(doc, "Arial", 9)
+    doc.styles["Normal"].paragraph_format.space_after = Pt(2)
+    sec = doc.sections[0]
+    sec.orientation = WD_ORIENT.LANDSCAPE
+    sec.page_width, sec.page_height = Mm(297), Mm(210)
+    sec.left_margin = sec.right_margin = sec.top_margin = sec.bottom_margin = Mm(12)
+    sec.header_distance = sec.footer_distance = Mm(5)
+    footer = sec.footer.paragraphs[0].add_run(_TITLE)
+    footer.font.size = Pt(8)
+    footer.font.color.rgb = RGBColor(0x84, 0x3B, 0x13)
+    doc.add_paragraph().add_run("Ответы по исходной ведомости").bold = True
+    doc.add_paragraph(_note(project, form, stats))
+    widths = _widths(len(form.headers))
+    tab = doc.add_table(rows=0, cols=len(widths))
+    tab.style = "Table Grid"
+    tab.autofit = False
+    for col, w in zip(tab.columns, widths, strict=True):
+        col.width = Mm(w)
+    for n, row in enumerate([form.headers, *values]):
+        line = tab.add_row()
+        if not n:
+            set_repeat_header(line)
+        else:
+            # Если запись короче страницы, номер не должен оставаться
+            # на предыдущем листе. Длинные записи Word продолжит сам.
+            line._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
+        for j, (cell, w, text) in enumerate(zip(line.cells, widths, row, strict=True)):
+            cell.width = Mm(w)
+            if n == 0:
+                shade_cell(cell, "164858")
+                cell_text(cell, text, bold=True, size=9, color=(255, 255, 255))
+            else:
+                if not j or n % 2 == 0:
+                    shade_cell(cell, "EAF3F4" if not j else "F3F7F9")
+                cell_text(cell, text, bold=j == 0, size=9 if j != len(row) - 1 else 8)
+                if j == len(row) - 1:
+                    for paragraph in cell.paragraphs:
+                        paragraph.paragraph_format.keep_together = len(paragraph.text) < 460
+                        paragraph.paragraph_format.space_after = Pt(2)
+                        if " · Выдержка сверена по индексу" not in paragraph.text:
+                            paragraph.runs[-1].font.color.rgb = RGBColor(0x8B, 0x43, 0x16)
+                if j == len(row) - 2:
+                    first = cell.paragraphs[0].runs[-1]
+                    first.bold = True
+                    first.font.color.rgb = RGBColor(0x83, 0x3C, 0x12)
+    doc.save(path)
+
+
+def _excel(path, project, form: Form, values, stats):
+    from openpyxl import Workbook
+    from openpyxl.comments import Comment
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Ответы на замечания"
+    sheet.freeze_panes = "B2"
+    sheet.sheet_view.showGridLines = False
+    sheet.sheet_view.zoomScale = 85
+    for j, w in enumerate(_widths(len(form.headers)), 1):
+        sheet.column_dimensions[get_column_letter(j)].width = max(10, round(w * 0.68))
+    for n, row in enumerate([form.headers, *values]):
+        for j, text in enumerate(row):
+            cell = sheet.cell(n + 1, j + 1, text)
+            cell.data_type = "s"
+            if text.startswith(("=", "+", "-", "@")):
+                cell.quotePrefix = True
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
+            cell.font = Font(
+                name="Calibri", size=11, bold=not n or not j, color="FFFFFF" if not n else "173647"
+            )
+            cell.fill = PatternFill(
+                "solid",
+                fgColor="164858" if not n else "EAF3F4" if not j else "F3F7F9" if n % 2 == 0 else "FFFFFF",
+            )
+    sheet.auto_filter.ref = sheet.dimensions
+    print_layout.prepare_book(book)
+    sheet["A1"].comment = Comment(
+        _TITLE + "\n" + _note(project, form, stats), "СтройРАГ", height=154, width=380
+    )
+    for ws in book.worksheets:
+        ws.oddFooter.center.text = _TITLE
+    book.save(path)
+
+
+def _folder(paths, key):
+    out = paths["out"]
+    check_directory(out)
+    folder = out / ("Форма_" + key)
+    check_directory(folder)
+    return folder
+
+
+def _file(folder, fmt):
+    return folder / (_NAME + "." + fmt)
+
+
+def _key(project, folder, basis):
+    return revision([project, folder.name, basis, *[_hash(_file(folder, fmt)) for fmt in ("docx", "xlsx")]])
+
+
+def build(project: str, *, expected=None) -> dict:
+    paths = project_paths(project)
+    from .issue_package import _remark_files
+
+    with _ANSWERS_LOCK, answer_write_lock(project):
+        data = load_answers(project)
+        if not isinstance(data, dict) or not isinstance(data.get("answers"), list) or not data["answers"]:
+            raise ValueError("Сначала подготовьте ответы на все замечания.")
+        if data.get("partial") or data.get("count", len(data["answers"])) != len(data["answers"]):
+            raise ValueError("Ответы сформированы не полностью. Дождитесь окончания и сверьте ведомость.")
+        if data.get("project", project) != project:
+            raise ValueError("Ответы относятся к другому объекту.")
+        if expected is not None and revision(data) != expected:
+            raise ValueError(CHANGED)
+        if not _remark_files(paths):
+            raise ValueError("Сначала загрузите исходный файл замечаний.")
+        basis = _inputs(project, paths)[0]
+    form = read_form(paths, data)
+    values, stats = _values(project, paths, data, form)
+    key = datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid4().hex[:12]
+    dest = _folder(paths, key)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=dest.parent, prefix="~form-") as tmp:
+        stage = Path(tmp) / dest.name
+        stage.mkdir()
+        _word(_file(stage, "docx"), project, form, values, stats)
+        _excel(_file(stage, "xlsx"), project, form, values, stats)
+        sig = _key(project, stage, basis)
+        with _ANSWERS_LOCK, answer_write_lock(project):
+            current = _remark_files(paths)
+            if (
+                not current
+                or current[0].name != form.name
+                or form.digest != _hash(current[0])
+                or basis != _inputs(project, paths)[0]
+                or data != load_answers(project)
+            ):
+                raise ValueError(CHANGED)
+            stage.rename(dest)
+    return dict(
+        revision=key + "." + sig,
+        project=project,
+        source=form.name,
+        legacy=form.legacy,
+        folder=dest.name,
+        **stats,
+    )
+
+
+def open_file(project, token, fmt):
+    if fmt not in ("docx", "xlsx") or not isinstance(token, str):
+        raise ValueError(_MISSING)
+    key, _, digest = token.partition(".")
+    if not _ID.fullmatch(key) or not re.fullmatch("[a-f0-9]{64}", digest):
+        raise ValueError(_MISSING)
+    paths = project_paths(project)
+    folder = _folder(paths, key)
+    with _ANSWERS_LOCK, answer_write_lock(project):
+        try:
+            if _key(project, folder, _inputs(project, paths)[0]) != digest:
+                raise ValueError(CHANGED)
+        except OSError as exc:
+            raise ValueError(_MISSING) from exc
+    return _file(folder, fmt)

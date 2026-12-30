@@ -51,7 +51,12 @@ def _parts(text):
         stop = min(start + 490, len(text))
         while True:
             if stop < len(text):
-                cut = max(text.rfind(c, start+(stop-start)//2, stop) for c in ("\n", " ", "\t"))
+                # Сохраняем короткие абзацы целиком, особенно предупреждения
+                # с номером тома и ссылки. Длинные разделяем по словам.
+                middle = start + (stop-start)//2
+                cut = text.rfind("\n", middle, stop)
+                if cut < 0:
+                    cut = max(text.rfind(c, middle, stop) for c in (" ", "\t"))
                 if cut > start:
                     stop = cut + 1
                 if text[stop-1:stop+1] == "\r\n":
