@@ -16,6 +16,7 @@ import uuid
 from pathlib import Path
 
 from ..core.filelock import file_lock
+from ..ingest import workbook
 from ..paths import _checked_project_dir, check_directory, data_root, project_slug, qdrant_dir
 from .vectorstore import VectorStore, collection_name, real_collection_entry
 
@@ -257,7 +258,8 @@ def _build(project, cfg, dim, prepared: Path, rows):
         draft.ensure_collection(project)
         for rel, raw, section, ver, pages, chunks, vectors in rows:
             sha = doc_fingerprint(pages)
-            info = {"section": section, "version": ver, "raw_sha": raw, "doc_sha": sha, "chunks": 0}
+            info = {"section": section, "version": ver, "raw_sha": raw, "doc_sha": sha, "chunks": 0,
+                    **workbook.record(pages)}
             docs[rel] = info
             signatures[Path(rel).name] = dict(content_signature(pages), doc_sha=sha)
             if sha in seen:
@@ -270,6 +272,8 @@ def _build(project, cfg, dim, prepared: Path, rows):
             seen.add(sha)
             info.update(status="done", chunks=len(chunks))
             expected[rel] = {"chunks": len(chunks), "section": section, "doc_sha": sha, "raw_sha": raw}
+            if "excel_rule" in info:
+                expected[rel]["excel_rule"] = info["excel_rule"]
     finally:
         draft.close()
     # Не доверяем счётчику в памяти клиента, в том числе если upsert принял лишь часть пакета.

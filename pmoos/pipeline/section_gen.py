@@ -578,6 +578,8 @@ _CORPUS: dict[str, tuple[Any, dict]] = {}
 
 
 def _page_key(loc) -> str:
+    if str(loc).startswith("лист '"):
+        return str(loc)
     m = re.search(r"\d+", str(loc or ""))
     return m.group(0) if m else str(loc or "")
 
@@ -621,9 +623,13 @@ def _corpus_pages(project: str, corpus=None) -> dict:
             return {}
     files = _base_files(project)
     fs = _Files(files) if files is not None else None
+    from ..ingest.workbook import unverified
+    blocked = unverified(project, pls)
     pages: dict = {}
     for t, pl in zip(texts, pls):
         pl = pl or {}
+        if pl.get("file") in blocked:
+            continue
         if pl.get("error") or (fs is not None and not fs.resolve(str(pl.get("file") or ""))):
             continue
         if pl.get("table_src") == "grid":
@@ -8458,6 +8464,7 @@ _PAUSE_LAYOUTS = {
     "0.196.0": "0.131.0",
     "0.197.0": "0.131.0",
     "0.198.0": "0.131.0",
+    "0.199.0": "0.131.0",
     "0.177.0": "0.131.0",
     "0.164.0": "0.131.0",
     "0.161.0": "0.131.0",

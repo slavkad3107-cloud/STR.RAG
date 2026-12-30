@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath
 
+from ..ingest import workbook
 from .reindex_guard import SHOW_NAMES, _plural, norm_rel
 
 _KEEP = ("files", "done_files", "total_files", "total_chunks", "done_chunks", "status", "message")
@@ -31,7 +32,7 @@ def base_documents(store, project: str) -> dict:
     docs: dict = {}
     offset = None
     while True:
-        points, offset = c.scroll(collection_name=name, with_payload=["file", "section", "doc_sha", "raw_sha"],
+        points, offset = c.scroll(collection_name=name, with_payload=["file", "section", "doc_sha", "raw_sha", "excel_rule"],
                                   with_vectors=False, limit=1000, offset=offset)
         for p in points:
             pl = p.payload or {}
@@ -39,6 +40,11 @@ def base_documents(store, project: str) -> dict:
             if not f:
                 continue
             d = docs.setdefault(str(f), {"chunks": 0})
+            if str(f).lower().endswith(workbook.EXTENSIONS):
+                if workbook.outdated(f, pl):
+                    d["excel_rule"] = ""
+                else:
+                    d.setdefault("excel_rule", workbook.RULE)
             for key in ("section", "doc_sha", "raw_sha"):
                 value = str(pl.get(key) or "")
                 if d.setdefault(key, value) != value:
@@ -93,13 +99,16 @@ def check_search(project):
         raise ValueError(edition_notice(state["edition_conflict"]))
     if pending(state):
         raise ValueError("Дождитесь сверки перенесённой базы поиска со списком документов.")
+    old = workbook.old_books(state)
+    if old:
+        raise ValueError(workbook.update_notice(old))
     legacy_signatures(project, state)
     return state
 
 
 def edition_key(state):
     """Отдельно от метки файла BM25. Сам реестр тоже можно заменить."""
-    return tuple(sorted((n, r.get("chunks"), r.get("doc_sha"), r.get("raw_sha"))
+    return tuple(sorted((n, r.get("chunks"), r.get("doc_sha"), r.get("raw_sha"), r.get("excel_rule"))
                         for n, r in (state.get("files") or {}).items() if _done(r)))
 
 
@@ -108,12 +117,14 @@ def matching_points(state, payloads, *, complete=False):
     from collections import Counter
     files = state.get("files") or {}
     if not files:
-        return True
+        return all(not str(p.get("file")).lower().endswith(workbook.EXTENSIONS) for p in payloads)
     seen = Counter()
     for payload in payloads:
         name = payload.get("file")
         info = files.get(name)
         if not info or info.get("status") != "done":
+            return False
+        if workbook.outdated(name, info) or workbook.outdated(name, payload):
             return False
         for key in ("doc_sha", "raw_sha"):
             wanted = info.get(key)
@@ -245,6 +256,8 @@ def reconcile(state: dict, base_docs: dict) -> dict:
         else:
             confirmed.append(rel)
         ent["chunks"] = int(info["chunks"])
+        if rel.lower().endswith(workbook.EXTENSIONS):
+            ent["excel_rule"] = info.get("excel_rule", "")
         new_files[rel] = ent
     in_base = {norm_rel(r) for r in base_docs}
     missing = sorted(rel for key, rel in listed.items() if key not in in_base)

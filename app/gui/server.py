@@ -432,6 +432,8 @@ def api_index_state(q, body):
     from pmoos.index.indexer import display_counts
     out = {k: st.get(k) for k in ("status", "message", "object_type", "current_file", "reindex_blocked")}
     out.update(display_counts(st))
+    from pmoos.ingest.workbook import notices
+    out["excel_notes"] = notices(st)
     if "uploads" in q:
         out.update(_upload_rows(p, q["uploads"], st))
     if st.get("status") == "done" and "batch_files" in st:
@@ -467,6 +469,7 @@ def api_registry(q, body):
         rows.append({
             "key": m["key"], "label": m["label"],
             "stamp": R.row_stamp(rec), "review": reason,
+            "excel_review": rec.get("excel_review", ""),
             "legacy": m["key"] == "duration" and R.duration.needs_collection(rec),
             "manual": rec.get("source") == "manual",
             "quote": prov.get("quote", ""),

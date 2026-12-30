@@ -393,6 +393,7 @@ def _neighbors(index, f, idx, neighbors, merge_tables, centers, used, *, by_page
     own = index[f, idx]
     old = own.get("payload") or {}
     check_pages = by_page or str(f).lower().endswith(".pdf")
+    excel = str(f).lower().endswith((".xlsx", ".xlsm"))
     want = {idx}
     for step in (-1, 1):
         extend_table = merge_tables and own.get("is_table")
@@ -408,6 +409,8 @@ def _neighbors(index, f, idx, neighbors, merge_tables, centers, used, *, by_page
                 break
             pl = cell.get("payload") or {}
             if pl.get("chunk_index", i) != i or pl.get("file", f) != f:
+                break
+            if excel and (not old.get("loc") or pl.get("loc") != old["loc"]):
                 break
             if any(pl.get(k) and old.get(k) and pl[k] != old[k]
                    for k in ("doc_sha", "file", "section", "version", "raw_sha")):

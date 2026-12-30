@@ -93,7 +93,7 @@ def _vectors(root, project, corpus):
         pair = expected.pop(cid, None)
         if pair is None or pl.get("text") != pair[0] or any(
             pl.get(k) != pair[1].get(k)
-            for k in ("project", "file", "section", "loc", "chunk_index", "doc_sha", "raw_sha")
+            for k in ("project", "file", "section", "loc", "chunk_index", "doc_sha", "raw_sha", "excel_rule")
         ):
             raise ValueError("Векторная база расходится с текстовым поиском. Проверьте копии обеих редакций.")
 

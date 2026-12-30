@@ -35,6 +35,7 @@ import threading
 import traceback
 
 from ..config import Config, load_config
+from ..ingest import workbook
 from ..paths import project_paths, APP_ROOT
 
 # Тяжёлые/доменные импорты (ingest, эмбеддинги) выполняются ЛЕНИВО внутри функций,
@@ -340,6 +341,25 @@ def _changed_upload(files, upload_dir, state) -> str:
     return ""
 
 
+def _prepare_excel_search(project, root, store, state):
+    """Ручной поиск читает корпус без запуска ИИ. Сверяем до замены файла."""
+    import tempfile
+    from .registry_sync import matching_points
+    from ..retrieval.hybrid import HybridRetriever
+
+    corpus = HybridRetriever._corpus_from_store(store, project)
+    if (not corpus.ids or len(corpus.ids) != len(set(corpus.ids))
+            or len(corpus.ids) != len(corpus.texts) or len(corpus.ids) != len(corpus.payloads)
+            or len(corpus.ids) != store.count(project)
+            or not matching_points(state, corpus.payloads, complete=True)
+            or workbook.unverified(project, corpus.payloads)):
+        raise ValueError("Состав текстового поиска не совпал с реестром документов.")
+    with tempfile.TemporaryDirectory(dir=root, prefix=".excel-search-") as tmp:
+        staged = Path(tmp) / "corpus"
+        HybridRetriever._write_corpus(staged, corpus)
+        staged.replace(root / "bm25_corpus.pkl")
+
+
 def _cleanup_sources(files: list, state: dict, cfg) -> str:
     """Удалить исходные тома ПД после УСПЕШНОЙ индексации (просьба пользователя:
     «не надо хранить файлы проекта — лишнее место»; в базе остаются чанки, карта
@@ -504,7 +524,15 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
     state = read_state(project)
     if not files and state.get("current_file") and state.get("status") in ("running", "error", "paused"):
         return state
+    def needs_excel_update(names):
+        state.update(status="paused", pid=0, current_file="", message=workbook.update_notice(names))
+        write_state(project, state)
+        return state
+
     if not reindex:
+        old = workbook.old_books(state)
+        if old:
+            return needs_excel_update(old)
         # Проверять до загрузки модели и до первой записи данных поиска.
         total = state.get("total_chunks", 0)
         if type(total) is not int or total < 0:
@@ -847,6 +875,11 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
                 return state
             if not reindex and any(i.get("status") == "done" for i in state["files"].values()):
                 docs = rs.base_documents(store, project)
+                # Сверка после переноса может восстановить документы из самой коллекции.
+                old = workbook.old_books(state) or [n for n, doc in docs.items() if workbook.outdated(n, doc)]
+                if old:
+                    store.close()
+                    return needs_excel_update(old)
                 rs.legacy_signatures(project, state)
                 problems = rs.find_conflicts(state["files"], docs)
                 if problems:
@@ -1009,7 +1042,7 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
 
             state["files"][rel] = {"status": "done", "chunks": len(chunks),
                                    "section": section, "version": ver,
-                                   "raw_sha": raw_sha, "doc_sha": sha}
+                                   "raw_sha": raw_sha, "doc_sha": sha, **workbook.record(pages)}
             if not chunks:
                 # v0.62, D-07: текст не извлечён (скан не распознан, пустой файл) — не «готово», а «пусто»
                 state["files"][rel].update(status="empty", reason=EMPTY_REASON)
@@ -1103,6 +1136,19 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
             register_supplements(project, state, files)
         except Exception as exc:  # noqa: BLE001
             state["message"] += f" Не удалось обновить редакции догрузок: {exc}"
+        # После обычной загрузки книги поиск в карточке должен быть доступен
+        # до первого нейросетевого запроса. При полной локальной замене корпус уже готов.
+        search_ready = True
+        if (not local_replace and any(n.lower().endswith(workbook.EXTENSIONS) and i.get("status") == "done"
+                                      for n, i in state["files"].items())
+                and (index_changed or not (paths["root"] / "bm25_corpus.pkl").is_file())):
+            try:
+                _prepare_excel_search(project, paths["root"], store, state)
+            except Exception as exc:
+                search_ready = False
+                print(f"[indexer] текстовый поиск: {exc}", flush=True)
+                state["message"] += (" Не удалось подготовить текстовый поиск. Исходники сохранены. "
+                                     "Проверьте базу и свободное место, затем повторите индексацию.")
         # АВТО-СБОР ПОКАЗАТЕЛЕЙ (ТЗ: «в процессе загрузки должны появляться
         # найденные данные») — сразу по завершении индексации, пока store наш;
         # результат виден в БАЗЕ и ДАННЫХ без отдельной кнопки.
@@ -1117,7 +1163,9 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
         except Exception as e:  # noqa: BLE001
             print(f"[indexer] сбор показателей: {e}", flush=True)
         # Если после проверки положили новую редакцию, не удалять её как уже обработанную.
-        if (prepared or not cfg.get("storage.keep_sources", False)) and _changed_upload(files, upload_dir, state):
+        if not search_ready:
+            cleaned = ""
+        elif (prepared or not cfg.get("storage.keep_sources", False)) and _changed_upload(files, upload_dir, state):
             cleaned = ""
             state["message"] += (" Исходники сохранены. Файлы изменились во время индексации или недоступны, "
                                  "в поиске использована проверенная редакция.")
@@ -1126,21 +1174,27 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
             # Такие копии не представлены отдельными фрагментами, поэтому сохраняем их.
             cleanup = []
             kept = 0
+            kept_excel = 0
             for path in files:
                 rel = str(path.relative_to(upload_dir))
                 item = state["files"].get(rel, {})
                 owner = _raw_sha_owner(state, item.get("raw_sha")) if item.get("status") == "skipped" else rel
                 if owner in text_only:
                     kept += 1
+                elif (owner and owner.lower().endswith(workbook.EXTENSIONS)
+                      and state["files"].get(owner, {}).get("excel_notes") != []):
+                    kept_excel += 1
                 elif owner:
                     cleanup.append(path)
             cleaned = _cleanup_sources(cleanup, state, cfg)
+            if kept_excel and not cfg.get("storage.keep_sources", False):
+                state["message"] += f" Книги Excel с пояснениями сохранены для сверки — {kept_excel}."
             if kept:
                 state["message"] += (" В старой базе подтверждён только текст. "
                                      f"Для сверки сохранены исходники — {kept}.")
-            if len(cleanup) + kept != len(files) and not cfg.get("storage.keep_sources", False):
+            if len(cleanup) + kept + kept_excel != len(files) and not cfg.get("storage.keep_sources", False):
                 state["message"] += (" Сохранены файлы с совпадающим текстом, но разными исходниками — "
-                                     f"{len(files) - len(cleanup) - kept}. Проверьте графику и подписи.")
+                                     f"{len(files) - len(cleanup) - kept - kept_excel}. Проверьте графику и подписи.")
         if cleaned:
             state["message"] += f" Исходники удалены ({cleaned})."
         write_state(project, state)

@@ -51,6 +51,7 @@ def _stamp(root):
 
 def _vectors(project, cfg, files, index):
     """Ранее созданные векторные базы без текстового индекса."""
+    from ..ingest import workbook
     from ..index.vectorstore import VectorStore, collection_name
     store = VectorStore(cfg, dim=1024)
     chunks = []
@@ -72,6 +73,8 @@ def _vectors(project, cfg, files, index):
                 _check(not data.get("project") or data["project"] == project,
                        "Индекс относится к другому объекту. Сверьте документы и обновите индекс.")
                 info = index.get(name) or {}
+                if workbook.outdated(name, info) or workbook.outdated(name, data):
+                    raise ExportSourceError(workbook.update_notice([name]))
                 for key in ("doc_sha", "raw_sha", "version"):
                     _check(not data.get(key) or not info.get(key) or data[key] == info[key],
                            "Редакция в векторной базе не совпадает с проектом. Обновите индекс.")

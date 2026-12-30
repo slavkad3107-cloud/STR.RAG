@@ -83,6 +83,10 @@ def search(answer: dict, body: dict) -> dict:
     root = corpus._root(project)
     initial = source_complex.state(root) if mode == "text" else None
     index = corpus._read_json(root / "index_state.json")
+    from ..ingest.workbook import old_books, update_notice
+    old = old_books(index)
+    if old:
+        raise ValueError(update_notice(old))
     context = corpus._index(project, index, inactive_files(project))
     targets = _targets(answer, context[1])
     scope = source_complex.Scope({})

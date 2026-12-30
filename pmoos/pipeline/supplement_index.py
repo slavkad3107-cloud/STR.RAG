@@ -133,6 +133,9 @@ def _selection(project, number, paths, *, allow_empty=False):
         if type(info.get("chunks")) is not int or info["chunks"] <= 0:
             raise ValueError(f"В индексе нет фрагментов «{name}». Проверьте распознавание текста.")
         expected = info.get("raw_sha")
+        from ..ingest.workbook import outdated, update_notice
+        if outdated(rel, info):
+            raise ValueError(update_notice([name]))
         if not isinstance(expected, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", expected):
             raise ValueError(f"В индексе нет контрольной суммы «{name}». Повторите индексацию.")
         # Реестр мог сохраниться от прежней индексации. Отсутствие отметки

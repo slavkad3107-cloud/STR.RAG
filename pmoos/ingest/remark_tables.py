@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..excel_cells import PRINT_COLUMNS, cell_text
+from ..excel_cells import PRINT_COLUMNS, cell_text, print_source
 
 
 @dataclass
@@ -82,10 +82,7 @@ def _source_tables(tables: list[Table]) -> list[Table]:
         copies.append(table)
     names = {t.name for t in sources}
     for table in copies:
-        title = table.rows[0][0]
-        # У контрольного листа и ручного разбора рядом с названием стоит пояснение.
-        if title.startswith(("Контроль · ", "Ручной разбор · ")):
-            title = title.partition(" · ")[0]
+        title = print_source(table.rows[0][0])
         if f"Лист «{title}»" not in names:
             raise _problem(table, "Для загрузки нужен видимый исходный лист. "
                            "Печатная копия не учитывает последующие правки.")

@@ -297,6 +297,7 @@ def _sha(value):
 
 
 def _document(project, name, context):
+    from ..ingest import workbook
     root, files, corpus, disabled, sigs = context
     _check(name.casefold() not in disabled and name.split("/")[-1].casefold() not in disabled,
            "Эта редакция документа отключена. Найдите источник в текущей редакции.")
@@ -315,6 +316,8 @@ def _document(project, name, context):
         raise _Unconfirmed(_BAD_UPLOAD) from exc
 
     chunks = corpus.get(name, [])
+    if workbook.outdated(name, info) or any(workbook.outdated(name, pl) for _, _, pl in chunks):
+        raise _Unconfirmed(workbook.update_notice([name]))
     _check(chunks, "Документ отсутствует в локальном корпусе поиска.")
     _check(len(chunks) == info["chunks"], "Число фрагментов документа в корпусе и индексе не совпадает.")
     basename = name.split("/")[-1]

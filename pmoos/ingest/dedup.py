@@ -14,6 +14,11 @@ import re
 
 def doc_fingerprint(pages: list[dict]) -> str:
     """sha256 нормализованного полного текста документа."""
+    if pages and pages[0].get("excel_rule"):
+        # Одинаковые значения на разных листах или по другим адресам — разные источники.
+        import json
+        rows = [(p["excel_rule"], p["loc"], p["text"]) for p in pages]
+        return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode("utf-8")).hexdigest()
     full = "\n".join(p.get("text", "") for p in pages)
     norm = re.sub(r"\s+", " ", full).strip().lower()
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()

@@ -489,35 +489,8 @@ def extract_docx(path: Path) -> list[Page]:
 
 
 def extract_xlsx(path: Path) -> list[Page]:
-    try:
-        import openpyxl
-    except Exception as e:  # pragma: no cover
-        raise RuntimeError("Не установлен openpyxl") from e
-    wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
-    pages: list[Page] = []
-    for ws in wb.worksheets:
-        rows = []
-        for row in ws.iter_rows(values_only=True):
-            # None → "" (НЕ выбрасываем): пустая ячейка должна сохранить позицию
-            # колонки, иначе значения съезжают под чужие заголовки и рвётся
-            # связка «код → вещество → значение» (аудит; в remarks.py так и было)
-            cells = ["" if c is None else str(c) for c in row]
-            while cells and cells[-1] == "":
-                cells.pop()
-            if cells:
-                rows.append(" | ".join(cells))
-        if rows:
-            # бьём большие листы на куски
-            chunk: list[str] = []
-            for r in rows:
-                chunk.append(r)
-                if sum(len(x) for x in chunk) > 1800:
-                    pages.append({"loc": f"лист '{ws.title}'", "text": "\n".join(chunk), "is_table": True})
-                    chunk = []
-            if chunk:
-                pages.append({"loc": f"лист '{ws.title}'", "text": "\n".join(chunk), "is_table": True})
-    wb.close()
-    return pages
+    from .workbook import extract_xlsx as read_sheets
+    return read_sheets(path)
 
 
 def extract_file(path: Path, *, ocr: bool = True, min_text_chars: int = 200,

@@ -64,9 +64,11 @@ def volume_chunks(project: str, files: list[str], corpus: Any = None) -> list[di
             data = None
         except Exception:  # noqa: BLE001 — кэша поиска нет: таблицы тома не строятся (честная пометка в генерации)
             return []
+    from ..ingest.workbook import unverified
+    blocked = unverified(project, payloads or [])
     out: list[dict] = []
     for i, pl in enumerate(payloads or []):
-        if not pl or pl.get("file") not in want:
+        if not pl or pl.get("file") not in want or pl.get("file") in blocked:
             continue
         c = dict(pl)
         if not c.get("text") and texts is not None and i < len(texts):

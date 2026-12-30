@@ -122,6 +122,34 @@ class RegistryUnreadable(RuntimeError):
     """registry.json есть, но не прочитан — записывать поверх него нельзя (пропали бы остальные показатели)."""
 
 
+def _review_excel(reg):
+    """Старые сведения остаются доступными для сверки, но не как новые варианты."""
+    from ..ingest.workbook import outdated
+
+    def stale(prov):
+        return isinstance(prov, dict) and outdated(prov.get("file"), prov)
+
+    for rec in (reg.get("indicators") or {}).values():
+        if not isinstance(rec, dict):
+            continue
+        variants = rec.get("variants") or []
+        prior = stale(rec.get("provenance"))
+        old_choices = any(stale(p) for v in variants for p in (v.get("sources") or []))
+        if not prior and not old_choices:
+            continue
+        rec["excel_review"] = "В старой книге могли быть скрытые значения. Обновите индекс Excel и соберите показатели заново."
+        if prior and not old_choices and variants and rec.get("source") in ("manual", "chosen"):
+            rec["excel_review"] = "Сохранено решение по старой книге Excel. Сверьте его с новыми вариантами и подтвердите выбор."
+        if prior and rec.get("source") == "chosen":
+            rec["excel_review"] += " До подтверждения выбранное значение не передаётся в новый документ."
+        if old_choices:
+            rec["prior_excel_variants"] = variants
+            rec["variants"] = []
+        if prior and rec.get("source") not in ("manual", "chosen"):
+            rec["prior_excel"] = {k: rec.pop(k) for k in ("value", "provenance", "scan", "source") if k in rec}
+            rec.update(value="", conflict=False)
+
+
 def load_registry(project: str, *, strict: bool = False) -> dict:
     """Реестр показателей объекта. Круг 2 (v0.63): чтение с повторами — в миг замены файла Windows отвечает читателю
     отказом, и раньше страница на этот миг получала пустой реестр. strict=True — для путей «прочитать — изменить —
@@ -137,6 +165,7 @@ def load_registry(project: str, *, strict: bool = False) -> dict:
             reg = json.loads(p.read_text(encoding="utf-8"))
             if not isinstance(reg, dict):
                 raise ValueError("в файле не словарь")
+            _review_excel(reg)
             return reg
         except Exception as e:  # noqa: BLE001 — занят, обрезан или испорчен
             last = e
@@ -233,6 +262,12 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
     """Пройти по чанкам проекта и собрать КАНДИДАТОВ значений с провенансом."""
     from ..config import load_config
     from ..index.vectorstore import VectorStore, collection_name
+    from ..index.reindex_guard import read_state_strict
+    from ..ingest import workbook
+    state = read_state_strict(project)
+    old = workbook.old_books(state)
+    if old:
+        raise ValueError(workbook.update_notice(old))
     from ..versioning.versions import inactive_files
     # В индексе хранятся все редакции. Для автосбора действует тот же
     # выбор специалиста, что и при поиске источников ответа.
@@ -259,6 +294,11 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
                                         with_vectors=False, limit=512, offset=offset)
             for p in pts:
                 pl = p.payload or {}
+                name = str(pl.get("file") or "")
+                if name.lower().endswith(workbook.EXTENSIONS):
+                    from ..index.registry_sync import matching_points, pending
+                    if pending(state) or state.get("edition_conflict") or not matching_points(state, [pl]):
+                        raise ValueError(workbook.update_notice([name]))
                 if pl.get("file") in inactive:
                     continue
                 text = pl.get("text", "") or ""
@@ -274,6 +314,7 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
                             "value": val, "unit": ind["unit"],
                             "file": pl.get("file", ""), "section": pl.get("section", ""),
                             "loc": pl.get("loc", ""), "chunk_id": str(p.id),
+                            **({"excel_rule": workbook.RULE} if name.lower().endswith(workbook.EXTENSIONS) else {}),
                             "quote": quote,
                         })
                 seen += 1
@@ -286,12 +327,17 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
 
     # схлопываем одинаковые значения, считаем встречаемость и расхождения
     for key, rec in inds.items():
+        rec.pop("excel_review", None)
+        rec.pop("prior_excel_variants", None)
+        rec.pop("prior_excel", None)
         agg: dict[str, dict] = {}
         for c in rec.get("candidates", []):
             a = agg.setdefault(c["value"], {"value": c["value"], "unit": c["unit"],
                                             "count": 0, "sources": []})
             a["count"] += 1
             evidence = {k: c[k] for k in ("file", "section", "loc")}
+            if "excel_rule" in c:
+                evidence["excel_rule"] = c["excel_rule"]
             if c["quote"]:
                 evidence["quote"] = c["quote"]
                 if evidence in a["sources"]:
@@ -479,6 +525,7 @@ def set_value(project: str, key: str, value: str, *, unit: str = "",
         rec["unit"] = unit or rec.get("unit") or meta.get("unit", "")
         rec["value"] = _norm_num(value)
         rec["source"] = "manual"
+        rec.pop("excel_review", None)
         rec.pop("scan", None)
         rec["note"] = note
         rec["provenance"] = {"file": "введено вручную", "section": "", "loc": ""}
@@ -505,6 +552,7 @@ def choose_variant(project: str, key: str, value: str, *, stamp: str | None = No
             if v["value"] == value:
                 rec["value"] = value
                 rec["source"] = "chosen"
+                rec.pop("excel_review", None)
                 rec["unit"] = v.get("unit") or rec.get("unit", "")
                 rec.pop("note", None)
                 rec.pop("scan", None)

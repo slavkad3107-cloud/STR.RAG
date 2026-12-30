@@ -205,7 +205,8 @@ def build_chunks(*, project: str, file_rel: str, section_code: str,
     for page in pages:
         loc = page.get("loc", "")
         is_table = bool(page.get("is_table"))
-        page_no = _page_number(loc)
+        # Цифры в имени вкладки и номере строки не обозначают страницу PDF.
+        page_no = None if page.get("excel_rule") else _page_number(loc)
         # Таблицы НЕ режем по смыслу (их собирает merge_tables при поиске) —
         # семантический режим применяем только к сплошному тексту.
         row_cont: list[bool] = []           # v0.63: кусок таблицы продолжает строку предыдущего (строка длиннее куска)
@@ -259,6 +260,8 @@ def build_chunks(*, project: str, file_rel: str, section_code: str,
                     "chunk_index": idx,
                 },
             }
+            if page.get("excel_rule"):
+                chunk["payload"]["excel_rule"] = page["excel_rule"]
             if is_table and page.get("origin"):
                 # v0.63: таблица найдена по линиям сетки страницы PDF и повторяет её текст («grid») — потребители
                 # «текста страницы» (сверка значений генерации) такие куски не добавляют к тексту страницы

@@ -533,7 +533,11 @@ def _index_sections(path, stamp):
         state = json.load(stream)
     if not isinstance(state, dict) or not isinstance(state.get("files", {}), dict):
         raise ValueError("Нарушена структура состава проекта")
-    return tuple((name, (info or {}).get("section")) for name, info in state.get("files", {}).items())
+    from ..ingest.workbook import EXTENSIONS
+    rows = state.get("files", {})
+    if any(n.lower().endswith(EXTENSIONS) for n in rows):
+        return stamp
+    return tuple((name, (info or {}).get("section")) for name, info in rows.items())
 
 
 def _corpus_inputs(paths, fp):
@@ -594,6 +598,7 @@ def _project_corpus(project: str) -> dict:
 
 
 def _read_project_corpus(project: str, fp: Path) -> dict:
+    from ..ingest import workbook
     from ..output.docx_writer import decode_garbled
     from ..versioning.versions import inactive_files
     try:
@@ -626,12 +631,16 @@ def _read_project_corpus(project: str, fp: Path) -> dict:
         # v0.58b (Т13, п. 3): ВСЕ фрагменты базы (и тома ООС) по (файл, страница) — полный текст страниц, которые
         # ушли ИИ в контекст ответа (в answers.json от них остаётся 300 знаков snippet): «данные есть в источниках»
         pages: dict[tuple[str, int], list[str]] = {}
+        excel = {}
+        excluded_books = workbook.unverified(project, data["payloads"])
         # Поиск склеивает части одной таблицы. Для сверки нужны её собственные строки,
         # иначе число из другой таблицы на странице продолжения подтвердит ложную ссылку.
         grid_tables: dict[str, dict[tuple[int, str], dict[int, list[str]]]] = {}
         for t, pl in zip(data.get("texts") or [], data.get("payloads") or []):
             pl = pl or {}
             name = pl.get("file") or ""
+            if name in excluded_books:
+                continue
             if name not in named:
                 named.add(name)
                 rel = name.replace("\\", "/").casefold()
@@ -662,6 +671,10 @@ def _read_project_corpus(project: str, fp: Path) -> dict:
                     # не создаёт промежуточный список слов всего проекта.
                     if normalized := tok_norm(decoded).strip():
                         words.append(normalized)
+            if name.lower().endswith(workbook.EXTENSIONS):
+                if not grid:
+                    excel.setdefault((name, pl["loc"]), []).append(decoded)
+                continue
             pg = pl.get("page_number")
             if pg is None:
                 mm = re.search(r"\d+", str(pl.get("loc") or ""))
@@ -682,7 +695,7 @@ def _read_project_corpus(project: str, fp: Path) -> dict:
         tokens = " " + " ".join(words) + " "
         rec = {"key": tokens.replace(" ", ""), "tokens": tokens, "text": " ".join(texts),
                "starts": starts, "files": files, "inactive_files": inactive,
-               "pages": pages, "grid_tables": grid_tables, "_oos": oos, "_appendices": ranges}
+               "pages": pages, "excel": excel, "grid_tables": grid_tables, "_oos": oos, "_appendices": ranges}
     except Exception as exc:  # noqa: BLE001 — сигнал проверяющему, а не «источников нет»
         rec = {"key": "", "tokens": "", "text": "", "corpus_error": type(exc).__name__}
     return rec
@@ -719,6 +732,7 @@ def source_texts(project: str | None, a: dict, *, max_pages: int = 24,
     подпись — «том 6.1, стр. 183» / «ТКР.НО_том 3.4.2, стр. 49». skip_tags — без фрагментов с такими метками
     («ТОМ-АДРЕСАТ» — окрестность самого «было»: его значения — не «данные из источников»)."""
     from ..output.source_ledger import evidence
+    from ..ingest import workbook
     from ..versioning.versions import inactive_files, inactive_sources
     corpus = _project_corpus(project) if project else {}
     pages = corpus.get("pages") or {}
@@ -738,7 +752,8 @@ def source_texts(project: str | None, a: dict, *, max_pages: int = 24,
         if f in disabled:
             continue
         mm = re.search(r"\d+", str(s.get("loc") or ""))
-        key = (f, int(mm.group(0)) if mm else None)
+        excel = f.lower().endswith(workbook.EXTENSIONS)
+        key = (f, s.get("loc")) if excel else (f, int(mm.group(0)) if mm else None)
         if key in seen:
             continue
         seen.add(key)
@@ -746,7 +761,10 @@ def source_texts(project: str | None, a: dict, *, max_pages: int = 24,
         stem = Path(f).stem
         lab = (f"том {tok}" if tok and "ООС" in f else re.sub(r"^Раздел ПД №\d+_", "", stem)) + \
             (f", {s.get('loc')}" if s.get("loc") else "")
-        txt = "\n".join(pages.get(key) or []) or str(s.get("snippet") or "")
+        if excel:
+            txt = "\n".join(corpus.get("excel", {}).get(key) or [])
+        else:
+            txt = "\n".join(pages.get(key) or []) or str(s.get("snippet") or "")
         if include_grids:
             rows = [part for table in corpus.get("grid_tables", {}).get(f, {}).values()
                     for part in table.get(key[1], [])]
@@ -3398,7 +3416,11 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         # неисправленный том не подтверждает «стало» (ревью кода Т7, дефект 1: 68 фрагментов
         # «ПО ТЕМЕ» из файлов томов ООС в 18 ответах подтверждали сущности)
         from ..output.source_ledger import evidence
-        ext_sources = [x for x in evidence(a) if not _is_oos_source(x, oos_files)]
+        # Старый снимок из карточки Excel не может подтверждать число сам собой.
+        # Проверенный текущий текст по-прежнему входит в корпус проекта.
+        from ..ingest.workbook import EXTENSIONS
+        ext_sources = [x for x in evidence(a) if not _is_oos_source(x, oos_files)
+                       and not str(x.get("file")).lower().endswith(EXTENSIONS)]
         ctx = "\n".join(near_parts) + "\n" + (a.get("remark") or "") + "\n" + passport_txt + "\n" + \
             "\n".join(str(x.get("snippet") or "") for x in ext_sources) + "\n" + "\n".join(fill_ctx)
         # v0.63, круг 7: числа «стало», задания расчётчику и расчётные числа — одна защитная проверка. Раньше она шла без

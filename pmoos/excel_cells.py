@@ -7,6 +7,13 @@ import re
 PRINT_COLUMNS = ("№ / ячейка", "Графа", "Снимок при выгрузке. Правки и фильтры в Excel здесь не отражаются.")
 
 
+def print_source(title: str) -> str:
+    """У двух форм после имени на печатном листе идёт пояснение."""
+    if title.startswith(("Контроль · ", "Ручной разбор · ")):
+        return title.partition(" · ")[0]
+    return title
+
+
 def cell_text(cell) -> str:
     """Номер 12 с маской 0000 на бумаге и при повторной загрузке остаётся 0012."""
     value = cell.value
