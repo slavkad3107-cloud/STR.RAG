@@ -7958,7 +7958,7 @@ function reviewFilter(rows,mode,volume,search) {
     if(mode==="open" && (x.proof||x.state==="reviewed")) return false;
     if(mode==="manual" && x.proof) return false;
     if(mode==="skip" && x.r.mode!=="skip") return false;
-    if(mode==="loose" && x.pin?.page && x.pin.status==="аннотация") return false;
+    if(mode==="loose" && x.pin?.page && x.pin.status==="аннотация" && !x.pin.no_icon_pages?.length) return false;
     const c=x.r.mode==="manual"?x.r.comparison:null;
     if(mode==="returned" && !c) return false;
     if(mode==="matches" && !c?.match) return false;
@@ -7975,7 +7975,10 @@ function reviewShort(s,length=130) {
 }
 function reviewPin(x) {
   if(!x.pin?.page) return x.v.from_pdf ? "Нет точной привязки" : "—";
+  if(x.pin.no_icon_pages?.length) return (/сводка/i.test(x.pin.status||"")?"Место не найдено · ":"")
+    +"Без значка на стр. "+esc([...new Set(x.pin.no_icon_pages)].join(", "))+" · см. перечень";
   if(/сводка/i.test(x.pin.status||"")) return "Место не найдено · сводка на странице PDF "+esc(x.pin.page);
+  if(x.pin.pages?.length>1) return "Страницы PDF "+esc(x.pin.pages.join(", "))+" · "+esc(x.pin.status);
   return "Страница PDF "+esc(x.pin.page)+" · "+esc(x.pin.status);
 }
 function reviewLabel(x,rep) {
@@ -8019,7 +8022,8 @@ function renderCorrReport(rep) {
       ${v.error?`<span class="warn">${esc(v.error)}</span>`:""}
       ${v.output_path?`<button class="sec" data-file="output_path" data-vi="${vi}">Открыть Word</button>`:""}
       ${v.aux_path?`<button class="sec" data-file="aux_path" data-vi="${vi}">Ручные правки</button>`:""}
-      ${corrPdfShown(v) ?`<button class="sec" data-file="pdf" data-vi="${vi}">Открыть PDF</button> · по месту ${v.pdf.placed||0}, у пункта ${v.pdf.at_heading||0}, в сводке ${v.pdf.loose||0}`:esc(v.pdf?.error||"")}</p>`).join("")}
+      ${corrPdfShown(v) ?`<button class="sec" data-file="pdf" data-vi="${vi}">Открыть PDF</button> · по месту ${v.pdf.placed||0}, у пункта ${v.pdf.at_heading||0}, в сводке ${v.pdf.loose||0}
+      ${v.pdf.no_icons?`<span class="warn">Без значка · ${esc(v.pdf.no_icons)}. См. перечень изменений.</span>`:""}`:esc(v.pdf?.error||"")}</p>`).join("")}
       <p class="msg">Мест под приложения · ${st.reserved||0}</p></details>
     <div class="filters reviewBar">
       <label>Том<select id="reviewVolume"><option value="">Все тома</option>${rep.volumes.map((v,i)=>`<option value="${i}">${esc(v.volume)}</option>`).join("")}</select></label>
@@ -8102,7 +8106,7 @@ function inspectChange(vi,ri) {
   const address=r.location||r.where||"Адрес правки не определён";
   const declared=String(address).match(/(?:стр(?:аниц[аыуе])?\.?|лист(?:е|а)?)\s*(\d{1,5})\b/i);
   const sheet=declared && /^лист/i.test(declared[0]);
-  const different=pin?.page && declared && (sheet || Number(declared[1])!==Number(pin.page));
+  const pages=Array.isArray(pin?.pages)&&pin.pages.length?pin.pages:[pin?.page];
   dlg.innerHTML=`<div class="actions">
     <b>№ ${esc(n)} · ${esc(v.volume)} <span class="msg">${pos+1} из ${view.visible.length}</span></b>
     <button class="sec" id="prevReview" ${pos===0?"disabled":""}>← Назад</button>
@@ -8190,8 +8194,13 @@ function inspectChange(vi,ri) {
       <button class="sec" id="saveReview">Сохранить</button></div>`:""}</div>`:""}
     <div role="status" id="reviewMessage" class="msg"></div>
     ${pin?.page?`<h3>${reviewPin(x)}</h3>
-    ${different?`<div class="nextAction">В адресе ${sheet?"лист":"страница"} ${esc(declared[1])}. Выноска на странице PDF ${esc(pin.page)}. Сверьте номер листа в штампе и сам фрагмент.</div>`:""}
-    <p class="msg">${esc(pin.note||"")} Сверьте текст с оригиналом. Подсветка может охватывать только часть фрагмента.</p>
+    ${pages.length>1?`<div class="reviewBtns" role="group" aria-label="Места правки в томе">
+      ${pages.map((p,i)=>`<button class="sec" data-review-place="${i}">${esc(pin.places?.[i]?.label||"Место "+(i+1))} · стр. ${esc(p)}${pin.no_icon_places?.includes(i+1)?" · без значка":""}</button>`).join("")}
+    </div>`:""}
+    <div class="nextAction" id="reviewAddress" hidden></div>
+    ${pin.note?`<p class="msg">${esc(pin.note)}</p>`:""}
+    <p class="msg">${pin.preview_marks?"Другие правки программы видны в полном PDF.":"На листе могут быть пометки других замечаний."}
+      ${pin.status==="аннотация"?"Сверьте цитату с оригиналом. Подсветка может охватывать только часть фрагмента.":"Точная цитата для этого замечания не выделена. Проверьте место вручную."}</p>
     <div class="reviewBtns"><button class="sec" id="zoomReview">Увеличить</button><button class="sec" id="openPdf">Открыть PDF</button></div>
     <div class="reviewImageBox"><img alt="Лист PDF с выносками" id="reviewImage"></div>
     <div class="warn" id="reviewError"></div>`:`<p class="msg">Для этой записи нет однозначной привязки к листу PDF. Сверьте адрес в исходном томе.</p>`}
@@ -8355,12 +8364,37 @@ function inspectChange(vi,ri) {
     el("saveReview").onclick=()=>save(false);el("saveReviewNext").onclick=()=>save(true);
   }
   if(pin?.page) {
-    const image=el("reviewImage");
-    image.onerror=()=>{image.hidden=true;el("reviewError").textContent="Лист недоступен. Обновите отчёт или откройте PDF отдельно.";};
-    const args={project,v:vi,r:idx,number:n,at:rep.at};
-    if(rep.review_release) args.release=rep.review_release;
-    image.src="/api/correction_page?"+new URLSearchParams(args);
-    el("zoomReview").onclick=e=>{e.currentTarget.textContent=image.parentNode.classList.toggle("zoom")?"По ширине":"Увеличить";};
+    const buttons=dlg.querySelectorAll("[data-review-place]");
+    const showPlace=i=>{
+      if(!current())return;
+      buttons.forEach((b,k)=>{
+        b.className=k===i?"act":"sec";b.setAttribute("aria-pressed",String(k===i));
+      });
+      const page=pages[i],hint=el("reviewAddress"),error=el("reviewError");
+      const different=declared && (sheet || Number(declared[1])!==Number(page));
+      hint.hidden=!different;
+      hint.textContent=different?`В адресе ${sheet?"лист":"страница"} ${declared[1]}. Открыта страница PDF ${page}. Сверьте номер листа в штампе и сам фрагмент.`:"";
+      const old=el("reviewImage"),image=document.createElement("img");
+      image.id="reviewImage";image.alt="Страница PDF "+page+" · замечание №"+n;
+      const box=old.parentNode;
+      box.style.minHeight=box.clientHeight+"px";
+      old.replaceWith(image);
+      box.scrollTop=0;box.scrollLeft=0;
+      error.textContent="Открывается страница "+page+"…";
+      const done=failed=>{
+        if(!current()||image!==el("reviewImage"))return;
+        image.hidden=failed;box.style.minHeight="";
+        error.textContent=failed?"Лист недоступен. Обновите отчёт или откройте PDF отдельно.":"";
+      };
+      image.onload=()=>done(false);image.onerror=()=>done(true);
+      const args={project,v:vi,r:idx,number:n,at:rep.at};
+      if(pages.length>1) args.place=i;
+      if(rep.review_release) args.release=rep.review_release;
+      image.src="/api/correction_page?"+new URLSearchParams(args);
+    };
+    buttons.forEach((b,i)=>{b.onclick=()=>showPlace(i);});
+    showPlace(0);
+    el("zoomReview").onclick=e=>{e.currentTarget.textContent=el("reviewImage").parentNode.classList.toggle("zoom")?"По ширине":"Увеличить";};
     el("openPdf").onclick=()=>current() && openPath(v.pdf.output);
   }
   dlg.showModal();
@@ -8393,6 +8427,7 @@ async function corrWrite(seq) {
     if (!bad.length && !r.reverify_error && (r.report?.volumes||[]).some(v=>v.from_pdf))
       t="Из PDF созданы рабочие копии. Выноски показывают места для сверки. Текст оригинала PDF не изменён.\n"
         + t.replace("✅ Готово: ","");
+    if(counts.pdf_no_icons) t+="\nБез значка на листе · "+counts.pdf_no_icons+". Свободного поля нет. См. перечень изменений.";
     $("corrBox").textContent = t;
     renderCorrReport(r.report || {});
     if (r.outputs[0]) {

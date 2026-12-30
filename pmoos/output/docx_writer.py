@@ -7814,11 +7814,14 @@ def _write_report(project: str, report: dict, *, out_dir: Path | None = None) ->
         rows = vol.get("rows") or []
         pdf = vol.get("pdf") or {}
         if pdf.get("output"):
-            doc.add_paragraph(f"PDF с правками поверх оригинала: {Path(pdf['output']).name} — "
-                              f"по месту {pdf.get('placed', 0)} (подсветка «было» + выноска со «стало», "
+            doc.add_paragraph(f"PDF для сверки: {Path(pdf['output']).name} — "
+                              f"по месту {pdf.get('placed', 0)} (подсветка «было», "
                               f"закладки «★ ПРАВКА №…»), у заголовка пункта или похожего текста {pdf.get('at_heading', 0)} "
                               f"(закладки «☆»), в сводке на первой странице {pdf.get('loose', 0)} — "
                               f"всего {pdf.get('total', 0)} правок. {_page_note()}.")
+            if pdf.get("no_icons"):
+                doc.add_paragraph(f"Без значка на странице PDF — {pdf['no_icons']}. "
+                                  "На листе не найдено свободное поле. См. строки ниже.")
         if not rows:
             # проверка R_D, R-D-03: том не записан (файл открыт, том не читается) — не «правок нет»
             doc.add_paragraph(f"⚠ Том не записан: {vol['error']}" if vol.get("error") else "Правок для этого тома нет.")
@@ -7847,6 +7850,8 @@ def _write_report(project: str, report: dict, *, out_dir: Path | None = None) ->
             pages_ = (pr.get("pages") or ([pr["page"]] if pr.get("page") else [])) if pr else []
             way = r["status"] + (f"; в PDF: {pr['status']}" + (f" стр. {', '.join(map(str, pages_))}" if pages_ else "")
                                  if pr else "")
+            if pr and pr.get("no_icon_pages"):
+                way = r["status"] + ". В PDF " + pr["note"]
             for cell, width in zip(c, widths):
                 cell.width = width
             c[0].text = r["number"]
@@ -8949,7 +8954,12 @@ def _prepare_volumes(project: str, srcs: list[Path], data: dict, out_dir: Path, 
                 by_num = {str(r.get("number")): r for r in pdf_rep.get("rows") or []}
                 for e in plan:
                     r = by_num.get(str(e["number"]))
-                    if r and r.get("page") and r.get("status") != "сводка на стр. 1":
+                    if r and r.get("no_icon_pages"):
+                        e["pdf_note"] = r["note"]
+                        if r["status"] != "сводка на стр. 1":
+                            e["pdf_page"] = r["page"]
+                            e["pdf_sheet"] = _sheet_note(project, src, r["page"])
+                    elif r and r.get("page") and r.get("status") != "сводка на стр. 1":
                         e["pdf_page"] = r["page"]
                         e["pdf_sheet"] = _sheet_note(project, src, r["page"])      # v0.62 (A-06): и лист в штампе
                         e["pdf_note"] = ("цитата «было» подсвечена" if r.get("status") == "аннотация" else
@@ -9058,6 +9068,8 @@ def _prepare_volumes(project: str, srcs: list[Path], data: dict, out_dir: Path, 
                 report["stats"]["pdf_annotated"] = report["stats"].get("pdf_annotated", 0) + vol_rep["pdf"]["placed"]
                 report["stats"]["pdf_at_heading"] = report["stats"].get("pdf_at_heading", 0) + vol_rep["pdf"].get("at_heading", 0)
                 report["stats"]["pdf_loose"] = report["stats"].get("pdf_loose", 0) + vol_rep["pdf"].get("loose", 0)
+                if pdf_rep.get("no_icons"):
+                    report["stats"]["pdf_no_icons"] = report["stats"].get("pdf_no_icons", 0) + pdf_rep["no_icons"]
                 print(f"[m5] {src.name}: PDF — по месту {vol_rep['pdf']['placed']}, у пункта "
                       f"{vol_rep['pdf'].get('at_heading', 0)}, в сводке {vol_rep['pdf'].get('loose', 0)} "
                       f"из {vol_rep['pdf']['total']}", flush=True)

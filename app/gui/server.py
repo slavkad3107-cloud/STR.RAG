@@ -3341,6 +3341,37 @@ ROUTES_RAW = {"upload": api_upload, "remarks_upload": api_remarks_upload,
               "corr_attachment": api_corr_attachment,
               "uprza_import": api_uprza_import, "corr_upload": api_corr_upload,
               "project_import": api_project_import}
+def _show_correction_place(sheet, rows, selected, place):
+    """В памяти скрыть остальные пометки программы на листе. Исходные пометки остаются."""
+    import fitz
+    expected = {}
+    for i, row in enumerate(rows):
+        pages = row.get("pages") or [row.get("page")]
+        marks = row.get("preview_marks") or []
+        if sheet.number + 1 not in pages:
+            continue
+        if len(pages) != len(marks):
+            raise ValueError("Не удалось проверить места правки. Откройте полный PDF.")
+        for j, p in enumerate(pages):
+            if p != sheet.number + 1:
+                continue
+            for name in marks[j]:
+                key = (f"STR.RAG №{row['number']}", name)
+                if not name or key in expected:
+                    raise ValueError("Неоднозначная пометка. Откройте полный PDF.")
+                expected[key] = (i, j)
+    if (selected, place) not in expected.values():
+        raise ValueError("В перечне нет пометки для этого места.")
+    for ann in sheet.annots():
+        info = ann.info
+        key = (info.get("title"), info.get("id"))
+        match = expected.pop(key, None)
+        if match is not None and match != (selected, place):
+            ann.set_flags(ann.flags | fitz.PDF_ANNOT_IS_NO_VIEW)
+    if expected:
+        raise ValueError("Пометки не совпали с перечнем. Откройте полный PDF.")
+
+
 def api_correction_page(q, body):
     """Показать конкретную выноску последней сборки. Клиент передаёт индексы, без путей к файлам."""
     from pmoos.output.docx_writer import last_report
@@ -3364,6 +3395,14 @@ def api_correction_page(q, body):
     if not 0 <= ri < len(rows) or str(rows[ri].get("number")) != q.get("number"):
         raise ValueError("Для этой правки нет выноски.")
     page = int(rows[ri].get("page") or 0)
+    if "place" in q:
+        pages = rows[ri].get("pages") or [page]
+        place = str(q["place"])
+        if (not place.isdecimal() or len(place) > 6 or not isinstance(pages, list)
+                or not 0 <= int(place) < len(pages) or pages[0] != page
+                or any(type(p) is not int or p < 1 for p in pages)):
+            raise ValueError("Для этой правки не найдено выбранное место. Обновите отчёт.")
+        page = pages[int(place)]
     root = project_paths(project)["out"].resolve()
     file = (root / Path(pdf.get("output") or "").name).resolve()
     if file.parent != root or file.suffix.lower() != ".pdf":
@@ -3371,15 +3410,17 @@ def api_correction_page(q, body):
     expected = (report.get("output_keys") or {}).get(file.name)
     if "output_keys" in report and not expected:
         raise ValueError("Лист не подтверждён перечнем комплекта.")
-    if expected:
-        from pmoos.output.docx_writer import _file_key
-        if _file_key(file) != expected:
-            raise ValueError("PDF изменился после выпуска. Обновите комплект.")
+    import hashlib
+    data = file.read_bytes()
+    if expected and hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError("PDF изменился после выпуска. Обновите комплект.")
     import fitz
-    with fitz.open(file) as doc:
+    with fitz.open(stream=data, filetype="pdf") as doc:
         if not 1 <= page <= len(doc):
             raise ValueError("Лист не найден. Проверьте актуальность PDF.")
         sheet = doc[page - 1]
+        if "preview_marks" in rows[ri]:
+            _show_correction_place(sheet, rows, ri, int(q.get("place", 0)))
         scale = min(2.4, 1950 / max(1, sheet.rect.width, sheet.rect.height))
         pic = sheet.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False, annots=True)
         return "image/png", pic.tobytes("png")
@@ -3512,7 +3553,12 @@ class Handler(BaseHTTPRequestHandler):
                 _review_folder()
             _review_request(name, q)
             if name in ROUTES_BIN:
-                ctype, data = ROUTES_BIN[name](q, None)
+                try:
+                    ctype, data = ROUTES_BIN[name](q, None)
+                except ValueError as exc:
+                    if name != "correction_page":
+                        raise
+                    return self._json({"error": _err_text(exc)}, 400)
                 return self._send(200, ctype, data)
             if name in ROUTES_RAW:
                 n = self._length()

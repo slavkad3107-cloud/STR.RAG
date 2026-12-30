@@ -261,7 +261,8 @@ def export_review(project, body):
             values = [row["number"], vol["volume"], LABELS[rev["state"]], rev["note"],
                       row.get("status"), row.get("location") or row.get("where"),
                       row.get("was") or row.get("found"), row.get("shall"), row.get("note"),
-                      pin.get("page"), pin.get("status"), rev["at"], ret.get("name"),
+                      ", ".join(map(str, pin.get("pages") or [])) or pin.get("page"),
+                      pin.get("note") if pin.get("no_icon_pages") else pin.get("status"), rev["at"], ret.get("name"),
                       cmp.get("reason"), cmp.get("place") or target.get("place"),
                       target.get("before") or cmp.get("before"), target.get("after"), cmp.get("after"),
                       decision, cmp.get("comment"), cmp.get("decided_at"), ret.get("sha256"), ret.get("warning")]

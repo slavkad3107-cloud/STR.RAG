@@ -435,6 +435,9 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
     occurrences?, contexts?}] → копия PDF с подсветкой/выносками/закладками. Возвращает отчёт по каждому пункту."""
     import fitz  # PyMuPDF
     from .docx_writer import _stamp_text
+    from .pdf_notes import NoteLayout
+    layout = NoteLayout()
+    without_icons: dict[int, list[int]] = {}
     src_pdf, out_pdf = Path(src_pdf), Path(out_pdf)
     doc = fitz.open(str(src_pdf))
     report: list[dict] = []
@@ -444,7 +447,7 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
     loose: list[tuple] = []
     try:
         cache = page_tokens_cache(doc)
-        for it in items:
+        for index, it in enumerate(items):
             num = str(it.get("number", "?"))
             if not str(it.get("edit_location") or "").strip():
                 # v0.62 (A-13): пустой адрес — одними словами во всех документах (было «ГДЕ: —»)
@@ -494,7 +497,7 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                 why = problem or str(it.get("place_why") or "") or "место правки в томе не подтверждено (не по теме замечания)"
                 if applied and not forced_:
                     why += ". Изменена рабочая копия Word. Проверьте её по оригиналу"
-                loose.append((num, it.get("edit_location") or "—", was, shall_show,
+                loose.append((index, num, it.get("edit_location") or "—", was, shall_show,
                               why + (f"; ⚠ {_clip_phrases(warn, 1000)}" if warn else "") + (f"; {fx.strip()}" if fx else ""),
                               forced_, ff_head))
                 report.append({"number": num, "status": "сводка на стр. 1", "page": 1,
@@ -533,24 +536,25 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                         r0 = fitz.Rect(*rects[0])
                         alt = (f" — МЕСТО {a_no + 1} ИЗ {len(anchors)} (такое начало фразы в томе встречается "
                                f"{len(anchors)} раза — выбрать нужное)") if len(anchors) > 1 else ""
-                        note = doc[pno].add_text_annot(
-                            fitz.Point(max(r0.x0 - 18, 5), r0.y0),
+                        visible = layout.add(
+                            doc[pno], r0,
                             f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — У ПОХОЖЕГО ТЕКСТА ТОМА (начало «стало» дословно совпадает "
                             + ("с этим местом; в рабочую копию docx правка внесена, место в PDF найдено по похожему "
                                "тексту)" if applied else "с этим местом; место не подтверждено программой)")
                             + f"{alt}{fhead}\n"
                             + (f"{wpref}{warn}\n" if warn else "") + fx
-                            + f"ГДЕ: {it.get('edit_location') or '—'}\n"
+                            + f"ГДЕ: похожий текст на стр. {pno + 1} PDF\nАДРЕС ИЗ ОТВЕТА: {it['edit_location']}\n"
                             + (f"БЫЛО ({nf_}): {_cut_note(was, NOTE_WAS_MAX, applied)}\n" if was else "")
-                            + f"СТАЛО / ДОБАВИТЬ: {_cut_note(shall_show, NOTE_SHALL_MAX, applied)}", icon="Insert")
-                        note.set_info(title=f"STR.RAG №{num}")
-                        note.update()
+                            + f"СТАЛО / ДОБАВИТЬ: {_cut_note(shall_show, NOTE_SHALL_MAX, applied)}",
+                            icon="Insert", number=num, index=index)
+                        if not visible:
+                            without_icons.setdefault(index, []).append(a_no + 1)
                         toc.append([1, f"☆ ПРАВКА №{num} (у похожего текста"
                                     + (f", {a_no + 1}/{len(anchors)}" if len(anchors) > 1 else "")
-                                    + f") — стр. {pno + 1}", pno + 1])
+                                    + f") — стр. {pno + 1}" + ("" if visible else " · см. перечень"), pno + 1])
                         pages_a.append(pno + 1)
                     at_heading += 1
-                    row = {"number": num, "status": "выноска у похожего текста", "page": pages_a[0],
+                    row = {"number": num, "status": "выноска у похожего текста", "page": pages_a[0], "reason": why,
                            "note": f"{why}; начало «стало» совпадает с текстом тома — выноска там, стр. "
                                    + ", ".join(map(str, pages_a))}
                     if len(pages_a) > 1:
@@ -565,25 +569,27 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                              f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num}{ff_head}\n" if ff_head else      # v0.59c, Т14в, п.5д
                              f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — НЕ ПОДТВЕРЖДЕНА ПРОГРАММОЙ\n" if warn
                              else f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num} — РАЗМЕСТИТЬ В ЭТОМ ПУНКТЕ\n")
-                    note = doc[pno].add_text_annot(
-                        fitz.Point(max(r0.x0 - 18, 5), r0.y0),
+                    visible = layout.add(
+                        doc[pno], r0,
                         head_ + (f"{wpref}{warn}\n" if warn else "") + fx
                         +
-                        f"ГДЕ: {it.get('edit_location') or '—'}\n"
+                        f"ГДЕ: {label}, стр. {pno + 1} PDF\nАДРЕС ИЗ ОТВЕТА: {it['edit_location']}\n"
                         + (f"БЫЛО ({nf_}): {_cut_note(was, NOTE_WAS_MAX, applied)}\n" if was else "")
-                        + f"СТАЛО / ДОБАВИТЬ: {_cut_note(shall_show, NOTE_SHALL_MAX, applied)}", icon="Insert")
-                    note.set_info(title=f"STR.RAG №{num}")
-                    note.update()
-                    toc.append([1, f"☆ ПРАВКА №{num} (у {label}) — стр. {pno + 1}", pno + 1])
+                        + f"СТАЛО / ДОБАВИТЬ: {_cut_note(shall_show, NOTE_SHALL_MAX, applied)}",
+                        icon="Insert", number=num, index=index)
+                    if not visible:
+                        without_icons.setdefault(index, []).append(1)
+                    toc.append([1, f"☆ ПРАВКА №{num} ({label}) — стр. {pno + 1}"
+                                + ("" if visible else " · см. перечень"), pno + 1])
                     at_heading += 1
-                    report.append({"number": num, "status": "выноска у пункта", "page": pno + 1,
+                    report.append({"number": num, "status": "выноска у пункта", "page": pno + 1, "reason": why,
                                    "note": f"{why}; выноска у «{label}», стр. {pno + 1}",
                                    "label": label})              # v0.62 (A-08): у чего именно выноска
                 else:
-                    loose.append((num, it.get("edit_location") or "—", was, shall_show,
+                    loose.append((index, num, it.get("edit_location") or "—", was, shall_show,
                                   why + (f"; ⚠ {_clip_phrases(warn, 1000)}" if warn else "") + (f"; {fx.strip()}" if fx else ""),
                                   forced_, ff_head))
-                    report.append({"number": num, "status": "сводка на стр. 1", "page": 1,
+                    report.append({"number": num, "status": "сводка на стр. 1", "page": 1, "reason": why,
                                    "note": f"{why}; место в PDF не определено — см. сводку на первой странице"})
                 continue
             pages_: list[int] = []
@@ -603,24 +609,26 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                     raise ValueError(f"Не удалось выделить цитату №{num} на странице PDF {pno+1}.") from exc
                 multi = (f" — МЕСТО {h_no + 1} ИЗ {len(hits)} (та же фраза стоит в томе в нескольких местах — "
                          f"правка во всех)") if len(hits) > 1 else ""
-                # Т9: у каждого места — свой пункт тома («ЭТО МЕСТО: п. 2.1.4»); «ГДЕ» из ответа одно на все места
+                # В «ГДЕ» только текущая страница. Введённую строку сохраняем отдельно.
                 lab = labs[h_no] if h_no < len(labs) else ""
                 r0 = fitz.Rect(*rects[0])
-                note = page.add_text_annot(fitz.Point(max(r0.x0 - 18, 5), r0.y0),
+                address = (lab + ", " if lab else "") + f"стр. {pno + 1} PDF"
+                visible = layout.add(page, r0,
                                            f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num}{multi}{fhead}\n"
                                            + (f"{wpref}{warn}\n" if warn else "") + fx
                                            +
-                                           f"ГДЕ: {it.get('edit_location') or '—'}\n"
+                                           f"ГДЕ: {address}\n"
                                            + (f"ЭТО МЕСТО: {lab}, стр. {pno + 1} (место {h_no + 1} из {len(hits)})\n"
                                               if len(hits) > 1 and lab else "")
+                                           + f"АДРЕС ИЗ ОТВЕТА: {it['edit_location']}\n"
                                            + f"БЫЛО: {_cut_note(was, NOTE_WAS_MAX, applied)}\n"
                                            + f"СТАЛО: {_cut_note(shall_show, NOTE_SHALL_MAX, applied)}",
-                                           icon="Comment")
-                note.set_info(title=f"STR.RAG №{num}")
-                note.update()
+                                           icon="Comment", number=num, index=index, highlight=a)
+                if not visible:
+                    without_icons.setdefault(index, []).append(h_no + 1)
                 toc.append([1, f"★ ПРАВКА №{num}" + (f" ({h_no + 1}/{len(hits)}" + (f", {lab}" if lab else "") + ")"
                                                      if len(hits) > 1 else "")
-                            + f" — стр. {pno + 1}", pno + 1])
+                            + f" — стр. {pno + 1}" + ("" if visible else " · текст в подсветке"), pno + 1])
                 pages_.append(pno + 1)
                 places_.append({"label": lab, "page": pno + 1})
             placed += 1
@@ -636,13 +644,13 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                     row["note"] += f"; в PDF найдено мест: {len(pages_)} из {n_occ}"
             report.append(row)
         # сводка правок без определённого места — выноски столбиком на 1-й странице
-        for k, (num, loc, was, shall, why_l, forced_l, ffh_l) in enumerate(loose):
+        for index, num, loc, was, shall, why_l, forced_l, ffh_l in loose:
             # Т9 (приёмка: у 6 сводных выносок не было «⚠ ПРОВЕРИТЬ», у №71 — даже значка «⚠»): место в PDF не найдено —
             # правку эксперт проверяет всегда; причина — после литерала, без второго «⚠»
             why_s = re.sub(r"^\s*⚠\s*", "", why_l)
             nc_l = forced_l == "not_composed"          # v0.59b, Т14а, п.4: пустая правка ИИ после подстановки
-            note = doc[0].add_text_annot(
-                fitz.Point(8, 30 + 22 * (k % 34)),
+            visible = layout.add(
+                doc[0], None,
                 f"ПРАВКА ПО ЗАМЕЧАНИЮ №{num}{ffh_l} — МЕСТО ОПРЕДЕЛИТЬ ВРУЧНУЮ"   # v0.59c, п.5д: та же шапка force_failed
                 # проверка R-apply: правка по решению эксперта уже в рабочей копии — в PDF лишь не нашлось места
                 + (" (⚠ ПРАВКА НЕ СОСТАВЛЕНА)" if nc_l else
@@ -653,18 +661,41 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                 f"ГДЕ: {loc}\n"
                 + (f"БЫЛО: {_cut_note(was, NOTE_WAS_MAX, bool(forced_l) and not nc_l)}\n" if was else "")
                 + f"СТАЛО / ДОБАВИТЬ: {_cut_note(shall, NOTE_SHALL_MAX, bool(forced_l) and not nc_l)}",
-                icon="Help")
-            note.set_info(title=f"STR.RAG №{num}")
-            note.update()
+                icon="Help", number=num, index=index)
+            if not visible:
+                without_icons.setdefault(index, []).append(1)
         if loose:
             toc.append([1, f"☆ ПРАВКИ БЕЗ МЕСТА ({len(loose)}) — стр. 1", 1])
+        for index, marks in layout.marks.items():
+            report[index]["preview_marks"] = marks
+        for index, places in without_icons.items():
+            row = report[index]
+            pages = row.get("pages") or [row["page"]]
+            row["no_icon_places"] = places
+            row["no_icon_pages"] = [pages[i-1] for i in places]
+            hint = "Без значка на стр. " + ", ".join(map(str, dict.fromkeys(row["no_icon_pages"])))
+            if len(pages) > 1:
+                hint += (" (место " if len(places) == 1 else " (места ")
+                hint += ", ".join(map(str, places)) + f" из {len(pages)})"
+            if row["status"] == "аннотация":
+                hint += ". Текст в подсветке и перечне изменений"
+            else:
+                if row["status"] == "сводка на стр. 1":
+                    hint += ". Место правки не определено"
+                    toc.append([1, f"☆ №{row['number']} без места · см. перечень изменений", 1])
+                elif row.get("label"):
+                    hint += ". Ориентир — " + row["label"]
+                else:
+                    hint += ". Найден только похожий текст"
+                hint += ". См. перечень изменений. Причина — " + row["reason"]
+            row["note"] = hint
         _append_bookmarks(doc, toc)
         out_pdf.parent.mkdir(parents=True, exist_ok=True)
         doc.save(str(out_pdf), garbage=1, deflate=True)
     finally:
         doc.close()
     return {"output": str(out_pdf), "placed": placed, "at_heading": at_heading, "loose": len(loose),
-            "total": len(items), "rows": report}
+            "total": len(items), "rows": report, "no_icons": sum(map(len, without_icons.values()))}
 
 
 # ───────────── v0.62 (аудит, C-02): текст выноски не обрезается молча ─────────────
