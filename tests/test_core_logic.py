@@ -851,6 +851,10 @@ def test_answer_pack_end_to_end_with_stubs(tmp_path, monkeypatch):
     from pmoos.ingest.remarks import Remark
     oos_txt = ("Максимальная численность работников, занятых на реконструкции в наиболее "
                "многочисленную смену - 66 человек, из них 57 - рабочих, 9 - ИТР.")
+    from pmoos.pipeline.volumes import verify_was
+    # По одной близости слов не восстанавливаем пропущенный перед числом знак.
+    assert not verify_was("максимальная численность работников занятых на реконструкции в наиболее "
+                          "многочисленную смену 66 человек из них 57 рабочих 9 итр", [{"text": oos_txt}])["verified"]
 
     class _Retr:
         calls = []
@@ -877,7 +881,7 @@ def test_answer_pack_end_to_end_with_stubs(tmp_path, monkeypatch):
             out.append({"ok": True, "result": {
                 "answer": "Численность уточнена по ПОС: 75 чел. Лицензия № ЛО-11-22 ООО «Выдумка».",
                 "correction": "x", "edit_location": "Том 6.2, п. 1",
-                "edit_was": "максимальная численность работников занятых на реконструкции в наиболее многочисленную смену 66 человек из них 57 рабочих 9 итр",
+                "edit_was": "максимальная численность работников занятых на реконструкции в наиболее многочисленную смену - 66 человек из них 57 рабочих 9 итр",
                 "edit_shall": "… 75 человек …", "attachments": [], "used_sources": [1], "confidence": "high",
                 "missing_data": "", "volume_edits": {}}})
         return out

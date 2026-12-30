@@ -82,6 +82,9 @@ def test_p1_foreign_pk_in_shall_is_not_replaced(monkeypatch, opochka_title_pks):
     plan, _ = DW.plan_corrections(_doc_pk(REC1), [_ans("5", REC1, shall)], "6.1")
     assert plan[0]["mode"] == "replace", plan[0].get("hint")
     plan, _ = DW.plan_corrections(_doc_pk(REC2), [_ans("5", REC1, shall)], "")
+    # И без номера тома в «Было» должны быть именно эти пикеты.
+    assert plan[0]["mode"] == "manual" and "73" in plan[0]["hint"]
+    plan, _ = DW.plan_corrections(_doc_pk(REC1), [_ans("5", REC1, shall)], "")
     assert plan[0]["mode"] == "replace", plan[0].get("hint")
 
 
@@ -422,6 +425,9 @@ def test_p7_pdf_finds_replaced_text_of_volume(tmp_path):
     other = SENT.replace("number 5", "number 7")
     it = {"number": "5", "edit_was": other, "edit_shall": SH_EN, "edit_location": "Том 6.2", "applied": True,
           "found_texts": [SENT]}
+    earlier = annotate_pdf(src, [it], tmp_path / "conflict.pdf")
+    assert earlier["rows"][0]["status"] != "аннотация" and "7" in earlier["rows"][0]["reason"]
+    it["edit_was"] = SENT.replace("regional operator", "municipal operator")
     rep = annotate_pdf(src, [it], tmp_path / "o.pdf")
     assert rep["rows"][0]["status"] == "аннотация", rep["rows"]
     # без found_texts и не найдено — у внесённой правки не «НЕ ПОДТВЕРЖДЕНА ПРОГРАММОЙ»

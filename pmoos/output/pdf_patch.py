@@ -20,25 +20,63 @@ from pathlib import Path
 
 from .docx_writer import clip_phrases as _clip_phrases, decode_garbled, dedup_reasons as _dedup_reasons
 from .docx_writer import NO_PLACE_TEXT
+from ..quote_values import difference, excerpt_difference, separate_units
 
 _WORD_RX = re.compile(r"[а-яёa-z0-9]+")
 
 
 def _norm_tokens(s: str) -> list[str]:
-    s = (s or "").lower().replace("ё", "е").replace("­", "")
+    s = separate_units(s or "").lower().replace("ё", "е").replace("­", "")
     s = re.sub(r"[‐-―−]", "-", s)
+    s = re.sub(r"(?<=[мm])(?:\^([23])|([²³]))", lambda m: m[1] or ("2" if m[2]=="²" else "3"), s)
+    s = re.sub(r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))", "", s)
+    s = re.sub(r"(?<=°)с\b", "c", s)
     return _WORD_RX.findall(s)
+
+
+class _PageWords(list):
+    """Рядом с поисковыми словами сохраняем исходное написание и отдельные знаки."""
+    def __init__(self):
+        super().__init__()
+        self.raw = []
 
 
 def _page_tokens(page) -> list[tuple[list[str], tuple[float, float, float, float]]]:
     """[(токены слова, bbox)] в порядке чтения; слово декодировано."""
-    out = []
+    out = _PageWords()
     for w in page.get_text("words"):
         x0, y0, x1, y1, text = w[0], w[1], w[2], w[3], w[4]
-        toks = _norm_tokens(decode_garbled(text))
-        if toks:
-            out.append((toks, (x0, y0, x1, y1)))
+        word = decode_garbled(text)
+        out.raw.append(word)
+        out.append((_norm_tokens(word), (x0, y0, x1, y1)))
     return out
+
+
+def _number_conflict(words, used, was):
+    if not used or not hasattr(words, "raw"):
+        return ""
+    lo, hi = min(used), max(used)+1
+    raw = words.raw
+    left = " ".join(raw[max(0, lo-4):lo])
+    middle = " ".join(raw[lo:hi])
+    right = " ".join(raw[hi:hi+4])
+    full = left + " " + middle + " " + right
+    return difference(was, full, len(left)+1, len(left)+1+len(middle))
+
+
+def _quote_rects(words, used, was):
+    """Включить знаки, которые PDF хранит отдельными словами без букв и цифр."""
+    lo, hi = min(used), max(used)
+    if hasattr(words, "raw"):
+        raw = words.raw
+        # Знак и единица на краях уже проверены в _number_conflict.
+        if re.match(r"\s*[<>=≤≥±∓+≈~−–—\-\u00ad]", was):
+            while lo and re.fullmatch(r"[<>=≤≥±∓+≈~−–—/\-\u00ad]+", raw[lo-1]):
+                lo -= 1
+        if re.search(r"[%‰‱°]\s*[.;,]?\s*$", was) and hi+1 < len(raw):
+            if re.fullmatch(r"[%‰‱°][.;,]?", raw[hi+1]):
+                hi += 1
+    return [words[i][1] for i in range(lo, hi+1)]
 
 
 def page_tokens_cache(doc) -> list[list[tuple[list[str], tuple[float, float, float, float]]]]:
@@ -67,10 +105,10 @@ def find_quote_all(doc, was: str, *, max_miss: float = 0.10, pages: list[int] | 
 
 
 def _scan_quote(doc, was: str, *, max_miss: float = 0.10, pages: list[int] | None = None,
-                cache: list | None = None, first_only: bool = True):
+                cache: list | None = None, first_only: bool = True, conflicts=None, min_tokens=3):
     """→ (точные вхождения, лучшее неточное); вхождение — (pno, [bbox…], score, before, after)."""
     q = _norm_tokens(was)
-    if len(q) < 3:
+    if len(q) < min_tokens:
         return [], None
     q_digits = {t for t in q if t.isdigit()}
     rng = list(pages) if pages is not None else list(range(doc.page_count))
@@ -78,7 +116,12 @@ def _scan_quote(doc, was: str, *, max_miss: float = 0.10, pages: list[int] | Non
 
     def _flat(pno: int):
         if pno not in flats:
-            words = cache[pno] if cache is not None else _page_tokens(doc[pno])
+            # У старого кэша из одних слов нет знаков величин. Если передан
+            # сам PDF, восстанавливаем исходное написание со страницы.
+            # Отдельный поиск по готовым токенам доступен и без документа.
+            words = cache[pno] if cache is not None else None
+            if words is None or (not hasattr(words, "raw") and hasattr(doc, "load_page")):
+                words = _page_tokens(doc[pno])
             fl: list[tuple[str, int]] = []
             for wi, (toks, _) in enumerate(words):
                 for t in toks:
@@ -137,9 +180,16 @@ def _scan_quote(doc, was: str, *, max_miss: float = 0.10, pages: list[int] | Non
                 start += 1
                 continue
             matched, used, seen, gaps, end = _match_at(flat, start)
+            if matched >= n * (1-max_miss) and gaps <= 2:
+                reason = _number_conflict(words, used, was)
+                if reason:
+                    if conflicts is not None and not conflicts:
+                        conflicts.append(reason)
+                    start += 1
+                    continue
             if matched == n and gaps == 0:
                 b_, a_ = _around(pno, flat, start, end)
-                exact.append((pno, [words[i][1] for i in sorted(used)], 1.0, b_, a_))
+                exact.append((pno, _quote_rects(words, used, was), 1.0, b_, a_))
                 if first_only:
                     return exact, best
                 start = max(end, start + 1)          # следующее вхождение — без перекрытия
@@ -147,7 +197,7 @@ def _scan_quote(doc, was: str, *, max_miss: float = 0.10, pages: list[int] | Non
             score = matched / n
             if gaps <= 2 and score >= 1 - max_miss and q_digits <= seen and (best is None or score > best[2]):
                 b_, a_ = _around(pno, flat, start, end)
-                best = (pno, [words[i][1] for i in sorted(used)], round(score - 0.01 * gaps, 2), b_, a_)
+                best = (pno, [words[i][1] for i in sorted(used)], min(.99, round(score - 0.01 * gaps, 2)), b_, a_)
             start += 1
     # 2) точного нет — лучшее неточное, у которого совпали ВСЕ числа цитаты
     return exact, best
@@ -317,6 +367,37 @@ def _choose_hits(hits: list[tuple], n_occ: int, contexts: list[dict]) -> list[tu
     return [hits[i] for i in sorted(chosen)] if len(chosen) == n_occ else []
 
 
+def _choose_in_fragments(doc, found, was, fragments, count, contexts, cache, *, require_window=False):
+    """По полному окну Word выбрать повтор цитаты, не расширяя подсветку до окна."""
+    if not require_window and (len(found) <= count or len(fragments) != count):
+        return _choose_hits(found, count, contexts)
+    if len(fragments) != count:
+        return []
+    chosen = set()
+    spans = {}
+    pages = sorted({h[0] for h in found})
+    tokens = _norm_tokens(was)
+    for i, fragment in enumerate(fragments):
+        indices = list(range(len(found)))
+        if require_window or _norm_tokens(fragment) != tokens:
+            if fragment not in spans:
+                windows, _ = _scan_quote(doc, fragment, max_miss=0, cache=cache, first_only=False,
+                                         pages=pages)
+                spans[fragment] = [(w[0], set(w[1])) for w in windows]
+            if require_window and not spans[fragment]:
+                return []
+            if spans[fragment]:
+                indices = [j for j, hit in enumerate(found)
+                           if any(page == hit[0] and rects.issuperset(hit[1])
+                                  for page, rects in spans[fragment])]
+        ctx = [contexts[i]] if len(contexts) == count else []
+        hits = _choose_hits([found[j] for j in indices], 1, ctx)
+        if not hits:
+            return []
+        chosen.add(id(hits[0]))
+    return [hit for hit in found if id(hit) in chosen] if len(chosen) == count else []
+
+
 def _quote_matches(doc, it, was, count, cache):
     """Причина сомнения исключает и запасной выбор по похожему началу «стало»."""
     from .placement_address import IncompleteRange, labelled_places, pages
@@ -329,18 +410,33 @@ def _quote_matches(doc, it, was, count, cache):
     if it.get("location_mismatch"):
         return [], "место в ответе не соответствует замечанию"
     contexts = it.get("contexts") or []
-    texts = list(it.get("found_texts") or [])[:1]
-    if was and was not in texts:
-        texts.append(was)
+    found_texts = list(it.get("found_texts") or [])
+    for fragment in found_texts:
+        if mismatch := excerpt_difference(was, fragment):
+            return [], mismatch
+    # В томе могли заменить лишь часть абзаца. Сначала ищем именно «Было».
+    # Фактический абзац уточняет привязку повторов, а не расширяет подсветку.
+    texts = [was] if was else []
+    short = bool(was and found_texts and it.get("applied") and len(_norm_tokens(was)) < 3)
+    if it.get("applied") and found_texts and not short and found_texts[0] not in texts:
+        texts.append(found_texts[0])
     reason = ""
     for q in texts:
-        found = find_quote_all(doc, q, cache=cache)
+        conflicts = []
+        # Короткую цитату можно показывать только внутри независимо
+        # подтверждённого длинного фрагмента, а не вместо него весь абзац.
+        found, best = _scan_quote(doc, q, cache=cache, first_only=False, conflicts=conflicts,
+                                  min_tokens=1 if short else 3)
         if not found:
+            if conflicts:
+                return [], conflicts[0]
+            if short:
+                return [], "Короткую цитату «Было» не удалось подтвердить в изменённом фрагменте."
+            if best and not reason:
+                reason = "«Было» в PDF не найдено дословно. Найден только похожий текст, требуется точная цитата"
             continue
-        if found[0][2] < 1:
-            reason = "в PDF найден только похожий текст, требуется точная цитата"
-            continue
-        hits = _choose_hits(found, count, contexts)
+        hits = _choose_in_fragments(doc, found, q, found_texts, count, contexts, cache,
+                                    require_window=short)
         if not hits:
             candidates = list(dict.fromkeys(str(h[0]+1) for h in found))
             numbers = ", ".join(candidates[:10]) + ("…" if len(candidates) > 10 else "")
@@ -385,15 +481,33 @@ def _shall_anchor(doc, shall: str, cache: list) -> list[tuple]:
     стояла у заголовка п. 3.1 «Климат» на стр. 25). Берём 14…8 первых слов первой фразы (не меньше 8). Таких мест
     1–3 — выноска у каждого (выбирает эксперт; угадывать по теме ненадёжно); больше — фраза общая, не годится."""
     first = re.split(r"(?<=[.!?])\s+(?=[А-ЯЁA-Z«])|\n", (shall or "").strip())[0]
-    toks = _norm_tokens(first)
-    if len(toks) < 8:
-        return []
-    for n_ in (14, 12, 10, 8):
-        if len(toks) < n_:
+    # Повторное соединение токенов теряло знак, десятичную запятую и
+    # регистр приставки. Берём префиксы исходной строки по целым словам.
+    prefixes = {}
+    for i, word in enumerate(re.finditer(r"\S+", first)):
+        if i >= 32:  # длинная числовая строка без безопасной границы
+            break
+        prefix = first[:word.end()]
+        size = len(_norm_tokens(prefix))
+        if size < 8:
             continue
-        hits = [h for h in find_quote_all(doc, " ".join(toks[:n_]), max_miss=0.0, cache=cache) if h[2] >= 1.0]
+        # Не укорачивать ориентир ровно перед величиной или внутри неё.
+        if re.match(r"\s*[<>=≤≥±+≈~−–—\-\u00ad]*\s*\d", first[word.end():]):
+            continue
+        if difference(prefix, first, 0, word.end()):
+            continue
+        for n in (8, 10, 12, 14):
+            if size >= n:
+                prefixes.setdefault(n, prefix)
+        if size >= 14:
+            break
+    for prefix in reversed(list(dict.fromkeys(prefixes.values()))):
+        conflicts = []
+        hits, _ = _scan_quote(doc, prefix, max_miss=0, cache=cache, first_only=False, conflicts=conflicts)
         if hits:
             return hits if len(hits) <= 3 else []
+        if conflicts:
+            return []
     return []
 
 

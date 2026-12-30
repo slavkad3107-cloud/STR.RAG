@@ -820,7 +820,11 @@ def test_d13_candidate_threshold_and_no_captions_in_window(monkeypatch):
     plan, ix = DW.plan_corrections(_doc_climate(), [_ans(n, shall, edit_was=w, **kw) for n, w in cases.items()])
     by = {str(e["number"]): e for e in plan}
     assert all(e["mode"] == "manual" for e in plan)
-    c1 = by["1"].get("candidate")
+    # Упоминание 2020 г. не позволяет принять справку за 2019 г. одной кнопкой.
+    assert not by["1"].get("candidate") and "2019" in by["1"]["candidate_blocked"]
+    same = cases["1"].replace("за 2020", "от 2019")
+    matching, _ = DW.plan_corrections(_doc_climate(), [_ans("1", shall, edit_was=same, **kw)])
+    c1 = matching[0].get("candidate")
     assert c1 and 0.60 <= c1["score"] < 0.80 and any("ниже 80 %" in w for w in c1.get("warn", []))
     assert not by["2"].get("candidate") and "не дословно" in by["2"]["hint"]          # ниже 0,60 — кнопки нет
     assert not by["3"].get("candidate") and "подпись таблицы" in by["3"].get("candidate_blocked", "")
@@ -841,9 +845,12 @@ def test_d13_replace_never_eats_table_caption(monkeypatch):
     shall = "Климатические характеристики района приняты по многолетним наблюдениям ближайшей метеостанции."
     plan, _ = DW.plan_corrections(_doc_climate(), [_ans("30", shall, edit_was=was, **kw)])
     assert plan[0]["mode"] == "manual" and "подпись таблицы" in plan[0]["hint"], plan[0]
-    # «стало» сохраняет подпись — замена допустима
+    # Одного сохранения подписи недостаточно при подмене года справки.
     plan2, _ = DW.plan_corrections(_doc_climate(), [_ans("31", shall + "\nТаблица 3.2 – Фоновые концентрации загрязняющих "
                                                             "веществ", edit_was=was, **kw)])
+    assert plan2[0]["mode"] == "manual" and "2019" in plan2[0]["hint"]
+    plan2, _ = DW.plan_corrections(_doc_climate(), [_ans("31", shall + "\nТаблица 3.2 – Фоновые концентрации загрязняющих "
+                                                            "веществ", edit_was=was.replace("2020", "2019"), **kw)])
     assert plan2[0]["mode"] == "replace", plan2[0].get("hint")
 
 

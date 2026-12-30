@@ -3495,6 +3495,12 @@ def _accept_placement(project: str, number: str, volume: str, text: str, mode: s
         raise ValueError("не указан пункт для вставки")
     if mode == "replace" and len(text) < 12:
         raise ValueError("слишком короткий фрагмент места")
+    if mode == "replace":
+        from ..quote_values import excerpt_difference
+        specific = (a.get("volume_edits") or {}).get(volume)
+        previous = specific.get("edit_was") if isinstance(specific, dict) else a.get("edit_was")
+        if mismatch := excerpt_difference(previous or "", text):
+            raise ValueError(f"№{number}. {mismatch}")
     from ..output.placement_source import binding
     pls = a.setdefault("placements", {})
     if mode == "insert":

@@ -130,6 +130,22 @@ def report_problem(report: dict, answers: list[dict], folder: Path) -> str:
                 if addressed(address, str(row.get("remark") or a.get("remark") or ""), token):
                     return (f"№{number}. В прежнем отчёте не проверены все места по адресу «{address[:160]}». "
                             "Проверьте размещение правок и заново сформируйте раздел из исходных томов.")
+            check = report.get("quantity_check")
+            if (row.get("mode") == "replace" and (type(check) is not int or check != 1)
+                    and (report.get("source_keys") or report.get("release_id") or report.get("output_keys"))):
+                splits = a.get("volume_edits")
+                # В старом формате «Где» могло содержать только адрес («п. 5»),
+                # а могло содержать начало заменённого предложения с величинами.
+                fallback = str(row.get("where") or "").strip()
+                if re.fullmatch(r"(?:(?:том|п(?:ункт)?|подпункт|раздел|табл(?:ица)?|лист|стр(?:аница)?)"
+                                r"\.?\s*№?\s*\d+(?:\.\d+)*[.,;]?\s*)+", fallback, re.I):
+                    fallback = ""
+                old = (row.get("was"), row.get("found") or fallback, row.get("found_texts"), a.get("edit_was"),
+                       splits.get(token) if isinstance(splits, dict) else splits, row.get("par_text"),
+                       *(p.get("found") or p.get("text") for p in row.get("places") or [] if isinstance(p, dict)))
+                if any(re.search(r"[\d±∓]", str(value or "")) for value in old):
+                    return (f"№{number}. В прежнем отчёте не проверены числа, знаки и единицы в «Было». "
+                            "Сверьте цитату с оригиналом и заново сформируйте раздел из исходных томов.")
             place = (a.get("placements") or {}).get(token)
             if place is not None:
                 if not report.get("source_keys") or not name or Path(name).name != name or not src.is_file():

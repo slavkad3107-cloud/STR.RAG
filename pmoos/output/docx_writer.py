@@ -822,6 +822,13 @@ class _Index:
         cands = sorted(cnt, key=lambda i: (-cnt[i], i))[:60]
         best = (-1, 0, 0.0)
         best_dist = 10 ** 9
+        conflicts = {}
+
+        def mismatch(pos, count):
+            if (pos, count) not in conflicts:
+                conflicts[pos, count] = _quantity_problem(self, pos, count, was)
+            return conflicts[pos, count]
+
         target_len = len(wn)
         for c in cands:
             for start in range(max(lo, c - 3), c + 1):
@@ -855,7 +862,9 @@ class _Index:
                     # иначе выигрывало окно с лишней строкой сверху (заголовок
                     # «Раздел 10…» затирался заменой — найдено тестом)
                     dist = abs(len(acc) - target_len)
-                    if score > best[2] or (score == best[2] and dist < best_dist):
+                    if (score > best[2] or (score == best[2] and dist < best_dist)
+                            or (score == best[2] and score >= REPLACE_MIN_SCORE and dist == best_dist
+                                and (start, k) != best[:2] and mismatch(*best[:2]) and not mismatch(start, k))):
                         best = (start, k, score)
                         best_dist = dist
         return best
@@ -3147,6 +3156,10 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: 
             # табл. 3.2 в окне); сходство уходит в preview — интерфейс показывает его у кнопки
             svc = _window_service(ix, i2, k2, shall)
             if not _ww and not _unsafe_replace(ix, i2, k2, cand) and s2 >= CANDIDATE_MIN_SCORE:
+                if not cb and not svc:
+                    from ..quote_values import excerpt_difference
+                    # При принятии заменяется весь кандидат, а не только совпавшее начало.
+                    cb = excerpt_difference(decode_garbled(was), cand)
                 if cb:
                     e["candidate_blocked"] = cb
                 elif svc:
@@ -4283,8 +4296,13 @@ def _same_text(a: str, b: str) -> bool:
     na, nb = _norm(a or ""), _norm(b or "")
     if not na or not nb:
         return False
-    if _num_set(a) != _num_set(b):
+    numbers = _num_set(a)
+    if numbers != _num_set(b):
         return False                      # и «1,5 м» ≠ «15 м», хотя без знаков строки равны
+    if numbers or any(ch in (a or "") + (b or "") for ch in "±∓+"):
+        from ..quote_values import difference
+        if difference(decode_garbled(a), decode_garbled(b)):
+            return False
     if na == nb:
         return True
     if _meaning_words(a) != _meaning_words(b):
@@ -6950,6 +6968,33 @@ def _doubled_unit(text):
                      r"(?:мг|кг|т|г|м[³²32]|л)\b", text, re.I)
 
 
+def _quantity_problem(ix, i, count, was, heading=""):
+    """Сверяем цитату с фактически выбранным местом, включая границы и единицы."""
+    from ..quote_values import difference
+    if not was:
+        return ""
+    lines = ix.text[i:i+count]
+    source = decode_garbled("\n".join(lines))
+    if not re.search(r"[\d±∓+]", source) and not re.search(r"[\d±∓+]", was):
+        return ""
+    quoted = decode_garbled(was)
+    if heading and quoted.startswith(heading):
+        quoted = quoted[len(heading):].lstrip()
+    # При переносе из PDF поле могло захватить отдельный номер листа.
+    # Номер должен действительно стоять рядом, за пределами замены.
+    page = re.match(r"^\s*(\d{1,4})[ \t]*\r?\n\s*(?=[А-ЯЁA-Z])", quoted)
+    if page and i > 0 and ix.text[i-1].strip() == page[1] and _page_num_line(ix.text[i-1]):
+        quoted = quoted[page.end():]
+    span = _quote_bounds(source, quoted)
+    if isinstance(span, tuple):
+        return difference(quoted, source, *span)
+    core = _occ_core(ix, i, count, quoted)
+    offset = source.find(core)
+    if core and offset >= 0:
+        return difference(quoted, source, offset, offset+len(core))
+    return difference(quoted, source)
+
+
 def _prepare_replacement(ix, entry):
     """Один и тот же контроль всех мест в предварительном плане и перед записью."""
     from .calculation_guard import window_loss
@@ -6959,6 +7004,18 @@ def _prepare_replacement(ix, entry):
     prepared = []
     for window in [entry, *(entry.get("extra") or [])]:
         idx, count = window["idx"], window["k"]
+        conflict = _quantity_problem(ix, idx, count, was, window.get("kept_heading") or "")
+        if conflict:
+            if (count == 1 and not entry.get("extra") and not entry.get("is_table")
+                    and ix.text[idx].strip() == body.strip()):
+                entry.update(mode="skip", idx=-1, k=0, hint="Текст «Стало» уже на месте. Замена не нужна.")
+                return []
+            entry.update(mode="manual", forced=False, place_accepted=False,
+                         force_failed=bool(entry.get("force") or entry.get("forced")),
+                         hint=conflict, extra=[], idx=-1, k=0, address_problem=conflict,
+                         score=0.0, via="", candidate_blocked=conflict)
+            entry.pop("candidate", None)
+            return []
         reason = _shape_reason(ix, idx, count, was)
         if not reason:
             change = _replacement_text(ix, idx, count, window.get("kept_heading") or "", was, body)
@@ -7099,6 +7156,9 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
             continue
         if mode == "replace":
             windows = _prepare_replacement(ix, e)
+            if e["mode"] == "skip":
+                stats["skip"] += 1
+                continue
         if e["mode"] == "manual":
             manual.append(e)
             stats["manual"] += 1
@@ -8372,6 +8432,11 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
             if files is None:
                 files = edition(src)
             reason = placement_problem(files, slot, pl)
+            if not reason and pl.get("was"):
+                from ..quote_values import excerpt_difference
+                previous = pl.get("previous_was", places.get("_orig_was")) or ""
+                if mismatch := excerpt_difference(previous, pl["was"]):
+                    reason = mismatch + " Отмените прежний выбор места и проверьте цитату."
             if sum((_src_volume_token(book) or book.name) == slot for book in srcs) != 1:
                 reason = "Несколько исходных файлов с одним номером тома. Оставьте одну редакцию."
             if reason:
@@ -8858,6 +8923,7 @@ def write_corrected_volumes(project: str, sources: list, *,
         if local:
             report["source_keys"] = original
         report["placement_check"] = 2
+        report["quantity_check"] = 1
         for out in publish:
             if out.name not in report["output_keys"]:
                 report["output_keys"][out.name] = _file_key(out)

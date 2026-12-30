@@ -309,20 +309,23 @@ def _was_match(was: str, hits: list[dict], threshold: float) -> dict:
         if score >= threshold:
             quote = _best_window(was_n, text)
             qn = _was_text(quote)
+            from ..quote_values import excerpt_difference
+            conflict = excerpt_difference(was, quote)
             proposal_values = _was_values(quote)
             # Регистр важен, например МВт и мВт различаются.
             wrong_units = (len(values) == len(proposal_values)
                            and any(u and u != v for (_, u), (_, v) in zip(values, proposal_values)))
-            if not wrong_units and _exact_was(was_n, qn):
+            if not conflict and not wrong_units and _exact_was(was_n, qn):
                 return dict(result, verified=True, score=1.0, quote=quote)
             # В №64 примера цитата начинается с «/15-П…» внутри шифра.
             # Разрешаем только полный дословный суффикс с самим разделителем,
             # когда окно восстановило и предшествующую часть шифра.
             if was_n.startswith("/") and was_n in qn:
                 prefix = re.search(r"\d+(?:/\d+)+$", qn[:qn.index(was_n)])
-                if prefix and _exact_was(prefix[0] + was_n, qn):
+                if (prefix and _exact_was(prefix[0] + was_n, qn)
+                        and not excerpt_difference(prefix[0] + was, quote)):
                     return dict(result, verified=True, score=1.0, quote=quote)
-            if (quote and not literal and values == proposal_values
+            if (quote and not literal and not conflict and values == proposal_values
                     and _was_negation(was_n) == _was_negation(qn)):
                 result.update(verified=True, quote=quote)
             elif quote:
@@ -886,9 +889,26 @@ def _already_in_volume(shall: str, was_by_tok: dict[str, str], toks: list[str], 
         wk = _alnum_key(was_by_tok.get(t) or "")
         if len(wk) >= 12 and wk in vk:
             vk = vk.replace(wk, "\x00")          # разделитель: текст до и после «было» не склеивается
-        if key in vk:
+        if key in vk and (not re.search(r"[\d±∓]", shall)
+                          or _present_with_values(shall, texts.get(t, ""))):
             return True
     return False
+
+
+def _present_with_values(shall, text):
+    """В очищенном ключе одинаковы, например, «−12» и «12»."""
+    from ..quote_values import difference
+    phrase = " ".join(shall.split())
+    for hit in re.finditer(re.escape(phrase).replace(r"\ ", r"\s+"), text, re.I):
+        lo = max(0, hit.start()-80)
+        if not difference(shall, text[lo:hit.end()+80], hit.start()-lo, hit.end()-lo):
+            return True
+    return False
+
+
+def _unchanged_edit(a, b, same_text):
+    from ..quote_values import difference
+    return (normalize(a) == normalize(b) and not difference(a, b)) or same_text(a, b)
 
 
 def _expert_field(a: dict, field: str) -> bool:
@@ -3467,10 +3487,10 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             return ((_e.get("edit_was") or "").strip() if isinstance(_e, dict) else "") or _was
         try:
             if top_stale:
-                nc = any(s.strip() and _was_of(t) and (normalize(s) == normalize(_was_of(t)) or _same_text(s, _was_of(t)))
+                nc = any(s.strip() and _was_of(t) and _unchanged_edit(s, _was_of(t), _same_text)
                          for t, s, _f in chk_parts)
             else:
-                nc = bool(shall) and bool(_was) and (normalize(shall) == normalize(_was) or _same_text(shall, _was))
+                nc = bool(shall) and bool(_was) and _unchanged_edit(shall, _was, _same_text)
         except Exception as e:  # noqa: BLE001 — защитная (круг 7): прежнее значение, ответ — «не проверено»
             nc = bool(a.get("no_change")) and not bool(a.get("already_in_volume"))
             _check_fail(a, failed, CHECK_SAME, e)
