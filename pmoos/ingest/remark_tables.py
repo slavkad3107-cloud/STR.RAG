@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..excel_cells import PRINT_COLUMNS, cell_text
+
 
 @dataclass
 class Table:
@@ -46,18 +48,48 @@ def read_tables(path: Path) -> list[Table]:
             for i, row in enumerate(ws.iter_rows()):
                 values = []
                 for j, cell in enumerate(row):
-                    val = cell.value
                     if cell.data_type in ("f", "e"):
                         table.formulas.add((i, j))
-                        val = "…"
-                    elif isinstance(val, int) and re.fullmatch("0{2,64}", cell.number_format or ""):
-                        val = str(val).zfill(len(cell.number_format))
-                    values.append(str(val).strip() if val is not None else "")
+                        values.append("…")
+                    else:
+                        values.append(cell_text(cell).strip())
                 table.rows.append(values)
             tables.append(table)
-        return tables
+        return _source_tables(tables)
     finally:
         wb.close()
+
+
+def _source_tables(tables: list[Table]) -> list[Table]:
+    """Выгрузка с 0.179 содержит вертикальную копию полей для печати.
+
+    В ней «Замечание» встречается как значение в графе B. Определяем
+    снимок до поиска заголовков. Имя вкладки само по себе ничего не решает.
+    """
+    sources = []
+    copies = []
+    for table in tables:
+        rows = table.rows
+        if len(rows) < 2 or tuple(rows[1][:3]) != PRINT_COLUMNS:
+            sources.append(table)
+            continue
+        body = [row for row in rows[2:] if any(row)]
+        if (not body or not rows[0] or not rows[0][0] or any(rows[0][1:])
+                or any(any(row[3:]) for row in rows) or table.formulas
+                or any(len(row) < 3 or not re.search(r"(?:^|\n)[A-Z]{1,3}[1-9]\d{0,6}$", row[0])
+                       for row in body)):
+            raise _problem(table, "Изменена структура печатной копии. Выберите исходный лист.")
+        copies.append(table)
+    names = {t.name for t in sources}
+    for table in copies:
+        title = table.rows[0][0]
+        # У контрольного листа и ручного разбора рядом с названием стоит пояснение.
+        if title.startswith(("Контроль · ", "Ручной разбор · ")):
+            title = title.partition(" · ")[0]
+        if f"Лист «{title}»" not in names:
+            raise _problem(table, "Для загрузки нужен видимый исходный лист. "
+                           "Печатная копия не учитывает последующие правки.")
+    return sources
 
 
 def _key(value: str) -> str:

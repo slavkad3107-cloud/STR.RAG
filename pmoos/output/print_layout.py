@@ -9,15 +9,16 @@ from openpyxl.utils import get_column_letter, quote_sheetname
 from openpyxl.worksheet.hyperlink import Hyperlink
 from openpyxl.worksheet.page import PageMargins
 
+from ..excel_cells import PRINT_COLUMNS, cell_text as _text
+
 PRINT_TITLE = "Для печати"
+# При большей ширине Excel даже с заданным A4 увеличивал размер
+# экспортируемой страницы PDF. Для оценки переноса берём те же ширины.
+_PRINT_WIDTHS = (13, 22, 61)
 _TABLES = {"Контроль", "Ручной разбор", "Таблица изменений", "Ответы на замечания"}
 _WIDE = re.compile(r"[МШЩЖЮФЫЦДЏ@%W]|[^\u0000-\u04ff\u2000-\u22ff]")
 _BREAKS = re.compile(r"\r\n|\r|\n")
 _PRIVATE = re.compile("[\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd]")
-
-
-def _text(cell):
-    return "" if cell.value is None else str(cell.value)
 
 
 def _units(word):
@@ -27,7 +28,7 @@ def _units(word):
 
 def _lines(text, width, *, printing=False):
     """Консервативная оценка для Calibri/Arial, включая абзацы и длинные шифры."""
-    limit = max(3, int((width-1) * (.86 if printing else .78)))
+    limit = max(3, int((width-1) * (.92 if printing else .78)))
     total = 0
     for line in _BREAKS.split(text):
         total += 1
@@ -61,7 +62,7 @@ def _parts(text):
                     token = re.match(r"\[U\+[0-9A-F]{4,6}\]", text[marker:marker+10])
                     if token and marker + len(token[0]) > stop:
                         stop = marker
-            if _lines(text[start:stop], 66, printing=True) <= 14:
+            if _lines(text[start:stop], _PRINT_WIDTHS[2], printing=True) <= 14:
                 break
             stop = start + max(1, (stop-start)*2//3)
         yield text[start:stop]
@@ -126,7 +127,7 @@ def _print_copy(source, header):
     sheet.sheet_properties.tabColor = "00796B"
     sheet.sheet_view.showGridLines = False
     sheet.freeze_panes = "A3"
-    widths = (13, 23, 66)
+    widths = _PRINT_WIDTHS
     for name, width in zip("ABC", widths):
         sheet.column_dimensions[name].width = width
     fields = [_text(c) for c in source[header]]
@@ -135,7 +136,7 @@ def _print_copy(source, header):
         title += " · " + _text(source["A1"])
     sheet.append([title])
     sheet.merge_cells("A1:C1")
-    sheet.append(["№ / ячейка", "Графа", "Снимок при выгрузке. Правки и фильтры в Excel здесь не отражаются."])
+    sheet.append(PRINT_COLUMNS)
     sheet.row_dimensions[1].height = max(31, min(405, 17*_lines(title, 100)+8))
     sheet.row_dimensions[2].height = 40
     light = Font(name="Calibri", color="FFFFFF", size=11, bold=True)
@@ -155,8 +156,16 @@ def _print_copy(source, header):
     for n, row in enumerate(source.iter_rows(min_row=header+1), 1):
         number = _text(row[0]).strip()
         first = None
-        key = number if (number and len(number) <= 18 and number == _text(row[0])
-                         and any(_text(c) for c in row[1:]) and "\n" not in number) else ""
+        simple = (number and number == _text(row[0]) and not _BREAKS.search(number)
+                  and not _PRIVATE.search(number) and any(_text(c) for c in row[1:]))
+        key = number if simple and len(number) <= 18 else ""
+        # Номер может включать буквы, несколько уровней и предупреждения.
+        # На продолжениях повторяем его целиком. В самой графе А длинное
+        # значение остаётся отдельным полем, в том числе для возврата к нему.
+        repeated = key
+        if (not key and simple and fields[0].strip().startswith("№")
+                and len(number) <= 80 and _lines(number, widths[0], printing=True) <= 12):
+            repeated = number
         for src, field in zip(row, fields):
             if src.column == 1 and key:
                 continue
@@ -173,7 +182,7 @@ def _print_copy(source, header):
                 name = field if len(parts) == 1 else f"{field}\n{i} из {len(parts)}"
                 if uncertain and "[U+" in part:
                     name += "\nЗнак в скобках сверьте по оригиналу"
-                ref = (key + "\n" if key else "") + src.coordinate
+                ref = (repeated + "\n" if repeated else "") + src.coordinate
                 sheet.append([ref, name, part])
                 idx += 1
                 cells = tuple(sheet.cell(idx, col) for col in (1, 2, 3))
@@ -186,7 +195,7 @@ def _print_copy(source, header):
                 if first is None:
                     first = cells[0]
                 lines = max(_lines(value, width, printing=True) for value, width in zip((ref, name, part), widths))
-                sheet.row_dimensions[idx].height = min(405, 15*lines+5)
+                sheet.row_dimensions[idx].height = max(20, min(405, 15*lines+4))
         if first is not None:
             _link(row[0], first, "Открыть эту запись для печати")
     _page(sheet, 2, sum(widths))

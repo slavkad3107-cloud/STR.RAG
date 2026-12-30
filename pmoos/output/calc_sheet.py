@@ -59,7 +59,7 @@ def add_details(main, column, tasks):
         if sheet is None:
             sheet = main.parent.create_sheet(TITLE)
             sheet.append(["№ замечания", "В таблице", "Часть", "Задание расчётчику · статус и условия см. в основной строке"])
-            for c, width in zip(sheet[1], (16, 15, 14, 96)):
+            for c, width in zip(sheet[1], (16, 15, 14, 94)):
                 sheet.column_dimensions[c.column_letter].width = width
                 c.font = Font(name="Calibri", bold=True, color="FFFFFF", size=11)
                 c.fill = PatternFill("solid", fgColor="204B64")

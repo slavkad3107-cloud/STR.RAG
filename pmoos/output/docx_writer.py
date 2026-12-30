@@ -3407,6 +3407,20 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: 
         if (e["mode"] == "replace" and e.get("k") == 1 and not e.get("extra")
                 and not e.get("is_table") and _docx_text(ix.text[e["idx"]]) == _docx_text(e["shall"])):
             e.update(mode="skip", forced=False, hint="в выбранном месте уже есть требуемый текст — замены не было")
+        # Дополнительное объяснение не должно влиять на решение о замене,
+        # выбор кандидата или проверку прежней отметки «Проверено — внести».
+        problem = e.pop("_manual_quantity_note", "")
+        if e["mode"] == "manual" and problem and not e.get("candidate") and not e.get("address_problem"):
+            hint = e.get("hint") or ""
+            if not _has_reason(hint, problem):
+                # Есть сходство, но дословного совпадения нет.
+                if hint.startswith(_OFF_TOPIC_REASON):
+                    hint = "похожее место не по теме замечания" + hint[len(_OFF_TOPIC_REASON):]
+                hint = hint.rstrip("; ")
+                sep = " " if hint.endswith((".", "!", "?")) else "; "
+                e["hint"] = hint + sep + problem if hint else problem
+                if not e.get("candidate_blocked"):
+                    e["candidate_blocked"] = e["hint"].rstrip(".")
         if e["mode"] == "manual" and not e.get("candidate") and not e.get("candidate_blocked"):
             # Т9 (приёмка: у 89 строк кандидата нет, а причины нет — интерфейс не мог объяснить, почему нет кнопки
             # «Принять место»): причина есть всегда, когда кандидата нет
@@ -3482,6 +3496,40 @@ def _more_reasons_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> Non
     if add:
         e["more_reasons"] = add
         e["hint"] = (hint + "; " if hint else "") + "; ".join(add)
+    if i >= 0 and not kept and not e.get("loc_why") and not e.get("is_table"):
+        if problem := _manual_quantity_problem(e, ix, i, k, was):
+            e["_manual_quantity_note"] = problem
+
+
+def _manual_quantity_problem(e, ix, i, count, was):
+    """Диагностика уже отклонённого места. Одного сходства абзацев недостаточно."""
+    if not re.search(r"\d", was) or any(ix.cell[j] for j in range(i, i + count)):
+        return ""
+    # Слова и позиции чисел должны совпасть во всём окне. Не приписывать
+    # цитате величины, попавшие в него из соседней строки или подписи.
+    key = re.sub(r"\d+", "#", _norm(was))
+    if len(key.replace("#", "")) < 24 or key != re.sub(r"\d+", "#", "".join(ix.norm[i:i+count])):
+        return ""
+    problem = _quantity_problem(ix, i, count, was)
+    if not problem:
+        return ""
+    # Проверяем весь том, в том числе места других правок и повторы
+    # с другим знаком, значением или переносом строки, а не только топ поиска.
+    if not hasattr(ix, "_quantity_context"):
+        ix._quantity_context = re.sub(r"\d+", "#", _ix_norm_joined(ix)[0])
+    start = ix._quantity_context.find(key)
+    if start < 0 or ix._quantity_context.find(key, start + 1) >= 0:
+        return ""
+    from .placement_address import conflict
+    token = str(e.get("vol") or "")
+    address = e.get("location") or ""
+    named = _loc_volumes(address)
+    if token and named and token not in named:
+        return ""
+    local = loc_for_volume(address, token) if token else address
+    if conflict(ix, [(i, count)], local, e.get("remark") or "", token):
+        return ""
+    return problem
 
 
 def _force_struct(ix: "_Index", i: int, k: int, was: str, shall: str, kept_h: str) -> str:
@@ -6285,6 +6333,9 @@ def _defuse_requisites(shall: str, novel: list[str]) -> tuple[str, list[str], li
     return t.strip(), defused, remaining
 
 
+_OFF_TOPIC_REASON = "цитата «было» найдена, но место не по теме замечания"
+
+
 def _off_topic(ix: "_Index", i: int, k: int, was: str, remark: str) -> str:
     """Цитата найдена, но не по теме замечания (приёмка, рек. 3: 6.2 №36 стёрла сведения
     об УПРЗА по замечанию о высоте источников): у замечания и места правки (окно ± 2
@@ -6294,7 +6345,7 @@ def _off_topic(ix: "_Index", i: int, k: int, was: str, remark: str) -> str:
         return ""
     lo, hi = max(0, i - 2), min(len(ix.text), i + k + 2)
     ww = {w[:6] for j in range(lo, hi) for w in _sig_words(decode_garbled(ix.text[j]))}
-    return "" if len(rw & ww) >= 2 else "цитата «было» найдена, но место не по теме замечания"
+    return "" if len(rw & ww) >= 2 else _OFF_TOPIC_REASON
 
 
 def _loses_info(was: str, shall: str) -> str:
