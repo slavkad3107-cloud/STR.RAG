@@ -3965,7 +3965,23 @@ function scrollToPdf(box,limit,keepVisible=false){
   const top=(signs||box).getBoundingClientRect().top;
   dlg.scrollTop+=top-padding;
 }
-async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
+function tableReviewPanel(a) {
+  if(a.status==="rejected")return "";
+  const checks=(a.review_flags||[]).filter(s=>/^нет подтверждения в выдержках: .*таблиц|^таблиц[аы] .* — сверить /.test(s));
+  const numbers=(!a.volume_problem&&!a.edition_blocked&&a.target_volumes?.length===1&&Array.isArray(a.remark_tables))
+    ? a.remark_tables.filter(n=>typeof n==="string"&&/^\d{1,5}(?:\.\d{1,5}){0,4}$/.test(n)) : [];
+  if(!checks.length&&!numbers.length)return "";
+  const buttons=numbers.map(n=>`<button type="button" class="sec" data-remark-table="${esc(n)}"
+    aria-label="Сверить таблицу ${esc(n)} из замечания в PDF">${esc(n)}</button>`);
+  return `<section class="nextAction" id="tableReview">
+    ${META.review_project&&checks.length?`<div>${checks.map(v=>esc(v[0].toUpperCase()+v.slice(1))).join("<br>")}</div>`:""}
+    ${numbers.length?`<b>Из замечания · том ${esc(a.target_volumes[0])} · PDF</b>
+      <div class="reviewBtns">${buttons.join(" ")}</div>`:
+      `<div class="reviewBtns"><button type="button" class="sec" data-remark-table="">${checks.some(s=>s.includes("указанному изданию"))
+        ?"Открыть том проекта для сверки ссылки":"Сверить таблицы в томах PDF"}</button></div>`}
+  </section>`;
+}
+async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null,table="") {
   // Чтение поверх открытой карточки. Несохранённые поля и окно цитаты остаются на месте.
   if(!answerCurrent(a))return;
   const args={project:P,number:String(a.number),revision:a.revision}, dlg=document.createElement("dialog");
@@ -4185,7 +4201,14 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
         pdfSignTools(el("bookSigns"),data,image,valid);
         el("bookToSheet").hidden=false;
         center();
-        if(reveal)scrollToPdf(box,780);
+        if(reveal){
+          scrollToPdf(box,780);
+          if(hit&&window.innerWidth<=780){
+            const top=dlg.querySelector(".actions").getBoundingClientRect().bottom+8;
+            const dy=top-go.getBoundingClientRect().top;
+            if(dy>0&&box.getBoundingClientRect().top+dy+200<dlg.getBoundingClientRect().bottom)dlg.scrollTop-=dy;
+          }
+        }
       };
       image.alt=chosen.file+" · страница PDF "+n;
       image.onerror=()=>{if(valid()){clearPage();message.textContent="Не удалось показать PDF. Повторите открытие.";}};
@@ -4231,7 +4254,20 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
     filter(from?.book);
     if(start&&!from){message.textContent="Прежней редакции нет в списке. Проверьте выбор тома.";return;}
     if(from){selectBook(start.page,start.copy);await load(start.page);}
-    else if(active?.target)await load(1,false,null,false);
+    else if(active?.target){
+      const selected=active, request=seq+1;
+      await load(1,false,null,false);
+      if(!table||!current()||active!==selected||seq!==request||!nav||!at)return;
+      const hits=[...links.children].filter(b=>b.dataset.table===table);
+      const ambiguous=list.filter(b=>b.target).length!==1||["other","conflict"].includes(active.relation);
+      if(ambiguous||hits.length!==1||hits[0].querySelector(".repeat")){
+        const why=ambiguous?"Сверьте выбор тома.":hits.length?"Выберите нужную подпись среди повторов.":"Проверьте номер и страницу вручную.";
+        message.textContent=`Таблица ${table}. ${why}${at===1?" Открыта первая страница.":""}`;
+        if(!ambiguous&&hits.length)hits[0].focus();
+        return;
+      }
+      hits[0].click();
+    }else if(table&&active)message.textContent="Выберите исправляемый том и сверьте таблицу "+table+" вручную.";
   }catch(e){if(current())message.textContent=e.message;}
 }
 function lookupPanel() {
@@ -7448,6 +7484,7 @@ function showAns(i) {
     ${flagged(a) && META.review_project ? `<details class="reviewWarnings"><summary>Что проверить перед согласованием (${a.review_flags.length})</summary>
       <ul>${a.review_flags.map(v=>`<li>${esc(v)}</li>`).join("")}</ul></details>` :
       flagged(a) ? `<div class="warn">⚠ Пометки проверки (так же помечено в сдаточных документах; «Принять все» такой ответ не принимает): ${esc(a.review_flags.join("; "))}.</div>` : ""}
+    ${tableReviewPanel(a)}
     ${a.edition_blocked?`<div class="nextAction"><b>Сначала сверьте редакцию источника.</b>
       Изменения можно сохранить в черновике. До сверки нельзя принять ответ или внести правку в том.
       ${META.review_project ? "Для изменения редакции откройте рабочую сборку." : `<button type="button" class="sec" onclick="showTab(0);if($('tab0').classList.contains('on'))$('verReview')?.focus()">Открыть версии документов</button>`}</div>`:""}
@@ -7588,6 +7625,9 @@ function showAns(i) {
   $("edShall").addEventListener("input", () => { $("veTopWarn").innerHTML = veTopWarn(a, $("edShall").value); });
   if(a.text_checks?.length)bindTextSigns(a);
   if(a.topic_checks?.length)bindTopics(a);
+  $("tableReview")?.querySelectorAll("[data-remark-table]").forEach(b=>{
+    b.onclick=()=>openProjectBook(a,null,b.dataset.remarkTable);
+  });
   bindCalcTask(a);
   $("ansDetail").querySelectorAll("[data-wascand]").forEach(b => b.onclick = () => {
     $("edWas").value = (quotes[+b.dataset.wascand] || {}).quote || "";

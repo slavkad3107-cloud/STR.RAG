@@ -1423,11 +1423,11 @@ def _review_flags(a: dict, *, incomplete: bool, warning: bool) -> list[str]:
     from ..pipeline.legacy_destination import conflict
     if route := conflict(a):
         out.append(route)
-    from ..table_refs import table_warnings
+    from ..table_refs import format_missing, table_warnings
     issues = table_warnings(a)
     unverified = [s for s in issues if " — сверить" not in s]
     if unverified:
-        out.append("нет подтверждения в выдержках: " + ", ".join(unverified))
+        out.append("нет подтверждения в выдержках: " + format_missing(unverified))
     out.extend(s for s in issues if " — сверить" in s)
     _cf = _checks_failed(a)
     if _cf:

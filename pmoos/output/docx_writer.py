@@ -2579,11 +2579,12 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: 
     vol_token — номер тома («6.2»): по нему пусковой комплекс тома (Т13, п.1: «стало» с данными другого ПК не
     вносится); «» — без проверки ПК."""
     ix = _Index(doc)
-    from ..table_refs import table_warnings, table_labels
+    from ..table_refs import table_warnings, table_caption, local_table_reference
     local_captions = set()
     for paragraph in ix.text:
         if re.match(r"^\s*(?:продолжение\s+)?табл(?:ица|ицы|\.)\s*", paragraph, re.I):
-            local_captions.update("таблица " + n for n in table_labels(paragraph.splitlines()[0]))
+            if label := table_caption(paragraph.splitlines()[0]):
+                local_captions.add("таблица " + label)
     own_pk = _own_pk(vol_token)
     occupied: set[int] = set()
     plan: list[dict] = []
@@ -2826,10 +2827,11 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: 
                          f"текст правки составить и внести вручную")
             plan.append(e)
             continue
+        usable_captions = local_captions if local_table_reference(shall) else set()
         missing_tables = [v for v in table_warnings(a, text=shall, vol_token=vol_token)
-                          if v not in local_captions and not (
+                          if v not in usable_captions and not (
                               vol_token and v.endswith(f" (том {vol_token})")
-                              and v.removesuffix(f" (том {vol_token})") in local_captions)]
+                              and v.removesuffix(f" (том {vol_token})") in usable_captions)]
         if missing_tables:
             e["hint"] = ("Проверьте по оригиналу и внесите вручную. Требуется сверка: "
                          + "; ".join(missing_tables))

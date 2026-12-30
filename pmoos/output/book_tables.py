@@ -29,6 +29,17 @@ def _numbers(fields):
     return numbers
 
 
+def card_tables(remark, volumes):
+    """Кнопка обозначает запрос из замечания. Выбор подписи возможен только по самому PDF."""
+    if not isinstance(volumes, (list, tuple)) or len(volumes) != 1:
+        return []
+    token = str(volumes[0])
+    if not re.fullmatch(_NUM, token):
+        return []
+    numbers = requested(remark, f"том {token}.pdf")
+    return sorted(numbers, key=lambda n: (tuple(map(int, n.split("."))), n)) if len(numbers) <= 12 else []
+
+
 def requested(remark, name):
     """Читаем адрес до конца перечня пунктов. Нормативы дальше в тексте к нему не относятся."""
     if not isinstance(remark, str) or len(remark) > 40000:

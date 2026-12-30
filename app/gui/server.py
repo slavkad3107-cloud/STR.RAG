@@ -909,6 +909,7 @@ def api_answers(q, body):
     from pmoos.output.diesel_review import requested as diesel_request
     from pmoos.output.fee_review import requested as fee_request
     from pmoos.output.wash_review import requested as wash_request
+    from pmoos.output.book_tables import card_tables
     from pmoos.pipeline.legacy_destination import effective, label, inferred
     from pmoos.pipeline.volume_assignment import mismatch
     from pmoos.pipeline.destination_review import summary as destination_summary
@@ -988,6 +989,7 @@ def api_answers(q, body):
                "diesel_request": diesel_request(a),
                "fee_request": fee_request(a),
                "wash_request": wash_request(a),
+               "remark_tables": card_tables(a.get("remark"), effective(a)),
                "manual_input": manual(raw),
                "manual_start": bool(raw.get("manual_start")),
                "edit_was_unverified": a.get("edit_was_unverified") or "",
