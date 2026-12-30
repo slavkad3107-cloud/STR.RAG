@@ -2315,8 +2315,12 @@ def _force_shall_view(a: dict, texts: "dict[str, str] | None", project: str, key
     fa = a.get("force_apply") if isinstance(a.get("force_apply"), dict) else {}
     toks += [str(t) for t in fa if str(t).strip() and str(t) != "*" and str(t) not in toks]
     rechecked = "unsupported_entities_shall" in a
-    basis = str(a.get("remark") or "") + " " + " ".join(str(s.get("snippet") or "") for s in (a.get("sources") or [])[:8]
-                                                        if isinstance(s, dict))
+    sources = a.get("sources") or []
+    if not isinstance(sources, list) or not all(isinstance(s, dict) for s in sources):
+        # Неполные основания уже блокируют запись. При просмотре карточки
+        # не подставляем содержимое повреждённой подборки.
+        sources = []
+    basis = str(a.get("remark") or "") + " " + " ".join(str(s.get("snippet") or "") for s in sources[:8])
 
     def one(shall_raw: str, was: str, tok: str = "", field: str = "edit_shall") -> list[str]:
         # v0.59c, Т14в, п.1: тот же путь, что у записи (_force_one) — prepare_force_shall

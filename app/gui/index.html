@@ -536,11 +536,11 @@ dialog.pdfSigns::backdrop{background:rgba(15,35,47,.65)}
  .pdfSigns .signGrid{grid-template-columns:minmax(0,1fr)}
  .pdfSigns .signPlace{display:none}
 }
-@media(min-width:851px){#sourceToSheet{display:none}}
+
 @media(min-width:781px){#bookToSheet{display:none}}
 .pdfSigns .signPart.whole span{outline-offset:3px}
 .pdfSigns [aria-pressed=true]{background:#d5eeef;color:#114552;border-color:#207872}
-.reviewSheet:has(#pairPanel:not([hidden])) #sourceToSheet{display:none}
+.reviewSheet:has(#pairPanel:not([hidden])) :is(#sourceToSheet,#sourceToPlace){display:none}
 .pdfSigns .signWindow{overscroll-behavior:contain}
 @media(max-width:420px){.pdfSigns .signBar :is([data-zoom],[data-line],[data-center]){font-size:13px;padding:8px 5px}}
 @media(max-width:360px){.pdfSigns .signBar b{font-size:14px}.pdfSigns .signBar{gap:4px}}
@@ -3948,11 +3948,19 @@ function openSignView(data,img){
   dlg.onclose=()=>{observer.disconnect();dlg.remove();};
   document.body.appendChild(dlg);dlg.showModal();show(0);observer.observe(view);
 }
-function scrollToPdf(box,limit){
-  if(window.innerWidth>limit||box.hidden)return;
+function scrollToPdf(box,limit,keepVisible=false){
+  if(box.hidden)return;
+  const wide=window.innerWidth>limit;
+  if(wide&&(!keepVisible||!box.closest||!box.getBoundingClientRect))return;
   const dlg=box.closest("dialog"),header=dlg?.querySelector(".actions");
   if(!dlg||!header)return;
   const padding=header.getBoundingClientRect().bottom+8;
+  if(wide){
+    const r=box.getBoundingClientRect(),bottom=Math.min(window.innerHeight,dlg.getBoundingClientRect().bottom);
+    if(Math.min(bottom,r.bottom)-Math.max(padding,r.top)>=Math.min(260,r.height))return;
+    dlg.scrollTop+=r.top-padding;
+    return;
+  }
   const signs=box.parentElement.querySelector(".signTools:not(:empty)");
   const top=(signs||box).getBoundingClientRect().top;
   dlg.scrollTop+=top-padding;
@@ -6320,6 +6328,31 @@ function sourcePairUI(a,el,current,active,dialog){
   return {update,back,hide,open:()=>!box.hidden};
 }
 
+function citationArgs(source,found=false){
+  if(!source?.citation?.key)return {};
+  return {pool:found?"found":"selected",citation_key:source.citation.key};
+}
+function sourceCaption(source,ordinal){
+  return source?.citation?.caption||("на позиции "+(ordinal+1));
+}
+function sourceNavigator(refs){
+  if(refs.length<2||!refs.some(s=>s.citation?.mark))return "";
+  return `<div class="msg">Открыть по номеру из формы. В скобках номер фрагмента, позиция показывает его место в списке.</div>
+    <div class="reviewBtns" role="group" aria-label="Ссылки из формы замечаний">${refs.map((s,i)=>{
+      const label=s.citation?.repeated||!s.citation?.mark?sourceCaption(s,i):s.citation.mark;
+      const tip="Открыть источник "+sourceCaption(s,i)+" · "+(s.file||"—")+" · "+(s.loc||"Место не указано");
+      return `<button type="button" class="sec" title="${esc(tip)}" aria-label="${esc(tip)}" data-citation-jump="${i}">${esc(label)}</button>`;
+    }).join("")}</div>`;
+}
+function placeHeading(options,i){
+  const o=options[i];
+  if(o.part!==1||!o.pair)return "";
+  const next=options[i+1];
+  if(next?.pair!==o.pair||next.part!==2)return "";
+  const pages=o.page&&next.page?(o.page===next.page?"Обе части на странице PDF "+o.page:"Страницы PDF "+o.page+" и "+next.page):"Сверьте оба адреса";
+  const warning=o.page&&next.page&&Math.abs(o.page-next.page)>1?" Между ними есть другие страницы.":"";
+  return `<div class="nextAction"><b>Вариант ${esc(String(o.pair))} · ${esc(pages)}</b>${warning} Два отдельных фрагмента. Это не непрерывная цитата. Сверьте каждый по подлиннику.</div>`;
+}
 async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1,massPage=0,reading=null) {
   if(!answerCurrent(a)||(!reading&&!answerCanLeave())) return;
   const args={project:P,number:String(a.number),revision:a.revision};
@@ -6328,17 +6361,21 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   if(lookup)args.lookup=lookup.key;
   const source=reading||lookup||(found?a.found_sources:a.sources)[ordinal];
   if(!source) return;
+  if(!reading&&!lookup)Object.assign(args,citationArgs(source,found));
   const dlg=document.createElement("dialog");
   dlg.className="reviewSheet";
-  dlg.setAttribute("aria-label",reading?"Проверка таблиц тома":"Проверка источника № "+display);
+  const title=reading?"сверка по оригиналу":found?
+    "результат поиска "+display+(!lookup&&source.citation?.mark?" · "+source.citation.mark:""):
+    "источник "+sourceCaption(source,ordinal);
+  dlg.setAttribute("aria-label",reading?"Проверка таблиц тома":"Замечание № "+a.number+" · "+title);
   dlg.setAttribute("data-source-review","");
-  const title=reading?"сверка по оригиналу":(found?"результат поиска ":"источник ")+display;
-  dlg.innerHTML=`<div class="actions"><b>Замечание № ${esc(a.number)} · ${esc(title)}</b>
+  dlg.innerHTML=`<div class="actions"><b>Замечание № ${esc(a.number)} · ${esc(title)}<span id="visiblePdfPage"></span></b>
     <div id="pairActions" class="reviewBtns">
       <button type="button" class="sec" id="sourcePin" disabled>Закрепить страницу</button>
       <button type="button" class="act" id="sourceCompare" hidden disabled>Сравнить рядом</button>
       <button type="button" class="sec" id="sourceUnpin" hidden>Открепить</button>
     </div>
+    <button class="sec" type="button" id="sourceToPlace" hidden>К фрагменту</button>
     <button class="sec" type="button" id="sourceToSheet" hidden>К листу</button>
     <button class="sec" id="sourceClose">К ответу</button></div>
     <section id="pairPanel" hidden>
@@ -6421,7 +6458,18 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   let returnTo=check;
   let shown=null,canvas=null,marker=null,marked=null,task=0,alignStart=false,view;
   const toSheet=el("sourceToSheet");
-  toSheet.onclick=()=>{if(current()&&shown&&!pair.open())scrollToPdf(imageBox,850);};
+  const toPlace=el("sourceToPlace");
+  let lastPlace=null;
+  toPlace.onclick=()=>{
+    if(!current()||!lastPlace||pair.open())return;
+    const header=dlg.querySelector(".actions");
+    const top=header.getBoundingClientRect().bottom+8;
+    const bottom=Math.min(window.innerHeight,dlg.getBoundingClientRect().bottom)-8;
+    const target=lastPlace.getBoundingClientRect();
+    dlg.scrollTop+=target.top-top-Math.max(0,(bottom-top-target.height)*0.58);
+    lastPlace.focus({preventScroll:true});
+  };
+  toSheet.onclick=()=>{if(current()&&shown&&!pair.open())scrollToPdf(imageBox,850,true);};
   el("sourceBook").onclick=()=>{
     if(!current()||!shown)return;
     const was=shown;
@@ -6635,6 +6683,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     unmark();shown=null;canvas=null;missingPage=0;disableChecks(true);
     pages.value=n;
     imageBox.replaceChildren();el("sourceSigns").replaceChildren();toSheet.hidden=true;
+    el("visiblePdfPage").textContent="";
     message.textContent="Проверяю редакцию PDF…";
     el("sourcePrev").disabled=el("sourceNext").disabled=el("sourceBook").disabled=zoom.disabled=true;
     try{
@@ -6659,8 +6708,9 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
         if(!valid())return;
         pdfSignTools(el("sourceSigns"),data,image,valid);
         toSheet.hidden=!!reading;
+        el("visiblePdfPage").textContent=" · PDF "+data.page;
         centerMark();
-        if(reveal&&!hit&&!pair.open())scrollToPdf(imageBox,850);
+        if(reveal&&!hit&&!pair.open())scrollToPdf(imageBox,850,true);
       };
       image.onerror=()=>{
         if(!current()||seq!==request)return;
@@ -6732,14 +6782,19 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     }
     if(view.options.length) {
       opts.innerHTML="<h3>Места в этой редакции</h3>"+view.options.map((o,i)=>
-        `<section class="issueSource"><b>${esc(o.loc)}</b> · ${esc(o.kind)}
+        `${placeHeading(view.options,i)}<section class="issueSource"><b>${esc(o.loc)}</b> · ${esc(o.kind)}
+        ${o.part?`<div>Часть ${esc(String(o.part))} из 2</div><p class="reviewText">${esc(o.snippet)}</p><b>В контексте</b>`:""}
         <p class="reviewText">${esc(o.context)}</p>
         <div class="reviewBtns">${pdf&&o.page?`<button class="sec" id="viewPlace${i}">Страница PDF ${esc(o.page)}</button>`:""}
         ${o.key?`<label><input type="radio" name="sourceChoice" id="place${i}"> Выбрать этот фрагмент</label>`:""}</div>
         ${o.key&&o.snippet!==view.text?`<p><b>Новая выдержка</b><br>${esc(o.snippet)}</p>`:""}</section>`).join("")+
         (view.options.length===12?'<p class="msg">Показано до 12 мест.</p>':"");
       view.options.forEach((o,i)=>{
-        if(el("viewPlace"+i))el("viewPlace"+i).onclick=()=>page(o.page);
+        if(el("viewPlace"+i))el("viewPlace"+i).onclick=()=>{
+          lastPlace=el("viewPlace"+i);
+          toPlace.hidden=false;
+          return page(o.page);
+        };
         if(o.key)el("place"+i).onchange=()=>{
           selected=o;el("sourceChange").hidden=false;
           updateSource();el("sourceError").textContent="";
@@ -6762,7 +6817,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       return;
     }
     const change=(textOnly()?"Оригинал PDF не открыт. Выбрана только выдержка из индекса.\n":"")+
-      (found?"Добавить в основания ответа «"+source.file+"», "+selected.loc:"Заменить источник № "+(ordinal+1)+" на «"+selected.loc+"»");
+      (found?"Добавить в основания ответа «"+source.file+"», "+selected.loc:"Уточнить источник "+sourceCaption(source,ordinal)+" · "+source.file+" · "+source.loc+" → "+selected.loc);
     if(!confirm(change+" и вернуть ответ № "+a.number+" в черновики?"))return;
     saving=true;button.disabled=note.readOnly=true;el("sourceOptions").inert=true;
     try{
@@ -6878,13 +6933,14 @@ function selectedSources(a) {
     <div class="reviewBtns"><button type="button" class="sec" id="checkSourceSet">Сверить цитаты ответа (${refs.length})</button>
     <span class="msg" id="sourceSetResult" role="status">Проверить текст и адрес по индексу</span></div>
     ${a.edit_was?'<div class="msg">Здесь проверяются ссылки ответа. Цитату «Было» сверьте отдельно в поле ниже.</div>':""}
+    ${sourceNavigator(refs)}
     ${refs.map((s,i)=>`<div class="sourceGroup" id="selectedSource${i}">${srcLine(s,false,i)}
       <div class="reviewBtns"><div class="msg" id="sourceResult${i}"></div>
       ${editable&&refs.length>1?`<button type="button" class="sec" data-exclude-source="${i}">Исключить из ответа</button>`:""}</div></div>`).join("")}
     ${editable&&refs.length===1?"<div class='msg'>Для замены последнего источника сначала добавьте другую выдержку.</div>":""}
     ${inactive.length?`<details class="foundSources" id="excludedSources"><summary>Исключённые цитаты (${inactive.length})</summary>
     <p class="msg">Эти цитаты не обосновывают ответ. Исходные документы сохранены.</p>
-    ${inactive.map((s,i)=>`<div class="sourceGroup"><b>${esc(s.file)} · ${esc(s.loc)}</b>
+    ${inactive.map((s,i)=>`<div class="sourceGroup"><b>${s.mark?esc(s.mark)+" · ":""}${esc(s.file)} · ${esc(s.loc)}</b>
       <div class="msg">${esc(s.snippet)}</div><p>${esc(s.note)} · ${esc(s.at)}</p>
       ${editable?`<button type="button" class="sec" data-restore-source="${i}">Вернуть на сверку</button>`:""}</div>`).join("")}
     </details>`:""}</section>`;
@@ -6897,7 +6953,9 @@ async function checkSourceSet(a){
   button.disabled=true;status.textContent="Проверяю по индексу…";
   for(let i=0;i<a.sources.length;i++) $("sourceResult"+i).textContent="";
   try{
-    const data=await api("source_review",{project,number:String(a.number),revision:a.revision,action:"check_set"});
+    const keys=a.sources.map(s=>s.citation?.key);
+    const data=await api("source_review",{project,number:String(a.number),revision:a.revision,action:"check_set",
+      ...(keys.every(Boolean)?{citation_keys:keys}:{})});
     if(!active())return;
     if(String(data.number)!==String(a.number)||data.checks?.length!==a.sources.length||
        !data.checks.every((v,i)=>v.ordinal===i && typeof v.verified==="boolean"))throw new Error("Список источников изменился. Откройте ответ заново.");
@@ -6925,14 +6983,15 @@ async function changeSourceSet(a, i, restore){
   if(!ref||a.status==="rejected"||a.sources_unverified||(!restore&&a.sources.length<2))return;
   const action=restore?"restore":"exclude";
   const label=restore?"Вернуть цитату на сверку":"Исключить цитату из ответа";
-  const detail=[ref.file+" · "+ref.loc,restore?"Ранее исключена. "+ref.note:"",
+  const detail=[restore?(ref.mark?"Исключённый источник "+ref.mark:"Исключённый источник"):"Источник "+sourceCaption(ref,i),
+    ref.file+" · "+ref.loc,restore?"Ранее исключена. "+ref.note:"",
     "Ответ вернётся в черновики. Потребуется заново проверить размещение и согласовать решение. Подлинник и история сохранятся.",
     "Укажите причину решения.",ref.snippet].filter(Boolean).join("\n\n");
   const saved=await askEntry(label+" · № "+a.number,"",detail,restore?"Вернуть на сверку":"Исключить",async note=>{
     if(!/[\p{L}\p{N}]/u.test(note)||note.length>2000)throw new Error("Укажите причину решения, до 2000 знаков.");
     if(project!==P || !answerCurrent(a) || !answerCanLeave())throw new Error("Откройте ответ заново.");
     const result=await api("source_review",{project,number:String(a.number),revision:a.revision,action,note,confirmed:true,
-      ordinal:restore?ref.slot:i,...(restore?{undo:ref.index}:{})});
+      ordinal:restore?ref.slot:i,...(restore?{undo:ref.index}:citationArgs(ref))});
     if(String(result.number)!==String(a.number)||result.status!=="draft")throw new Error("Обновите список ответов и сверьте статус.");
     return result;
   });
@@ -6994,10 +7053,10 @@ function srcLine(s, unverified,ordinal,found=false) {
     ${found ? (s.used ? ' <span class="mut">уже в ответе</span>' : "") :
       unverified ? ' <span class="badge w">найдено поиском, ИИ не подтвердил</span>' : ""}
     ${s.attribution==="specialist" ? ' <span class="mut">Выбрал специалист</span>' : ""}
-    ${s.attribution==="quote" ? ` <span class="mut">Цитата ИИ из фрагмента [${esc(String(s.n))}]. Проверьте смысл и страницу.</span>` : ""}
+    ${s.attribution==="quote" ? ` <span class="mut">Цитата ИИ из фрагмента${s.citation?.mark?" "+esc(s.citation.mark):""}. Проверьте смысл и страницу.</span>` : ""}
     ${s.attribution==="fragment" ? ' <span class="mut">ИИ указал фрагмент целиком, без отдельной цитаты.</span>' : ""}
-    ${found?`<button class="sec" data-review-found="${ordinal}">Сверить результат ${ordinal+1}</button>`:
-      ordinal!==undefined?`<button class="sec" data-review-source="${ordinal}">Сверить источник ${ordinal+1}</button>`:""}
+    ${found?`<button type="button" class="sec" data-review-found="${ordinal}">Сверить результат ${ordinal+1}${s.citation?.mark?" · "+esc(s.citation.mark):""}</button>`:
+      ordinal!==undefined?`<button type="button" class="sec" data-review-source="${ordinal}">Сверить ${s.citation?.mark?"":"источник "}${esc(sourceCaption(s,ordinal))}</button>`:""}
     ${ordinal===undefined||!(/\.pdf$/i.test(s.file))?`<button class="sec" data-scan="${esc(img)}" style="padding:1px 6px">🖼 лист</button>`:""}
     ${s.snippet ? `<div class="msg" style="white-space:pre-wrap">${esc(s.snippet)}</div>` : ""}
   </div>`;
@@ -7612,6 +7671,7 @@ function showAns(i) {
     } catch (e) { err(e); if (b.isConnected) b.disabled = false; }
   });
   $("ansDetail").querySelectorAll("[data-review-source]").forEach(b=>b.onclick=()=>inspectSource(a,Number(b.dataset.reviewSource)));
+  $("ansDetail").querySelectorAll("[data-citation-jump]").forEach(b=>b.onclick=()=>inspectSource(a,Number(b.dataset.citationJump)));
   if(massTarget&&$("massHere"))$("massHere").onclick=()=>inspectSource(a,massTarget.ordinal,false,null,massTarget.ordinal+1,massTarget.page);
   if($("checkSourceSet"))$("checkSourceSet").onclick=()=>checkSourceSet(a);
   $("ansDetail").querySelectorAll("[data-exclude-source]").forEach(b=>b.onclick=()=>changeSourceSet(a,Number(b.dataset.excludeSource),false));

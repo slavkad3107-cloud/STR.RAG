@@ -198,9 +198,12 @@ def evaluate(data, rep, files, excluded, context, checked_sources, current, avai
         if (not sources or len(sources) != len(a.get("sources") or [])
                 or not all(s["file"] and s["text"] and s["loc"] for s in sources)):
             flags.append("Для каждого источника нужны файл, страница или место и выдержка.")
-        for src in sources:
+        from .source_labels import labels
+        markers = labels(a.get("sources") or [])
+        for i, src in enumerate(sources):
             if src["verified"] is not True:
-                flags.append(f'Источник «{src["file"]}» · {src["loc"]} — {src["reason"]}')
+                label = markers[i].caption if len(markers) == len(sources) else f"на позиции {i + 1}"
+                flags.append(f'Источник {label} «{src["file"]}» · {src["loc"]} — {src["reason"]}')
         if not answer or not remark or a.get("error"):
             flags.append("Проверьте текст замечания и ответа.")
         if a.get("answer_overclaims"):

@@ -946,8 +946,13 @@ def api_answers(q, body):
             a = dict(a, source_issues=[*extra, *(a.get("source_issues") or [])])
         review = card_review(a)
         from pmoos.output.source_review import already_used, choices_summary, missing_basis
-        srcs = [s for s in a.get("sources") or [] if isinstance(s, dict)]
+        from pmoos.output.source_labels import card_labels
+        srcs = a.get("sources") or []
+        if not isinstance(srcs, list) or not all(isinstance(s, dict) for s in srcs):
+            srcs = []
         found = [s for s in a.get("retrieved_sources") or [] if isinstance(s, dict)]
+        selected_marks = card_labels(srcs, pool="selected", revision=revision)
+        found_marks = card_labels(found, pool="found", revision=revision)
         # Карточка не выдаёт результаты поиска за выбранные источники.
         absent = missing_basis(raw, q["project"])
         unverified = not srcs and (review.warning or bool(absent))
@@ -1086,12 +1091,13 @@ def api_answers(q, body):
                "excluded_sources": choices_summary(a) if "source_journal" in a else [],
                "found_sources": [dict(file=s.get("file") or "", loc=s.get("loc") or "",
                                       section=s.get("section") or "", used=already_used(a, s),
-                                      snippet=s.get("snippet") or s.get("text") or "") for s in found],
+                                      snippet=s.get("snippet") or s.get("text") or "", citation=mark)
+                                 for s, mark in zip(found, found_marks)],
                "sources": [{"file": s.get("file", ""), "loc": s.get("loc", ""),
                             "attribution": s.get("attribution", ""), "n": s.get("n"),
-                            "section": s.get("section", ""),
+                            "section": s.get("section", ""), "citation": mark,
                             "snippet": s.get("snippet") or s.get("text") or ""}
-                           for s in srcs]})
+                           for s, mark in zip(srcs, selected_marks)]})
     meta = context[3]
     from pmoos.output.answer_form import revision as form_revision
     return {"answers": out, "project": q["project"], "form_revision": form_revision(stored),
@@ -1838,6 +1844,9 @@ def api_source_review(q, body):
         _, answer = _citation_card(body)
     project = body["project"]
     ordinal = body.get("ordinal")
+    if action in ("inspect", "apply", "inspect_found", "add_found", "exclude"):
+        from pmoos.output.source_labels import check_request
+        check_request(answer, body, ordinal, found=action in ("inspect_found", "add_found"))
     if action in ("books", "quote_location"):
         from pmoos.output import quote_location, source_books
         if answers_running(project) or is_running(project):
@@ -1849,8 +1858,15 @@ def api_source_review(q, body):
             _citation_card(body)
         return result
     if action == "check_set":
+        if any(key in body for key in ("n", "pool", "citation_key", "lookup", "book")):
+            raise ValueError(source_review.STALE)
         if answers_running(project) or is_running(project):
             raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
+        if "citation_keys" in body:
+            from pmoos.output.source_labels import card_labels
+            markers = card_labels(answer.get("sources") or [], pool="selected", revision=body["revision"])
+            if body["citation_keys"] != [m["key"] for m in markers]:
+                raise ValueError(source_review.STALE)
         checks = source_review.check_set(project, answer)
         with _ANSWERS_LOCK:
             _citation_card(body)
@@ -1907,9 +1923,21 @@ def api_source_review(q, body):
         return dict(number=answer["number"], status=answer["status"])
 
 
+def _source_query(query):
+    """Не теряем пустые значения и не выбираем одну из двух разных позиций."""
+    params = urllib.parse.parse_qs(query, keep_blank_values=True)
+    for key, values in params.items():
+        if len(values) != 1 or (key in ("ordinal", "pool", "lookup", "book", "citation_key", "page", "n")
+                                and not values[0].strip()):
+            raise ValueError("Неоднозначный адрес источника. Откройте страницу из карточки заново.")
+    return {key: values[0] for key, values in params.items() if values[0]}
+
+
 def api_source_page(q, raw):
     from pmoos.output import source_lookup, source_page, source_review, issue_sources
     if "book" in q:
+        if any(key in q for key in ("citation_key", "pool", "lookup", "ordinal", "n")):
+            raise ValueError(source_review.STALE)
         from pmoos.output import source_books
         from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, answers_running
         from pmoos.index.indexer import is_running
@@ -1925,12 +1953,19 @@ def api_source_page(q, raw):
     with _ANSWERS_LOCK:
         _, answer = _citation_card(q)
         original_answer = answer
-        ordinal = int(q.get("ordinal", "-1"))
+        from pmoos.output.source_labels import check_request
+        value = q.get("ordinal")
+        if type(value) not in (int, str) or not re.fullmatch(r"0|[1-9][0-9]{0,8}", str(value)):
+            raise ValueError(source_review.STALE)
+        ordinal = int(value)
+        check_request(answer, q, ordinal, found=q.get("pool") == "found")
         if "lookup" in q:
             if q.get("pool") != "found":
                 raise ValueError(source_review.STALE)
             answer, _ = source_lookup.candidate(answer, q, ordinal)
-        source, _, _ = source_review.reference(answer, ordinal, found=q.get("pool") == "found")
+        source, _, fallback = source_review.reference(answer, ordinal, found=q.get("pool") == "found")
+        if fallback and q.get("pool") != "found":
+            raise ValueError(source_review.STALE)
     name = issue_sources._relative(source.get("file"))
     root = issue_sources._root(q["project"])
     index = issue_sources._read_json(root / "index_state.json")
@@ -3668,6 +3703,7 @@ class Handler(BaseHTTPRequestHandler):
                     check_size(n)
                 if name == "source_page":
                     from pmoos.output.source_page import check_size
+                    q = _source_query(u.query)
                     check_size(n)
                 if name == "corr_attachment":
                     from pmoos.output.issue_attachments import check_size

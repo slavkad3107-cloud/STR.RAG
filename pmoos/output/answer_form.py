@@ -60,6 +60,8 @@ def _response(item):
 
 
 def _references(item, checked):
+    from .source_labels import labels
+
     sources = item.get("sources") or []
     if (
         not isinstance(sources, list)
@@ -70,7 +72,7 @@ def _references(item, checked):
     if not sources:
         return "Источники ответа не указаны."
     lines = []
-    for i, (src, info) in enumerate(zip(sources, checked, strict=True), 1):
+    for label, src, info in zip(labels(sources), sources, checked, strict=True):
         # Каждая ссылка отдельная. У разных цитат могут совпасть имя и страница.
         section = str(src.get("section") or "Раздел не указан")
         section = answers._SEC_RU_ALL.get(section, section)
@@ -87,8 +89,7 @@ def _references(item, checked):
                 "Выдержка обрывается внутри числа или обозначения.": "Сверьте число или знак целиком.",
                 "Указанное место не найдено в этом документе локального индекса.": "Место в индексе не найдено.",
             }.get(reason, "Проверьте. " + reason)
-        label = f"[{src['n']}]" if src.get("n") is not None else f"{i}."
-        lines.append(f"{label} {ref} · {note}")
+        lines.append(f"{label.printed} {ref} · {note}")
     return "\n".join(lines)
 
 

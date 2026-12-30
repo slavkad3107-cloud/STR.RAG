@@ -20,6 +20,7 @@ class _Fact:
     table: str
     origin: str
     lines: str
+    source_id: int = 0
 
     @property
     def address(self) -> str:
@@ -143,7 +144,7 @@ def _items(text: str, table_code: str, code_column: bool) -> Iterator[_Item]:
                 yield "подпись", name, number, unit, raw
 
 
-def _facts(text: str, origin: str, page: str = "") -> Iterator[_Fact]:
+def _facts(text: str, origin: str, page: str = "", *, source_id: int = 0) -> Iterator[_Fact]:
     """Номер строки относится к выбранной цитате. Между цитатами заголовок не переносим."""
     table = table_code = previous = ""
     code_column = False
@@ -175,19 +176,23 @@ def _facts(text: str, origin: str, page: str = "") -> Iterator[_Fact]:
                 if len(codes) == 1 and "|" not in row and re.search(r"\bтаблица\b", part, re.I):
                     table_code = "ФККО " + "".join(codes[0].split())
             for item in _items(part, table_code, code_column):
-                yield _Fact(*item, page, table, origin, lines)
+                yield _Fact(*item, page, table, origin, lines, source_id)
 
 
 def _evidence(sources: Iterable[dict], target_files: Iterable[str]) -> Iterator[_Fact]:
-    for index, source in enumerate(sources, 1):
+    for source_id, source in enumerate(sources, 1):
         tag = str(source.get("tag") or "")
         file = str(source.get("file") or "")
         if tag.startswith("ТОМ-АДРЕСАТ") or (file in target_files and not tag.startswith("ПРИЛОЖЕНИЕ")):
             continue
         loc = str(source.get("loc") or "")
         page = sc._PAGE.search(loc)
-        address = ", ".join(filter(None, (f"цитата {index}", file, loc)))
-        yield from _facts(source.get("snippet") or source.get("text") or "", address, page[1] if page else "")
+        # При проверке часть источников уже отфильтрована. Позиция здесь
+        # не обязана совпадать с порядком в исходной карточке.
+        n = sc.source_number(source.get("n"))
+        address = ", ".join(filter(None, (f"цитата [{n}]" if n else "цитата", file, loc)))
+        yield from _facts(source.get("snippet") or source.get("text") or "", address,
+                          page[1] if page else "", source_id=source_id)
 
 
 def _warning(claim: _Fact, facts: list[_Fact]) -> str:
@@ -213,11 +218,11 @@ def _warning(claim: _Fact, facts: list[_Fact]) -> str:
     if claim.value in values or not same and claim.kind not in ("люди", "сток"):
         return ""
     if claim.kind == "подпись":
-        scopes = {(f.origin, f.page, f.table) for f in same}
-        candidates = [f for f in candidates if (f.origin, f.page, f.table) in scopes]
+        scopes = {(f.source_id, f.page, f.table) for f in same}
+        candidates = [f for f in candidates if (f.source_id, f.page, f.table) in scopes]
         if not candidates:
             return ""
-        same = [f for f in same if f.origin == candidates[0].origin and f.page == candidates[0].page
+        same = [f for f in same if f.source_id == candidates[0].source_id and f.page == candidates[0].page
                 and f.table == candidates[0].table]
     other = candidates[0]
     detail = f" Для «{claim.name}» указано {same[0].printed} ({same[0].address})." if same else ""

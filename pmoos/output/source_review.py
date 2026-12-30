@@ -7,6 +7,7 @@ from datetime import datetime
 from ..versioning.versions import inactive_files
 from . import issue_sources as corpus
 from .manual_review import _digest
+from .source_labels import labels
 
 STALE = "Ссылка, ответ или база изменились. Откройте карточку заново."
 
@@ -31,6 +32,8 @@ def missing_basis(answer: dict, project: str = "") -> str:
     не иметь полей поиска. Пустая подборка в ведомости — другой случай.
     """
     sources = corpus._sources(answer)
+    if sources and any(not isinstance(s, dict) for s in sources):
+        return "Неполная ссылка. Повреждён список источников ответа. Восстановите карточку из проверенной копии."
     if sources and all(isinstance(s, dict) and all(isinstance(v, str) and v.strip() for v in
                        (s.get("file"), s.get("loc"), s.get("snippet") or s.get("text"))) for s in sources):
         return ""
@@ -106,12 +109,12 @@ def citation_report(project, answers):
         items = observed.get(number, [])
         if len(items) != len(corpus._sources(row)):
             raise ValueError(f"№{number}. Неоднозначный номер или состав ссылок. Сверьте ведомость.")
-        for i, item in enumerate(items, 1):
+        for marker, item in zip(labels(corpus._sources(row)), items, strict=True):
             if item.get("verified") is True:
                 report["matched"] += 1
                 continue
             address = ", ".join(filter(None, (item.get("file"), item.get("loc"))))
-            label = f"Источник {i}" + (f" · {address}" if address else "")
+            label = f"Источник {marker.caption}" + (f" · {address}" if address else "")
             message = item.get("reason") or "Сверьте источник заново."
             hint = item.get("hint") or ""
             report["issues"].setdefault(number, []).append(f"{label}. {message} {hint}".strip())
@@ -199,11 +202,11 @@ def current_source_problems(project: str, answers: list[dict], *, manual_plan=Fa
         if len(checked) != len(row["sources"]):
             problems.setdefault(number, f"№{number}. Не все изменённые ссылки проверены. Сверьте источники.")
             continue
-        for i, item in enumerate(checked, 1):
+        for marker, item in zip(labels(row["sources"]), checked, strict=True):
             if item.get("verified") is not True:
                 reason = item.get("reason") or "Сверьте источник заново."
                 title = ("Изменённая ссылка не подтверждена." if "source_history" in row
-                         else f"Не подтверждена ссылка {i}.")
+                         else f"Не подтверждена ссылка {marker.caption}.")
                 problems.setdefault(number, f"№{number}. {title} {reason}")
                 break
     return problems
@@ -224,6 +227,10 @@ def reference(answer, ordinal, *, found=False):
     fallback = found or not used
     refs = answer.get("retrieved_sources") if fallback else used
     if not isinstance(refs, list) or type(ordinal) is not int or ordinal < 0:
+        raise ValueError(STALE)
+    # В старой поисковой выдаче встречаются пустые записи. Карточка их
+    # пропускает, а журнал использованных цитат хранит точные позиции.
+    if not fallback and not all(isinstance(item, dict) for item in refs):
         raise ValueError(STALE)
     positions = [i for i, item in enumerate(refs) if isinstance(item, dict)]
     if ordinal >= len(positions) or (fallback and not found and ordinal >= 4):
@@ -317,10 +324,18 @@ def _choices(document, source, item, *, add_found=False):
     if not display and quote.count("…") == 1:
         left, right = map(str.strip, quote.split("…"))
         if left and right:
+            pair = 0
             for a, b in zip(entries, entries[1:]):
+                if b[3]["chunk_index"] != a[3]["chunk_index"] + 1:
+                    continue
+                if source.get("section") and any(row[3].get("section") != source["section"] for row in (a, b)):
+                    continue
                 if a[2].endswith(left) and b[2].startswith(right):
+                    pair += 1
                     add(a, "Начало составной выдержки", left, False, at=len(a[2])-len(left))
                     add(b, "Продолжение в другом фрагменте", right, False, at=0)
+                    for part, option in enumerate(display[-2:], 1):
+                        option.update(pair=pair, part=part)
                     if len(display) >= 12:
                         break
     return display, candidates
@@ -367,6 +382,8 @@ def inspect(project, answer, ordinal, *, found=False):
     excluded = inactive_files(project)
     result = corpus.inspect_sources(project, [dict(number="1", sources=[source])], index, excluded)["1"][0]
     view = dict(result, fallback=fallback, found=found, page=_page(result["loc"]), options=[], history=[])
+    if fallback and not found:
+        view["warning"] = "В ответе нет выбранных источников. Показан отдельный результат поиска."
     from .source_ledger import read
     log = read(answer)
     slot = log.slots[pos] if not fallback else None
@@ -550,7 +567,8 @@ def choices_summary(answer):
     except ValueError:
         return []
     return [dict(slot=pos, index=event["index"], at=event["at"], note=event["note"],
-                 file=event["previous"].get("file"), loc=event["old_loc"], snippet=event["old_text"])
+                 file=event["previous"].get("file"), loc=event["old_loc"], snippet=event["old_text"],
+                 mark=labels([event["previous"]])[0].mark)
             for pos, event in sorted(log.hidden.items())]
 
 
