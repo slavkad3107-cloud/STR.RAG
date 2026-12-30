@@ -390,10 +390,13 @@ def test_p7_status_is_one_source_of_truth(tmp_path, monkeypatch):
     # ТАБЛИЦА изменений: верхняя правка в двух томах — по строке на том, статус — из перечня тома
     rows = [r for r in changes_rows("P7") if r["number"] == "1"]
     assert [r["volume"] for r in rows] == ["6.1", "6.2"]
-    assert rows[0]["location"] == "Том 6.1, п. 5" and rows[0]["vol_status"] == "в томе: ✓ заменено"
-    assert rows[1]["location"] == "Том 6.2, п. 5" and rows[1]["vol_status"].startswith("в томе: ⚠ заменено — та же тема")
+    # У обоих томов есть парные PDF в _orig. Проверяем те же статусы именно в копиях.
+    prefix = "В рабочей копии Word из PDF — "
+    assert rows[0]["location"] == "Том 6.1, п. 5" and rows[0]["vol_status"] == prefix + "✓ заменено\nИсходный PDF не исправлен."
+    assert rows[1]["location"] == "Том 6.2, п. 5" and rows[1]["vol_status"].startswith(prefix + "⚠ заменено — та же тема")
     r2 = [r for r in changes_rows("P7") if r["number"] == "2"]
-    assert len(r2) == 1 and r2[0]["vol_status"].startswith("в томе: вручную — ответ помечен")
+    assert len(r2) == 1 and r2[0]["vol_status"].startswith(prefix + "вручную — ответ помечен")
+    assert all(r["vol_status"].endswith("Исходный PDF не исправлен.") for r in rows + r2)
     # ответы изменены после корректировки — статусы перечня устарели и не берутся
     import os
     import time

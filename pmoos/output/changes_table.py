@@ -33,6 +33,18 @@ def _filled_src_note(st: dict | None) -> str:
 
 
 def _vol_status(st: dict | None) -> str:
+    text = _file_status(st)
+    if st and st.get("returned_place") and not st.get("stale"):
+        text = ("Ручная правка принята в возвращённом Word. " + st["returned_place"]
+                + ". Фактический текст смотрите в отдельном комплекте.")
+    if st and st.get("from_pdf"):
+        return "В рабочей копии Word из PDF — " + text.removeprefix("в томе: ") + "\nИсходный PDF не исправлен."
+    if st and st.get("origin_warning"):
+        return "⚠ " + st["origin_warning"] + ("\n" + text if st.get("stale") and text else "")
+    return text
+
+
+def _file_status(st: dict | None) -> str:
     """Статус строки перечня (КОРР_финал-проверка) для таблицы: «в томе: ⚠ заменено — …» / «в томе: вручную — причина».
     v0.59, п.4: «в томе: ⚠ внесено по решению эксперта — <что было не так>» и источник подставленных программой
     значений — у любой строки, где они есть (у ручной причина уже их называет — тогда без повтора)."""

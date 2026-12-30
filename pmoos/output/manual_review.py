@@ -156,7 +156,17 @@ def _view(project, events):
         old = previous.get(slot)
         if old and slots[slot] == 1:
             row["previous_review"] = {"note": old["note"], "at": old["at"]}
-    from .returned_docx import annotate
+    from .returned_docx import annotate, report_origin
+    for vol in out["volumes"]:
+        from_pdf, warning = report_origin(project, report, vol)
+        if from_pdf:
+            vol["from_pdf"] = True
+        if warning:
+            vol["origin_warning"] = warning
+            vol.pop("from_pdf", None)
+            for row in vol["rows"]:
+                if row.get("verified"):
+                    row.update(verified=False, requires_review=True, status=warning)
     annotate(project, out)
     return out
 
@@ -258,6 +268,8 @@ def export_review(project, body):
             target = {key: target_text(places, key) for key in ("place", "before", "after")}
             decision = ("Принято" if cmp.get("accepted") else
                         "Отозвано" if cmp.get("decision_revision") else "Нет решения")
+            if vol.get("from_pdf"):
+                decision += " · только в рабочей копии Word из PDF. Исходный PDF не исправлен."
             values = [row["number"], vol["volume"], LABELS[rev["state"]], rev["note"],
                       row.get("status"), row.get("location") or row.get("where"),
                       row.get("was") or row.get("found"), row.get("shall"), row.get("note"),

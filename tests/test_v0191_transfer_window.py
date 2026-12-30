@@ -359,9 +359,11 @@ def endpoint(pair):
             headers["X-STRRAG-Session"] = sess.instance if instance is True else "old"
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
         try:
-            conn.request(
-                method, url, payload if payload is not None else json.dumps({"action": action}), headers
-            )
+            # Как в окне программы, GET идёт без тела. Иначе на Windows непрочитанный
+            # сервером JSON иногда обрывает передачу большой страницы при закрытии сокета.
+            if payload is None and method == "POST":
+                payload = json.dumps({"action": action})
+            conn.request(method, url, payload, headers)
             response = conn.getresponse()
             body = response.read()
             return response.status, json.loads(body) if url != "/" else body.decode("utf8")

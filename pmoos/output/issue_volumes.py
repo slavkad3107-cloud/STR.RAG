@@ -361,7 +361,7 @@ def _inspect(project, rep, current, vi):
     rows = vol.get("rows") if isinstance(vol.get("rows"), list) else []
     name = str(vol.get("volume") or "")
     selected = dict(volume=name, token=writer._src_volume_token(Path(name)) if name else "",
-                    from_pdf=bool(vol.get("from_pdf") or vol.get("pdf") or name.lower().endswith(".pdf")),
+                    from_pdf=returned.pdf_metadata(rep, vol),
                     path="", sha256="", source="missing", warning=_STALE)
     try:
         _require(current and name and all(isinstance(row, dict) and str(row.get("number") or "").strip()
@@ -369,6 +369,7 @@ def _inspect(project, rep, current, vi):
         fresh = current["volumes"][vi]
         _require(_base(vol) == _base(fresh), _STALE)
         output = fresh.get("output_path")
+        _require(not fresh.get("origin_warning"), fresh.get("origin_warning") or _NO_DOC)
         _require(not fresh.get("error") and output, _NO_DOC)
         src = Path(output)
         _require(sum(str(v.get("output_path") or "").casefold() == output.casefold()
@@ -423,3 +424,24 @@ def inspect_volumes(project: str, rep: dict) -> list[dict]:
     except Exception:
         current = None
     return [_inspect(project, rep, current, i) for i in range(len(volumes))]
+
+
+def manual_receipts(project, report):
+    """Места, которые можно назвать принятыми именно в отдельном возвращённом файле."""
+    if not any(row.get("mode") == "manual" for v in report.get("volumes") or [] for row in v.get("rows") or []):
+        return {}
+    if not (project_paths(project)["root"] / "manual_returns").is_dir():
+        return {}
+    current = review.report_view(project)
+    if current.get("review_release") != review.release_key(project, report):
+        return {}
+    if not any((v.get("returned") or {}).get("accepted") for v in current["volumes"]):
+        return {}
+    result = {}
+    for volume in inspect_volumes(project, current):
+        if volume.get("source") != "returned":
+            continue
+        for item in volume["rows"]:
+            if item["kind"] == "manual":
+                result[volume["volume"], item["number"]] = item["place"]
+    return result

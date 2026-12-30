@@ -1040,7 +1040,7 @@ def api_answers(q, body):
                # с пометками спрашивает подтверждение (перекрёстная проверка Т8)
                "review_flags": review.flags,
                "edition_blocked": bool(a.get("_edition_error") or a.get("inactive_sources")),
-               "correction_warning": a.get("_corr_unapplied") or "",
+               "correction_warning": " ".join(filter(None, (a.get("_corr_scope"), a.get("_corr_unapplied")))),
                "pending_reason": task or next(iter(changes), ""),
                "change_issues": changes, "response_reason": task,
                "not_ready": bool(not_ready),

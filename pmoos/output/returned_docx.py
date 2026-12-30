@@ -132,16 +132,45 @@ def _copy_reason(path, pdf=None):
         raise ValueError("Не удалось проверить происхождение Word. Проверьте копию тома.") from exc
 
 
+def pdf_metadata(rep, vol):
+    """Признаки рабочего Word в том числе в старых перечнях, без открытия файлов."""
+    name = Path(vol.get("volume") or "")
+    return bool(vol.get("from_pdf") is True or vol.get("pdf") or name.suffix.lower() == ".pdf"
+                or str(vol.get("output") or "").upper().endswith("_РАБОЧАЯ_КОПИЯ.DOCX")
+                or any(str(key).casefold() == (name.stem + ".pdf").casefold()
+                       for key in rep.get("source_keys") or {}))
+
+
+def report_origin(project, rep, vol):
+    """Для пояснений в рабочих таблицах. Путь берём из текущего профиля, а не из старого JSON."""
+    if pdf_metadata(rep, vol):
+        return True, ""
+    if "from_pdf" in vol and not isinstance(vol["from_pdf"], bool):
+        return False, "Не удалось проверить происхождение Word. Сверьте его с исходным томом."
+    output = Path(vol.get("output") or "").name
+    expected = (rep.get("output_keys") or {}).get(output)
+    if not output.lower().endswith(".docx") or not expected or not vol.get("volume"):
+        return False, ""
+    try:
+        root = project_paths(project)["out"]
+        path = root / output
+        if (path.is_file() and not path.is_symlink() and path.resolve().parent == root.resolve()
+                and _file_key(path) == expected):
+            return _from_pdf(project, rep, dict(vol, output_path=path)), ""
+    except (ValueError, OSError, RuntimeError, zipfile.BadZipFile):
+        pass
+    return False, "Не удалось проверить происхождение Word. Сверьте его с исходным томом."
+
+
 def _from_pdf(project, rep, vol):
     """Происхождение основы определяет выпуск, а не файл, присланный на сверку."""
     name = Path(vol["volume"])
     pdf = _pdf_path(project, vol)
     marked = _copy_reason(vol["output_path"], pdf)
-    if (marked or pdf or vol.get("from_pdf") or vol.get("pdf") or name.suffix.lower() == ".pdf"
-            or str(vol.get("output") or "").upper().endswith("_РАБОЧАЯ_КОПИЯ.DOCX")
-            or any(str(key).casefold() == (name.stem + ".pdf").casefold()
-                   for key in rep.get("source_keys") or {})):
+    if marked or pdf or pdf_metadata(rep, vol):
         return True
+    if "from_pdf" in vol and not isinstance(vol["from_pdf"], bool):
+        raise ValueError("Не удалось проверить происхождение Word. Сверьте его с исходным томом.")
     # В прежних выпусках при записи результата могли потеряться свойства исходника.
     original = project_paths(project)["root"] / "corr_sources" / name.name
     if original.is_symlink():

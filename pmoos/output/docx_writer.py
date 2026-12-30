@@ -7952,6 +7952,11 @@ def _write_report(project: str, report: dict, *, out_dir: Path | None = None) ->
     # основание · способ внесения)
     for vol in report.get("volumes", []):
         add_heading(doc, vol["volume"], level=1)
+        from .returned_docx import pdf_metadata
+        from_pdf = pdf_metadata(report, vol)
+        if from_pdf:
+            doc.add_paragraph().add_run("Только рабочая копия Word из PDF. Исходный PDF не исправлен. "
+                                        "Выноски служат для сверки.").bold = True
         rows = vol.get("rows") or []
         pdf = vol.get("pdf") or {}
         if pdf.get("output"):
@@ -7993,6 +7998,8 @@ def _write_report(project: str, report: dict, *, out_dir: Path | None = None) ->
                                  if pr else "")
             if pr and pr.get("no_icon_pages"):
                 way = r["status"] + ". В PDF " + pr["note"]
+            if from_pdf:
+                way = "В рабочей копии Word из PDF — " + way + "\nИсходный PDF не исправлен."
             for cell, width in zip(c, widths):
                 cell.width = width
             c[0].text = r["number"]
@@ -8067,8 +8074,12 @@ def volume_statuses(project: str, *, answers: list[dict] | None = None,
     changed = set(meta.get("changed") or [])
     note = str(meta.get("note") or "")
     out: dict[str, dict[str, dict]] = {}
+    from .issue_volumes import manual_receipts
+    receipts = {} if stale_all or changed else manual_receipts(project, rep)
     for v in rep.get("volumes") or []:
         tok = _src_volume_token(Path(str(v.get("volume") or "")))
+        from .returned_docx import report_origin
+        from_pdf, origin_warning = report_origin(project, rep, v)
         for r in v.get("rows") or []:
             if not isinstance(r, dict):
                 continue
@@ -8082,10 +8093,18 @@ def volume_statuses(project: str, *, answers: list[dict] | None = None,
             d["filled"] = [f for f in (r.get("filled") or []) if isinstance(f, dict)]
             # ревью v0.59b (F2): пропуск после подстановки значений (п.4) — отдельный признак для ТАБЛИЦЫ
             d["filled_skip"] = bool(r.get("filled_skip"))
+            if from_pdf:
+                d["from_pdf"] = True
+            if origin_warning:
+                d["origin_warning"] = origin_warning
+            if d["mode"] == "manual" and not origin_warning:
+                place = receipts.get((v.get("volume"), str(r.get("number"))))
+                if place:
+                    d["returned_place"] = place
             if stale_all or str(r.get("number")) in changed:
                 d["stale"] = note
             if d["mode"] in ("replace", "insert"):
-                d["verified"] = r.get("verified") is True and not d.get("stale")
+                d["verified"] = r.get("verified") is True and not d.get("stale") and not origin_warning
                 if d.get("verified") is False and not d["status"].startswith("✗"):
                     d["status"] = "⚠ внесение текущей редакции не подтверждено"
             out.setdefault(str(r.get("number")), {})[tok] = d
@@ -8704,6 +8723,8 @@ def _preview_plan(project, sources, checked_data):
     for si, src in enumerate(srcs):
         mine = _volume_answers(answers, srcs, si, src)
         vol = {"volume": src.name, "changes": [], "answers": len(mine)}
+        if (src.parent / "_orig" / f"{src.stem}.pdf").is_file():
+            vol["from_pdf"] = True
         try:
             doc, plan, ix = _plan_for(src, mine)
         except Exception as e:  # noqa: BLE001

@@ -256,6 +256,12 @@ def evaluate(data, rep, files, excluded, context, checked_sources, current, avai
             reason = _plan_reason(part, len(entries), status, tokens, token in absent[n])
             part["reason"] = (pending_reason + " " + reason).strip() if not entries else reason
             if any(v["from_pdf"] for v, _, _ in entries):
+                part["from_pdf"] = True
+                if part["kind"] in ("auto", "manual"):
+                    part["reason"] = ("Текст и место сверены только в рабочей копии Word из PDF. "
+                                      "Исходный PDF не исправлен.")
+                else:
+                    part["reason"] += " Доступна рабочая копия Word из PDF. Исходный PDF не исправлен."
                 flags.append(f'Том {token} — доступна только копия Word. Проверьте исходный PDF.')
             if part["kind"] == "open" and (reason or not pending_reason):
                 flags.append(f'Том {token or "без номера"} — {reason}')
@@ -336,6 +342,8 @@ def write_register(path, view):
         for part in c["parts"] or [{}]:
             kind = {"manual": "Ручная правка", "auto": "Автоматически", "open": "Не подтверждено"}.get(
                 part.get("kind"), "Разъяснение" if c["no_change"] else "Без назначения")
+            if part.get("from_pdf"):
+                kind += " · только в копии Word из PDF"
             append([c["number"], c["remark"], "Подтверждено" if c["complete"] else "Открыто",
                     part.get("token", ""), kind, *(part.get(k, "") for k in (
                         "filename", "place", "before", "proposed", "after", "reason")),
@@ -350,7 +358,11 @@ def write_register(path, view):
         sheet.column_dimensions[col].width = width
     append(["Исходное имя", "В комплекте", "Примечание"], "154D61")
     for v in view["volumes"]:
-        append([v["volume"], v["filename"], v["warning"] or "Проверено"], "E6F3F9")
+        notice = v["warning"]
+        if v.get("from_pdf"):
+            message = "Рабочая копия Word из PDF. Исходный PDF не исправлен."
+            notice = " ".join(filter(None, (message, notice)))
+        append([v["volume"], v["filename"], notice or "Проверено"], "FFF1D7" if notice else "E6F3F9")
     for warning in view["warnings"]:
         append(["Проверьте", "", warning], "FFF1D7")
     for kind, title, labels, fields, widths in (

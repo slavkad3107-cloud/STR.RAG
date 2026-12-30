@@ -174,6 +174,7 @@ body:has(#tab6.on #serviceNotice) #toast{display:none}
 #taskEditor pre{font:inherit;background:white;padding:8px;max-height:22vh}
 #taskEditor p{margin:8px 0}
 #nb3[data-draft="yes"]::after{content:" •";color:#b3470c}
+#ansDetail,#ansDetail .mut,#ansDetail .warn,#ansDetail .msg,#ansDetail .reviewText{overflow-wrap:anywhere;min-width:0}
 #ansDetail{white-space:normal;background:#fff;border:1px solid var(--line);
            border-radius:8px;padding:12px;font-size:14px;max-height:70vh;overflow:auto}
 #toast{position:fixed;right:16px;bottom:16px;background:#223;color:#fff;padding:10px 16px;
@@ -3482,7 +3483,7 @@ function previewBlock(ch, cands) {
   let h = `<div style="margin:4px 0;padding:4px 6px;border-left:3px solid var(--b)">` +
     `<div class="mut"><b>том ${esc(ch.volume)}</b> · ${esc(ruSec(ch.placed || ""))}${forcedTag}${ch.hint && !hintNoted ? ` <span class="warn">(${esc(ch.hint)})</span>` : ""}</div>` +
     ((ch.filled || []).length ? `<div class="mut">◈ подставлено программой (проверить): ${esc(filledNote(ch.filled))}</div>` : "") +
-    (ch.mode === "manual" && shall && (!ch.address_problem || ch.force_apply) ? `<div><label><input type="checkbox" data-force="${esc(ch.volume)}" ${ch.force_apply ? "checked" : ""}> Проверено — внести в том ${esc(ch.volume)}${ch.force_apply ? " (отмечено; внести не удалось — см. причину выше)" : ""}</label>` +
+    (ch.mode === "manual" && shall && (!ch.address_problem || ch.force_apply) ? `<div><label><input type="checkbox" data-force="${esc(ch.volume)}" ${ch.force_apply ? "checked" : ""}> Проверено — внести в ${ch.from_pdf?"рабочую копию Word":"том"} ${esc(ch.volume)}${ch.force_apply ? " (отмечено; внести не удалось — см. причину выше)" : ""}</label>` +
                                      // v0.59b, Т14а, п.1: то же предупреждение о заглушках у галочки предпросмотра
                                      `${placeholderWarn(shallPlaceholders(shall))}</div>` : "");
   if (was && shall) {
@@ -3493,6 +3494,11 @@ function previewBlock(ch, cands) {
     h += clipBox("Станет (добавление — весь текст новый):", `<span class="di">${esc(shall)}</span>`, shall.length);
   }
   return h + "</div>";
+}
+// В извлечённых из PDF абзацах иногда все пробелы неразрывные.
+// Разрешаем перенос по словам только на экране, сохраняя исходные строки для сверки.
+function previewText(text) {
+  return String(text || "").replace(/[\u00A0\u202F]/g, " ");
 }
 /* кандидат «Принять место» / «Вставить после заголовка»: абзац тома ЦЕЛИКОМ с той же подсветкой */
 function candBody(c) {
@@ -7830,11 +7836,13 @@ async function checkPlacement() {
     for (const v of r.volumes) for (const c of v.changes) {
       if (c.placement_problem) disputed.add(String(c.number));
       if (c.address_problem) wrongAddresses.add(String(c.number));
-      map[String(c.number)] = [map[String(c.number)], `${v.volume}: ${c.placed}`].filter(Boolean).join(" · ");
+      const origin=v.from_pdf?" · только рабочая копия Word. Исходный PDF не исправлен.":"";
+      const placed = previewText(c.placed);
+      map[String(c.number)] = [map[String(c.number)], `${v.from_pdf?"Копия Word из PDF · ":""}${v.volume}: ${placed}`].filter(Boolean).join(" · ");
       // «станет» и «было» — ЦЕЛИКОМ (Т8, C6: сервер резал «станет» до 300 знаков); старый сервер — как было
       const shall = c.shall_full || c.correction || "", was = c.was_full || c.was || "";
-      (chs[String(c.number)] = chs[String(c.number)] || []).push({volume: c.volume_token || v.volume, placed: c.placed, hint: c.hint || "",
-                                                                  blocked: c.candidate_blocked || "", mode: c.mode || "", was, shall,
+      (chs[String(c.number)] = chs[String(c.number)] || []).push({volume: c.volume_token || v.volume, placed: placed + origin, from_pdf:!!v.from_pdf, hint: previewText(c.hint),
+                                                                  blocked: c.candidate_blocked || "", mode: c.mode || "", was: previewText(was), shall: previewText(shall),
                                                                   placement_problem:c.placement_problem, review_place:c.review_place, address_problem:c.address_problem,
                                                                   // v0.59, п.1–3: отметка «Проверено — внести», внесено ли по ней, подставленные значения
                                                                   force_apply: !!c.force_apply, forced: !!c.forced, force_failed: !!c.force_failed, filled: c.filled || []});
@@ -7846,6 +7854,8 @@ async function checkPlacement() {
       (missing[String(n)] = missing[String(n)] || []).push(String(mv.volume));
     // v0.62, D-01/D-05: тома, которых нет среди загруженных, и сбой перепроверки «было» — предупреждением над списком
     const pw = [...(r.warnings || []), ...r.volumes.filter(v=>v.error).map(v=>v.volume+" — "+v.error)];
+    const pdfPlans=r.volumes.filter(v=>v.from_pdf&&v.changes?.length);
+    if(pdfPlans.length) pw.push("Только рабочие копии Word из PDF · "+pdfPlans.map(v=>v.volume).join(", ")+". Исходный PDF не исправлен.");
     if (wrongAddresses.size) pw.unshift("Адрес не подтверждён для замечаний № "+Array.from(wrongAddresses).join(", ")+". Автоматическая запись в спорные места заблокирована. Откройте карточку и сверьте адрес с томом.");
     if (disputed.size) pw.unshift("Требуется заново выбрать место. Замечания № "+Array.from(disputed).join(", ")+". Правки в эти места не внесутся.");
     if (r.reverify && r.reverify.error)
@@ -8624,7 +8634,7 @@ function returnPanel(volumes) {
     <div class="reviewBtns"><h3>Сверка исправленного Word</h3>
       <label for="returnVolume">Том для сверки</label>
       <select id="returnVolume">${volumes.map((v,i)=>v.output_path?
-        `<option value="${i}">${esc(v.volume)}${v.returned?.warning?" · проверьте файл":v.returned?.name?" · загружен":""}</option>`:"").join("")}</select>
+        `<option value="${i}">${esc(v.volume)}${v.from_pdf?" · рабочая копия из PDF":""}${v.returned?.warning?" · проверьте файл":v.returned?.name?" · загружен":""}</option>`:"").join("")}</select>
     </div><div id="returnSteps"></div>
     <div class="msg">Сверка и решения относятся только к загруженной копии. Ответы, сдаточные документы и рабочие отметки сохраняются без изменений.</div>
     <div role="status" id="returnMessage" class="msg"></div>
@@ -8652,7 +8662,7 @@ function bindReturnVolume(view,selected) {
       $("returnMessage").textContent=text;
     };
     message("");
-    $("returnSteps").innerHTML=`<div class="returnSteps">
+    $("returnSteps").innerHTML=`${v.from_pdf?'<div class="warn">Сверяется только рабочая копия Word из PDF. Исходный PDF не исправлен.</div>':""}<div class="returnSteps">
       <div><b>1. Подготовьте копию</b>
         <button id="returnCopy" class="sec" ${disabled}>Создать рабочую копию</button>
         ${targets?`<button id="returnMarked" class="sec" ${disabled}>Посмотреть правки в Word (${targets})</button>
@@ -8798,7 +8808,7 @@ function returnBadge(x) {
   const c=x.r.comparison;
   if(!c) return x.r.target?(x.r.target.items?"Выбрано мест · "+x.r.target.items.length:"Уточнён абзац"):"—";
   const state=c.accepted?"accepted":c.match?"match":"missing";
-  const text=c.accepted?"Принято":c.match?"Совпадение":"Не подтверждено";
+  const text=c.accepted?(x.v?.from_pdf?"Принято в копии Word":"Принято"):c.match?"Совпадение":"Не подтверждено";
   return `<button class="reviewState returnState ${state}" data-inspect="${x.vi},${x.ri}">${text}</button>
     <div class="reason">${reviewShort(c.place||c.reason,75)}</div>`;
 }
@@ -8857,7 +8867,7 @@ function reviewPin(x) {
 }
 function reviewLabel(x,rep) {
   if(rep.stale) return "Предыдущий комплект";
-  if(x.proof) return "Запись сверена";
+  if(x.proof) return x.v?.from_pdf?"Сверено в копии Word":"Запись сверена";
   return reviewStates[x.state] || "К разбору";
 }
 function renderCorrReport(rep) {
@@ -8915,8 +8925,9 @@ function renderCorrReport(rep) {
     const mode=$("reviewMode").value,volume=$("reviewVolume").value,search=$("reviewSearch").value;
     window._reviewFilter={mode,volume,search,project,release:rep.review_release,returnVi:model.returnVi};
     const left=manual.filter(x=>x.state!=="reviewed").length;
+    const copyCount=rows.filter(x=>x.proof && x.v.from_pdf).length;
     $("reviewCounts").textContent=rep.stale?"Просмотр предыдущего комплекта":
-      `Сверено в файлах · ${rows.length-manual.length}    Без подтверждения записи · ${manual.length}`;
+      `Сверено в файлах · ${rows.length-manual.length}${copyCount?` (из них только в копиях Word из PDF · ${copyCount})`:""}    Без подтверждения записи · ${manual.length}`;
     $("reviewSummaryText").textContent=`Осталось разобрать · ${left}     Проверено специалистом · ${manual.length-left}     Нужны данные · ${manual.filter(x=>x.state==="blocked").length}     Пропуски · ${st.skip||0}`;
     model.visible=reviewFilter(rows,mode,volume,search);
     $("reviewN").textContent=`Показано ${model.visible.length} из ${rows.length}`;
@@ -8927,7 +8938,7 @@ function renderCorrReport(rep) {
     $("startReview").onclick=()=>first && returnCurrent(model) && inspectChange(first.vi,first.ri);
     $("reviewList").innerHTML=model.visible.map(x=>`<tr>
       <td><button class="sec" data-inspect="${x.vi},${x.ri}">№ ${esc(x.n)}</button></td>
-      <td>${esc(String(x.v.volume).replace(/\.docx$/i,x.v.from_pdf?".pdf":""))}</td>
+      <td>${esc(x.v.volume)}${x.v.from_pdf?`<div class="reason">Рабочая копия Word. Исходный PDF не исправлен.</div>`:""}${x.v.origin_warning?`<div class="warn">${esc(x.v.origin_warning)}</div>`:""}</td>
       <td>${reviewShort(x.r.remark)}<div class="reason"><b>${esc(x.r.status)}</b> ${reviewShort(x.r.note,110)}</div></td>
       <td>${reviewPin(x)}</td>
       <td><span class="reviewState ${esc(x.state)}">${esc(reviewLabel(x,rep))}</span><div class="reason">${reviewShort(x.r.review?.note,90)}</div></td>
@@ -8993,7 +9004,8 @@ function inspectChange(vi,ri) {
     <div class="${x.proof && !rep.stale?"msg":"nextAction"}"><b>${esc(r.status)}</b> ${esc(r.note)}</div>
     <h3>Было</h3><p class="reviewText">${esc(r.was||"Дословный фрагмент не определён")}</p>
     ${r.found && r.found!==r.was?`<details><summary>Найденное место в томе</summary><p class="reviewText">${esc(r.found)}</p></details>`:""}
-    <h3>${x.proof && !rep.stale?"Внесено в файл":"Предложено"}</h3>
+    ${v.from_pdf?`<p class="warn">Показана рабочая копия Word из PDF. Исходный PDF не исправлен. Номера страниц Word и PDF могут различаться.</p>`:""}
+    <h3>${x.proof && !rep.stale?(v.from_pdf?"Внесено в рабочую копию Word":"Внесено в файл"):"Предложено"}</h3>
     <p class="reviewText next">${esc(r.shall||"Текст правки отсутствует. Откройте ответ, чтобы его составить.")}</p>
     <div class="reviewBtns">${r.shall?'<button class="sec" id="copyChange">Скопировать текст правки</button>':""}
     ${v.output_path?'<button class="sec" id="openResult">Открыть Word</button>':""}</div>
@@ -9053,6 +9065,7 @@ function inspectChange(vi,ri) {
       ${c.comment?`<p><b>Комментарий к решению</b><br>${esc(c.comment)}</p>`:""}
       ${canDecide?`<label>${c.accepted?"Причина отзыва":"Что вы сверили"} · обязательно
         <textarea id="returnComment" maxlength="4000" rows="2" placeholder="${c.accepted?"Почему нужно пересмотреть решение":"Подтвердите место и содержание правки"}"></textarea></label>
+        ${v.from_pdf?'<div class="warn">Принимается только фрагмент рабочей копии Word. Исходный PDF не исправлен.</div>':""}
         <div class="reviewBtns">${c.accepted?'<button class="sec" id="returnRevoke">Отозвать принятие</button>':
           '<button class="act" id="returnAccept">Принять после сверки</button>'}</div>
         <div class="msg">Вы принимаете только этот фрагмент исправленного Word. Остальные требования замечания проверьте отдельно. Рабочая отметка и сдаточные документы не меняются.</div>
@@ -9073,7 +9086,7 @@ function inspectChange(vi,ri) {
     </div>`:""}
     <div class="nextAction" id="reviewAddress" hidden></div>
     ${pin.note?`<p class="msg">${esc(pin.note)}</p>`:""}
-    <p class="msg">${pin.preview_marks?"Другие правки программы видны в полном PDF.":"На листе могут быть пометки других замечаний."}
+    <p class="msg">${pin.preview_marks?"Другие пометки программы видны в PDF с выносками. Исходный PDF не исправлен.":"На листе могут быть пометки других замечаний."}
       ${pin.status==="аннотация"?"Сверьте цитату с оригиналом. Подсветка может охватывать только часть фрагмента.":"Точная цитата для этого замечания не выделена. Проверьте место вручную."}</p>
     <div class="reviewBtns"><button class="sec" id="zoomReview">Увеличить</button><button class="sec" id="openPdf">Открыть PDF</button></div>
     <div class="reviewImageBox"><img alt="Лист PDF с выносками" id="reviewImage"></div>
@@ -9205,7 +9218,7 @@ function inspectChange(vi,ri) {
         window._reviewFilter={...window._reviewFilter,returnVi:vi};
         close();
         renderCorrReport(next);
-        toast(decision==="accept"?"Правка принята в исправленном Word.":"Принятие правки отозвано.");
+        toast(decision==="accept"?(v.from_pdf?"Правка принята только в рабочей копии Word. Исходный PDF не исправлен.":"Правка принята в исправленном Word."):"Принятие правки отозвано.");
       } catch(e) {if(current()) {invalidateIssue();feedback(returnError(e),true);}}
       finally {saving=false;syncFields();}
     };
@@ -9336,7 +9349,7 @@ function invalidateIssue() {
 }
 function issueVolume(v) {
   const source={original:"Выпущенный Word",returned:"Исправленный Word",missing:"Нет документа"}[v.source];
-  return `<div><b>${esc(v.token||v.volume)}</b> · ${esc(source||"Источник не определён")}${v.from_pdf?" · исходник PDF":""}
+  return `<div><b>${esc(v.token||v.volume)}</b> · ${esc(source||"Источник не определён")}${v.from_pdf?" · исходник PDF. В комплекте только рабочая копия Word. Исходный PDF не исправлен.":""}
     ${v.filename?`<span class="msg"> · ${esc(v.filename)}</span>`:""}
     ${v.warning?`<div class="warn">${esc(v.warning)}</div>`:""}</div>`;
 }
@@ -9391,7 +9404,7 @@ function renderIssue(ui) {
     ${(data.notices||[]).map(s=>`<div class="msg">${esc(s)}</div>`).join("")}
     ${(data.warnings||[]).map(s=>`<div class="warn">${esc(s)}</div>`).join("")}
     ${issueAssignments(answers,data.listed_rows)}
-    <details ${missing?"open":""}><summary><b>Томов · ${volumes.length}</b> · Из выпуска · ${original} · Исправленный Word · ${returned} · Отсутствуют · ${missing}</summary>
+    <details ${missing?"open":""}><summary><b>Томов · ${volumes.length}</b> · Из выпуска · ${original} · Возвращённый Word · ${returned} · Отсутствуют · ${missing}</summary>
       <div class="issueVolumes">${volumes.map(issueVolume).join("")||"Тома не найдены."}</div></details>
     <div class="reviewBar filters">
       <label>Замечания<select id="issueFilter">
@@ -9563,9 +9576,10 @@ function issuePart(part,volumes) {
   const label={manual:"Ручная правка",auto:"Автоматическая запись",open:"Открытая часть"}[part.kind];
   return `<div class="issuePart">
     <b>Том ${esc(part.token||v?.volume||"не определён")}</b>
-    <span class="reviewState ${part.kind==="open"?"blocked":"working"}">${esc(label||"Проверьте размещение")}</span>
+    <span class="reviewState ${part.kind==="open"?"blocked":"working"}">${esc(label||"Проверьте размещение")}${part.from_pdf||v?.from_pdf?" · только в копии Word из PDF":""}</span>
     <div class="msg">${part.listed===false?"Без строки в перечне":esc(part.filename||"Файл не указан")+" · "+esc(part.place||"Место не определено")}</div>
     ${part.reason?`<p>${esc(part.reason)}</p>`:""}
+    ${(part.from_pdf||v?.from_pdf)&&!String(part.reason||"").includes("Исходный PDF не исправлен")?`<p class="warn">Исходный PDF не исправлен.</p>`:""}
     ${v?.warning && v.warning!==part.reason?`<p class="warn">${esc(v.warning)}</p>`:""}
     <h3>Предложение для тома целиком</h3>
     <p class="reviewText">${esc(part.proposed||"Текст предложения отсутствует.")}</p>

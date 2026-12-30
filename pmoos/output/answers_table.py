@@ -1606,11 +1606,26 @@ def _with_corr(a: dict, vst: dict, *, meta: dict | None = None) -> dict:
     states = (vst or {}).get(str(a.get("number", "")))
     if a.get("status") not in ("accepted", "edited") or (states is None and meta is None):
         return result
+    scope = []
+    for token, state in (states or {}).items():
+        if state.get("stale"):
+            continue
+        if state.get("from_pdf"):
+            scope.append(f"Том {token} — рабочая копия Word из PDF. Исходный PDF не исправлен.")
+        if state.get("returned_place"):
+            scope.append(f"Том {token} — ручная правка принята в возвращённом Word. "
+                         f"{state['returned_place']}. Фактический текст смотрите в отдельном комплекте.")
+        if state.get("origin_warning"):
+            scope.append(state["origin_warning"])
+    if scope:
+        result = dict(result, _corr_scope=" ".join(dict.fromkeys(scope)))
     from ..pipeline.block1_answers import _EDIT_MADE_RX, _has_claim
     _, draft = _split_prefix(final_answer_text(a))
     if not _has_claim(draft + "\n" + str(a.get("correction") or ""), _EDIT_MADE_RX, _ACTIVE_EDIT_RX):
         return result
     reason = _unapplied_reason(a, states or {}, meta)
+    if reason and scope:
+        result["_corr_scope"] = " ".join(dict.fromkeys(x for x in scope if x not in reason))
     return dict(result, _corr_unapplied=reason) if reason else result
 
 
@@ -1625,20 +1640,25 @@ def _unapplied_reason(a: dict, states: dict, meta: dict | None) -> str:
             return "Нет перечня корректировки томов."
     # Внесение в один том не доказывает внесение в остальные. Команда
     # «внести по решению эксперта» учитывается только после успешной записи.
+    reasons = list(dict.fromkeys(d["origin_warning"] for d in states.values() if d.get("origin_warning")))
+    if any(d.get("from_pdf") for d in states.values()):
+        reasons.append("Изменение исходного PDF не подтверждено.")
     confirmed = {str(t) for t, d in states.items()
                  if d.get("mode") in ("replace", "insert") and not d.get("stale") and d.get("verified") is True
                  and str(d.get("status") or "").startswith(
                      ("✓ заменено", "✓ вставлено", "⚠ заменено", "⚠ вставлено",
                       "⚠ внесено по решению эксперта"))}
-    if confirmed:
+    confirmed.update(str(t) for t, d in states.items()
+                     if d.get("returned_place") and d.get("mode") == "manual" and not d.get("stale"))
+    if confirmed or reasons:
         required = {str(t) for t in (a.get("target_volumes") or []) if t}
         required.update(p["volume"] for p in volume_parts(a) if p["volume"])
         if meta is not None:
             required.update(str(t) for t in states if t)
         missing = sorted(required - confirmed)
         if missing:
-            return "Нет подтверждения для следующих томов — " + ", ".join(missing) + "."
-        return ""
+            reasons.append("Нет подтверждения для следующих томов — " + ", ".join(missing) + ".")
+        return " ".join(reasons)
     if any(d.get("mode") == "manual" for d in states.values()):
         return "Текст оставлен для ручного размещения."
     return "В перечне нет подтверждения внесения правки."
@@ -1798,6 +1818,8 @@ def _status_ru(a: dict) -> str:
             return " · ".join([issue.summary, "Ответ не готов к выдаче"] +
                               [f for f in flags if f != issue.summary])
         return " · ".join([issue.summary, "Ответ — " + st] + [f for f in flags if f != issue.summary])
+    if a.get("_corr_scope"):
+        flags = [*flags, a["_corr_scope"]]
     return " · ".join([st] + flags)
 
 
@@ -1838,6 +1860,8 @@ def _answer_body(a: dict) -> str:
     if a.get("_corr_unapplied"):
         body = ("⚠ ВНЕСЕНИЕ ПРАВКИ НЕ ПОДТВЕРЖДЕНО. " + a["_corr_unapplied"]
                 + " До отправки сверьте ответ с фактическим текстом тома.\n\nЧерновик ответа:\n" + body)
+    if a.get("_corr_scope"):
+        body = a["_corr_scope"] + "\n\n" + body
     return (body or "—") + _edit_block(a)
 
 
@@ -2040,6 +2064,12 @@ def _write_answers_docx(project, out_path, rows, _bn):
         cell_text(cells[2], oos_volume_label(a) or "—", size=8)          # v0.62 (A-07)
         cell_text(cells[3], a.get("remark", "") or "—", size=9)
         cell_text(cells[4], _answer_body(a), size=9)   # ответ / правка / ГДЕ / БЫЛО / СТАЛО / ПРИЛОЖИТЬ
+        # Удерживаем номер тома вместе с коротким предупреждением при печати.
+        # Вся строка таблицы с многостраничным ответом по-прежнему может делиться.
+        for paragraph in cells[4].paragraphs:
+            line = paragraph.text
+            if len(line) <= 500 and "Исходный PDF не исправлен" in line:
+                paragraph.paragraph_format.keep_together = True
         cell_text(cells[5], _sources_ru(a), size=8, color=(0x44, 0x44, 0x44))
         cell_text(cells[6], _status_ru(a), size=9)
 
@@ -2363,9 +2393,14 @@ def _issue_decision(a: dict, decision, states: dict, meta: dict, *,
         state = states.get(token) or {}
         evidence = {k: data.get(k) if isinstance(data.get(k), str) else ""
                     for k in ("place", "filename", "before", "after", "reason")}
+        from_pdf = bool(data.get("from_pdf") or state.get("from_pdf")
+                        or evidence["filename"].upper().endswith("_РАБОЧАЯ_КОПИЯ_ИЗ_PDF.DOCX"))
+        if from_pdf or state.get("origin_warning"):
+            approved = False
         before, after = evidence["before"], evidence["after"]
         kind = data.get("kind")
         confirmed = bool(token and kind in ("manual", "auto") and not state.get("stale")
+                         and not state.get("origin_warning")
                          and not meta.get("broken") and not meta.get("stale")
                          and all(evidence[k].strip() for k in ("place", "filename", "after"))
                          and (kind == "auto" or before.strip()) and before.strip() != after.strip())
@@ -2391,12 +2426,22 @@ def _issue_decision(a: dict, decision, states: dict, meta: dict, *,
         detail = evidence["reason"].strip()
         if confirmed and pending_reason(a) and detail == "Внесение подтверждено в проверенном томе.":
             detail = "Совпадение текста в томе подтверждает только размещение этого фрагмента."
-        notes = [detail, old_note, _filled_src_note(state), str(state.get("stale") or "")]
+        if from_pdf and confirmed and detail in (
+            "Внесение подтверждено в проверенном томе.",
+            "Текст и место сверены, правка принята.",
+            "Текст и место сверены только в рабочей копии Word из PDF. Исходный PDF не исправлен.",
+        ):
+            detail = ""
+        notes = [detail, old_note, _filled_src_note(state), str(state.get("stale") or ""),
+                 str(state.get("origin_warning") or "")]
         if confirmed:
             status = ("Ручная правка подтверждена после сверки" if kind == "manual"
                       else "Автоматическая запись подтверждена")
         else:
             status = "⚠ Внесение правки не подтверждено"
+        if from_pdf:
+            status += (" только в рабочей копии Word из PDF" if confirmed else ". Рабочая копия Word из PDF")
+            status += ". Исходный PDF не исправлен"
         parts.append(dict(evidence, token=token, confirmed=confirmed, label=status,
                           plan_location=_mark_unconfirmed(ru_sections(loc), a), plan_before=old,
                           plan_after=mark_text(plain_md(planned), a),
@@ -2425,7 +2470,12 @@ def _issue_body(a: dict, issue: _Issue) -> str:
         lines.append("Приложения\n" + "\n".join(item.line for item in issue.attachments))
     for p in issue.parts:
         heading = f"Том {p['token']}. " if p["token"] else ""
-        lines.append(heading + p["label"] + ".")
+        # Word делит даже абзац с keepLines внутри многостраничной строки.
+        # Номер и граница подтверждения должны помещаться на одной строке.
+        label = p["label"]
+        if label.endswith(". Исходный PDF не исправлен"):
+            label = "Исходный PDF не исправлен.\n" + label.removesuffix(". Исходный PDF не исправлен")
+        lines.append(heading + label + ".")
         if p["confirmed"]:
             lines.append(f"Файл «{p['filename']}». {p['place']}")
             if p["before"]:
@@ -2470,6 +2520,7 @@ def build_issue_documents(project: str, out_dir: Path, decisions: dict, *,
     for original in data:
         a = table_location.report_copy(project, dict(_with_corr(original, fresh, meta=meta)))
         a.pop("_corr_unapplied", None)
+        a.pop("_corr_scope", None)
         number = str(a.get("number", ""))
         if not number.strip() or number != number.strip() or number == "None" or number in seen:
             raise ValueError(f"Пустой или повторяющийся номер замечания №{number}. Уточните нумерацию ответов.")
