@@ -119,7 +119,7 @@ def _headings(ix):
             m = _HEADING.match(text)
             if not m or _stamp_line(text):
                 continue
-            style = str(ix.pars[i]._p.style or "")
+            style = ix.styles[i] if hasattr(ix, "styles") else str(ix.pars[i]._p.style or "")
             if not re.fullmatch(r"(?:heading|заголовок)\s*\d+", style, re.I):
                 # Короткие, самостоятельные строки в PDF и обычные абзацы Word.
                 # Номер в перечне «19)» и строка формулы «10 lg n*t/T» не открывают новый раздел.
@@ -137,7 +137,7 @@ def _matches(number, allowed):
     return any(number == n or number.startswith(n + ".") for n in allowed)
 
 
-def conflict(ix, windows, address, remark="", token=""):
+def conflict(ix, windows, address, remark="", token="", *, partial=False):
     """Один конфликт отклоняет весь набор замен, без частичной записи совпадений."""
     try:
         intended, printed = points(address), pages(address, remark, token)
@@ -162,7 +162,7 @@ def conflict(ix, windows, address, remark="", token=""):
                 if first not in printed and not hint:
                     return f"найдено другое место — стр. {first} PDF"
                 covered.add(first)
-            if printed - covered:
+            if not partial and printed - covered:
                 return f"не подтверждено место правки на стр. {min(printed-covered)} PDF"
     if intended:
         headings, numbers = _headings(ix)
@@ -176,6 +176,8 @@ def conflict(ix, windows, address, remark="", token=""):
                 if not _matches(number, intended):
                     return f"найдено другое место — п. {number}"
                 seen.add(number)
+        if partial:
+            return ""
         for expected in sorted(intended | mentioned):
             if not any(_matches(actual, {expected}) for actual in seen):
                 return f"не подтверждено место правки в п. {expected}"

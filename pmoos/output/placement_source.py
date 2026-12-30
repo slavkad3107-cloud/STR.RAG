@@ -124,6 +124,10 @@ def report_problem(report: dict, answers: list[dict], folder: Path) -> str:
                 continue
             number = str(row.get("number"))
             a = by_number.get(number) or {}
+            from .word_tables import previous_problem
+            if previous_problem(report, row, a, token):
+                return (f"№{number}. В прежнем отчёте не проверены подписи таблиц Word. "
+                        "Сверьте адрес правки и заново сформируйте раздел из исходных томов.")
             if report.get("placement_check") != 2 and (report.get("source_keys") or report.get("release_id")):
                 from .placement_address import addressed
                 address = str(row.get("location_answer") or row.get("location") or a.get("edit_location") or "")

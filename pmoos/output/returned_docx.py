@@ -184,6 +184,12 @@ def annotate(project, rep):
             except ValueError as exc:
                 info["warning"] = str(exc) or UNAVAILABLE
                 continue
+            from .returned_address import needed
+            if result.get("address_check") != 1 and any(
+                    item["match"] and needed(row) for row, item in zip(_plan(vol), result["rows"])):
+                info["warning"] = ("В прежней сверке Word не проверялся адрес правки. "
+                                   "Загрузите исправленную копию для повторной сверки.")
+                continue
             for row, item in zip(vol["rows"], result["rows"]):
                 row["comparison"] = item
                 info["matches"] += int(item["match"])
@@ -250,9 +256,12 @@ def _save(project, body, folder, state, event, upload=None):
 
 
 def _plan(vol):
+    from .docx_writer import _src_volume_token
+    token = _src_volume_token(Path(vol.get("volume") or ""))
     result = []
     for row in vol["rows"]:
-        copy = dict(row)
+        copy = dict(row, _volume_token=token, _volume_name=vol.get("volume") or "")
+        copy.pop("_address_group", None)
         copy.pop("_target_index", None)
         copy.pop("_sites", None)
         sites = word_targets.items(row.get("target"))
@@ -338,7 +347,10 @@ def _choose(project, body, vol, state, folder, src):
                 else:
                     hint = None
                 return dict(result, reference=hint)
-        blocks = text_blocks(src)
+        from .returned_address import needed
+        row = _plan(vol)[ri]
+        maps = [] if action != "search" and needed(row) else None
+        blocks = text_blocks(src, addresses=maps)
         if action == "search":
             return _search(blocks, body)
         index, before, after = body.get("index"), body.get("before"), body.get("after")
@@ -353,6 +365,9 @@ def _choose(project, body, vol, state, folder, src):
         require(before, after, "\n".join(b[1] for b in blocks[max(0, index-2):index]),
                 "\n".join(b[1] for b in blocks[index+1:index+3]))
         target = dict(index=index, place=blocks[index][0], before=before, after=after)
+        proposed = dict(row, was=before, shall=after, _target_index=index)
+        if maps and (issue := maps[0].problem(proposed, [index], partial=True)):
+            raise ValueError(issue)
         from .word_numbering import check_sites
         check_sites(src, [target])
         target.update(_surroundings(blocks, index))
@@ -608,7 +623,7 @@ def _upload(project, body, raw, rep, vol, folder, state, src):
             raise ValueError("Текст не изменился. Проверьте, что выбрана исправленная копия.")
         for item in checked["rows"]:
             item.update(accepted=False, decision_revision=0, comment="", decided_at="")
-        state["result"] = dict(checked, id=uuid4().hex, name=name, at=_now(), sha256=digest,
+        state["result"] = dict(checked, id=uuid4().hex, name=name, at=_now(), sha256=digest, address_check=1,
                                targets_key=_digest(state["targets"]))
         event = dict(action="compare", name=name, file=state["result"]["id"], sha256=digest,
                      changes=checked["changes"], matches=sum(item["match"] for item in checked["rows"]))
@@ -696,6 +711,14 @@ def process(project, body, raw=None):
             require(fragment["before"], fragment["after"])
         from .word_numbering import check_sites
         check_sites(src, item.get("fragments") or [item])
+        from .returned_address import needed
+        plan = _plan(vol)
+        if needed(plan[ri]):
+            checked = word_targets.compare(src, _returned_file(folder, result), plan)["rows"][ri]
+            if not checked["match"]:
+                raise ValueError(checked["reason"])
+            if any(checked[key] != item[key] for key in ("place", "before", "after")):
+                raise ValueError(CHANGED)
     item.update(accepted=action == "accept", decision_revision=item["decision_revision"]+1,
                 comment=comment.strip(), decided_at=_now())
     event = dict(action=action, row=ri, number=body["number"], file=result["id"],

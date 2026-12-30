@@ -84,12 +84,13 @@ def validate(targets, rows):
 
 def flatten(plan):
     """Проверить все места за один проход, в том числе коллизии с чужими замечаниями."""
-    for row in plan:
+    for group, row in enumerate(plan):
         if "_sites" not in row:
             yield row
             continue
         for part in row["_sites"]:
-            yield dict(row, was=part["before"], shall=part["after"], _target_index=part["index"])
+            yield dict(row, was=part["before"], shall=part["after"], _target_index=part["index"],
+                       _address_group=group)
 
 
 def text(group, field):
@@ -107,6 +108,8 @@ def combine(fragments):
     complete = count == len(fragments)
     reason = f"Совпали все места ({count})." if complete else (
         f"Совпало мест {count} из {len(fragments)}. Проверьте каждое место до согласования.")
+    if not complete:
+        reason += " " + next((p["reason"] for p in fragments if not p["match"] and p.get("reason")), "")
     return dict(match=complete, reason=reason, fragments=fragments,
                 **{k: text(fragments, k) for k in ("place", "before", "after")})
 

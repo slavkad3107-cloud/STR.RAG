@@ -597,6 +597,8 @@ class _Index:
 
     def __init__(self, doc):
         from docx.oxml.ns import qn as _qn
+        from .word_tables import WordTables
+        self.word_tables = WordTables(doc.element.body, doc=doc)
         self.pars = list(_all_paragraphs(doc))
         self.text = [(p.text or "") for p in self.pars]
         # v0.62 (аудит, C-01): ЯЧЕЙКА ТАБЛИЦЫ Word каждого абзаца — путь ближайшего w:tc («» — абзац вне таблицы). Окно
@@ -2525,7 +2527,12 @@ def _check_destination_section(e: dict, ix: "_Index") -> None:
     named = _loc_volumes(address)
     if not tok or not named or tok in named:
         local = loc_for_volume(address, tok) if tok else address
-        issue = conflict(ix, _plan_windows(e), local, e.get("remark") or "", tok)
+        windows = _plan_windows(e)
+        issue = conflict(ix, windows, local, e.get("remark") or "", tok)
+        if not issue:
+            indices = [i for start, count in windows for i in range(start, start + count)]
+            issue = ix.word_tables.check(indices, local, e.get("remark") or "", tok,
+                                         insert=e["mode"] == "insert")
         if issue:
             reason = f"По адресу «{local or 'из замечания'}» {issue}. Уточните адрес и цитату."
             e.update(mode="manual", idx=-1, k=0, extra=[], forced=False, place_accepted=False,
@@ -7695,6 +7702,8 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
     столько раз, сколько мест правки), ушла ли в раздел ручного размещения, зарезервированы ли приложения."""
     from docx import Document
     d = Document(str(out_path))
+    from .word_tables import WordTables
+    word_tables = WordTables(d.element.body, doc=d)
     vol_pars = list(_all_paragraphs(d))
     texts = [p.text for p in vol_pars]
     counts = Counter(_docx_text(t) for t in texts)
@@ -7842,6 +7851,11 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
                                                   inserted=e["mode"] == "insert")
                         if issue:
                             break
+                if not issue:
+                    token = str(e.get("vol") or "")
+                    local = loc_for_volume(e.get("location") or "", token)
+                    issue = word_tables.check(positions, local, e.get("remark") or "", token,
+                                              insert=e["mode"] == "insert")
                 if issue:
                     status, note = "✗ ВНЕСЕНИЕ НЕ ПОДТВЕРЖДЕНО", issue
                 else:
@@ -7852,6 +7866,7 @@ def verify_corrected(out_path, plan: list[dict], aux_path=None) -> list[dict]:
             if verified and e["mode"] == "replace" and "=" in (e.get("found_text") or ""):
                 verification["written_paragraph"] = checks[0]["body"]
         rows.append({"number": num, "mode": e["mode"], "status": status, "note": note, **verification,
+                     **({"address_problem": e["address_problem"]} if e.get("address_problem") else {}),
                      "remark": e.get("remark") or "",
                      "where": where, "places": places_rows,
                      # v0.58, Т13в, п.1: «где» — по ЭТОМУ тому (часть «где» ответа про него или место, найденное в нём
@@ -8624,7 +8639,7 @@ def _placed_text(e: dict) -> str:
             # v0.59b, Т14а, п.4: «стало» совпало с томом после подстановки значений программой
             return "пропуск: после подстановки значений программой «стало» совпало с томом — правка ИИ пустая"
         return "пропуск: у ответа нет текста правки («стало»/«правка»)"
-    return ("в конец тома, раздел «требуют ручного внесения»"
+    return ("требуется ручная правка в отдельной копии Word. Задание будет в файле «РУЧНЫЕ_ПРАВКИ»"
             # v0.62: адрес не режется на полуслове («(«было»: том 6)» вместо «том 6.1, стр. 16») — целиком до 200 знаков
             + (f" (указано: {e['location'] if len(e['location']) <= 200 else e['location'][:197].rstrip() + '…'})"
                if e["location"] else ""))
@@ -8711,6 +8726,7 @@ def _preview_plan(project, sources, checked_data):
                                    "shall_full": e["shall"],
                                    "was_full": (e.get("found_text") or e.get("was") or "")[:3000],
                                    "candidate": e.get("candidate"), "candidate_blocked": e.get("candidate_blocked", ""),
+                                   **({"address_problem": e["address_problem"]} if e.get("address_problem") else {}),
                                    **({"placement_problem": e["placement_problem"], "review_place": e["review_place"]}
                                       if e.get("placement_problem") else {}),
                                    "places": 1 + len(e.get("extra") or []),
@@ -8991,6 +9007,7 @@ def write_corrected_volumes(project: str, sources: list, *,
         if local:
             report["source_keys"] = original
         report["placement_check"] = 2
+        report["word_table_check"] = 1
         report["quantity_check"] = 1
         for out in publish:
             if out.name not in report["output_keys"]:

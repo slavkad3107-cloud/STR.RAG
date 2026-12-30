@@ -88,6 +88,10 @@ def _hidden_styles(package: ZipFile) -> tuple[set[str], bool]:
     if "word/styles.xml" not in package.namelist():
         return set(), False
     root = _xml(package, "word/styles.xml", 16 << 20)
+    return _style_visibility(root)
+
+
+def _style_visibility(root) -> tuple[set[str], bool]:
     hidden = set()
     defaults = set()
     bases = {}
@@ -162,7 +166,7 @@ def _same_soft_runs(a, b) -> bool:
 
 
 def _read(path: Path, *, reference_count: int | None = None,
-          for_reference: bool = False) -> tuple[list[_Block], bytearray]:
+          for_reference: bool = False, addresses=None) -> tuple[list[_Block], bytearray]:
     try:
         with ZipFile(path) as package:
             if len(package.namelist()) != len(set(package.namelist())):
@@ -298,12 +302,15 @@ def _read(path: Path, *, reference_count: int | None = None,
                 tables[-1].changed_cell = True
     if not any(block.text.strip() for block in blocks):
         raise ValueError("В DOCX не найден текст для сверки с рабочей копией.")
+    if addresses is not None:
+        from .returned_address import ReturnedAddresses
+        addresses.append(ReturnedAddresses(body, blocks, (hidden, default_hidden)))
     return blocks, layout
 
 
-def text_blocks(path: Path) -> list[tuple[str, str]]:
+def text_blocks(path: Path, *, addresses=None) -> list[tuple[str, str]]:
     """Один блок на каждый w:p основного текста, включая пустые абзацы, ячейки и рамки."""
-    return [(b.place, b.text) for b in _read(path)[0]]
+    return [(b.place, b.text) for b in _read(path, addresses=addresses)[0]]
 
 
 def _cuts_token(text: str, start: int, end: int) -> bool:
@@ -371,8 +378,11 @@ def _check_contexts(before, after, changes, owners, old_counts):
 
 def compare_docx(original: Path, returned: Path, rows: list[dict]) -> dict:
     """Проверить ручные правки по точному тексту. Индекс специалиста — номер w:p с нуля."""
-    before, shape = _read(original)
-    after, new_shape = _read(returned, reference_count=len(before))
+    from . import returned_address
+    maps = [] if any(returned_address.needed(row) for row in rows) else None
+    checks = []
+    before, shape = _read(original, addresses=maps)
+    after, new_shape = _read(returned, reference_count=len(before), addresses=maps)
     if shape != new_shape:
         raise ValueError("Структура DOCX отличается от рабочей копии. Проверьте абзацы, таблицы и ячейки.")
     # Word часто сохраняет устойчивые идентификаторы абзацев. Независимо от
@@ -453,7 +463,11 @@ def compare_docx(original: Path, returned: Path, rows: list[dict]) -> dict:
             result["reason"] = "Исходный или новый абзац повторяется в другом месте тома."
         else:
             result.update(match=True, reason="Текст точно совпал в исходном месте.")
+            if maps:
+                checks.append((row, i, result))
     _check_contexts(before, after, changes, owners, old_counts)
+    if maps:
+        returned_address.verify(maps, checks)
     # Совпадения одной строки в чужом документе недостаточно. Опорой служат
     # только непустые блоки на прежних местах, без «похожих» слов или чисел.
     stable = {b.text for i, b in enumerate(before) if i not in changes and b.text.strip()}

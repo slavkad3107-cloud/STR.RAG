@@ -343,6 +343,8 @@ def _row_result(row, source, warning):
         reason = row.get("note") or "При выпуске правку пропустили."
     elif source == "returned" and row.get("mode") == "manual":
         reason = item.get("reason") or reason
+    elif row.get("mode") == "manual" and row.get("address_problem"):
+        reason = row["address_problem"]
     return dict(number=number, kind="open", reason=reason, place="")
 
 
