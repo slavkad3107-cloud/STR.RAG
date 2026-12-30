@@ -51,6 +51,9 @@ def describe(info, groups, names):
     if participation:
         count = sum(r["status"] == "read" for r in participation)
         summary.append(f"Строк с проверкой графы учёта по легенде — {count}. См. «Участие источников в расчёте».")
+        swaps = sum(bool(r.get("counterpart")) for r in participation)
+        if swaps:
+            summary.append(f"У {swaps} строк названия в описании и параметрах переставлены попарно. Проверьте номера по оригиналам.")
     if warning:
         summary.append(warning)
     if rows or sources:

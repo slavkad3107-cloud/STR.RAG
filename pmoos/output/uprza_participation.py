@@ -455,6 +455,18 @@ def participation(root, originals, mentions):
                         )
                     )
     _mark_repeated(result)
+    from . import uprza_names
+
+    books = defaultdict(list)
+    for row in result:
+        if row.get("sha"):
+            books[row["file"]].append(row)
+    for name, rows in books.items():
+        try:
+            uprza_names.inspect_pdf(docs._upload(root, name), by_file[name], rows)
+        except (RuntimeError, ValueError, OSError, ImportError, OverflowError):
+            # Не терять уже проверенные знаки при ошибке чтения описаний.
+            continue
     return result
 
 
@@ -510,6 +522,13 @@ def assignment(entries):
             f"    Площадка {r['site']}, цех {r['shop']} (PDF {r['site_pdf']}), вариант источника {r['var']}, "
             f"тип {r['type']} {r['type_name']}, высота {r['h']} м.",
         ]
+        if r.get("counterpart"):
+            lines.append(
+                f"    Сверьте с ИЗА {r['counterpart']}. В параметрах названия двух источников "
+                "стоят в обратном порядке относительно описания."
+            )
+            for d in r["descriptions"]:
+                lines.append(f"    Описание · PDF {d['pdf']} · {d['name']}")
     return lines
 
 
@@ -527,7 +546,7 @@ def read_page(request):
         or not revision
         or type(index) is not int
         or index < 0
-        or part not in ("pdf", "hd", "site_pdf", "legend_pdf", "mention")
+        or part not in ("pdf", "hd", "site_pdf", "legend_pdf", "mention", "description")
     ):
         raise ValueError("Выберите строку в последней выгрузке УПРЗА.")
 
@@ -542,6 +561,12 @@ def read_page(request):
 
     row = entry()
     number = row.get(part)
+    if part == "description":
+        position = request.get("position")
+        descriptions = row.get("descriptions") or []
+        if type(position) is not int or not 0 <= position < len(descriptions):
+            raise ValueError("Выберите подпись источника в последней выгрузке.")
+        number = descriptions[position].get("pdf")
     if type(number) is not int or number < 1 or not row.get("sha"):
         raise ValueError("Нет проверенного адреса. Откройте оригинал тома.")
     result = source_page.read_page(project, row["file"], row["sha"], number)
