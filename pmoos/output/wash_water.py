@@ -103,15 +103,6 @@ def _grid(page, rows, header, end):
     _check(pos == len(rows))
 
 
-def _find(doc):
-    from ..ingest.loaders import decode_garbled_text
-    for page in doc:
-        raw = page.get_text()
-        _check(len(raw) < 250000)
-        if "4.1" in raw and _LABEL in (" ".join(s.split()) for s in decode_garbled_text(raw).splitlines()):
-            yield page.number + 1
-
-
 def unpack(title, hit, count):
     _check(set(hit) == {"page", "sheet", "size", "lines", "boxes"})
     page, sheet = hit["page"], hit["sheet"]
@@ -140,10 +131,8 @@ def unpack(title, hit, count):
     return dict(_values(lines[4:]), pdf=page, sheet=sheet, hit=hit)
 
 
-def extract(doc, volume):
-    title = sr._title(doc)
-    _check(title["token"] == volume)
-    number = wp._one(_find(doc))
+def extract(doc, title, pages):
+    number = wp._one(pages["water"])
     page = doc[number-1]
     records = sr._records(page)
     code, sheet = sr._stamp(records) or ("", 0)

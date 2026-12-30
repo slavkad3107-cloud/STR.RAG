@@ -172,19 +172,30 @@ def unpack(title, hits, count):
                 box=_box(list(zip(b["lines"][6:8], b["boxes"][6:8]))))
 
 
-def _find(doc):
+def scan(doc):
+    """Единственный полный проход. Сохраняем только номера кандидатов, включая дубли."""
     from ..ingest.loaders import decode_garbled_text
+    from . import wash_ledger, wash_water
+    result = {key: [] for key in ("calculation", "water", "ledger", "composition")}
     for page in doc:
         raw = page.get_text()
         _check(len(raw) < 250000)
-        if _PERIOD in " ".join(decode_garbled_text(raw).split()):
-            yield page.number + 1
+        text = decode_garbled_text(raw)
+        compact = " ".join(text.split())
+        n = page.number + 1
+        if _PERIOD in compact:
+            result["calculation"].append(n)
+        if wash_ledger._SECTION in compact:
+            result["ledger"].append(n)
+        if "4.1" in raw and wash_water._LABEL in (" ".join(s.split()) for s in text.splitlines()):
+            result["water"].append(n)
+        if "Обозначение" in text and "Наименование" in text:
+            result["composition"].append(n)
+    return result
 
 
-def extract(doc, volume):
-    title = sr._title(doc)
-    _check(title["token"] == volume)
-    number = _one(_find(doc))
+def extract(doc, title, pages):
+    number = _one(pages["calculation"])
     _check(number > 2)
     hits = [_hit(doc[number-2], title, True), _hit(doc[number-1], title, False)]
     data = unpack(title, hits, len(doc))

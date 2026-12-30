@@ -281,6 +281,12 @@ body:not(:has(#tab3.on)) #toast[data-answer-bound]{display:none}
 #washPosBody .reviewAside{overflow-wrap:anywhere}
 #washPosBody summary{cursor:pointer}
 #washPosOpen{margin:8px 0}
+.reviewSheet button.sec:disabled,.reviewSheet button.act:disabled{background:#edf0f3;color:#697784;border:1px dashed #9aa8b2;cursor:not-allowed}
+.reviewSheet .washWaiting b{color:#075b67;font-variant-numeric:tabular-nums}
+.reviewSheet .washWaiting b:before{content:"";display:inline-block;width:.78em;height:.78em;margin-right:8px;vertical-align:-.08em;
+  border:2px solid #afced3;border-right-color:#075b67;border-radius:50%;animation:washWait .9s linear infinite}
+@keyframes washWait{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.reviewSheet .washWaiting b:before{animation:none}}
 #washPriorTask{white-space:pre-wrap;overflow-wrap:anywhere}
 @media(max-width:540px){#washVariants{grid-template-columns:1fr}#washVariants div{display:grid;grid-template-columns:1fr 1fr}#washVariants b{grid-column:span 2}}
 .feeRows td:nth-child(n+2){font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
@@ -4521,6 +4527,7 @@ function bindReviewedLine({a,editor,text,preview,add,pick,replace,status,valid,a
     const choice=pick.value,n=Number(choice);
     if(overwrite&&(!choice||!lines[n]?.trim()||
         !confirm("Заменить только строку "+(n+1)+" в поле «Не хватает данных»?\n\n"+lines[n]+"\n\nНовый запрос\n"+text)))return;
+    const triggered=overwrite?replace:add,hadFocus=document.activeElement===triggered;
     busy=true;controls();
     status.textContent=progress;
     try{
@@ -4534,13 +4541,39 @@ function bindReviewedLine({a,editor,text,preview,add,pick,replace,status,valid,a
       input.dispatchEvent(new Event("input",{bubbles:true}));
       status.textContent=(overwrite?"Заменена строка "+(n+1):"Запрос добавлен")+" в «Не хватает данных». Вернитесь к ответу и сохраните изменения.";
     }catch(e){if(valid())status.textContent="Запрос не перенесён. "+e.message;}
-    finally{busy=false;controls();}
+    finally{
+      busy=false;controls();
+      if(hadFocus&&valid()&&document.activeElement===document.body){
+        const target=triggered.disabled?status:triggered;
+        if(target===status)status.tabIndex=-1;
+        target.focus({preventScroll:true});
+      }
+    }
   }
   pick.onchange=controls;
   add.onclick=()=>transfer(false);
   replace.onclick=()=>transfer(true);
   if(done)status.textContent="Такой запрос уже есть в карточке.";
   controls();
+}
+// Показываем фактическое время, пока ждём ответ. Закрытие окна не прерывает
+// проверку на сервере и не должно менять заново открытый диалог.
+async function washRead(dlg,request,caption){
+  const bar=dlg.querySelector(".actions"),title=bar.querySelector("b"),initial=title.textContent;
+  const start=performance.now();
+  const elapsed=document.createElement("span");
+  elapsed.setAttribute("aria-hidden","true");elapsed.className="washSeconds";
+  const update=()=>{elapsed.textContent=" · "+Math.floor((performance.now()-start)/1000)+" с";};
+  title.textContent=caption;title.appendChild(elapsed);
+  bar.classList.add("washWaiting");dlg.setAttribute("aria-busy","true");
+  const timer=setInterval(update,1000);
+  const end=()=>{
+    clearInterval(timer);dlg.removeEventListener("close",end);
+    bar.classList.remove("washWaiting");dlg.removeAttribute("aria-busy");title.textContent=initial;
+  };
+  dlg.addEventListener("close",end,{once:true});
+  try{return await api("source_review",request);}
+  finally{end();}
 }
 function washPosSheets(a,d,r){
   const h=r?.hits?.[0],m=r?.mapped,o=r?.oos,c=r?.calculation,u=d.inputs;
@@ -4612,11 +4645,14 @@ async function inspectWashPos(a,d,parentLive,editor){
   const el=id=>dlg.querySelector("#"+id),body=el("washPosBody"),status=el("washPosStatus");
   const live=()=>dlg.open&&parentLive();
   const close=()=>{dlg.close();dlg.remove();};
-  const fail=msg=>{body.hidden=true;status.className="warn";status.textContent=msg;dlg.scrollTop=0;};
+  const fail=msg=>{
+    body.hidden=true;status.className="warn";status.textContent=msg;dlg.scrollTop=0;
+    el("washPosClose").focus({preventScroll:true});
+  };
   document.body.appendChild(dlg);
   el("washPosClose").onclick=close;dlg.oncancel=e=>{e.preventDefault();close();};dlg.showModal();
   try{
-    const r=await api("source_review",request);
+    const r=await washRead(dlg,request,"Сверяю ООС и ПОС…");
     if(!live()){close();return;}
     const sheets=washPosSheets(a,d,r),stale="Сверка устарела. Вернитесь к ответу и откройте расчёт снова.";
     if(!sheets)throw new Error(stale);
@@ -4651,19 +4687,30 @@ async function inspectWashPos(a,d,parentLive,editor){
       center();
       status.textContent=`Пусковой комплекс ${r.title.pk} · ${d.title.code} · ${r.title.code} · ${r.origin}`;
     }
-    async function verify(){
+    async function verify(transferring=false){
       if(!ready())return false;
-      busy=true;buttons.forEach(b=>b.disabled=true);
+      busy=true;
+      const focused=document.activeElement;
+      const locked=Array.from(body.querySelectorAll("button:enabled,select:enabled"));
+      locked.forEach(b=>b.disabled=true);
       status.textContent="Повторно сверяю карточку и обе редакции…";
       try{
-        const check=await api("source_review",issued);
+        const check=await washRead(dlg,issued,"Проверяю оба тома…");
         if(!live()){close();return false;}
         if(!washPosSheets(a,d,check)||check.file!==r.file||check.sha256!==r.sha256||
            check.data_request!==r.data_request||JSON.stringify(check.hits)!==JSON.stringify(r.hits))throw new Error(stale);
         status.textContent="Карточка и обе редакции проверены.";
         return true;
-      }catch(e){if(dlg.open)fail(e.message+" Запрос не перенесён.");return false;}
-      finally{busy=false;buttons.forEach(b=>b.disabled=false);}
+      }catch(e){
+        if(dlg.open)fail(e.message+(transferring?" Запрос не перенесён.":" Просмотр остановлен."));
+        return false;
+      }
+      finally{
+        busy=false;locked.forEach(b=>b.disabled=false);
+        if(ready()&&locked.includes(focused)&&document.activeElement===document.body){
+          focused.focus({preventScroll:true});
+        }
+      }
     }
     buttons.forEach(b=>b.onclick=async()=>{
       if(await verify()&&ready()){
@@ -4679,7 +4726,7 @@ async function inspectWashPos(a,d,parentLive,editor){
     if(editable){
       el("posPrior").value=editor.before;
       bindReviewedLine({a,editor,text:r.data_request,preview:el("posRequest"),add:el("posAppend"),
-        pick:el("posReplaceLine"),replace:el("posReplace"),status:el("posTransferStatus"),valid:ready,verify,
+        pick:el("posReplaceLine"),replace:el("posReplace"),status:el("posTransferStatus"),valid:ready,verify:()=>verify(true),
         available:()=>el("posAsk").open&&el("posPrior").value===editor.before,
         progress:"Сверяю два оригинала и карточку…",stale});
     }
@@ -4779,7 +4826,7 @@ async function inspectWash(a){
   const close=()=>{dlg.close();dlg.remove();};
   el("washClose").onclick=close;dlg.oncancel=e=>{e.preventDefault();close();};dlg.showModal();
   try{
-    const d=await api("source_review",request);
+    const d=await washRead(dlg,request,"Проверяю расчёт ООС…");
     if(!live()){if(dlg.open)close();return;}
     if(!washValid(a,d))throw new Error("Проверьте адрес листа и расчёт в исходном PDF.");
     status.textContent=`${d.file} · ${d.title.code} · ПК ${d.title.pk} · ${d.origin}. Ответ и том не изменены.`;
@@ -4797,7 +4844,7 @@ async function inspectWash(a){
         progress:"Повторно сверяю карточку, редакцию PDF и исходные данные…",
         stale:"Состояние карточки, поля или тома изменилось. Повторите сверку. Запрос не перенесён.",
         verify:async()=>{
-          const next=await api("source_review",request);
+          const next=await washRead(dlg,request,"Проверяю расчёт ООС…");
           return washValid(a,next)&&next.file===d.file&&next.sha256===d.sha256&&
             next.pages===d.pages&&next.data_request===d.data_request;
         }});

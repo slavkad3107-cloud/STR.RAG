@@ -44,16 +44,23 @@ def _review(raw):
     import fitz
     with fitz.open(stream=raw, filetype="pdf") as doc:
         title = wp.sr._title(doc)
-        result = wp.extract(doc, title["token"])
+        pages = wp.scan(doc)
+        result = wp.extract(doc, title, pages)
         try:
-            result["water"] = wash_water.extract(doc, title["token"])
+            result["water"] = wash_water.extract(doc, title, pages)
         except (ValueError, RuntimeError, TypeError, IndexError, KeyError, ArithmeticError):
             # На старой редакции п. 5.1 может читаться и без таблицы 4.1.
             result["water"] = None
         try:
-            result["ledger"] = wash_ledger.extract(doc, result)
+            result["ledger"] = wash_ledger.extract(doc, result, pages)
         except (ValueError, RuntimeError, TypeError, IndexError, KeyError, ArithmeticError):
             result["ledger"] = None
+        try:
+            from .wash_link_review import _extract
+            result["composition"] = _extract(doc, title, pages)
+        except Exception:
+            # Неоднозначный состав ПД закрывает только переход к ПОС.
+            result["composition"] = None
         return dict(result, digest=hashlib.sha256(raw).hexdigest())
 
 
@@ -75,6 +82,10 @@ def validate(result, raw):
             clean["ledger"] = wash_ledger.validate(result.get("ledger"), clean)
         except (TypeError, KeyError, ValueError, IndexError, AttributeError, ArithmeticError):
             clean["ledger"] = None
+        # Строки состава повторно читает PDFium только при запросе ПОС.
+        # До этого поля не попадают в окно и не служат основанием для выбора книги.
+        if result.get("composition"):
+            clean["_composition"] = result["composition"]
         return clean
     except (TypeError, KeyError, ValueError, IndexError, AttributeError) as exc:
         raise ValueError(wp._ERROR) from exc
@@ -126,9 +137,16 @@ def _verified(raw, page):
     return data
 
 
+def _basis(raw, page):
+    """Запоминаем проверенные исходные строки. Изображения и запрос собираются отдельно."""
+    from .source_page import _wash_analysis
+    return _wash_analysis("basis", _verified, raw, page, hashlib.sha256(raw).hexdigest())
+
+
 def analyze(raw, page=1):
     from .source_page import _render
-    data = _verified(raw, page)
+    data = _basis(raw, page)
+    data.pop("_composition", None)
     try:
         extra = wash_water.render(raw, data, _same_text)
     except Exception:

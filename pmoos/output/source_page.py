@@ -22,18 +22,37 @@ _MAX_EDGE = 3072
 # PDFium не допускает параллельных обращений даже к разным документам.
 # Берём замок до чтения больших файлов, чтобы не держать несколько копий.
 _PDF_LOCK = threading.Lock()
-# Только результат разбора последних двух книг ООС ↔ ПОС в памяти процесса.
-# Вход сюда под _PDF_LOCK после чтения и хеширования исходного файла.
+# Только данные последнего расчёта, его состава ПД и последней таблицы ПОС.
+# При просмотре вход под _PDF_LOCK после чтения и хеширования файла.
 # Повторный выбор редакции и проверка байтов обязательны и при попадании.
 _WASH_LAST = {}
 
 
-def _wash_analysis(kind, analyze, raw, page, digest):
+def _wash_analysis(kind, analyze, raw, page, digest, *, prepare=None):
     key = (analyze, page, digest)
-    if kind in _WASH_LAST and _WASH_LAST[kind][0] == key:
-        return deepcopy(_WASH_LAST[kind][1])
-    result = analyze(raw, page)
+    saved = _WASH_LAST.get(kind)
+    if saved and saved[0] == key:
+        return deepcopy(saved[1])
+    result = prepare() if prepare is not None else analyze(raw, page)
     _WASH_LAST[kind] = (key, deepcopy(result))
+    return result
+
+
+def _wash_result(raw, page, digest, *, link, payment):
+    from . import wash_review, wash_link_review, wash_fee
+    # Отдельный вызов просмотра состава без предшествующего расчёта
+    # сохраняет собственную проверку без таблиц 4.1 и 5.2.
+    if link:
+        basis = _WASH_LAST.get("basis")
+        prepare = None
+        if basis and basis[0] == (wash_review._verified, page, digest):
+            prepare = lambda: wash_link_review.present(raw, deepcopy(basis[1]))
+        return _wash_analysis("oos", wash_link_review.analyze, raw, page, digest, prepare=prepare)
+    if payment:
+        return wash_fee.analyze(raw, page)
+    from .wash_documents import links
+    result = wash_review.analyze(raw, page)
+    result["documents"] = links(raw, result)
     return result
 
 
@@ -229,18 +248,13 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
         if tkr:
             from .tkr_review import analyze
             result = analyze(raw, page, name)
-        elif (noise or waste or mass or staff or staff_pos or staff_waste or diesel or fee or wash
-              or wash_fee or fee_summary or wash_link or wash_pos):
-            if wash_link:
-                from .wash_link_review import analyze
-            elif wash_pos:
+        elif wash or wash_fee or wash_link:
+            result = _wash_result(raw, page, digest, link=wash_link, payment=wash_fee)
+        elif noise or waste or mass or staff or staff_pos or staff_waste or diesel or fee or fee_summary or wash_pos:
+            if wash_pos:
                 from .wash_pos_review import analyze
             elif fee_summary:
                 from .cost_review import analyze
-            elif wash_fee:
-                from .wash_fee import analyze
-            elif wash:
-                from .wash_review import analyze
             elif fee:
                 from .fee_review import analyze
             elif diesel:
@@ -257,13 +271,10 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
                 from .waste_review import analyze
             else:
                 from .noise_review import analyze
-            if wash_link or wash_pos:
-                result = _wash_analysis("pos" if wash_pos else "oos", analyze, raw, page, digest)
+            if wash_pos:
+                result = _wash_analysis("pos", analyze, raw, page, digest)
             else:
                 result = analyze(raw, page)
-            if wash:
-                from .wash_documents import links
-                result["documents"] = links(raw, result)
             if noise and noise_guard is not None:
                 result = noise_guard(result, raw)
             if mass and mass_guard is not None:

@@ -96,7 +96,8 @@ def _totals(items):
 
 def analyze(raw, page=1):
     """Два независимых чтения одних байтов под общей блокировкой исходника."""
-    data = wash_review._verified(raw, page)
+    data = wash_review._basis(raw, page)
+    data.pop("_composition", None)
     _require(data.get("ledger"))
     ledger = wash_ledger.render(raw, data, wash_review._same_text)
     entries = wash_ledger.unpack(data["ledger"]["hits"], data, with_entries=True)["entries"]

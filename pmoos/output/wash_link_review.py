@@ -98,17 +98,15 @@ def _stamp(page, rows, title):
     return text, box
 
 
-def _extract(doc, title):
+def _extract(doc, title, pages):
     # Поле с шифром ПОС2 (организация движения) и СВСУ относятся к другим книгам.
     found, values = {}, []
     codes = {title["code"]: "oos", title["code"][:-3]+"ПОС": "pos",
              title["code"][:-3]+"ПОС1": "pos"}
-    from ..ingest.loaders import decode_garbled_text
-    for i in range(title["count"], len(doc)):
-        page = doc[i]
-        plain = decode_garbled_text(page.get_text())
-        if "Обозначение" not in plain or "Наименование" not in plain:
+    for n in pages["composition"]:
+        if n <= title["count"]:
             continue
+        page = doc[n-1]
         rows = sr._records(page)
         text = [r[0] for r in rows]
         if "Обозначение" not in text or "Наименование" not in text:
@@ -124,7 +122,7 @@ def _extract(doc, title):
             row = rows[j-1:j+3]
             _identity(title, text[j-1:j+3], key == "pos")
             _grid(page, rows, heads[0], row)
-            found[key] = dict(page=i+1, stamp=_stamp(page, rows, title),
+            found[key] = dict(page=n, stamp=_stamp(page, rows, title),
                               records=[(s, b) for s, b, _ in heads[0]+row])
     _check(set(found) == {"pos", "oos"})
     for hit in found.values():
@@ -137,8 +135,9 @@ def _review(raw):
     import fitz
     with fitz.open(stream=raw, filetype="pdf") as doc:
         title = sr._title(doc)
-        result = wp.extract(doc, title["token"])
-        return dict(wash=dict(result, digest=hashlib.sha256(raw).hexdigest()), mapped=_extract(doc, title))
+        pages = wp.scan(doc)
+        result = wp.extract(doc, title, pages)
+        return dict(wash=dict(result, digest=hashlib.sha256(raw).hexdigest()), mapped=_extract(doc, title, pages))
 
 
 def _verified_row(doc, title, hit, pos):
@@ -164,13 +163,24 @@ def _verified_row(doc, title, hit, pos):
 
 
 def validate(result, raw):
-    import pypdfium2 as pdfium
     try:
         data = wash.validate(result["wash"], raw)
         wash.fee._verify(raw, data, wash._same_text, strict_edges=True)
+        data["_composition"] = result["mapped"]
+    except Exception as exc:
+        raise ValueError(_ERROR) from exc
+    return present(raw, data)
+
+
+def present(raw, data):
+    """Вход — независимая копия проверенного п. 5.1 из того же файла."""
+    import pypdfium2 as pdfium
+    try:
+        mapped = data.pop("_composition")
+        data.update(water=None, ledger=None)
         with closing(pdfium.PdfDocument(raw)) as doc:
             _check(len(doc) == data["page_count"])
-            pos, oos = [_verified_row(doc, data["title"], result["mapped"][k], k == "pos")
+            pos, oos = [_verified_row(doc, data["title"], mapped[k], k == "pos")
                         for k in ("pos", "oos")]
         _check(pos["page"] <= oos["page"] < data["pdf"])
         pages, pos["image"] = source_page._render(raw, pos["page"])

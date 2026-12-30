@@ -212,12 +212,6 @@ def _pages(doc):
         yield page.number+1, decode_garbled_text(raw)
 
 
-def _find(doc):
-    for number, text in _pages(doc):
-        if _SECTION in " ".join(text.split()):
-            yield number
-
-
 def _hit(page, title, first):
     records = sr._records(page)
     stamp = sr._stamp(records)
@@ -249,8 +243,8 @@ def _hit(page, title, first):
                 lines=[r[0] for r in chosen], boxes=[r[1] for r in chosen], bands=bands)
 
 
-def extract(doc, data):
-    n = _one(_find(doc))
+def extract(doc, data, pages):
+    n = _one(pages["ledger"])
     first = _hit(doc[n-1], data["title"], True)
     hits = [first]
     if "Итого:" not in first["lines"]:
