@@ -269,10 +269,11 @@ def test_force_must_name_one_of_the_assigned_volumes(case):
 
 @pytest.mark.parametrize("old", ["Старый фрагмент.", ""])
 def test_explicit_clearing_does_not_restore_hidden_old_location(case, old):
-    correct(case)
+    source = correct(case)
     previous = dict(edit_was=old, edit_was_unverified=WAS, edit_was_candidates=[{"was": WAS}],
                     edit_was_src=case.source, was_verified=False)
     card = review["start"](case, status="accepted", target_volumes=["6.1"], **previous,
+                           answer="Указано исходное положение по высоте.",
                            edit_location="Том 6.1, раздел 1.", edit_shall=SHALL,
                            volume_edits={"6.1": dict(previous, edit_shall=SHALL)})
     fields = dict(edit_was="", volume_edits={"6.1": dict(edit_was="")})
@@ -281,6 +282,13 @@ def test_explicit_clearing_does_not_restore_hidden_old_location(case, old):
         assert not row.get("edit_was_unverified") and not row.get("edit_was_candidates")
         assert not row.get("edit_was_src") and not row.get("was_verified")
     assert server.api_corr_preview({}, dict(project=case.project))["stats"]["replace"] == 0
+    before = saved(case)
+    declined = server.api_corr_write({}, dict(project=case.project))
+    assert declined["failed"] and not declined["outputs"] and saved(case) == before
+    assert WAS in [p.text for p in Document(source).paragraphs]
+    server.api_source_review({}, review["choice"](args(case)))
+    refresh_card(case)
+    assert accept(case)["count"] == 1
     result = server.api_corr_write({}, dict(project=case.project))
     assert result["outputs"]
     content = [p.text for p in Document(result["outputs"][0]).paragraphs]

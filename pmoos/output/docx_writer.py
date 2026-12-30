@@ -2503,11 +2503,24 @@ def _check_manual_destination(e: dict, ix: "_Index") -> None:
 
 def _check_destination_section(e: dict, ix: "_Index") -> None:
     """Старый выбор мог остаться в «Было» даже после удаления сведений о месте."""
+    from .placement_address import conflict
     from .placement_source import lost_address
-    if e.get("mode") not in ("replace", "insert") or e.get("place_accepted"):
+    if e.get("mode") not in ("replace", "insert"):
         return
     address = e.get("location") or ""
-    if not address:
+    tok = str(e.get("vol") or "")
+    named = _loc_volumes(address)
+    if not tok or not named or tok in named:
+        local = loc_for_volume(address, tok) if tok else address
+        issue = conflict(ix, _plan_windows(e), local, e.get("remark") or "", tok)
+        if issue:
+            reason = f"По адресу «{local or 'из замечания'}» {issue}. Уточните адрес и цитату."
+            e.update(mode="manual", idx=-1, k=0, extra=[], forced=False, place_accepted=False,
+                     force_failed=bool(e.get("force") or e.get("forced")), hint=reason,
+                     address_problem=reason, candidate_blocked=reason)
+            e.pop("candidate", None)
+            return
+    if e.get("place_accepted"):
         return
     for i, _ in _plan_windows(e):
         # _section_of ищет длинный последующий текст. Для короткого раздела
@@ -2530,7 +2543,7 @@ def _check_destination_section(e: dict, ix: "_Index") -> None:
         if lost_address({"location_answer": address, "vol_section": actual}):
             reason = f"В ответе указан адрес «{address}», найдено другое место — {actual}. Уточните адрес и цитату."
             e.update(mode="manual", idx=-1, k=0, extra=[], forced=False, force_failed=bool(e.get("force")),
-                     hint=reason, candidate_blocked=reason, vol_section=actual)
+                     hint=reason, candidate_blocked=reason, vol_section=actual, address_problem=reason)
             e.pop("candidate", None)
             return
 
@@ -8648,7 +8661,9 @@ def _pdf_items(plan: list[dict], ix: "_Index", warn_after: dict | None = None) -
               "place_unreliable": e["mode"] == "manual" and ("не по теме" in hint or stamp_row),
               # у штампа причина в сводке PDF — своя, без «не по теме» и без повтора причины (Т8, проверка R3)
               "warn": "" if stamp_row else warn}
-        if stamp_row:
+        if e.get("address_problem"):
+            it.update(place_unreliable=True, place_why=e["address_problem"])
+        elif stamp_row:
             # причина в сводке PDF — ТА ЖЕ строка, что в перечне и «_РУЧНЫЕ_ПРАВКИ» (доработка 13.11: у №71 тексты
             # расходились — «… штамп убран, текст правки … проверить» против «… ниже — текст правки без него …»)
             it["place_why"] = hint
@@ -8811,6 +8826,8 @@ def write_corrected_volumes(project: str, sources: list, *,
     if verified_answers is not None and verified_answers != revision:
         raise RuntimeError("За время проверки изменились ответы. Повторите запись после проверки.")
     approved = [a for a in data.get("answers", []) if a.get("status") in ("accepted", "edited")]
+    if not approved:
+        raise ValueError("Нет согласованных ответов. Проверьте и примите ответы перед записью томов.")
     _require_volume_answers(approved, project)
     require_current_sources(project, approved, manual_plan=True)
     # Сервер перепроверяет ответы перед вызовом. За время сборки (на крупных томах — минуты)
@@ -8826,13 +8843,16 @@ def write_corrected_volumes(project: str, sources: list, *,
             if vol.get("aux"):
                 publish.append(stage / vol["aux"])
             pdf = vol.get("pdf") or {}
-            if pdf.get("output") and not pdf.get("error"):
+            if pdf.get("error"):
+                raise RuntimeError(f"Не удалось подготовить выноски PDF для «{vol['volume']}». "
+                                   f"Комплект не изменён. {pdf['error']}")
+            if pdf.get("output"):
                 pdf_path = stage / Path(pdf["output"]).name
                 publish.append(pdf_path)
                 pdf["output"] = str(dest / pdf_path.name)
         if local:
             report["source_keys"] = original
-            report["placement_check"] = 1
+        report["placement_check"] = 2
         for out in publish:
             if out.name not in report["output_keys"]:
                 report["output_keys"][out.name] = _file_key(out)
@@ -8938,6 +8958,8 @@ def _prepare_volumes(project: str, srcs: list[Path], data: dict, out_dir: Path, 
                     elif r and r.get("status") == "сводка на стр. 1":
                         # строка без страницы (приёмка Т7: 4 такие строки) — где её искать в PDF
                         e["pdf_note"] = "в PDF тома — в сводке правок без места на стр. 1"
+                        if r.get("reason") and r["reason"] not in (e.get("hint") or ""):
+                            e["pdf_note"] += ". " + r["reason"]
             except Exception as ex:  # noqa: BLE001
                 pdf_rep = {"error": str(ex)[:200]}
                 print(f"[m5] {src.name}: PDF-аннотации не удались: {ex}", flush=True)
@@ -9018,6 +9040,7 @@ def _prepare_volumes(project: str, srcs: list[Path], data: dict, out_dir: Path, 
                 pdf_rep = annotate_pdf(orig_pdf, items, out_dir / f"{src.stem}_ПРАВКИ.pdf")
                 pdf_rep["warned_replacements"] = len(warn_after)
             except Exception as ex:  # noqa: BLE001
+                pdf_rep = {"error": str(ex)[:200] or "Не удалось записать предупреждения в PDF."}
                 print(f"[m5] {src.name}: предупреждения в PDF не добавлены: {ex}", flush=True)
         for k in ("replace", "insert", "manual", "skip", "reserved"):
             report["stats"][k] += int(stats.get(k, 0))

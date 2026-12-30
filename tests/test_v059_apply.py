@@ -150,6 +150,9 @@ def test_p2_structural_guard_table_fragment_stays_manual(DW):
     assert e["mode"] == "manual" and e.get("force_failed") and "фрагмент таблицы" in e["hint"], e.get("hint")
     a1 = _ans("8", "Лом черных металлов", "Лом чёрных металлов (несортированный)", answer_overclaims=True, force_apply={"6.1": True})
     plan, _ = DW.plan_corrections(d, [a1], "6.1")
+    # В общем шаблоне указан п. 5.1, а в этом документе таблица под п. 1.
+    assert plan[0]["mode"] == "manual" and plan[0]["force_failed"] and "п. 1" in plan[0]["hint"]
+    plan, _ = DW.plan_corrections(d, [dict(a1, edit_location="Том 6.1, п. 1")], "6.1")
     assert plan[0]["mode"] == "replace" and plan[0]["forced"], plan[0].get("hint")
 
 

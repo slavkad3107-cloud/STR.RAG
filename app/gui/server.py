@@ -2509,7 +2509,16 @@ def api_corr_list(q, body):
                     note = f"не удалось проверить кодировку: {str(e)[:80]}"
             vols.append({"name": f.name, "kb": f.stat().st_size // 1024, "note": note,
                          "from_pdf": from_pdf, "orig": pdf.name if from_pdf else "", "blocked": blocked})
-        return {"volumes": vols, "source_revision": revision}
+        result = {"volumes": vols, "source_revision": revision}
+        if vols:
+            from pmoos.pipeline.block1_answers import load_answers
+            try:
+                answers = load_answers(project).get("answers") or []
+                result["approved"] = sum(a.get("status") in ("accepted", "edited") for a in answers)
+                result["total"] = len(answers)
+            except Exception:
+                result["answers_error"] = "Не удалось прочитать ответы. Проверьте их на вкладке «Ответы»."
+        return result
 
 
 def api_object_type(q, body):
@@ -2711,7 +2720,12 @@ def _corr_write_do(q, body):
     try:
         from pmoos.output.source_review import require_current_sources
         from pmoos.pipeline.block1_answers import load_answers, reverify_answers_locked
-        approved = [a for a in load_answers(p).get("answers", []) if a.get("status") in ("accepted", "edited")]
+        answers = load_answers(p).get("answers", [])
+        approved = [a for a in answers if a.get("status") in ("accepted", "edited")]
+        if not approved:
+            return {"outputs": [], "names": [], "report": {}, "reverify_error": "",
+                    "failed": [f"Согласовано 0 из {len(answers)}. Проверьте и примите ответы перед записью. "
+                               "Тома и ответы не изменены. Рабочие таблицы доступны отдельно."]}
         _require_volume_answers(approved, p)
         require_current_sources(p, approved, manual_plan=True)
         source_keys = _source_keys(srcs)

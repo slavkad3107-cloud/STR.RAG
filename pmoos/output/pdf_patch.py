@@ -300,25 +300,56 @@ def _ctx_score(hit: tuple, ctx: dict) -> int:
 
 
 def _choose_hits(hits: list[tuple], n_occ: int, contexts: list[dict]) -> list[tuple]:
-    """Т8, A11: какие из найденных мест аннотировать. Точных мест не больше, чем заменено в томе, — все;
-    больше — по словам вокруг окна правки (контекст из docx), без контекста — первые по порядку."""
-    if not hits:
+    """Лишние вхождения различаем только по независимому контексту каждой замены."""
+    if not hits or hits[0][2] < 1:
         return []
-    if hits[0][2] < 1.0:
-        return hits[:1]                                   # неточное — одно лучшее
-    if len(hits) <= n_occ:
+    if len(hits) == n_occ:
         return hits
-    if contexts:
-        free = list(range(len(hits)))
-        got: list[int] = []
-        for ctx in contexts[:n_occ]:
-            if not free:
-                break
-            j = max(free, key=lambda q: (_ctx_score(hits[q], ctx), -q))
-            got.append(j)
-            free.remove(j)
-        return [hits[j] for j in sorted(got)]
-    return hits[:n_occ]
+    if len(hits) < n_occ or len(contexts) != n_occ:
+        return []
+    chosen = set()
+    for ctx in contexts:
+        scores = [_ctx_score(hit, ctx) for hit in hits]
+        score = max(scores)
+        if score < 2 or scores.count(score) != 1:
+            return []
+        chosen.add(scores.index(score))
+    return [hits[i] for i in sorted(chosen)] if len(chosen) == n_occ else []
+
+
+def _quote_matches(doc, it, was, count, cache):
+    """Причина сомнения исключает и запасной выбор по похожему началу «стало»."""
+    from .placement_address import IncompleteRange, labelled_places, pages
+    address = it.get("edit_location") or ""
+    try:
+        allowed = pages(address)
+        grouped = labelled_places(address, allowed, it, count) if allowed and count > 1 else False
+    except IncompleteRange as exc:
+        return [], str(exc)
+    if it.get("location_mismatch"):
+        return [], "место в ответе не соответствует замечанию"
+    contexts = it.get("contexts") or []
+    texts = list(it.get("found_texts") or [])[:1]
+    if was and was not in texts:
+        texts.append(was)
+    reason = ""
+    for q in texts:
+        found = find_quote_all(doc, q, cache=cache)
+        if not found:
+            continue
+        if found[0][2] < 1:
+            reason = "в PDF найден только похожий текст, требуется точная цитата"
+            continue
+        hits = _choose_hits(found, count, contexts)
+        if not hits:
+            candidates = list(dict.fromkeys(str(h[0]+1) for h in found))
+            numbers = ", ".join(candidates[:10]) + ("…" if len(candidates) > 10 else "")
+            return [], (f"не удалось однозначно выбрать место цитаты. Найдено {len(found)}, "
+                        f"ожидалось {count}. Страницы PDF для сверки — {numbers}")
+        if allowed and not grouped and {h[0]+1 for h in hits} != allowed:
+            return [], "проверьте расхождение найденных страниц PDF с адресом"
+        return hits, ""
+    return [], reason
 
 
 def _hit_labels(hits: list[tuple], labels: list[str], contexts: list[dict], pos: list[int] | None = None) -> list[str]:
@@ -366,6 +397,39 @@ def _shall_anchor(doc, shall: str, cache: list) -> list[tuple]:
     return []
 
 
+def _append_bookmarks(doc, entries):
+    """Добавить переходы верхнего уровня после дерева автора, сохранив действия и вложенность."""
+    import fitz
+    order = sorted(entries, key=lambda row: (row[2], row[1]))
+    if not order:
+        return
+    kind, ref = doc.xref_get_key(doc.pdf_catalog(), "Outlines")
+    if kind == "null":
+        doc.set_toc(order)
+        return
+    if kind != "xref":
+        raise ValueError("Не удалось проверить указатель исходных закладок PDF.")
+    root = int(ref.split()[0])
+    kind, previous = doc.xref_get_key(root, "Last")
+    if kind == "null" and doc.xref_get_key(root, "First")[0] == "null":
+        doc.set_toc(order)
+        return
+    if kind != "xref" or doc.xref_get_key(int(previous.split()[0]), "Next")[0] != "null":
+        raise ValueError("Не удалось подтвердить последнюю исходную закладку PDF.")
+    # Не пересоздаём исходные узлы через get_toc()/set_toc(). Такая пара теряет
+    # именованные переходы, масштаб, смещения и может прикрепить приложение к выноске.
+    kind, raw_count = doc.xref_get_key(root, "Count")
+    total = int(raw_count) if kind == "int" else 0
+    for _, title, page in order:
+        xref = doc.get_new_xref()
+        doc.update_object(xref, f"<< /Parent {ref} /Prev {previous} /Title {fitz.get_pdf_str(title)} "
+                                f"/Dest [{doc.page_xref(page-1)} 0 R /Fit] >>")
+        doc.xref_set_key(int(previous.split()[0]), "Next", f"{xref} 0 R")
+        previous = f"{xref} 0 R"
+    doc.xref_set_key(root, "Last", previous)
+    doc.xref_set_key(root, "Count", str(total + len(order)))
+
+
 def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) -> dict:
     """items: [{number, edit_was, edit_shall, edit_location, warn?, location_mismatch?, place_unreliable?, place_why?,
     occurrences?, contexts?}] → копия PDF с подсветкой/выносками/закладками. Возвращает отчёт по каждому пункту."""
@@ -374,7 +438,7 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
     src_pdf, out_pdf = Path(src_pdf), Path(out_pdf)
     doc = fitz.open(str(src_pdf))
     report: list[dict] = []
-    toc = doc.get_toc() or []
+    toc = []
     placed = at_heading = 0
     lines = None
     loose: list[tuple] = []
@@ -420,29 +484,22 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                 forced_ = "not_composed"               # в сводке на стр. 1 — своя шапка (см. ниже)
             fx = (f"◈ ПОДСТАВЛЕНО ПРОГРАММОЙ (проверить): {_clip_phrases(str(it.get('filled_note')), 600)}\n"
                   if str(it.get("filled_note") or "").strip() else "")
-            if it.get("place_unreliable"):
+            n_occ = max(1, int(it.get("occurrences") or 1))
+            applied = bool(it.get("applied"))
+            hits, problem = ([], "") if it.get("place_unreliable") else _quote_matches(doc, it, was, n_occ, cache)
+            if it.get("place_unreliable") or problem:
                 # Т8, A12: программа сама сочла место не по теме замечания — выноска не к случайному совпадению
                 # (6.x №71: у «Списка сокращений» на стр. 13), а в сводку на первой странице. Своя причина (place_why) —
                 # у «стало» со штампом листа: там место не «не по теме», а текст правки надо очистить (проверка R3)
-                why = str(it.get("place_why") or "") or "место правки в томе не подтверждено (не по теме замечания)"
+                why = problem or str(it.get("place_why") or "") or "место правки в томе не подтверждено (не по теме замечания)"
+                if applied and not forced_:
+                    why += ". Изменена рабочая копия Word. Проверьте её по оригиналу"
                 loose.append((num, it.get("edit_location") or "—", was, shall_show,
                               why + (f"; ⚠ {_clip_phrases(warn, 1000)}" if warn else "") + (f"; {fx.strip()}" if fx else ""),
                               forced_, ff_head))
                 report.append({"number": num, "status": "сводка на стр. 1", "page": 1,
-                               "note": f"{why} — см. сводку на первой странице"})
+                               "reason": why, "note": f"{why} — см. сводку на первой странице"})
                 continue
-            n_occ = max(1, int(it.get("occurrences") or 1))
-            applied = bool(it.get("applied"))
-            hits = []
-            # Т13, п.7: правка внесена в рабочую копию — место в PDF ищется прежде всего по тексту, который в томе
-            # действительно заменён (у №5 в томах 6.2/6.3 «было» ответа — текст тома 6.1, и PDF писал «место не
-            # подтверждено», хотя в docx замена стояла)
-            for q in (it.get("found_texts") or [])[:1]:
-                hits = _choose_hits(find_quote_all(doc, q, cache=cache), n_occ, it.get("contexts") or [])
-                if hits and hits[0][2] < 1.0:
-                    hits = []                      # неточное по тексту тома — ниже ещё «было» ответа
-            if not hits:
-                hits = _choose_hits(find_quote_all(doc, was, cache=cache) if was else [], n_occ, it.get("contexts") or [])
             if not hits:
                 # ДОБАВЛЕНИЕ без «было» либо цитата не найдена: выноска у того же текста тома, с которого
                 # начинается «стало» (Т8, A12), иначе у заголовка пункта/таблицы из «где править»; нет и его —
@@ -464,6 +521,11 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                 if not (where and (where[2].startswith("таблица") or where[2].startswith("«"))) \
                         and not it.get("location_mismatch") and "|" not in shall and not _stamp_text(shall):
                     anchors = _shall_anchor(doc, shall, cache)
+                if anchors and was and len(anchors) > 1:
+                    # Нельзя выбирать место по началу «Стало», если отсутствует
+                    # указанное «Было», а начало одинаково в разных местах.
+                    anchors, where = [], None
+                    why += ". Начало «стало» повторяется, выберите место вручную"
                 if anchors:
                     pages_a: list[int] = []
                     for a_no, anchor in enumerate(anchors):
@@ -537,8 +599,8 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
                     a = page.add_highlight_annot(quads=quads)
                     a.set_info(title=f"STR.RAG №{num}")
                     a.update()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:
+                    raise ValueError(f"Не удалось выделить цитату №{num} на странице PDF {pno+1}.") from exc
                 multi = (f" — МЕСТО {h_no + 1} ИЗ {len(hits)} (та же фраза стоит в томе в нескольких местах — "
                          f"правка во всех)") if len(hits) > 1 else ""
                 # Т9: у каждого места — свой пункт тома («ЭТО МЕСТО: п. 2.1.4»); «ГДЕ» из ответа одно на все места
@@ -596,11 +658,7 @@ def annotate_pdf(src_pdf: str | Path, items: list[dict], out_pdf: str | Path) ->
             note.update()
         if loose:
             toc.append([1, f"☆ ПРАВКИ БЕЗ МЕСТА ({len(loose)}) — стр. 1", 1])
-        if placed or at_heading or loose:
-            toc.sort(key=lambda t: (t[2], t[1]))
-            if toc and toc[0][0] != 1:      # set_toc: первый пункт обязан быть уровня 1
-                toc[0][0] = 1
-            doc.set_toc(toc)
+        _append_bookmarks(doc, toc)
         out_pdf.parent.mkdir(parents=True, exist_ok=True)
         doc.save(str(out_pdf), garbage=1, deflate=True)
     finally:

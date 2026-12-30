@@ -159,6 +159,10 @@ def test_c01_two_paragraphs_of_one_cell_replaced(DW, tmp_path):
            "специализированной организацией по договору на размещение.")
     a = _ans("903", was, was.replace("по договору на размещение", "по договору на размещение на полигоне ТБО"),
              remark="х", answer_overclaims=True, force_apply={"6.1": True})
+    # В общем шаблоне п. 5.2, в документе п. 5.3. Сначала проверяем отказ при конфликте.
+    rejected, _ = DW.plan_corrections(d, [a], "6.1")
+    assert rejected[0]["mode"] == "manual" and "п. 5.3" in rejected[0]["hint"]
+    a["edit_location"] = "Том 6.1, п. 5.3"
     plan, d2, _ = _apply(DW, d, [a], tmp_path)
     assert plan[0]["mode"] == "replace", plan[0].get("hint")
     assert "на полигоне ТБО" in _cells(d2)[1][1] and _cells(d2)[1][0] == "Площадка № 1"

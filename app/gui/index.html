@@ -753,7 +753,7 @@ function readyLine() {
     [r.office||r.word,r.office?"LibreOffice найден":"Microsoft Word найден","Для старых DOC и XLS нужен конвертер"]].map(([ok,a,b])=>
     '<span class="'+(ok?"ok":"")+'">'+(ok?a:b)+'</span>').join("")+'</div>';
 }
-function showTab(i) {
+function showTab(i, findAnswer=false) {
   if (!answerCanLeave()) return;
   if (META.review_project && [0,1,6].includes(i)) {
     toast("В этой копии используются сохранённые документы. Для смены объекта или модели запустите рабочую сборку.");
@@ -778,7 +778,14 @@ function showTab(i) {
     </div>`;
     return;
   }
-  [renderUpload,renderIndex,renderData,renderAnswers,renderExport,renderUprza,renderService][i]();
+  const state = window._tabChoice;
+  const result = [renderUpload,renderIndex,renderData,renderAnswers,renderExport,renderUprza,renderService][i]();
+  if (i===3 && findAnswer===true) Promise.resolve(result).then(()=>{
+    const input=$("ansQuery");
+    if (state!==window._tabChoice || !input || !input.isConnected) return;
+    input.focus({preventScroll:true});
+    input.scrollIntoView({block:"center"});
+  });
 }
 
 /* ── шапка ── */
@@ -7539,6 +7546,10 @@ async function renderExport() {
   if (!current()) return;
   view.volumes = cv.volumes;
   view.revision = cv.source_revision;
+  const noApproval = cv.approved === 0 || !!cv.answers_error;
+  const approvalHint = cv.answers_error || (cv.approved === 0
+    ? `Согласовано 0 из ${cv.total}. Сначала проверьте и примите ответы. До этого можно выгрузить рабочие таблицы ниже.`
+    : `Согласовано ${cv.approved} из ${cv.total}. Проверьте размещение правок перед записью.`);
   const disabled = view.revision ? "" : "disabled";
   $("tab4").innerHTML = `
   <div class="card"><h3>📝 Проверка и выпуск томов</h3>
@@ -7559,11 +7570,14 @@ async function renderExport() {
       • том загружен как Word (.docx) → «…_КОРР.docx» — тот же том с внесёнными заменами;<br>
       • том загружен как PDF → «…_РАБОЧАЯ_КОПИЯ.docx» (текст тома без рамок и штампов — для работы) и «…_ПРАВКИ.pdf»
         (оригинал с выносками: где и что править; сомнительные — с пометкой «⚠ ПРОВЕРИТЬ»);<br>
-      • всегда — «…_РУЧНЫЕ_ПРАВКИ.docx» (правки для ручного внесения и место под недостающие документы) и перечень
-        изменений «КОРР_финал-проверка».<br>
+      • если нужно ручное внесение, программа создаст «…_РУЧНЫЕ_ПРАВКИ.docx» с пояснениями и местами для недостающих документов.<br>
+      В перечне «КОРР_финал-проверка» указано, что удалось внести.<br>
       Куда встанет каждая правка — во вкладке ОТВЕТЫ («🔎 Проверить размещение правок»), там же правки редактируются.</div>
     ${cv.volumes.some(v=>v.blocked)?'<div class="warn" role="alert">Формирование приостановлено. Замените отмеченный файл исходным томом или уберите его в архив.</div>':""}
-    <button class="act" onclick="corrWrite(${view.seq})" ${cv.volumes.length && !cv.volumes.some(v=>v.blocked) ? disabled : "disabled"}>📝 Сформировать откорректированный раздел</button>
+    ${cv.volumes.length && (cv.approved !== undefined || cv.answers_error) ?
+      `<div class="${noApproval?"warn":"msg"}" id="corrApproval" role="status">${esc(approvalHint)}
+        ${noApproval?'<button class="sec" type="button" onclick="showTab(3,true)">К ответам</button>':""}</div>` : ""}
+    <button class="act" onclick="corrWrite(${view.seq})" ${cv.volumes.length && !noApproval && !cv.volumes.some(v=>v.blocked) ? disabled : "disabled"}>📝 Сформировать откорректированный раздел</button>
     <div id="corrBox" class="msg"></div>
     <button class="sec" onclick="showLog('server', 'corrLog')" title="журнал программы: запись томов, что не записано и почему">📄 Журнал</button>
     <div id="corrLog"></div>
@@ -8376,6 +8390,9 @@ async function corrWrite(seq) {
     const counts=(r.report||{}).stats || {};
     if(!bad.length && !r.reverify_error && (counts.manual||counts.skip||counts.missing))
       t=t.replace("✅ Готово: ","Файлы сформированы. Остались правки для проверки. ");
+    if (!bad.length && !r.reverify_error && (r.report?.volumes||[]).some(v=>v.from_pdf))
+      t="Из PDF созданы рабочие копии. Выноски показывают места для сверки. Текст оригинала PDF не изменён.\n"
+        + t.replace("✅ Готово: ","");
     $("corrBox").textContent = t;
     renderCorrReport(r.report || {});
     if (r.outputs[0]) {
@@ -8485,9 +8502,10 @@ function renderIssue(ui) {
     <div class="reviewRows issueQueue"><table><thead><tr><th>№</th><th>Требование и тома</th><th>Замечание целиком</th></tr></thead>
       <tbody id="issueList"></tbody></table></div>
     <h3>История комплектов</h3>
-    <div class="issueHistory" id="issueHistory">${history.map((h,i)=>`<div class="issueHistoryItem ${h.active?"current":""}">
-      <div><b>${h.active?"Текущий · ":""}${esc(h.label||h.id)}</b>
-        <div class="msg">${esc(h.at)} · ${h.ready?"Комплект с ZIP":"Рабочая папка"} · Открытых замечаний ${esc(h.open_count)}</div>
+    <div class="issueHistory" id="issueHistory">${history.map((h,i)=>`<div class="issueHistoryItem ${h.active&&!h.warning?"current":""}">
+      <div><b>${h.warning?"Архив · ":h.active?"Текущий · ":""}${esc(h.label||h.id)}</b>
+        <div class="msg">${esc(h.at)} · ${h.ready?"Комплект с ZIP":"Рабочая папка"} · Открытых при сборке ${esc(h.open_count)}</div>
+        ${h.warning && h.ready?'<div class="warn">Перед передачей проверьте правки и соберите комплект заново.</div>':""}
         ${h.warning||!h.available?`<div class="warn">${esc(h.warning||"Папка недоступна.")}</div>`:""}
       </div>
       <button class="sec" data-issue-open="${i}" ${h.available?"":"disabled"}>Открыть папку</button>

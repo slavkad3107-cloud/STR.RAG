@@ -124,6 +124,12 @@ def report_problem(report: dict, answers: list[dict], folder: Path) -> str:
                 continue
             number = str(row.get("number"))
             a = by_number.get(number) or {}
+            if report.get("placement_check") != 2 and (report.get("source_keys") or report.get("release_id")):
+                from .placement_address import addressed
+                address = str(row.get("location_answer") or row.get("location") or a.get("edit_location") or "")
+                if addressed(address, str(row.get("remark") or a.get("remark") or ""), token):
+                    return (f"№{number}. В прежнем отчёте не проверены все места по адресу «{address[:160]}». "
+                            "Проверьте размещение правок и заново сформируйте раздел из исходных томов.")
             place = (a.get("placements") or {}).get(token)
             if place is not None:
                 if not report.get("source_keys") or not name or Path(name).name != name or not src.is_file():

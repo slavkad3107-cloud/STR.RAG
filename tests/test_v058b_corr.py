@@ -338,11 +338,14 @@ SH_EN = "Construction waste is taken to the licensed landfill under the contract
 
 def _vol_en(path):
     import fitz
-    d = _doc([LONG_EN, LONG_EN, LONG_EN, SENT, LONG_EN, LONG_EN])
+    # Оба проверяемых тома должны содержать указанный в адресе п. 5.
+    d = _doc(["5. Waste disposal", LONG_EN, LONG_EN, LONG_EN, SENT, LONG_EN, LONG_EN])
     (path.parent / "_orig").mkdir(exist_ok=True)
     d.save(str(path))
     pdf = fitz.open()
-    pdf.new_page().insert_text((40, 80), SENT, fontsize=8)
+    page = pdf.new_page()
+    page.insert_text((40, 55), "5. Waste disposal", fontsize=8)
+    page.insert_text((40, 80), SENT, fontsize=8)
     pdf.save(str(path.parent / "_orig" / (path.stem + ".pdf")))
     pdf.close()
 
