@@ -7,7 +7,7 @@ import pmoos
 from pmoos.pipeline import section_gen as gen
 
 
-@pytest.mark.parametrize("old_version", ["0.130.0", "0.131.0", "0.132.0"])
+@pytest.mark.parametrize("old_version", ["0.130.0", "0.131.0", "0.132.0", "0.185.0"])
 @pytest.mark.parametrize("change", ["", "source", "indicator", "prompt", "title"])
 def test_resume_on_installed_version(monkeypatch, tmp_path, old_version, change):
     units = [dict(n="1", title="Введение")]

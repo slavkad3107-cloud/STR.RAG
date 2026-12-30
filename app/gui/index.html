@@ -49,6 +49,16 @@ th{background:#eef2f7;position:sticky;top:46px}
    сдвигалась на первую строку (Т8, приёмка: «шапка налезает на первую строку»); z-index — бейджи строк под шапкой */
 .tscroll th{top:0;z-index:2}
 #dieselContent th,#uprMsg th{position:static}
+.uprSummary{display:grid;gap:8px;grid-template-columns:minmax(0,1fr);margin:12px 0;padding:16px;background:#f0f7fa;border-radius:10px;color:#183849;line-height:1.55;overflow-wrap:anywhere}
+.uprSummary>strong{font-size:17px}
+.uprGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+@media(max-width:980px){.uprGrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:670px){.uprGrid{grid-template-columns:minmax(0,1fr)}}
+.uprJump{scroll-margin:88px 0}
+.uprGrid .uprFile{background:white;display:grid;gap:3px;text-align:left;white-space:normal;overflow-wrap:anywhere;margin:0;padding:10px}
+.uprFile span{font-size:12px;color:#415d6c}
+.uprSummary>button{justify-self:start}
+.uprSummary [data-upr-error]:empty{display:none}
 #uprResults th{top:0}
 #sourceLookup .pkInfo{color:#145c63;margin:4px 0}
 .nowrap{white-space:nowrap}
@@ -9990,23 +10000,33 @@ async function pollGen() {
 
 /* ── УПРЗА ── */
 async function renderUprza() {
+  const project=P, tab=window._tabChoice;
+  const pending=window._uprExport;
+  if(pending?.project===project){
+    $("tab5").textContent="Формирую выгрузку УПРЗА…";
+    try { await pending.task; } catch(e) {
+      if(project===P && tab===window._tabChoice)toast("Выгрузка не завершена. "+e.message);
+    }
+    if(project!==P || tab!==window._tabChoice)return;
+  }
   let d;
   try { d = await api("uprza"); } catch (e) { d = {rows: [], load_error: "Результаты УПРЗА не прочитаны: " + e.message}; }
+  if(project!==P || tab!==window._tabChoice)return;
   const exc = (d.exceedances || []).length;
   $("tab5").innerHTML = `
   <div class="card"><h3>УПРЗА «Эколог» / ИНТЕГРАЛ</h3>
-    <div class="msg">Программа выгружает из таблиц выбросов томов ООС вещества с г/с и т/год — отдельно по каждому тому
-      (пусковому комплексу) и периоду (строительство / эксплуатация), и номера источников выбросов (ИЗА), найденные в томах.
-      Выгрузка <b>справочная</b>: параметры источников (высота, диаметр, координаты, ГВС) расчётчик вносит в УПРЗА по
-      приложению тома. Файлы — в папке объекта (out), открываются в Excel; что в каком файле — в «ЗАДАНИЕ_УПРЗА.txt».<br>
-      «Импортировать результаты» — загрузить результаты расчёта рассеивания из УПРЗА (txt / csv / xlsx), чтобы увидеть превышения ПДК.</div>
-    ${uprFormatHelp(d.format_help)}
+    <p>Подготовьте справочные таблицы с выбросами в г/с и т/год по томам и периодам. Параметры каждого источника расчётчик вносит в УПРЗА по приложению к тому.</p>
     <button class="act" id="uprBtn" onclick="doExport2()">📤 Сформировать выгрузку для УПРЗА</button>
+    <button class="sec" onclick="$('uprExternal').scrollIntoView({block:'start'})">К импорту и результатам ↓</button>
+    <button class="sec" onclick="showLog('server', 'uprLog')" title="Журнал программы">📄 Журнал</button>
+    <div id="uprLog"></div>
+    <div id="uprMsg" aria-live="polite"></div></div>
+  <div class="card uprJump" id="uprExternal"><h3>Результаты внешнего расчёта</h3>
+    <div class="msg">Подготовка исходных таблиц не обновляет результаты. Сверьте объект и период в файле расчёта.</div>
+    ${uprFormatHelp(d.format_help)}
     <button class="sec" onclick="$('uprInp').click()">📥 Импортировать результаты…</button>
     <input type="file" id="uprInp" hidden accept=".txt,.csv,.xlsx" onchange="upUprza(this.files[0])">
-    <div class="msg" id="uprMsg">${d.file ? `загружено: ${esc(d.file)} · ${esc(d.imported_at||"")}` : ""}</div>
-    <button class="sec" onclick="showLog('server', 'uprLog')" title="журнал программы: выгрузка и импорт УПРЗА, причина сбоя">📄 Журнал</button>
-    <div id="uprLog"></div>
+    <div class="msg" id="uprImported">${d.file ? `загружено: ${esc(d.file)} · ${esc(d.imported_at||"")}` : ""}</div>
     ${exc ? `<div class="warn">⚠ ПРЕВЫШЕНИЯ (&gt;1 ПДК): ${d.exceedances.map(r =>
         `${esc(r.code)} ${esc(r.name||"")} — ${r.max_pdk.toFixed(2)}`).join(", ")}</div>` : ""}
     ${d.load_error ? `<div class="warn">⚠ ${esc(d.load_error)}</div>` : ""}
@@ -10016,6 +10036,7 @@ async function renderUprza() {
       `<tr><td>${esc(r.code)}</td><td>${esc(r.name)||"—"}</td><td>${r.max_pdk}</td><td>${esc(r.source||"нет адреса — проверьте исходный файл")}</td></tr>`).join("") ||
       "<tr><td colspan=4>результаты не импортированы</td></tr>"}</tbody></table></div>
   </div>`;
+  if(d.last_export)showUprFiles($("uprMsg"),d.last_export,project);
 }
 /* формат файла импорта результатов УПРЗА — справка с сервера (uprza_import.IMPORT_FORMAT: одно описание с ЗАДАНИЕМ;
    v0.58, приёмки Т9–Т11: «формат импорта без описания столбцов»). Старый сервер её не отдаёт — справки нет */
@@ -10091,26 +10112,71 @@ function uprTraffic(lines,groups){
     ${values}<details style="margin-top:9px"><summary>Подробности задания по автодороге</summary>
     <div style="white-space:pre-line">${esc(lines.join("\n"))}</div></details></section>`;
 }
-async function doExport2() {
-  const b = $("uprBtn"), m = $("uprMsg");
-  if (b) { b.disabled = true; b.textContent = "⏳ Формирую выгрузку… (до минуты)"; }
-  try {
-    const r = await api("export", {project: P, kind: "uprza_out"});
-    const paths = r.paths || {};
-    const files = Object.entries(paths).filter(([k, v]) => typeof v === "string" && /\.(csv|txt)$/i.test(v));
-    const busy = [].concat(paths.busy || paths.locked || []);
-    const review=Array.isArray(paths.transfer)?paths.transfer:[];
-    if (m) m.innerHTML = (review.length?`<section class="nextAction" role="status"><b>Перенос из расчётных листов в УПРЗА</b>
+function showUprFiles(m,r,project) {
+  if (!m || project!==P || !r) return;
+  if (r.unavailable) { m.textContent=r.unavailable; return; }
+  const paths=r.paths||{}, report=r.report||{}, groups=report.groups||[];
+  const files=Object.entries(paths).filter(([k,v])=>typeof v==="string" && /\.(csv|txt)$/i.test(v));
+  const review=Array.isArray(paths.transfer)?paths.transfer:[];
+  const title={zadanie:"Открыть задание",istochniki:"Источники",vybrosy:"Сводка веществ"};
+  const name=v=>String(v).split(/[\\/]/).pop();
+  const fileBtn=(k,v,i)=>{
+    const g=groups.find(a=>a.key===k);
+    const label=title[k]||(g?"Том "+g.label:name(v));
+    return `<button type="button" class="sec uprFile" data-upr-open="${i}">
+      <b>${esc(label)}</b>${g?`<span>Строк — ${esc(g.rows)}${g.sheets?", из них справочных — "+esc(g.sheets):""}</span>`:""}
+      <span>${esc(name(v))}</span></button>`;
+  };
+  const names=keys=>files.map(([k,v],i)=>keys(k)?fileBtn(k,v,i):"").join("");
+  const message=(items,label)=>Array.isArray(items)&&items.length?
+    `<div class="warn">${label} ${items.map(x=>esc(name(x))).join(", ")}</div>`:"";
+  m.innerHTML=`<div class="uprSummary">
+    <strong>${esc(report.title||"Выгрузка")} · файлов — ${files.length}</strong>
+    ${r.at?`<span>Последняя выгрузка · ${esc(r.at.replace("T"," ").slice(0,19))} · данные на момент записи</span>`:""}
+    <div class="${report.warning?"warn":"msg"}">${esc((report.lines||[]).join(" "))}</div>
+    ${message(paths.busy,"Прежние файлы заняты или недоступны для архива. Откройте новые файлы ниже. Прежние имена —")}
+    ${message(paths.left,"Остались старые файлы. Не используйте их для текущей сверки —")}
+    <div class="uprGrid">${names(k=>k==="zadanie")}${names(k=>k==="istochniki"||k==="vybrosy")}</div>
+    ${groups.length?`<b>По томам и периодам</b><div class="uprGrid">${names(k=>k.startsWith("vybrosy_"))}</div>`:""}
+    <button type="button" class="sec" data-upr-folder>Открыть папку выгрузки</button>
+    <div class="warn" role="status" data-upr-error></div></div>` +
+    (review.length?`<section class="nextAction"><b>Перенос из расчётных листов в УПРЗА</b>
       <div style="white-space:pre-line;overflow-wrap:anywhere">${esc(review.join("\n"))}</div></section>`:"") +
-      uprReconciliation(paths.reconciliation, r.reconciliation_issues) +
-      uprTraffic(paths.traffic,r.traffic_rows) +
-      `Подготовлено файлов — ${files.length}. ` + files.map(([k, v]) => esc(v.split(/[\\/]/).pop())).join(", ") +
-      (busy.length ? `<div class="warn">⚠ Были открыты в другой программе (Excel) и записаны под новым именем: ${busy.map(x => esc(String(x).split(/[\\/]/).pop())).join(", ")}</div>` : "");
-    toast([review[0],paths.reconciliation?.[0]].filter(Boolean).join(" ")||"Выгрузка для УПРЗА готова.");
-    const task = files.find(([k, v]) => /ЗАДАНИЕ/i.test(v));
-    if (task) openPath(task[1]); else if (files.length) openPath(files[0][1]);
-  } catch (e) { err(e); if (m) m.textContent = "Не удалось: " + (e.message || e); }
-  finally { if (b) { b.disabled = false; b.textContent = "📤 Сформировать выгрузку для УПРЗА"; } }
+    uprReconciliation(paths.reconciliation, r.reconciliation_issues) + uprTraffic(paths.traffic,r.traffic_rows);
+  const open=async(path,folder=false)=>{
+    if(project!==P || m!==$("uprMsg") || !path || !r.revision)return;
+    try{await api("open",{project,path,folder,expected_uprza:r.revision});}
+    catch(e){if(m===$("uprMsg")&&project===P)m.querySelector("[data-upr-error]").textContent=e.message;}
+  };
+  m.querySelectorAll("[data-upr-open]").forEach(b=>b.onclick=()=>open(files[Number(b.dataset.uprOpen)][1]));
+  m.querySelector("[data-upr-folder]").onclick=()=>open(paths.zadanie,true);
+  return open;
+}
+async function doExport2() {
+  const b=$("uprBtn"), m=$("uprMsg"), project=P, tab=window._tabChoice;
+  if (!b || b.disabled || !m || !project) return;
+  b.disabled=true;b.textContent="Формирую выгрузку…";
+  const current=()=>P===project&&window._tabChoice===tab&&m===$("uprMsg")&&b===$("uprBtn");
+  const task=api("export",{project,kind:"uprza_out"});
+  window._uprExport={project,task};
+  try {
+    const r=await task;
+    if(!current())return;
+    const open=showUprFiles(m,r,project);
+    toast(r.report.title);
+    if(open && r.report.rows && r.paths.zadanie)await open(r.paths.zadanie);
+  } catch(e) {
+    if(current()){
+      const reason=e instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(e.message||"")?
+        "Нет ответа от программы. Проверьте, запущена ли она, и сверьте файлы перед повтором.":e.message||"Проверьте журнал.";
+      m.innerHTML=`<div class="warn" role="alert">Выгрузка не подтверждена. ${esc(reason)}</div>
+        <button class="sec" type="button" id="uprPrevious">Проверить предыдущую выгрузку</button>`;
+      $("uprPrevious").onclick=()=>renderUprza();
+    }
+  } finally {
+    if(window._uprExport?.task===task)window._uprExport=null;
+    if(current()){b.disabled=false;b.textContent="📤 Сформировать выгрузку для УПРЗА";}
+  }
 }
 async function upUprza(f) {
   if (!f) return;

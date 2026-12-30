@@ -730,6 +730,38 @@ def _drop_repeats(rows: list[dict]) -> list[dict]:
     return out
 
 
+_MASS_RATE = re.compile(r"(?<!\w)(мкг|мг|кг|г|т|mg|kg|g|t)\s*/\s*"
+                        r"(сек(?:унд[уы]?)?|год[а]?|сут(?:ки)?|час|ч|мин|[гсc]|s|h|yr|year)(?!\w)", re.I)
+
+
+def _unit_conflict(lines, start, end):
+    """Проверяем явную шапку первого ряда. Числа не пересчитываем по догадке."""
+    header = []
+    fields = []
+    recent = lines[max(start, end - 48):end]
+    prior = " ".join(line for page, line in recent if page != lines[end][0])
+    continued = re.search(r"(?i)\bкод\b.{0,100}\bнаименование\b", prior)
+    for page, line in recent:
+        if page != lines[end][0] and not continued:
+            continue
+        line = re.sub(r"(?i)\b(?:граф[аы]|столбец|колонка)\s*№?\s*\d+(?:\.\d+)*", "", line)
+        if "=" not in line and len(line) <= 160 and not re.search(r"\d[.,]\d", line):
+            fields.append(line.strip())
+    for line in re.split(r"\n(?!\s*/)", re.sub(r"/\s*\n\s*", "/", "\n".join(fields))):
+        items = list(_MASS_RATE.finditer(line))
+        if not items:
+            continue
+        for item in items:
+            mass, time = (v.lower() for v in item.groups())
+            if mass == "г" and time in ("с", "c", "сек"):
+                header.append("g")
+            elif mass == "т" and time in ("г", "год"):
+                header.append("t")
+            else:
+                return True
+    return bool(header and header[0] == "t" and "g" in header)
+
+
 def _scan_lines(lines: list[tuple], known: set[str], sheets: dict[int, str], st: _State, uid,
                 pos_base: int = 0) -> tuple[list[dict], dict[int, dict]]:
     """Строки подряд с состоянием st (подпись таблицы, период, этап/год, лист расчёта) → (строки, итоги
@@ -865,6 +897,13 @@ def _scan_lines(lines: list[tuple], known: set[str], sheets: dict[int, str], st:
                         "block": st.block_uid if kind in (KIND_LIST, KIND_TOTAL, KIND_OTHER) else -st.sheet_pos - 2,
                         "_page": page, "sheet": sheets.get(page, "") if page is not None else "",
                         "pos": pos_base + i})
+            start = rows[-1]["pos"] - pos_base + 1 if rows else 0
+            if st.table_open:
+                start = max(start, st.table_pos - pos_base)
+            if in_sheet:
+                start = max(start, st.sheet_pos - pos_base)
+            if _unit_conflict(lines, start, i):
+                row["unit_conflict"] = True
             rows.append(row)
             st.unexplained = 0
             # хвост наименования после разрыва страницы («…оксометан,» ⏎ шапка ⏎ «метиленоксид)»)
@@ -1218,32 +1257,9 @@ def _iza_note(pages_params: list, ranges: list[str], only_range: bool, params: s
 
 def collect_from_index(project: str, cfg=None, target: str = "OOS",
                        files: list[str] | None = None) -> tuple[list[dict], dict]:
-    """Все строки выбросов из фрагментов томов целевого раздела в базе → сводка по веществам +
-    сведения (строки по томам, ИЗА). База открывается коротко: прочитать и закрыть."""
-    from ..config import load_config
-    from ..index.vectorstore import VectorStore, collection_name
-    from ..pipeline.volumes import oos_volumes
-    cfg = cfg or load_config()
-    files = files or list(oos_volumes(project, target).values())
-    store = VectorStore(cfg, dim=1024)
-    chunks: list[dict] = []
-    try:
-        client = store.client()
-        coll = collection_name(project)
-        offset = None
-        while True:
-            pts, offset = client.scroll(collection_name=coll, with_payload=True,
-                                        with_vectors=False, limit=512, offset=offset)
-            for p in pts:
-                pl = p.payload or {}
-                if files and pl.get("file") not in files:
-                    continue
-                chunks.append(pl)
-            if offset is None:
-                break
-    finally:
-        store.close()
-    return collect_from_chunks(chunks, files)
+    """Прочитать таблицы выбранных томов из одного индекса проекта."""
+    from .uprza_index import read
+    return read(project, cfg, target, files, collect_from_chunks)
 
 
 def period_key(period: str) -> str:

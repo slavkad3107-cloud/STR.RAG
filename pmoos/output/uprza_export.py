@@ -228,26 +228,35 @@ class _Writer:
         except OSError:
             return False
 
-    def _backup(self, p: Path) -> None:
-        if not p.exists() or self._same_as_archived(p):
-            return
+    def _backup(self, p: Path) -> str:
+        if not p.exists():
+            return "x"
+        if self._same_as_archived(p):
+            return "w"
         rel = self.move_to_archive(p)
         if rel:
             self.backups.append(rel)
-        # иначе файл занят — его не трогаем, запись пойдёт под другим именем
+            return "x"
+        # Windows может разрешать запись, одновременно запрещая переименование.
+        # Если резервной копии нет, попытка открыть файл с "w" сотрёт ручной ввод.
+        raise PermissionError("Не удалось сохранить предыдущее содержимое.")
 
     def open(self, path: Path, *, encoding: str, backup: bool):
         cand = path
         for k in range(1, 30):
-            if backup:
-                self._backup(cand)
             try:
-                f = cand.open("w", encoding=encoding, errors="replace", newline="")
+                from ..paths import check_directory, is_link_like
+                check_directory(cand.parent)
+                check_directory(self.archive)
+                if cand.is_symlink() or cand.exists() and (not cand.is_file() or is_link_like(cand.lstat())):
+                    raise PermissionError("Файл выгрузки недоступен.")
+                mode = self._backup(cand)
+                f = cand.open(mode, encoding=encoding, errors="replace", newline="")
                 if cand != path:
                     self.renamed[path.name] = cand.name
                 self.written.append(cand)
                 return cand, f
-            except PermissionError:
+            except (PermissionError, FileExistsError):
                 if k == 1:
                     self.busy.append(path.name)
                 cand = path.with_name(f"{path.stem} ({k + 1}){path.suffix}")
@@ -492,6 +501,7 @@ def _write_task_txt(path: Path, project: str, rows: list[dict], extra: dict,
         f"Проект: {project}",
         f"Сформировано: {datetime.now().strftime('%d.%m.%Y %H:%M')}",
         f"Источник данных: {extra.get('origin') or 'раздел ПМООС (ответы Модуля 4)'}.",
+        *extra.get("report", {}).get("lines", []),
         "",
         "СВЕРКА ПЕРЕНОСА ИЗ РАСЧЁТНЫХ ЛИСТОВ В ПРИЛОЖЕНИЕ УПРЗА",
         *extra.get("transfer", []),
@@ -645,20 +655,36 @@ def _write_task_txt(path: Path, project: str, rows: list[dict], extra: dict,
         "  справочнике. Перечень веществ сверьте с таблицами ПМООС и действующим перечнем ЗВ",
         "  (распоряжение Правительства РФ № 2909-р).",
     ]
+    for ordinary, actual in (extra.get("renamed") or {}).items():
+        if ordinary in ("uprza_istochniki.csv", "uprza_vybrosy.csv"):
+            lines = [text.replace(ordinary, actual) for text in lines]
     busy = extra.get("busy") or []
     if busy:
         ren = extra.get("renamed") or {}
-        lines += ["", "⚠ ФАЙЛЫ БЫЛИ ОТКРЫТЫ В ДРУГОЙ ПРОГРАММЕ (Excel) И НЕ ПЕРЕЗАПИСАНЫ:"]
+        lines += ["", "⚠ ПРЕЖНИЕ ФАЙЛЫ ЗАНЯТЫ ИЛИ НЕДОСТУПНЫ ДЛЯ АРХИВИРОВАНИЯ:"]
         lines += [f"  – {b} → новая выгрузка записана в «{ren.get(b, '?')}»" for b in busy]
         lines.append("  Закройте Excel и повторите выгрузку, чтобы обновить основные файлы.")
+    if extra.get("left"):
+        lines += ["", "⚠ Не используйте оставшиеся файлы от прежней выгрузки:", *extra["left"]]
     w = writer or _Writer(path.parent)
-    real, f = w.open(path, encoding="utf-8-sig", backup=False)
+    real, f = w.open(path, encoding="utf-8-sig", backup=True)
     with f:
         f.write("\n".join(lines) + "\n")
     return real
 
 
 def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[str, Any]:
+    from ..core.filelock import file_lock
+    from . import uprza_delivery
+    root = project_paths(project)["root"]
+    with file_lock(root / "uprza_export.lock", timeout=1, what="выгрузка УПРЗА"):
+        result = _build(project, out_dir)
+        if out_dir is None:
+            result["revision"] = uprza_delivery.save(project, result)
+        return result
+
+
+def _build(project: str, out_dir: Path | str | None) -> dict[str, Any]:
     """Сформировать выгрузку для УПРЗА. Возвращает словарь путей (первый ключ — 'istochniki', его
     открывает GUI) + 'backups' (бэкапы этой выгрузки: «_архив_выгрузок/…»), 'busy', 'stale' (устаревшие
     файлы прежних выгрузок, перенесены в архив), 'archived' (старые бэкапы из корня папки — в архив).
@@ -668,11 +694,15 @@ def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[
     rows, extra = collect_emissions(project)
     ai_rows = list(rows)
     # v0.55: настоящие г/с и т/год — из таблиц выбросов томов ООС в базе
+    from .uprza_emissions import collect_from_index
+    from .uprza_index import ExportSourceError
     try:
-        from .uprza_emissions import collect_from_index
         irows, info = collect_from_index(project)
-    except Exception as e:  # noqa: BLE001 — база занята/нет коллекции
-        irows, info = [], {"error": str(e)[:160]}
+    except ExportSourceError:
+        raise
+    except Exception as exc:
+        raise ExportSourceError("Не удалось прочитать данные УПРЗА. Сверьте индекс и повторите выгрузку.") from exc
+    extra["iza"] = info.get("iza") or []
     if irows:
         from ..pipeline.volumes import volume_token
         from .uprza_emissions import period_key
@@ -687,18 +717,15 @@ def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[
         extra["origin"] = (f"таблицы выбросов томов ООС в базе проекта: "
                            + "; ".join(f"{f} ({n} строк)" for f, n in (info.get("per_file") or {}).items()))
         # ПО ТОМАМ (ПК) И ПЕРИОДАМ — отдельные файлы (сводный CSV — только для ориентировки)
-        try:
-            from .uprza_emissions import split_rows, summary_check
-            extra["groups"] = {f"{tok} · {per}": summary_check(grp)
-                               for (tok, per), grp in split_rows(info.get("rows") or []).items()}
-        except Exception:  # noqa: BLE001
-            extra["groups"] = {}
-        extra["iza"] = info.get("iza") or []
+        from .uprza_emissions import split_rows, summary_check
+        extra["groups"] = {f"{tok} · {per}": summary_check(grp)
+                           for (tok, per), grp in split_rows(info.get("rows") or []).items()}
+        if not extra["groups"]:
+            raise ExportSourceError("Не определены таблицы по томам. Проверьте исходные документы.")
     else:
         extra["origin"] = ("для CSV не получены перечни веществ из основной части томов. "
                            + ("По тексту ответов собраны только названия без значений. " if rows else "")
-                           + "Сверка приложений показана отдельно"
-                           + (f" ({info['error']})" if info.get("error") else ""))
+                           + "Сверка приложений показана отдельно")
     from .uprza_transfer import notices
     from . import uprza_reconcile, uprza_traffic
     extra["transfer"] = notices(info.get("transfer"))
@@ -714,7 +741,12 @@ def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[
             r["status"] = ("формат кода верен" if cs == "ok" else cs) + (f"; строка тома — {rs}" if rs else "")
         else:
             r["status"] = ("формат кода верен" if cs == "ok" else cs) + "; значения не найдены — внесите по тому"
+    from .uprza_delivery import describe
+    extra["report"] = describe(info, extra.get("groups", {}), len(rows))
     out = Path(out_dir) if out_dir else project_paths(project)["out"]
+    if not irows and any(out.glob("uprza_vybrosy_том-*.csv")):
+        raise ExportSourceError("Не нашлись таблицы выбросов. Прежняя выгрузка по томам сохранена. "
+                                "Проверьте редакцию и наличие таблиц в разделе «Данные».")
     out.mkdir(parents=True, exist_ok=True)
     w = _Writer(out)
     # бэкапы прежних версий программы («uprza_vybrosy.до-20260926-235718.csv» рядом с рабочими файлами,
@@ -735,8 +767,9 @@ def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[
     files_by_label: dict[str, str] = {}
     per_paths: dict[str, Path] = {}
     # ФАЙЛЫ ПО ТОМАМ И ПЕРИОДАМ: uprza_vybrosy_том-6.1_строительство.csv и т. п.
-    for label, grp in (extra.get("groups") or {}).items():
+    for group, (label, grp) in zip(extra["report"]["groups"], (extra.get("groups") or {}).items()):
         safe = re.sub(r"[^\w.\-]+", "_", label.replace(" · ", "_")).strip("_")
+        group["key"] = f"vybrosy_{safe}"
         pth = out / f"uprza_vybrosy_том-{safe}.csv"
         _tok, _per = (label.split(" · ") + [""])[:2]
         real = _write_pollutants_csv(pth, [dict(r, volume=_tok, period_key=_per) for r in grp],
@@ -746,9 +779,10 @@ def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[
     extra["files_by_label"] = files_by_label
     # устаревшие файлы прежних выгрузок (например «…_период_не_указан.csv») — в архив, не удаляя
     stale: list[str] = []
+    left: list[str] = []
     written = {p.name for p in w.written}
     for p in sorted(out.glob("uprza_vybrosy_том-*.csv")) + sorted(out.glob("* (*).csv")):
-        if p.name in written or ".до-" in p.name or not p.exists():
+        if p.name in written or p.name in w.busy or ".до-" in p.name or not p.exists():
             continue
         if not re.match(r"(uprza_vybrosy_том-.+|uprza_istochniki \(\d+\)|uprza_vybrosy \(\d+\))\.csv$", p.name):
             continue
@@ -756,9 +790,13 @@ def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[
         if rel:
             stale.append(p.name)
             w.backups.append(rel)
+        else:
+            left.append(p.name)
+    extra["left"] = left
     extra["busy"], extra["renamed"] = w.busy, w.renamed
     task = _write_task_txt(out / "ЗАДАНИЕ_УПРЗА.txt", project, _summary_for_task(rows), extra, validation, writer=w)
     result["zadanie"] = task
+    result["report"] = extra["report"]
     result["transfer"] = extra["transfer"]
     result["reconciliation"] = extra["reconciliation"]
     result["reconciliation_issues"] = uprza_reconcile.conflicts(info.get("reconciliation"))
@@ -767,6 +805,7 @@ def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[
     result["backups"] = w.backups
     result["busy"] = w.busy
     result["stale"] = stale
+    result["left"] = left
     result["archived"] = archived
     result.update(per_paths)
     return result

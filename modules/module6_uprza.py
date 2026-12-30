@@ -18,21 +18,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--project", required=True)
     args = ap.parse_args(argv)
 
-    from pmoos.output.uprza_export import build_uprza_export, collect_emissions
+    from pmoos.output.uprza_export import build_uprza_export
 
     project = args.project
     banner(f"Выгрузка для УПРЗА: {project}")
 
-    rows, extra = collect_emissions(project)
-    kv("Распознано ЗВ", len(rows))
-    for r in rows:
-        print(f"   [{r['code']}] {r['name']}")
-    if extra.get("g_s_found"):
-        kv("Найдены значения г/с", ", ".join(extra["g_s_found"][:15]))
-    if extra.get("t_year_found"):
-        kv("Найдены значения т/год", ", ".join(extra["t_year_found"][:15]))
-
-    paths = build_uprza_export(project)
+    try:
+        paths = build_uprza_export(project)
+    except ValueError as exc:
+        print(str(exc))
+        return 1
+    report = paths["report"]
+    print(report["title"], *report["lines"], sep="\n")
+    kv("Кодов ЗВ из таблиц", report["codes"])
+    for key, path in paths.items():
+        if key.startswith("vybrosy_"):
+            kv("Том и период", path)
+    for name in paths["busy"] + paths["left"]:
+        kv("Остался прежний файл", name)
     print()
     kv("Источники (CSV)", paths["istochniki"])
     kv("Вещества (CSV)", paths["vybrosy"])

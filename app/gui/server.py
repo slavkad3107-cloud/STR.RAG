@@ -2359,8 +2359,10 @@ def _export_do(q, body):
         result = build_uprza_export(p)
         issues = result.pop("reconciliation_issues", [])
         traffic = result.pop("traffic_rows", [])
+        report, revision = result.pop("report"), result.pop("revision")
         return {"paths": {k: ([str(x) for x in v] if isinstance(v, (list, tuple)) else str(v))
-                          for k, v in result.items()}, "reconciliation_issues": issues, "traffic_rows": traffic}
+                          for k, v in result.items()}, "reconciliation_issues": issues, "traffic_rows": traffic,
+                "report": report, "revision": revision}
     else:
         raise ValueError(f"неизвестная выгрузка: {kind}")
     return {"path": str(f(p))}
@@ -2902,6 +2904,8 @@ def api_uprza(q, body):
     # v0.58: и формат файла импорта — справка вкладки УПРЗА (приёмки Т9–Т11: столбцы нигде не были описаны)
     res = load_uprza_results(q["project"])
     out = dict(res or {"rows": []}, format_help=IMPORT_FORMAT)
+    from pmoos.output.uprza_delivery import previous
+    out["last_export"] = previous(q["project"])
     if res is None:                             # v0.63: файл результатов есть, но не читается — сказать, а не «не импортированы»
         from pmoos.output.uprza_import import results_path
         if results_path(q["project"]).exists():
@@ -2922,6 +2926,9 @@ def api_open(q, body):
         from pmoos.pipeline.section_status import check_open
         check_open(body["project"], body["target"], Path(body["path"]), body["expected_gen"])
     p = Path(body["path"]).resolve()
+    if "expected_uprza" in body:
+        from pmoos.output.uprza_delivery import check_open
+        check_open(body["project"], p, body["expected_uprza"])
     root = data_root().resolve()
     if root not in p.parents and p != root:      # только внутри данных приложения
         raise PermissionError("путь вне каталога данных")
