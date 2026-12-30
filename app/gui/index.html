@@ -9953,6 +9953,9 @@ async function makeAnswerForm(place) {
       <div>Папка в результатах · ${esc(r.folder)}</div>
       <button class="sec" type="button" data-form="docx">Открыть Word</button>
       <button class="sec" type="button" data-form="xlsx">Открыть Excel</button>
+      <div class="msg answerFormPrintHelp">В Excel нажмите номер замечания, чтобы увидеть всю запись.
+        Для печати на A4 выберите лист «Для печати». Он сохраняет текст на момент выгрузки.
+        Правки и фильтры первого листа в нём не отражаются.</div>
       <span class="warn"></span></div>`;
     const buttons=target.querySelectorAll("button[data-form]");
     for(const button of buttons)button.onclick=async()=>{

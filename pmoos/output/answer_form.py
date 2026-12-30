@@ -200,10 +200,26 @@ def _word(path, project, form: Form, values, stats):
     doc.save(path)
 
 
+def _overview_widths(columns):
+    """Место на альбомном A3. Слева номер и замечание, справа ответ и все его источники."""
+    # Ширины Excel задаются в символах. Пропорции миллиметров из Word
+    # здесь обрезали последние строки при достижении предела высоты.
+    # При сумме свыше 201 Excel при выводе в PDF уже увеличивал сам лист.
+    middle = {
+        4: (66,),
+        5: (44, 22),
+        6: (32, 17, 17),
+        7: (30, 13, 13, 12),
+        8: (28, 12, 12, 8, 8),
+    }[columns]
+    space = 201 - 8 - sum(middle)
+    return (8, *middle, (space + 1) // 2, space // 2)
+
+
 def _excel(path, project, form: Form, values, stats):
     from openpyxl import Workbook
     from openpyxl.comments import Comment
-    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.utils import get_column_letter
 
     book = Workbook()
@@ -212,8 +228,11 @@ def _excel(path, project, form: Form, values, stats):
     sheet.freeze_panes = "B2"
     sheet.sheet_view.showGridLines = False
     sheet.sheet_view.zoomScale = 85
-    for j, w in enumerate(_widths(len(form.headers)), 1):
-        sheet.column_dimensions[get_column_letter(j)].width = max(10, round(w * 0.68))
+    # При плотной печати окончание строки ответа не должно читаться
+    # как начало соседней ссылки на документ.
+    divider = Border(left=Side(style="thin", color="A9C3CC"))
+    for j, width in enumerate(_overview_widths(len(form.headers)), 1):
+        sheet.column_dimensions[get_column_letter(j)].width = width
     for n, row in enumerate([form.headers, *values]):
         for j, text in enumerate(row):
             cell = sheet.cell(n + 1, j + 1, text)
@@ -221,17 +240,24 @@ def _excel(path, project, form: Form, values, stats):
             if text.startswith(("=", "+", "-", "@")):
                 cell.quotePrefix = True
             cell.alignment = Alignment(wrap_text=True, vertical="top")
+            if j:
+                cell.border = divider
             cell.font = Font(
-                name="Calibri", size=11, bold=not n or not j, color="FFFFFF" if not n else "173647"
+                name="Calibri", size=11, bold=not n or not j,
+                color="FFFFFF" if not n else "065D76" if not j else "173647",
+                underline="single" if n and not j else None,
             )
             cell.fill = PatternFill(
                 "solid",
                 fgColor="164858" if not n else "EAF3F4" if not j else "F3F7F9" if n % 2 == 0 else "FFFFFF",
             )
     sheet.auto_filter.ref = sheet.dimensions
-    print_layout.prepare_book(book)
+    print_layout.prepare_book(book, answer_form=True)
+    sheet.oddHeader.center.text = "Обзор. Длинные ячейки могут быть видны частично. Полный текст на листе «Для печати»."
     sheet["A1"].comment = Comment(
-        _TITLE + "\n" + _note(project, form, stats), "СтройРАГ", height=154, width=380
+        _TITLE + "\nНажмите номер замечания, чтобы открыть всю запись на листе «Для печати». "
+        "Там сохранён текст на момент выгрузки.\n" + _note(project, form, stats),
+        "СтройРАГ", height=210, width=380
     )
     for ws in book.worksheets:
         ws.oddFooter.center.text = _TITLE

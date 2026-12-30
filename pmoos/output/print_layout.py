@@ -21,9 +21,17 @@ _BREAKS = re.compile(r"\r\n|\r|\n")
 _PRIVATE = re.compile("[\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd]")
 
 
-def _units(word):
+def _units(word, *, printing=False):
     # Для расчёта ширины достаточно оценить долю широких знаков.
-    return len(word) + len(_WIDE.findall(word)) + word.count("\t")*3
+    wide = len(_WIDE.findall(word))
+    size = len(word) + wide + word.count("\t")*3
+    length = len(word.rstrip())
+    if printing and length >= 40:
+        # У шифра без пробелов Excel переносит отдельные символы. Уже
+        # 482 буквы A занимают десять строк вместо девяти. Учитываем
+        # запас по всей длине, не удваивая его для широких символов.
+        size += (max(0, length-wide)*2 + 4)//5
+    return size
 
 
 def _lines(text, width, *, printing=False):
@@ -34,7 +42,7 @@ def _lines(text, width, *, printing=False):
         total += 1
         used = 0
         for word in re.findall(r"\S+[^\S\r\n]*|\s+", line):
-            size = _units(word)
+            size = _units(word, printing=printing)
             if used and used + size > limit:
                 total += 1
                 used = 0
@@ -90,7 +98,7 @@ def _page(sheet, header, total_width):
     sheet.oddFooter.right.text = "Страница &P из &N"
 
 
-def _fit_rows(sheet, header):
+def _fit_rows(sheet, header, *, answer_form=False):
     widths = [sheet.column_dimensions[get_column_letter(c)].width for c in range(1, sheet.max_column+1)]
     long = False
     for n, row in enumerate(sheet.iter_rows(), 1):
@@ -106,7 +114,15 @@ def _fit_rows(sheet, header):
                 alignment = copy(cell.alignment)
                 alignment.wrap_text = True
                 cell.alignment = alignment
-            minimum = max(minimum, _lines(text, width))
+            lines = _lines(text, width)
+            # На обзорном листе формы при высоте 405 пт в Excel помещались
+            # 28 строк Calibri 11 без запаса на нижние элементы букв. Уплотняем
+            # только длинные значения. Снимок на A4 сохраняет шрифт 11.
+            if answer_form and n > header and lines >= 28:
+                font = copy(cell.font)
+                font.size = 10
+                cell.font = font
+            minimum = max(minimum, lines)
         height = minimum * 16 + 7
         if n == header:
             height = max(31, height)
@@ -207,10 +223,10 @@ def _print_copy(source, header):
     sheet.oddFooter.left.text = source.title
 
 
-def prepare_book(book):
+def prepare_book(book, *, answer_form=False):
     """Основная таблица остаётся активной, с теми же значениями и адресами."""
     for sheet in list(book.worksheets):
         header = 2 if sheet.title in {"Контроль", "Ручной разбор"} else 0 if sheet.title == "Пометки" else 1
-        long = _fit_rows(sheet, header)
+        long = _fit_rows(sheet, header, answer_form=answer_form and sheet is book.active)
         if header and sheet.max_row > header and (sheet.title in _TABLES or long):
             _print_copy(sheet, header)
