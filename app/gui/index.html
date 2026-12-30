@@ -97,12 +97,43 @@ dialog#uprViewer[open]{display:flex;flex-direction:column}
 .uprTools{display:flex;align-items:center;gap:8px;padding:13px;flex-wrap:wrap;background:white}
 .uprTools div{flex:1;min-width:min(220px,100%);overflow-wrap:anywhere}
 .uprTools button{margin:0}
+#uprValues[hidden]{display:none}
+@media(max-width:480px){#uprViewer .uprTools button{padding:7px 8px;font-size:13px}#uprViewer .uprTools{gap:5px}}
 .uprScroll{overflow:auto;min-height:0;flex:1;overscroll-behavior:contain}
 .uprSheet{position:relative;margin:0 auto}
 .uprSheet img{width:100%;max-width:none;display:block}
 .uprMark{position:absolute;left:1.7%;right:2%;outline:2px solid #db681d;background:#ffca461f;pointer-events:none}
 @media(max-width:680px){.uprFilters{grid-template-columns:minmax(0,1fr) minmax(0,1.4fr)}.uprFilters label:first-child{grid-column:1/-1}.uprSummary,.uprSources,.uprFound article{padding:8px}.uprTools{padding:10px;font-size:14px}.uprTools div{flex-basis:100%}}
 #uprResults th{top:0}
+#uprTraffic .roadGroup{background:#fff;margin-top:8px;border:1px solid #d5dfe6;border-radius:8px;color:#163f51;scroll-margin:72px 0}
+.roadGroup>summary{cursor:pointer;padding:11px 12px;font-weight:600;background:#f2f7fa;border-radius:8px}
+.roadGroup>div{padding:10px 12px}
+.roadGroup p{margin:8px 0;font-size:14px}
+.roadGroup .msg{color:#465865}
+.roadGroup .roadRefs{display:flex;flex-wrap:wrap;gap:5px}
+.roadRefs button.sec,.roadGo{margin:0;font:inherit;font-weight:600;font-size:13px;padding:7px 8px;white-space:normal;scroll-margin:78px 0 25px;line-height:1.26}
+.roadGo{cursor:pointer;text-align:left;background:none;border:0;color:#095f78;text-decoration:underline;text-underline-offset:3px;padding:2px 0}
+.roadRefs button.sec{background:#f6fafb;border:1px solid #b5cfd7;border-radius:6px;color:#064c60}
+.roadRefs button.sec:hover,.roadRefs button.sec:focus-visible{background:#dceff3}
+.roadGroup td{vertical-align:middle}
+.roadGroup .roadRefs button{font-size:12px}
+.roadGroup td:last-child{width:44%}
+.roadGroup tr{scroll-margin:78px 0 25px}
+.roadGroup .roadNotice{background:#fff3dc;color:#683c0a;padding:8px 10px;border-left:3px solid #c67c15}
+.uprSheet .roadHeading{position:absolute;left:1.7%;right:2%;outline:2px solid #007379;background:#0cc7bf22;pointer-events:none}
+@media(max-width:850px){
+  #uprTraffic{padding:8px}
+  #uprTraffic :is(table,tbody){display:block;width:100%}
+  #uprTraffic thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  #uprTraffic tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border:1px solid #c8dce2;margin:7px 0;padding:5px;gap:4px;background:white;border-radius:6px}
+  #uprTraffic td{border:0;padding:3px 4px;line-height:1.36;width:auto}
+  #uprTraffic td[data-title]::before{display:block;content:attr(data-title);font-size:12px;font-weight:400;color:#4e5960}
+  #uprTraffic .roadGroup>div{padding:6px}
+  #uprTraffic .roadGroup td:first-child,#uprTraffic td:last-child{grid-column:1/-1}
+  #uprTraffic .roadGroup td:first-child{font-weight:600}
+  #uprTraffic .roadRefs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .roadRefs button.sec{min-height:38px;overflow-wrap:anywhere;padding:6px 3px}
+}
 #sourceLookup .pkInfo{color:#145c63;margin:4px 0}
 .nowrap{white-space:nowrap}
 tr:hover td{background:#f7fafd}
@@ -10124,31 +10155,45 @@ function uprTraffic(lines,groups){
   const vehicles=["Легковые","Легковые дизельные","Грузовые карбюраторные до 3 т","Грузовые карбюраторные от 3 т",
     "Автобусы карбюраторные","Грузовые дизельные","Автобусы дизельные","Грузовые газобаллонные"];
   const notices=lines.filter(x=>x.startsWith("Сверка не выполнена."));
-  const summary=rows.map(g=>`<tr>
-    <td>${esc(g.volume)} · №${esc(g.source)}</td>
-    <td>${esc(g.page)}</td><td${diff(g.pk,g.book_pk)}>${esc(g.pk)} / ${esc(g.book_pk)}</td>
-    <td${diff(g.year,g.period)}>${esc(g.year)}</td>
-    <td${diff(g.year,g.period)}>${esc(g.period)}</td>
-    <td>${esc(g.parameter_page)}</td><td>${esc(g.same_codes)} из ${esc(g.matches)}</td>
+  function button(g,i,ref,name) {
+    const loc=g.links?.[ref];
+    if(!g.sha||!loc?.pdf)return "";
+    return `<button class="sec" type="button" data-part="traffic" data-idx="${i}" data-ref="${ref}">${name} · PDF ${esc(loc.pdf)}</button>`;
+  }
+  const summary=rows.map((g,i)=>`<tr>
+    <td><button type="button" class="roadGo" data-road-go="${i}" aria-controls="roadDetails${i}">Том ${esc(g.volume)} · №${esc(g.source)}</button></td>
+    <td data-title="3.2 · PDF">${esc(g.page)}</td><td data-title="ПК в 3.2 / титул"${diff(g.pk,g.book_pk)}>${esc(g.pk)} / ${esc(g.book_pk)}</td>
+    <td data-title="Год в 3.2"${diff(g.year,g.period)}>${esc(g.year)}</td>
+    <td data-title="Год по числам"${diff(g.year,g.period)}>${esc(g.period)}</td>
+    <td data-title="4.3 · PDF">${esc(g.parameter_page)}</td><td data-title="Совпали коды">${esc(g.same_codes)} из ${esc(g.matches)}</td>
     <td>${g.notes.map(esc).join("<br>")||"Различий в проверенных графах нет"}</td></tr>`).join("");
-  const values=rows.map(g=>`<details style="margin-top:7px">
+  const values=rows.map((g,i)=>`<details id="roadDetails${i}" class="roadGroup">
     <summary>Том ${esc(g.volume)} · PDF ${esc(g.page)} · ${esc(g.year)} г. в 3.2 · числа из отчёта за ${esc(g.period)} г.</summary>
+    <div>
+    ${g.notes?.length?`<div class="roadNotice">${g.notes.map(esc).join("<br>")}</div>`:""}
+    <p>ИЗА ${esc(g.source)} · комплекс в расчёте ${esc(g.pk)} · на титуле ${esc(g.book_pk)}</p>
+    ${g.sha&&g.links?`<div class="roadRefs">${button(g,i,"sheet","Расчёт 3.2")}${button(g,i,"cover","Титул")}${button(g,i,"cover2","Титул")}
+      ${button(g,i,"title","Заголовок · лето")}${button(g,i,"parameter","Параметры")}${button(g,i,"annual","Заголовок · год")}</div>`:
+      '<p class="msg">В этой выгрузке нет прямых ссылок. Сверьте страницы по оригиналу. Сохраните ручные правки перед повторной выгрузкой.</p>'}
     <p>${esc(g.file)} · ${esc(g.stamp)} · ${esc(g.city)} ${esc(g.year)} · длина перегона ${num(g.length)} м</p>
     <p>3.2 — ${esc(g.road)}. 4.3 — предприятие №${esc(g.company_number)} «${esc(g.company)}», ${esc(g.region)}, ${esc(g.district)}.</p>
     <p>Движение вправо / влево по расчётному листу. ${g.flow.map((a,i)=>`${vehicles[i]} — ${esc(a[0])} / ${esc(a[1])}`).join(" · ")}</p>
     <p>ВИД ${esc(g.view)} · ВР ${esc(g.variant)} · отметка учёта «${esc(g.sign)}» · площадка/цех ${esc(g.site)}/${esc(g.shop)}.
     Заголовки отчётов на PDF ${esc(g.title_page)} и ${esc(g.annual_title)}.</p>
-    <div style="overflow:auto"><table style="min-width:685px;font-variant-numeric:tabular-nums">
-      <thead><tr><th>Вещество в 3.2</th><th>Код 3.2</th><th>Код 4.3</th><th>г/с</th><th>т/г</th><th>Лето · PDF</th><th>Среднегодовой · PDF</th></tr></thead>
-      <tbody>${g.rows.map(v=>`<tr><td>${esc(v.substance)}</td><td${diff(v.code,v.report_code)}>${esc(v.code)}</td>
-        <td${diff(v.code,v.report_code)}>${esc(v.report_code)}</td><td>${num(v.rate)}</td><td>${num(v.mass)}</td>
-        <td>${esc(v.summer_page)}</td><td>${esc(v.annual_page)}</td></tr>`).join("")}</tbody>
+    ${g.links?'<p class="msg">Откройте PDF для сверки с индексом. На летнем листе проверьте г/с, в среднегодовом отчёте — г/с и т/год в строке ИЗА. Подсветка помогает найти строку, когда её удалось определить.</p>':""}
+    <div><table style="font-variant-numeric:tabular-nums">
+      <thead><tr><th>Вещество в 3.2</th><th>Код 3.2</th><th>Код 4.3</th><th>г/с</th><th>т/год</th><th>Страницы оригинала</th></tr></thead>
+      <tbody>${g.rows.map((v,j)=>`<tr><td>${esc(v.substance)}</td><td data-title="Код 3.2"${diff(v.code,v.report_code)}>${esc(v.code)}</td>
+        <td data-title="Код 4.3"${diff(v.code,v.report_code)}>${esc(v.report_code)}</td><td data-title="г/с">${num(v.rate)}</td><td data-title="т/год">${num(v.mass)}</td>
+        <td><div class="roadRefs">${button(g,i,"sheet:"+j,"Расчёт")}${button(g,i,"parameter:"+j,"Параметры")}
+          ${button(g,i,"summer:"+j,"Лето")||"Лето · PDF "+esc(v.summer_page)}
+          ${button(g,i,"annual:"+j,"Среднегодовой")||"Среднегодовой · PDF "+esc(v.annual_page)}</div></td></tr>`).join("")}</tbody>
     </table></div>
     <p>В таблице показаны совпавшие значения. ${Object.entries(g.alternatives).map(([year,n])=>
-      `С отчётом за ${esc(year)} год совпало ${esc(n)} из ${esc(g.matches)} пар.`).join(" ")}</p></details>`).join("");
+      `С отчётом за ${esc(year)} год совпало ${esc(n)} из ${esc(g.matches)} пар.`).join(" ")}</p></div></details>`).join("");
   return `<section class="nextAction" id="uprTraffic" style="overflow-wrap:anywhere;white-space:normal">
     <b>Расчёты 3.2 и отчёты эксплуатации 4.3</b><p>${esc(lines[0])}</p>
-    ${rows.length?`<p>${esc(lines[1])}</p><div style="overflow:auto"><table style="min-width:725px">
+    ${rows.length?`<p>${esc(lines[1])}</p><p>Выберите том в первой колонке, чтобы сверить подписи и вещества.</p><div><table>
       <thead><tr><th>Том · ИЗА</th><th>3.2 · PDF</th><th>ПК в 3.2 / титул</th><th>Год в 3.2</th><th>Год по числам</th>
       <th>4.3 · PDF</th><th>Совпали коды</th><th>Что проверить</th></tr></thead><tbody>${summary}</tbody></table></div>`:""}
     ${notices.length?`<p class="warn">Не проверено томов — ${notices.length}. См. подробности задания.</p>`:""}
@@ -10158,6 +10203,13 @@ function uprTraffic(lines,groups){
 function returnUprFocus(origin) {
   if(!origin.isConnected || !origin.getClientRects().length)return;
   origin.focus({preventScroll:true});
+  if(origin.dataset.part==="traffic"){
+    const card=origin.closest("tr")||origin, bounds=card.getBoundingClientRect();
+    const top=(document.querySelector("nav")?.getBoundingClientRect().bottom||0)+5;
+    if(bounds.top<top||bounds.bottom>innerHeight-5)
+      (bounds.height<innerHeight-top-10?card:origin).scrollIntoView({block:"center"});
+    return;
+  }
   const list=origin.closest(".uprFound"), card=origin.closest("article");
   if(!list||!card)return;
   const pos=e=>e.getBoundingClientRect();
@@ -10173,14 +10225,24 @@ function returnUprFocus(origin) {
 
 async function showUprPage(project,revision,index,part,row,origin,position) {
   if($("uprViewer") || !origin.isConnected || project!==P)return;
-  const item=part==="description"?row.descriptions[position]:row;
-  const number=part==="description"?item.pdf:row[part];
+  const road=part==="traffic", ref=road?origin.dataset.ref:undefined;
+  const item=road?row.links?.[ref]:part==="description"?row.descriptions[position]:row;
+  if(!item)return;
+  const number=road||part==="description"?item.pdf:row[part];
   const dlg=document.createElement("dialog");
   dlg.id="uprViewer";dlg.setAttribute("aria-labelledby","uprViewerTitle");
   const caption={hd:"Вид расчёта",pdf:"Параметры",site_pdf:"Площадка и цех",legend_pdf:"Легенда",mention:"Упоминание",description:"Описание"};
-  dlg.innerHTML=`<div class="uprTools"><div><b id="uprViewerTitle">ИЗА ${esc(row.iza)} · ${esc(caption[part])} · PDF ${esc(number)}</b>
-    <div>${esc(row.file)}${row.period?" · "+esc(row.period):""}</div></div>
+  let context=row.period||"";
+  if(road){
+    const [section,j]=ref.split(":"), v=row.rows[j];
+    caption.traffic={cover:"Титул",cover2:"Титул",sheet:"Расчёт 3.2",title:"Заголовок · лето",parameter:"Параметры",summer:"Лето",annual:"Среднегодовой"}[section];
+    context=section==="sheet"?"Подпись "+row.year:section.startsWith("cover")?"Том "+row.volume:"Отчёт "+row.period;
+    if(v)context+=" · "+v.substance+" · "+(section==="sheet"?v.code:v.report_code);
+  }
+  dlg.innerHTML=`<div class="uprTools"><div><b id="uprViewerTitle">ИЗА ${esc(road?row.source:row.iza)} · ${esc(caption[part])} · PDF ${esc(number)}</b>
+    <div>${esc(row.file)}${context?" · "+esc(context):""}</div></div>
     <button id="uprZoom" type="button" class="sec" disabled>Увеличить</button>
+    <button id="uprValues" type="button" class="sec" hidden>К числам</button>
     <button id="uprClose" type="button" class="act" autofocus>Закрыть</button></div>
     <div class="uprScroll" tabindex="0"><p class="msg" role="status">Проверяю редакцию и открываю страницу…</p></div>`;
   const scroll=dlg.querySelector(".uprScroll"), zoom=dlg.querySelector("#uprZoom");
@@ -10190,7 +10252,7 @@ async function showUprPage(project,revision,index,part,row,origin,position) {
   document.body.appendChild(dlg);dlg.showModal();
   const current=()=>dlg.open&&origin.isConnected&&project===P;
   try {
-    const data=await api("uprza_page",{project,revision,index,part,position});
+    const data=await api("uprza_page",{project,revision,index,part,position,ref});
     if(!current()){close();return;}
     if(data.file!==row.file || data.sha256!==row.sha || data.page!==number ||
        !String(data.image||"").startsWith("data:image/png;base64,"))
@@ -10200,22 +10262,37 @@ async function showUprPage(project,revision,index,part,row,origin,position) {
     await image.decode();
     if(!current()){close();return;}
     sheet.appendChild(image);
-    const marked=(part==="pdf"||part==="description") && item.top>0 && item.bottom>item.top && item.bottom<=1;
+    const marked=(road||part==="pdf"||part==="description") && item.top>0 && item.bottom>item.top && item.bottom<=1;
+    const heading=marked&&road&&item.heading_top>0&&item.heading_top<item.heading_bottom&&item.heading_bottom<item.top;
     if(marked){
+      if(heading){
+        const head=document.createElement("div");head.className="roadHeading";
+        head.style.top=(100*item.heading_top)+"%";head.style.height=(100*(item.heading_bottom-item.heading_top))+"%";
+        sheet.appendChild(head);
+      }
       const mark=document.createElement("div");mark.className="uprMark";
       mark.style.top=(100*item.top)+"%";mark.style.height=(100*(item.bottom-item.top))+"%";
       sheet.appendChild(mark);
     }
     scroll.replaceChildren(sheet);
-    let enlarged=false;
+    const values=dlg.querySelector("#uprValues");
+    const canJump=road&&marked&&item.value_left>0&&item.value_left<item.value_right&&item.value_right<=1;
+    let enlarged=false,amounts=false;
     const size=()=>{
-      sheet.style.width=enlarged?Math.max(1250,scroll.clientWidth*1.65)+"px":"100%";
+      values.hidden=!(canJump&&enlarged);
+      values.textContent=amounts?(heading?"К ИЗА":"К коду"):"К числам";
+      let width=Math.max(1250,scroll.clientWidth*1.65);
+      if(amounts)width=Math.min(width,(scroll.clientWidth-25)/(item.value_right-item.value_left));
+      sheet.style.width=enlarged?width+"px":"100%";
       zoom.textContent=enlarged?"По ширине":"Увеличить";
-      scroll.scrollLeft=enlarged && part==="description" && item.number_x>0 && item.number_x<1
+      scroll.scrollLeft=enlarged && (part==="description"||road) && item.number_x>0 && item.number_x<1
         ? item.number_x*image.offsetWidth-scroll.clientWidth*.3 : 0;
-      scroll.scrollTop=marked ? (item.top+item.bottom)/2*image.offsetHeight-scroll.clientHeight*.46 : 0;
+      if(amounts)scroll.scrollLeft=(item.value_left+item.value_right)*image.offsetWidth/2-scroll.clientWidth/2;
+      const top=heading&&(item.bottom-item.heading_top)*image.offsetHeight<scroll.clientHeight-20?item.heading_top:item.top;
+      scroll.scrollTop=marked ? (top+item.bottom)/2*image.offsetHeight-scroll.clientHeight*.46 : 0;
     };
-    zoom.disabled=false;zoom.onclick=()=>{enlarged=!enlarged;size();};size();
+    values.onclick=()=>{amounts=!amounts;size();};
+    zoom.disabled=false;zoom.onclick=()=>{enlarged=!enlarged;amounts=false;size();};size();
   } catch(e) {
     if(!current()){close();return;}
     const error=document.createElement("p");error.className="warn";error.setAttribute("role","alert");
@@ -10341,6 +10418,19 @@ function showUprFiles(m,r,project) {
   m.querySelectorAll("[data-upr-open]").forEach(b=>b.onclick=()=>open(files[Number(b.dataset.uprOpen)][1]));
   m.querySelector("[data-upr-folder]").onclick=()=>open(paths.zadanie,true);
   if(report.participation?.length)uprSources(m,r,project);
+  const traffic=m.querySelector("#uprTraffic");
+  if(traffic)traffic.onclick=e=>{
+    const jump=e.target.closest("[data-road-go]");
+    if(jump){
+      const details=traffic.querySelector("#roadDetails"+Number(jump.dataset.roadGo));
+      details.open=true;details.querySelector("summary").focus({preventScroll:true});
+      details.scrollIntoView({block:"start"});return;
+    }
+    const b=e.target.closest("[data-part=traffic]");
+    if(!b||!traffic.contains(b))return;
+    const i=Number(b.dataset.idx), g=r.traffic_rows[i];
+    if(g)showUprPage(project,r.revision,i,"traffic",g,b);
+  };
   return open;
 }
 async function doExport2() {

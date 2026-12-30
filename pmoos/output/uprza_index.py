@@ -158,6 +158,8 @@ def read(project, cfg, target, requested, parse):
         details["confirmed_pdf"] = _verify_pdf(root, details.get("rows", ()), originals)
         from .uprza_participation import participation
         details["participation"] = participation(root, originals, details.get("iza", ()))
+        from . import uprza_road_pages
+        uprza_road_pages.bind(root, originals, details.get("traffic"))
         _check(docs._root(project) == root and stamp == _stamp(root) and all(
             docs._hash(docs._upload(root, name)) == sha for name, sha in originals.items()),
             "Документы изменились во время чтения. Сверьте редакции и повторите выгрузку.")

@@ -78,6 +78,24 @@ def _input(root):
     return [docs._hash(root/n) for n in ("index_state.json", "versions.json", docs._SIGS, "answers.json")]
 
 
+def _traffic_digest(groups):
+    """Локальная проверка целостности, в том числе после восстановления из копии."""
+    data = json.dumps(groups, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
+    return hashlib.sha256(data.encode("utf8")).hexdigest()
+
+
+def _check_traffic(record):
+    groups = record["traffic"]
+    if not isinstance(groups, list) or not all(isinstance(g, dict) for g in groups):
+        raise ValueError(_CHANGED)
+    if "traffic_digest" in record:
+        if record["traffic_digest"] != _traffic_digest(groups):
+            raise ValueError(_CHANGED)
+    elif any("links" in g or "sha" in g for g in groups):
+        # У прежних выгрузок без контрольной суммы нет кнопок просмотра расчёта.
+        raise ValueError(_CHANGED)
+
+
 def save(project, result):
     from .docx_writer import _atomic_save
     path, out = _paths(project)
@@ -91,6 +109,7 @@ def save(project, result):
                 report=result["report"], entries=entries, original=_input(path.parent),
                 messages={k:result[k] for k in ("left","busy","transfer","reconciliation","traffic")},
                 issues=result["reconciliation_issues"], traffic=result["traffic_rows"])
+    view["traffic_digest"] = _traffic_digest(view["traffic"])
     raw = json.dumps(view, ensure_ascii=False, allow_nan=False)
     _atomic_save(path, lambda p:p.write_text(raw, "utf8"))
     return hashlib.sha256(raw.encode("utf8")).hexdigest()
@@ -106,6 +125,7 @@ def previous(project):
             raise ValueError
         raw = path.read_bytes()
         record = json.loads(raw)
+        _check_traffic(record)
         if record["project"] != project or record["original"] != _input(path.parent):
             raise ValueError
         paths = {k:v for k,v in record["messages"].items()

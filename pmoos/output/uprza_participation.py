@@ -546,7 +546,7 @@ def read_page(request):
         or not revision
         or type(index) is not int
         or index < 0
-        or part not in ("pdf", "hd", "site_pdf", "legend_pdf", "mention", "description")
+        or part not in ("pdf", "hd", "site_pdf", "legend_pdf", "mention", "description", "traffic")
     ):
         raise ValueError("Выберите строку в последней выгрузке УПРЗА.")
 
@@ -554,13 +554,17 @@ def read_page(request):
         saved = uprza_delivery.previous(project)
         if not saved or saved.get("revision") != revision:
             raise ValueError("Выгрузка изменилась. Откройте вкладку УПРЗА заново.")
-        items = saved["report"].get("participation", [])
+        items = saved.get("traffic_rows", []) if part == "traffic" else saved["report"].get("participation", [])
         if index >= len(items):
             raise ValueError("Источник не найден в этой выгрузке.")
         return items[index]
 
     row = entry()
     number = row.get(part)
+    if part == "traffic":
+        from . import uprza_road_pages
+
+        number = uprza_road_pages.resolve(row, request.get("ref"))
     if part == "description":
         position = request.get("position")
         descriptions = row.get("descriptions") or []

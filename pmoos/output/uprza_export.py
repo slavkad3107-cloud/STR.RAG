@@ -686,6 +686,47 @@ def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[
         return result
 
 
+def _export_catalog():
+    """Малого резервного списка недостаточно для разбора строк с кодами ЗВ."""
+    import yaml
+    from .. import entities
+    from . import uprza_emissions
+    from .uprza_index import ExportSourceError
+
+    entries = []
+    for bundled, root in ((True, entities._PKG_DATA), (False, entities._USER_DATA)):
+        file = root / "pollutants.yaml"
+        try:
+            if not bundled and not file.exists():
+                continue
+            data = yaml.safe_load(file.read_text(encoding="utf-8"))
+            if not bundled and data is None:
+                continue
+            items = data.get("pollutants") if isinstance(data, dict) else None
+            if not isinstance(items, list) or (bundled and not items):
+                raise ValueError
+            for entry in items:
+                if (not isinstance(entry, dict) or not isinstance(entry.get("name"), str)
+                        or not entry["name"].strip() or not isinstance(entry.get("aliases", []), list)
+                        or any(not isinstance(a, str) or not a.strip() for a in entry.get("aliases", []))
+                        or (bundled and not re.fullmatch(r"[0-9]{4}", str(entry.get("code", ""))))):
+                    raise ValueError
+            entries.extend(items)
+        except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
+            action = ("Распакуйте программу целиком из проверенного ZIP и перезапустите её."
+                      if bundled else "Проверьте дополнения в папке entities своего профиля.")
+            label = "встроенный" if bundled else "пользовательский"
+            raise ExportSourceError(
+                f"Не удалось прочитать {label} справочник веществ pollutants.yaml. "
+                f"Выгрузка остановлена до записи файлов. {action}"
+            ) from exc
+    codes = {str(item["code"]).strip() for item in entries if item.get("code")}
+    if entries != entities.pollutants() or codes != uprza_emissions._known_codes():
+        raise ExportSourceError("Справочник веществ изменился. Перезапустите программу и повторите выгрузку. "
+                                "Прежние файлы сохранены.")
+    return entries
+
+
 def _build(project: str, out_dir: Path | str | None) -> dict[str, Any]:
     """Сформировать выгрузку для УПРЗА. Возвращает словарь путей (первый ключ — 'istochniki', его
     открывает GUI) + 'backups' (бэкапы этой выгрузки: «_архив_выгрузок/…»), 'busy', 'stale' (устаревшие
@@ -693,6 +734,7 @@ def _build(project: str, out_dir: Path | str | None) -> dict[str, Any]:
 
     out_dir — папка выгрузки (по умолчанию out/ проекта). Файл занят (открыт в Excel) — выгрузка
     НЕ падает: пишется «имя (2).csv», в результате 'busy' — какие файлы были заняты."""
+    catalog = _export_catalog()
     rows, extra = collect_emissions(project)
     ai_rows = list(rows)
     # v0.55: настоящие г/с и т/год — из таблиц выбросов томов ООС в базе
@@ -751,6 +793,8 @@ def _build(project: str, out_dir: Path | str | None) -> dict[str, Any]:
             r["status"] = ("формат кода верен" if cs == "ok" else cs) + "; значения не найдены — внесите по тому"
     from .uprza_delivery import describe
     extra["report"] = describe(info, extra.get("groups", {}), len(rows))
+    if catalog != _export_catalog():
+        raise ExportSourceError("Справочник веществ изменился. Повторите выгрузку. Прежние файлы сохранены.")
     out = Path(out_dir) if out_dir else project_paths(project)["out"]
     if not irows and any(out.glob("uprza_vybrosy_том-*.csv")):
         raise ExportSourceError("Не нашлись таблицы выбросов. Прежняя выгрузка по томам сохранена. "
