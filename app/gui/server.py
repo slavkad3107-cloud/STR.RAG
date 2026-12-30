@@ -899,6 +899,7 @@ def api_answer_input(q, body):
 def api_answers(q, body):
     from pmoos.output.answer_topic import findings as topic_checks
     from pmoos.output.text_signs import findings as text_checks
+    from pmoos.output import quote_location
     from pmoos.pipeline.calc_text import display as calc_display
     from pmoos.pipeline.table_location import other_struct, reason as table_reason
     from pmoos.pipeline.input_recovery import overview
@@ -929,6 +930,7 @@ def api_answers(q, body):
     # v0.59c (ревизия R, apply): тексты томов для заглушек карточки — один раз на запрос и только если есть ответы без
     # списка перепроверки (у перепроверенных сущности берутся из unsupported_entities_shall)
     texts = _card_texts(q["project"]) if any("unsupported_entities_shall" not in a for a in answers) else None
+    check_page = quote_location.reviewer(q["project"], texts or {})
     citations = None
     if q.get("citations") == "1":
         from pmoos.output.source_review import citation_report
@@ -952,6 +954,9 @@ def api_answers(q, body):
         # block1_answers.ready_state); карточка показывает причину вместо устаревшего «ИИ написал «внесено»…»
         not_ready, why = review.incomplete, review.reason
         changes = change_issues(a)
+        quote_problem = quote_location.reason(a, review=check_page)
+        if quote_problem and quote_problem not in changes:
+            changes.append(quote_problem)
         task = response_reason(a)
         out.append({k: a.get(k, "") for k in (
             "number", "remark", "answer", "status", "category", "oos_volume",
@@ -970,7 +975,9 @@ def api_answers(q, body):
                "source_selection_failed": bool(a.get("source_selection_issues")),
                "sources_unverified": unverified,
                "source_warning": review.warning or bool(absent),
-               "was_verified": bool(a.get("was_verified")),
+               "was_verified": bool(a.get("was_verified")) and not quote_problem,
+               "quote_problem": quote_problem,
+               "top_quote_problem": quote_location.conflict(a) if a.get("volume_edits") else quote_problem,
                "staff_request": staff_request(a),
                "diesel_request": diesel_request(a),
                "fee_request": fee_request(a),
@@ -987,7 +994,11 @@ def api_answers(q, body):
                "review_volumes": list(a.get("review_volumes") or []),
                "destination_history": destination_summary(a),
                "destination_selected": bool(a.get("destination_choice")),
-               "volume_edits": a.get("volume_edits") or {},
+               "volume_edits": {
+                   t: dict(ed, was_verified=False, quote_problem=msg)
+                   if isinstance(ed, dict) and (msg := quote_location.conflict(
+                       dict(ed, edit_location=ed.get("edit_location") or a.get("edit_location")))) else ed
+                   for t, ed in (a.get("volume_edits") or {}).items()},
                "unsupported_requisites": a.get("unsupported_requisites") or [],
                "location_mismatch": bool(a.get("location_mismatch")),
                # v0.58: пункт/таблица/приложение «где править» вне адреса замечания — с причиной
@@ -1813,19 +1824,20 @@ def api_source_review(q, body):
             return _inspect_answer_source(body)
         except FileNotFoundError as exc:
             raise ValueError("Объект или источник больше недоступен. Откройте список объектов заново.") from exc
-    if action not in ("inspect", "apply", "inspect_found", "add_found", "lookup", "books",
+    if action not in ("inspect", "apply", "inspect_found", "add_found", "lookup", "books", "quote_location",
                       "check_set", "exclude", "restore"):
         raise ValueError("Неизвестное действие с источником.")
     with _ANSWERS_LOCK:
         _, answer = _citation_card(body)
     project = body["project"]
     ordinal = body.get("ordinal")
-    if action == "books":
-        from pmoos.output import source_books
+    if action in ("books", "quote_location"):
+        from pmoos.output import quote_location, source_books
         if answers_running(project) or is_running(project):
             raise ValueError("Дождитесь завершения индексации и подготовки ответов.")
         with _single("source_lookup", project, "Идёт поиск в документах проекта. Дождитесь окончания."):
-            result = source_books.catalog(body, answer)
+            result = (source_books.catalog(body, answer) if action == "books"
+                      else quote_location.inspect(body, answer))
         with _ANSWERS_LOCK:
             _citation_card(body)
         return result
@@ -2193,6 +2205,8 @@ def api_decide(q, body):
             candidates = [a for a in data.get("answers", []) if str(a.get("number", "")) in wanted
                           and a.get("status", "proposed") == "proposed"]
             blocked = current_source_problems(project, candidates)
+        from pmoos.output import quote_location
+        check_page = quote_location.reviewer(project)
         for n in dict.fromkeys(str(x).strip() for x in requested):
             try:
                 raw = answer_by_number(data, n)
@@ -2225,7 +2239,9 @@ def api_decide(q, body):
             if st == "accepted" and status == "proposed" and not str(a.get("answer") or "").strip():
                 skipped.append(n)
                 continue
-            reason = pending_reason(a) if st == "accepted" and not (bulk and status != "proposed") else ""
+            reason = ""
+            if st == "accepted" and not (bulk and status != "proposed"):
+                reason = pending_reason(a) or quote_location.reason(a, review=check_page)
             if reason:
                 if bulk:
                     kept.append(n)

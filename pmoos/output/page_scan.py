@@ -1,13 +1,16 @@
 """Быстрый просмотр исходного листа без выбора другой редакции или одноимённого файла."""
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 
 from . import issue_sources as sources, source_page as page
 
 
 _STALE = "Источник карточки не совпадает с текущей редакцией. Сверьте документ и обновите ответ."
 _CHANGED = "Файл, индекс или редакция изменились при открытии листа. Проверьте источник заново."
+_NOT_INDEXED = "Содержимое файла изменилось после индексации. Обновите базу и переспросите замечание."
 
 
 def _metadata(root, name, stamp):
@@ -80,6 +83,22 @@ def _check_text_signature(project, root, index, info, name, refs, before):
         raise ValueError(_STALE)
 
 
+def _pdf(root, rel, stamp, digest, number):
+    page.check_size(stamp[2])
+    with page._PDF_LOCK:
+        try:
+            data = page._read(root, rel, stamp)
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError(_NOT_INDEXED)
+            if not data.startswith(b"%PDF-"):
+                raise ValueError("В выбранном файле не найден заголовок PDF.")
+            _, png = page._render(data, number, binary=True)
+            page._unchanged(root, rel, stamp, digest)
+        except OSError as exc:
+            raise ValueError(_CHANGED) from exc
+    return png
+
+
 def render(project, name, loc, answer):
     from ..data import registry
     from ..index.indexer import _file_sha256
@@ -111,19 +130,26 @@ def render(project, name, loc, answer):
     digest = sources._sha(info.get("raw_sha"))
     if not digest:
         raise ValueError("В индексе нет контрольной суммы оригинала. Обновите индекс и сверьте лист.")
+    pdf = name.lower().endswith(".pdf")
+    number = _page(loc or "") if pdf else None
     for ref in refs:
         if (ref.get("source_conflict") or ref.get("error")
                 or ref.get("status") in ("error", "deleted", "skipped", "empty")
                 or any(ref.get(k) and sources._sha(ref[k]) != digest for k in ("raw_sha", "sha256"))
                 or ref.get("version") and ref["version"] != info.get("version")
                 or ref.get("section") and info.get("section") and ref["section"] != info["section"]
-                or name.lower().endswith(".pdf") and ref.get("page_number") is not None
-                and str(_page(loc)) != str(ref["page_number"])):
+                or pdf and ref.get("page_number") is not None and str(number) != str(ref["page_number"])):
             raise ValueError(_STALE)
-    if _file_sha256(root / rel) != digest:
-        raise ValueError("Содержимое файла изменилось после индексации. Обновите базу и переспросите замечание.")
     _check_text_signature(project, root, index, info, name, refs, before)
-    png = registry.render_source_page(project, name, loc)
+    if pdf:
+        # У старых источников перед «стр.» могло стоять название раздела.
+        if not number and (found := re.search(r"\bстр\.\s*(\d{1,7})\b", loc or "")):
+            number = int(found[1])
+        png = _pdf(root, rel, before[rel], digest, number) if number else None
+    else:
+        if _file_sha256(root / rel) != digest:
+            raise ValueError(_NOT_INDEXED)
+        png = registry.render_source_page(project, name, loc)
     if any(page._inspect(root, p) != before[p] for p in watched):
         raise ValueError(_CHANGED)
     if not png:

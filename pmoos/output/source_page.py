@@ -180,7 +180,8 @@ def _indexed(project, name, digest):
     return root, generation
 
 
-def _render(data, number, *, details=None):
+def _render(data, number, *, details=None, binary=False):
+    """Один растр для просмотра PDF и быстрого листа. Обе точки входа держат _PDF_LOCK."""
     try:
         import pypdfium2 as pdfium
     except (ImportError, OSError) as exc:
@@ -200,7 +201,10 @@ def _render(data, number, *, details=None):
                         if details is not None:
                             from .pdf_signs import for_display
                             details.update(for_display(page, image))
-                        return pages, "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+                        png = buf.getvalue()
+                        if binary:
+                            return pages, png
+                        return pages, "data:image/png;base64," + base64.b64encode(png).decode("ascii")
     except Exception as exc:
         raise ValueError("Не удалось показать страницу. Проверьте целостность PDF, размер листа и защиту паролем.") from exc
     raise ValueError(f"Укажите номер страницы PDF от 1 до {pages}.")

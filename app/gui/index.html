@@ -162,6 +162,9 @@ body:not(:has(#tab3.on)) #toast[data-answer-bound]{display:none}
 #topicReview .topicQuote{font-weight:600;color:#754616}
 @media(max-width:850px){.steps{grid-template-columns:1fr}.split{flex-direction:column}.split .l,.split .r{width:100%;min-width:0}header #modeTag{margin-left:0}main{padding:8px}}
 .reviewSheet{width:min(1350px,96vw);max-height:92vh;padding:0 20px 20px;border:0;border-radius:12px;color:#183748}
+.reviewSheet .sheetBody{overflow:auto;max-height:68vh;margin:8px 0}
+#quoteLocation{margin:8px 0;padding:8px 10px;border-left:3px solid #197176;background:#f1f8f8;white-space:normal;overflow-wrap:anywhere}
+#quoteLocation button{white-space:normal;max-width:100%}
 .reviewSheet::backdrop{background:#102e41aa}
 .reviewSheet.versionReview{width:min(910px,96vw);padding-bottom:0}
 .versionReview .editionHead,.versionReview .editionFoot{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;position:sticky;z-index:1;background:#fff;flex-wrap:wrap}
@@ -2722,7 +2725,7 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
         `<b>Цитаты с подтверждённым текстом и местом — ${d.citations.matched} из ${d.citations.total}.</b>
         ${d.citations.affected?`Требуют сверки — ${d.citations.affected} из ${d.answers.length} карточек.
           <button class="sec" onclick="if(answerCanLeave()){$('ansQuery').value='';$('ansFilter').value='sources';filterAnswers()}">Показать замечания к источникам</button>`:""}
-        <div class="msg">Проверены выбранные ссылки в неотклонённых ответах. Смысл ответа и расчёты проверьте отдельно.</div>`}
+        <div class="msg">Проверены выбранные ссылки в неотклонённых ответах. Поле «Было», смысл ответа и расчёты проверьте отдельно.</div>`}
     </div>`:""}
     ${withoutBasis.length && (d.citations || withoutBasis.some(a=>(a.answer||"").trim())) ? `<div class="nextAction">
       <b>Не выбраны источники — ${withoutBasis.length} из ${d.answers.length}.</b>
@@ -2754,6 +2757,7 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
       <option value="withoutBasis">Без выбранных источников (${withoutBasis.length})</option>
       <option value="sources">Сверить источники (${d.answers.filter(a=>a.source_issues?.length&&a.status!=="rejected").length})</option>
       <option value="changes">Сверить ответ с правкой (${d.answers.filter(a=>a.change_issues?.length&&a.status!=="rejected").length})</option>
+      <option value="quote">Расхождение в «Было» (${d.answers.filter(a=>a.quote_problem&&a.status!=="rejected").length})</option>
       <option value="signs">Сверить знаки в тексте (${d.answers.filter(a=>a.text_checks?.length&&a.status!=="rejected").length})</option>
       <option value="topic">Сверить тему ответа (${d.answers.filter(a=>a.topic_checks?.length&&a.status!=="rejected").length})</option>
       <option value="held">Согласованы с пометками</option><option value="new">Ожидают решения</option>
@@ -2813,13 +2817,14 @@ function filterAnswers(){
       pending:a.pending_reason&&a.status!=="rejected",
       preview:!!previewCheck(a),
       changes:a.change_issues?.length&&a.status!=="rejected",
+      quote:a.quote_problem&&a.status!=="rejected",
       signs:a.text_checks?.length&&a.status!=="rejected",
       topic:a.topic_checks?.length&&a.status!=="rejected",
       volumeProblem:!!a.volume_problem&&a.status!=="rejected",
       withoutBasis:a.basis_missing&&a.status!=="rejected",
       sources:a.source_issues?.length&&a.status!=="rejected",
       empty:a.needs_ai||!(a.answer||"").trim(),edits:a.edit_shall||Object.keys(a.volume_edits||{}).length};
-    const show=!!cond[f] && matches(a,a.remark,a.answer,a.missing_data,a.pending_reason,
+    const show=!!cond[f] && matches(a,a.remark,a.answer,a.missing_data,a.pending_reason,a.edit_was,a.quote_problem,
       ...(a.text_checks||[]).map(h=>textSignField(a,h)||""),
       ...(a.source_issues||[]),...(a.change_issues||[]),...(a.topic_checks||[]).map(h=>h.quote+" "+h.message));
     $("ansRow"+i).hidden=!show;
@@ -2838,7 +2843,7 @@ function filterAnswers(){
 }
 function flagged(a) { return (a.review_flags || []).length > 0 && a.status !== "rejected"; }
 function sourceReopenRows() {
-  const field={sources:"source_issues",withoutBasis:"basis_missing",changes:"change_issues",signs:"text_checks"}[$("ansFilter").value];
+  const field={sources:"source_issues",withoutBasis:"basis_missing",changes:"change_issues",signs:"text_checks",quote:"quote_problem"}[$("ansFilter").value];
   if (!field) return [];
   return window._ans.filter((a,i)=>!$("ansRow"+i).hidden&&a[field]?.length&&["accepted","edited"].includes(a.status));
 }
@@ -2851,7 +2856,7 @@ async function reopenSources(){
   if(!confirm(`Вернуть в черновики для сверки?\nВыбрано ответов — ${numbers.length}\n№ ${numbers.join(", ")}\n\nСохранятся тексты ответов и источники. Согласование, выбор места, подтверждение реквизитов и отметку о внесении нужно будет повторить. Черновики не попадут в новый раздел. Ранее выгруженные файлы останутся на месте.`)) return;
   try {
     const r=await api("decide",{project,numbers,revisions,status:"proposed",
-      ...(filter==="changes"||filter==="signs"?{reopen_changes:true}:{reopen_sources:true})});
+      ...(filter==="changes"||filter==="signs"||filter==="quote"?{reopen_changes:true}:{reopen_sources:true})});
     if(P!==project) return;
     toast(r.message); await renderAnswers(null, null, filter==="sources");
   } catch(e) {err(e);}
@@ -3590,7 +3595,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
   dlg.setAttribute("data-source-review","");
   dlg.innerHTML=`<div class="actions"><b>Тома проекта · замечание № ${esc(a.number)}</b>
     <button class="sec" type="button" id="bookToSheet" hidden>К листу</button>
-    <button class="sec" type="button" id="bookClose">${start?.fromWash?"К расчёту мойки":start?"К исходной странице":"К ответу"}</button></div>
+    <button class="sec" type="button" id="bookClose">${start?.fromWash?"К расчёту мойки":start?.fromQuote?"К цитате":start?"К исходной странице":"К ответу"}</button></div>
     <div class="bookLayout"><aside>
       <label>Документы PDF<input id="bookFilter" type="search" placeholder="Название или номер тома"></label>
       <select id="bookChoices" aria-label="Выберите том" disabled></select>
@@ -6500,8 +6505,9 @@ function selectedSources(a) {
   if(!refs.length) return "<div class='msg'>Нет выбранных источников</div>";
   const editable=a.status!=="rejected";
   return `<section id="selectedSources" aria-label="Основания ответа">
-    <div class="reviewBtns"><button type="button" class="sec" id="checkSourceSet">Сверить все цитаты (${refs.length})</button>
+    <div class="reviewBtns"><button type="button" class="sec" id="checkSourceSet">Сверить цитаты ответа (${refs.length})</button>
     <span class="msg" id="sourceSetResult" role="status">Проверить текст и адрес по индексу</span></div>
+    ${a.edit_was?'<div class="msg">Здесь проверяются ссылки ответа. Цитату «Было» сверьте отдельно в поле ниже.</div>':""}
     ${refs.map((s,i)=>`<div class="sourceGroup" id="selectedSource${i}">${srcLine(s,false,i)}
       <div class="reviewBtns"><div class="msg" id="sourceResult${i}"></div>
       ${editable&&refs.length>1?`<button type="button" class="sec" data-exclude-source="${i}">Исключить из ответа</button>`:""}</div></div>`).join("")}
@@ -6677,6 +6683,104 @@ async function returnPlacement(a,volume) {
     if(P===project) toast("Место возвращено на сверку. Уточните пункт и цитату «Было» в черновике.");
   } catch(e) { if (P===project) err(e); }
   finally {unlock();}
+}
+function quoteLocationPanel(a,suffix=""){
+  const pdf=/\.pdf$/i.test(a.edit_was_src?.file||"");
+  const why=a.top_quote_problem??a.quote_problem;
+  if(!a.edit_was||(!pdf&&!why))return "";
+  return `<div id="quoteLocation${suffix}">
+    ${why?`<div class="warn"><b>Цитата и адрес требуют сверки</b><br>Нужно ${esc(why.replace("В «Было»","В сохранённом «Было»"))}</div>`:""}
+    ${pdf?`<button class="sec" type="button" id="quoteFind${suffix}">Найти «Было» в PDF</button> <span class="msg">По сохранённому тексту, только в указанном томе</span>`:""}
+    <div id="quoteDirty${suffix}" role="status" hidden>Изменённый текст попадёт в сверку после сохранения.</div>
+    <div id="quotePages${suffix}" role="status"></div>
+  </div>`;
+}
+function bindQuote(a,edit=a,suffix="",volume="",field="edWas"){
+  const b=$("quoteFind"+suffix),note=$("quoteDirty"+suffix),input=$(field);
+  if(b)b.onclick=()=>inspectQuote(a,suffix,volume);
+  if(!note||!input)return;
+  const sync=()=>note.hidden=input.value.replace(/\r\n/g,"\n")===String(edit.edit_was||"").replace(/\r\n/g,"\n");
+  input.addEventListener("input",sync);sync();
+}
+function quotePageLinks(data){
+  const {saved,count,pages}=data;
+  const includes=saved&&pages.includes(saved);
+  const links=[];
+  const button=(page,title)=>`<button type="button" class="sec" data-quote-page="${Number(page)}">${title} · PDF ${Number(page)}</button>`;
+  if(saved)links.push(button(saved,includes?"Ссылка и текст":"Ссылка"));
+  for(const n of pages)if(n!==saved)links.push(button(n,"Текст"));
+  const note=!count?"Не удалось найти целую цитату на одной странице. Сверьте оригинал, переносы, границы и пропуски.":
+    count>1?`Текст встречается на нескольких страницах (${count}). ${pages.length<count?"Показаны первые "+pages.length+". ":""}Сверьте контекст каждого места.`:
+    !saved?"В карточке нет номера страницы. Найдено одно совпадение.":
+    includes?"Текст найден на странице из ссылки.":"Текст найден на другой странице. Сравните оба листа.";
+  return `<div class="${!includes||count!==1||data.problem?"warn":"msg"}">${esc(note)}
+    ${data.target?"":"Проверьте назначение тома."}</div>
+    <div class="reviewBtns">${links.join(" ")}</div>
+    <div class="msg">Поиск по тексту индекса с учётом переносов слов. Совпадение не подтверждает место правки. Ссылка и ответ не изменены.${data.local?"":" Для просмотра понадобится копия исходного PDF."}</div>`;
+}
+async function inspectQuote(a,suffix="",volume=""){
+  if(!answerCurrent(a))return;
+  const b=$("quoteFind"+suffix),out=$("quotePages"+suffix);
+  const valid=()=>b.isConnected&&out.isConnected&&answerCurrent(a);
+  b.disabled=true;out.textContent="Ищу полный текст на страницах этого тома…";
+  try{
+    const data=await api("source_review",{project:P,number:String(a.number),revision:a.revision,action:"quote_location",...(volume?{volume}:{})});
+    if(!valid())return;
+    out.innerHTML=quotePageLinks(data);
+    out.querySelectorAll("[data-quote-page]").forEach(link=>link.onclick=()=>{
+      if(!valid())return;
+      openProjectBook(a,{file:data.file,sha256:data.sha256,page:Number(link.dataset.quotePage),fromQuote:true,
+        onReturn:()=>{if(valid())link.focus({preventScroll:true});}});
+    });
+    out.scrollIntoView({block:"nearest"});
+  }catch(e){if(valid())out.textContent="Не удалось сверить «Было». "+e.message;}
+  finally{if(b.isConnected)b.disabled=false;}
+}
+async function showSavedSheet(a,b){
+  if(!answerCurrent(a))return;
+  const dlg=document.createElement("dialog"),query=b.dataset.scan;
+  const params=new URLSearchParams(query.split("?")[1]);
+  dlg.className="reviewSheet";dlg.setAttribute("data-source-review","");
+  dlg.setAttribute("aria-label","Лист из ссылки");
+  dlg.innerHTML=`<div class="actions"><button type="button" class="sec">К ответу</button>
+    <b>№ ${esc(a.number)} · ${esc(params.get("loc")||"Лист")}</b>
+    <button type="button" class="sec" disabled>Увеличить</button></div>
+    <div class="msg" style="overflow-wrap:anywhere">${esc(params.get("file"))} · сохранённая ссылка</div>
+    <div class="sheetBody" role="status">Проверяю исходный файл и открываю лист…</div>`;
+  document.body.appendChild(dlg);
+  const box=dlg.querySelector(".sheetBody"),[back,zoom]=dlg.querySelectorAll("button");
+  const abort=new AbortController();
+  let link="";
+  const close=()=>{
+    abort.abort();
+    if(link)URL.revokeObjectURL(link);
+    dlg.close();dlg.remove();
+    if(b.isConnected)b.focus({preventScroll:true});
+  };
+  back.onclick=close;
+  dlg.oncancel=e=>{e.preventDefault();close();};
+  dlg.showModal();
+  try{
+    const url=query+"&"+new URLSearchParams({number:a.number,revision:a.revision});
+    const res=await fetch(url,{cache:"no-store",signal:abort.signal});
+    if(!res.ok)throw new Error((await res.json()).error||"Лист недоступен.");
+    const blob=await res.blob();
+    if(!dlg.open)return;
+    if(!answerCurrent(a)){close();return;}
+    const image=document.createElement("img");
+    image.alt="Страница документа";image.style.width="100%";image.style.display="block";
+    image.onerror=()=>{box.textContent="Не удалось показать лист.";};
+    image.onload=()=>{
+      if(!dlg.open)return;
+      box.replaceChildren(image);zoom.disabled=false;
+      zoom.onclick=()=>{
+        const wide=image.style.width==="100%";
+        image.style.width=wide?"200%":"100%";
+        zoom.textContent=wide?"По ширине":"Увеличить";
+      };
+    };
+    image.src=link=URL.createObjectURL(blob);
+  }catch(e){if(dlg.open)box.textContent="Лист недоступен. "+e.message;}
 }
 function textSignField(a,hit){
   return hit.volume?a.volume_edits?.[hit.volume]?.[hit.field]:a[hit.field];
@@ -6938,9 +7042,9 @@ function showAns(i) {
     ${a.page_refs_text ? `<div class="warn">⚠ ${esc(a.page_refs_text)}. В документах у ссылки стоит пометка «${esc(a.page_refs_marks || "[⚠ значение … на стр. N тома X не найдено — сверить]")}»; сверьте страницу по тому.</div>` : ""}
     ${(a.foreign_volume_soft||[]).length ? `<div class="mut">ℹ Ответ ссылается на ${esc(a.foreign_volume_soft.map(t => "том " + t).join(", "))}, а замечание — к ${esc((a.target_volumes||[]).length > 1 ? "томам " : "тому ")}${esc((a.target_volumes||[]).join(", "))}; пусковой комплекс томов по титулам не определён — проверьте, что ссылка верна (правка вносится обычным порядком).</div>` : ""}
     ${(a.foreign_volume_refs||[]).length ? `<div class="warn">⚠ Ответ ссылается на другой том ООС (${esc(a.foreign_volume_refs.map(t => "том " + t).join(", "))}), а замечание — к ${esc((a.target_volumes||[]).length > 1 ? "томам " : "тому ")}${esc((a.target_volumes||[]).join(", "))}. Если ссылка в «стало», правка в том автоматически не вносится; ссылка бывает законной — решение за вами («Проверено — внести»).</div>` : ""}
-    <h3>КАК БЫЛО ${a.was_verified ? (a.staff_request||a.location_mismatch||a.location_item_mismatch ?
+    <h3>КАК БЫЛО ${a.top_quote_problem||a.quote_problem?'<span class="badge w">ссылка требует сверки</span>':a.was_verified ? (a.staff_request||a.location_mismatch||a.location_item_mismatch ?
       '<span class="badge w">текст найден · сверьте место и смысл</span>' :
-      '<span class="badge g">цитата подтверждена в томе</span>') : (a.edit_was ? '<span class="badge w">не проверено</span>' : "")}</h3>${ta("edWas", a.edit_was, 3)}
+      '<span class="badge">текст находили в томе</span>') : (a.edit_was ? '<span class="badge w">не проверено</span>' : "")}</h3>${ta("edWas", a.edit_was, 3)}
     ${a.edit_was_unverified ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${longText(a.edit_was_unverified, 300)}» — впишите дословную цитату из тома или оставьте пустым.</div>` : ""}
     ${((window._placeCands||{})[String(a.number)]||[]).length ? `<div class="warn">Программа предлагает место для этой правки — проверьте и подтвердите кнопкой. «Принять место»: найденный абзац тома станет «было» и при записи заменится текстом правки. «Вставить после заголовка»: текст правки встанет сразу после заголовка пункта, прежний текст пункта останется — проверьте, нет ли противоречия.</div>` +
       candAnswerWarn(a) +
@@ -6952,7 +7056,8 @@ function showAns(i) {
       quotes.map((c, i) => `<div style="margin:2px 0;padding:3px 6px;border-left:3px solid var(--line)">
         <button class="sec" data-wascand="${i}" style="padding:1px 6px">✔ взять</button> <span class="mut">том ${esc(c.volume)} · ${Math.round(c.score*100)}%</span>
         <div class="msg">${esc(c.quote)}</div></div>`).join("") : ""}
-    <div class="mut">где найдено «было»:</div>
+    ${quoteLocationPanel(a)}
+    <div class="mut">Сохранённая ссылка для «Было»</div>
     ${massTarget?`<button type="button" class="sec" id="massHere">Сверить массу бетонного лома · PDF ${massTarget.page}</button>`:""}
     ${ws.file ? srcLine(ws, false) : "<div class='msg'>цитата в фрагментах контекста не найдена — проверьте текст «было» по тому</div>"}
     ${a.table_address_note?`<div class="warn" role="note">⚠ ${esc(a.table_address_note)}<br>Запись в том приостановлена. Прежняя отметка «Проверено» не снимает это ограничение.</div>`:""}
@@ -6978,7 +7083,7 @@ function showAns(i) {
       <button class="sec" onclick="decideSel('rejected')">✖ Отклонить</button>
     </div>
     <div id="ansSaveWarn">${saveWarnHtml((window._saveWarn||{})[String(a.number)])}</div>
-    <div id="scanBox2"></div>`;
+    `;
   if (a.edition_blocked) {
     $("ansDetail").querySelectorAll("[data-placecand], [data-reqok], [data-force]:not(:checked)").forEach(el=>el.disabled=true);
   }
@@ -6997,6 +7102,7 @@ function showAns(i) {
   if(a.topic_checks?.length)bindTopics(a);
   $("ansDetail").querySelectorAll("[data-wascand]").forEach(b => b.onclick = () => {
     $("edWas").value = (quotes[+b.dataset.wascand] || {}).quote || "";
+    if($("quoteDirty"))$("quoteDirty").hidden=$("edWas").value===a.edit_was;
     captureInput(window._inputSession,true);
     toast("Цитата подставлена в «КАК БЫЛО» — нажмите «💾 Сохранить правку».");
   });
@@ -7082,27 +7188,9 @@ function showAns(i) {
   $("ansDetail").querySelectorAll("[data-restore-source]").forEach(b=>b.onclick=()=>changeSourceSet(a,Number(b.dataset.restoreSource),true));
   bindFoundFilter(a);
   $("ansDetail").querySelectorAll("[data-review-found]").forEach(b=>b.onclick=()=>inspectSource(a,Number(b.dataset.reviewFound),true));
-  $("ansDetail").querySelectorAll("[data-scan]").forEach(b => b.onclick = async () => {
-    if (!answerCurrent(a)) return;
-    const box = $("scanBox2"), id = box.dataset.request = String((+box.dataset.request || 0) + 1);
-    box.textContent = "Проверяю исходный файл и открываю лист…";
-    box.scrollIntoView({behavior: "smooth"});
-    try {
-      const url = b.dataset.scan + "&" + new URLSearchParams({number:a.number,revision:a.revision});
-      const res = await fetch(url, {cache:"no-store"});
-      if (!res.ok) throw new Error((await res.json()).error || "Лист недоступен.");
-      const blob = await res.blob();
-      if (!box.isConnected || box.dataset.request !== id) return;
-      const image = document.createElement("img");
-      image.className = "scan"; image.alt = "Страница документа";
-      const link = URL.createObjectURL(blob);
-      image.onload = image.onerror = () => URL.revokeObjectURL(link);
-      image.src = link;
-      box.replaceChildren(image);
-    } catch (e) {
-      if (box.dataset.request === id) box.textContent = "Лист недоступен. " + e.message;
-    }
-  });
+  bindQuote(a);
+  veList(a).forEach(([t,e],i)=>bindQuote(a,e,"Vol"+i,t,"veWas"+i));
+  $("ansDetail").querySelectorAll("[data-scan]").forEach(b=>b.onclick=()=>showSavedSheet(a,b));
 }
 /* v0.63, круг 3: сообщение после «реквизит верен» / «снять подтверждение» */
 function reqToast(on, ent, r) {
@@ -7249,6 +7337,7 @@ function veEditor(a) {
       `<summary><b>том ${esc(t)}</b> ${e.was_verified ? '<span class="badge g">было подтверждено</span>' : (e.edit_was_unverified ? '<span class="badge w">было не найдено</span>' : "")} <span class="mut">где: ${esc(ruSec(e.edit_location)||"—")}</span></summary>` +
       `<label>где: <textarea id="veLoc${i}" rows="2">${initial(o.edit_location)}</textarea></label>` +
       `<label>было (дословно из тома ${esc(t)}): <textarea id="veWas${i}" rows="2" style="width:100%">${initial(o.edit_was)}</textarea></label>` +
+      quoteLocationPanel(e,"Vol"+i) +
       (e.edit_was_unverified && !e.edit_was ? `<div class="warn">ИИ предложил «было», которого в томе нет (пересказ): «${esc(String(e.edit_was_unverified))}» — впишите дословную цитату или оставьте пустым.</div>` : "") +
       `<label>стало (идёт в том ${esc(t)}): <textarea id="veShall${i}" rows="3" style="width:100%">${initial(o.edit_shall)}</textarea></label></details>`;
   }).join("");

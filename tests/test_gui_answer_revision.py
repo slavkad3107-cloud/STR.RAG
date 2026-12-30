@@ -139,20 +139,21 @@ def test_version_switch_invalidates_old_card():
 
 
 def test_leaf_checks_index_and_refuses_substituted_file(monkeypatch):
-    from pmoos.data import registry
+    from pmoos.output import source_page
     name = "Том%20первый.pdf"
     save(row(sources=[dict(SRC, file=name)]))
     paths = project_paths(P)
     paths["uploads"].mkdir(parents=True, exist_ok=True)
     doc = paths["uploads"] / name
-    doc.write_bytes(b"first")
+    doc.write_bytes(b"%PDF-first")
     state = {"files": {name: {"status": "done", "raw_sha": hashlib.sha256(doc.read_bytes()).hexdigest()}}}
     paths["index_state"].write_text(json.dumps(state), encoding="utf8")
     called = []
-    def render(project, file, loc):
-        called.append((file, loc))
-        return b"png"
-    monkeypatch.setattr(registry, "render_source_page", render)
+    def render(data, number, *, binary):
+        assert binary
+        called.append((data, number))
+        return 4, b"png"
+    monkeypatch.setattr(source_page, "_render", render)
     q = dict(project=P, number="1", loc=SRC["loc"], revision=card()["revision"], file=name)
     assert gui.api_page_scan(q, None) == ("image/png", b"png")
     doc.write_bytes(b"other document")
@@ -160,7 +161,7 @@ def test_leaf_checks_index_and_refuses_substituted_file(monkeypatch):
         decision(q["revision"])
     with pytest.raises(ValueError, match="после индексации"):
         gui.api_page_scan(dict(q, revision=card()["revision"]), None)
-    assert called == [(name, SRC["loc"])]
+    assert called == [(b"%PDF-first", 4)]
 
 
 def test_no_source_is_not_clean_and_manual_acceptance_keeps_warning():

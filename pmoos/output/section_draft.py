@@ -171,13 +171,15 @@ def build_section_draft(project: str, target: str = "OOS",
     from ..pipeline.legacy_destination import conflict, effective
     from .answers_table import volume_parts
     from .text_signs import findings, replacement_reason
+    from .quote_location import reason as quote_reason, reviewer
+    check_page = reviewer(project)
     unresolved = []
     signs = []
     for a in accepted:
         if a.get("no_change") or not (a.get("edit_shall") or a.get("correction")
                                       or a.get("volume_edits") or a.get("destination_choice")):
             continue
-        if reason := conflict(a):
+        if reason := conflict(a) or quote_reason(a, review=check_page):
             unresolved.append((a.get("number"), reason))
             continue
         if problems := findings(a):

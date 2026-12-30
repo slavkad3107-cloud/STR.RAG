@@ -127,7 +127,7 @@ def test_p1_card_volume_edits_editable_in_node(tmp_path):
     assert "saveWarnHtml(" in show and "notReadyWarn(a)" in show
     assert '<div class="warn">⚠ ИИ написал «внесено»' not in html   # устаревший текст предупреждения убран
     o = _node(tmp_path, _js_const("SEC_RU") + _js_const("SEC_LAT_RX") + _js_const("VE_FIELDS") +
-              _js_functions("ruSec", "veList", "veOrig", "veEditor", "veChanges", "veTopWarn", "saveWarnHtml") + r"""
+              _js_functions("ruSec", "veList", "veOrig", "quoteLocationPanel", "veEditor", "veChanges", "veTopWarn", "saveWarnHtml") + r"""
 const a = {edit_shall: "Высота 7 м", ve_override: ["6.2"],
            volume_edits: {"6.2": {edit_location: "Том 6.2, раздел OOS", edit_was: "", edit_was_unverified: "пересказ",
                                   edit_shall: "Расчёт <выполнен>"}, "6.3": {edit_location: "Том 6.3", edit_was: "x", edit_shall: "y"}}};

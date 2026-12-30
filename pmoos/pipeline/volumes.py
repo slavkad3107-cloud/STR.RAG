@@ -435,11 +435,24 @@ def reverify_answers(project: str, answers: list[dict] | None = None) -> dict:
             if len(out) >= k:
                 break
         return out
+    from ..output.quote_location import conflict as quote_conflict, reviewer
+    check_page = reviewer(project, texts)
+
+    def wrong_page(item, targets):
+        return quote_conflict(item) or any(check_page(item, t) for t in targets if t in texts)
+    invalidated = 0
     for a in data.get("answers", []):
         toks = list(a.get("target_volumes") or [])
         manual = set(a.get("expert_fields") or [])
         top_manual = "edit_was" in manual
-        if not a.get("was_verified") or top_manual:
+        # Совпадение в другом абзаце не подтверждает прежнюю страницу.
+        # Оставляем цитату и выдержку на месте для самостоятельной сверки.
+        if wrong_page(a, toks):
+            checked += 1
+            if a.get("was_verified"):
+                a["was_verified"] = False
+                invalidated += 1
+        elif not a.get("was_verified") or top_manual:
             fallback = "" if top_manual else a.get("edit_was_unverified")
             was = (a.get("edit_was") or fallback or "").strip()
             if top_manual:
@@ -463,6 +476,13 @@ def reverify_answers(project: str, answers: list[dict] | None = None) -> dict:
                     a["edit_was_candidates"] = _candidates(was, toks)
         for tok, ed in (a.get("volume_edits") or {}).items():
             own_manual = f"volume_edits.{tok}.edit_was" in manual
+            if isinstance(ed, dict) and wrong_page(
+                    dict(ed, edit_location=ed.get("edit_location") or a.get("edit_location")), [tok]):
+                checked += 1
+                if ed.get("was_verified"):
+                    ed["was_verified"] = False
+                    invalidated += 1
+                continue
             if not isinstance(ed, dict) or (ed.get("was_verified") and not own_manual):
                 continue
             fallback = "" if own_manual else ed.get("edit_was_unverified")
@@ -480,7 +500,7 @@ def reverify_answers(project: str, answers: list[dict] | None = None) -> dict:
     reflagged = _reflag(project, data.get("answers", []), texts)
     # v0.62, D-02: все ответы перепроверены по томам — отметка «пометки не перепроверены» снимается
     unstaled = sum(1 for a in data.get("answers", []) if a.pop("flags_stale", None) is not None)
-    if own and (verified or reflagged["changed"] or unstaled):
+    if own and (verified or invalidated or reflagged["changed"] or unstaled):
         _save(project, data)
     return {"checked": checked, "verified": verified, "volumes": sorted(texts),
             "reflagged": reflagged["changed"], "numbers_cleared": reflagged["cleared"],

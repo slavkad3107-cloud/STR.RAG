@@ -3847,7 +3847,9 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
             raise ValueError(reason)
         a["status"] = "draft"
         warnings.append(reason)
-    unfinished = pending_reason(a, working=not renew_approval)
+    from ..output import quote_location
+    unfinished = pending_reason(a, working=not renew_approval) or quote_location.reason(
+        a, review=quote_location.reviewer(project))
     if unfinished:
         a["status"] = "draft"
         warnings.append("До согласования нужно " + unfinished.rstrip(".") + ".")
@@ -3976,7 +3978,9 @@ def _require_answer(a: dict) -> None:
 
 
 def _set_decisions(project: str, decisions: list[dict]) -> dict:
+    from ..output import quote_location
     from ..output.source_review import current_source_problems, require_current_sources
+    check_page = quote_location.reviewer(project)
     data = load_answers(project)
     reopen = {str(d.get("number", "")).strip() for d in decisions
               if d.get("status") == "draft" and d.get("reopen_sources") is True}
@@ -4004,6 +4008,8 @@ def _set_decisions(project: str, decisions: list[dict]) -> dict:
             if changes and d.get("reopen_sources") is True:
                 raise ValueError("Укажите одну причину возврата ответа в черновики.")
             issues = change_issues(a) if changes else current_issues(a)
+            if changes and not issues and (issue := quote_location.reason(a, review=check_page)):
+                issues = [issue]
             if not changes and not issues and number in problems:
                 issues = [problems[number]]
             if (not issues or a.get("status") not in ("edited", "accepted")
@@ -4029,6 +4035,8 @@ def _set_decisions(project: str, decisions: list[dict]) -> dict:
             raise ValueError("Измените текст ответа отдельно и затем примите проверенную редакцию.")
         if status == "accepted":
             _require_final_text(a)
+            if issue := quote_location.reason(a, review=check_page):
+                raise ValueError(f"№{number}. До согласования нужно {issue.rstrip('.')}.")
             if a.get("status") != status:
                 _require_answer(a)
             if len(decisions) > 1 and (a.get("status") == "draft" or "source_history" in a

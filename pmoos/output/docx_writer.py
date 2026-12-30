@@ -2689,7 +2689,9 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: 
         if "=" in shall:
             from .calculation_guard import excerpts
             e["_calculation_sources"] = excerpts(a, vol_token)
-        if shall and (mismatch := unsafe_replacement(a, vol_token, was, shall, defer_formula=True)):
+        from .quote_location import ambiguous, joined_text
+        if shall and (mismatch := unsafe_replacement(a, vol_token, was, shall, defer_formula=True)
+                      or ambiguous(a, lambda: joined_text(ix), project)):
             from ..pipeline.legacy_destination import display_location
             e["location"] = display_location(a, e["location"])
             e.update(hint="Сверьте ответ с правкой. Нужно " + mismatch, force=False,
@@ -3394,7 +3396,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: 
                 e["hint"] = (h0 + "; " if h0 else "") + _kh
         if note := e.get("table_address_note"):
             e["hint"] = " ".join(filter(None, [note, e.get("hint")]))
-        if note := e.pop("_formula_problem", ""):
+        if (note := e.pop("_formula_problem", "")) and note not in (e.get("hint") or ""):
             e["hint"] = " ".join(filter(None, [e.get("hint"), "Нужно " + note + "."]))
         e.pop("_rq", None)
         e.pop("_kept", None)
@@ -8547,6 +8549,7 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
             a2["edit_location"] = ve.get("edit_location") or a.get("edit_location", "")
             if ve.get("edit_was") or was_key in manual:
                 a2["edit_was"] = ve.get("edit_was") or ""
+                a2["edit_was_src"] = ve.get("edit_was_src") or {}
                 a2["_was_field"] = was_key
             if has_fill:
                 a2["_filled"] = top_fill
@@ -8556,6 +8559,7 @@ def _volume_answers(answers: list[dict], srcs: list, si: int, src) -> list[dict]
             a2 = dict(a)
             a2["edit_location"] = ve.get("edit_location") or a.get("edit_location", "")
             a2["edit_was"] = ve.get("edit_was") or ""
+            a2["edit_was_src"] = ve.get("edit_was_src") or {}
             a2["_was_field"] = was_key
             a2["_top_shall"] = str(a.get("edit_shall") or "")     # круг 4 (R3-02): верхнее «стало» — текст ИИ для req_by_expert
             a2["edit_shall"] = ve["edit_shall"]

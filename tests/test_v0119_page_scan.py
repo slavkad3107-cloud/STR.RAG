@@ -1,4 +1,5 @@
 """Быстрый «лист» у поля «Было», источников и результатов поиска."""
+import base64
 import hashlib
 import json
 import pickle
@@ -8,6 +9,7 @@ import pytest
 from app.gui import server
 from pmoos.data import registry
 from pmoos.ingest.chunking import deterministic_id
+from pmoos.output import source_page
 from pmoos.paths import project_paths
 from pmoos.pipeline import block1_answers
 from pmoos.projects import register_project
@@ -16,6 +18,7 @@ from pmoos.projects import register_project
 PROJECT = "Проверка листа"
 FILE = "Том%20первый.pdf"
 LOC = "стр. 2"
+STUB = b"%PDF-original"
 
 
 def write(path, value):
@@ -31,7 +34,7 @@ def request(name=FILE, loc=LOC):
     return dict(project=PROJECT, number="39", file=name, loc=loc, revision=card["revision"])
 
 
-def setup(name=FILE, loc=LOC, *, changes=None, field="edit_was_src", raw=b"original"):
+def setup(name=FILE, loc=LOC, *, changes=None, field="edit_was_src", raw=STUB):
     register_project(PROJECT)
     paths = project_paths(PROJECT)
     path = paths["uploads"] / name
@@ -64,8 +67,9 @@ def test_real_sheet_and_disabled_edition_after_reopening(field):
         pdf.new_page(width=100, height=100)
         pdf.new_page(width=130, height=120).insert_text((20, 40), "second")
         raw = pdf.tobytes()
-        expected = pdf[1].get_pixmap(dpi=120).tobytes("png")
     paths = setup(field=field, raw=raw)
+    original = source_page.read_page(PROJECT, FILE, sha(raw), 2)
+    expected = base64.b64decode(original["image"].split(",", 1)[1], validate=True)
     q = request()
     assert scan(q) == ("image/png", expected)
     editions(paths)
@@ -101,16 +105,16 @@ def test_nested_legacy_image_and_another_file_with_same_basename():
 ])
 def test_saved_source_must_still_match(change, monkeypatch):
     setup(changes=change)
-    monkeypatch.setattr(registry, "render_source_page", lambda *a: pytest.fail("чужой лист"))
+    monkeypatch.setattr(source_page, "_render", lambda *a, **k: pytest.fail("чужой лист"))
     with pytest.raises(ValueError, match="карточки"):
         scan(request())
 
 
 def test_strict_metadata_and_old_clients(monkeypatch):
-    paths = setup(changes={"doc_sha": "3" * 64, "sha256": sha(b"original"), "page_number": 2})
+    paths = setup(changes={"doc_sha": "3" * 64, "sha256": sha(STUB), "page_number": 2})
     stamps = paths["root"] / "content_sigs.json"
     write(stamps, {FILE: {"doc_sha": "3" * 64}})
-    monkeypatch.setattr(registry, "render_source_page", lambda *a: b"png")
+    monkeypatch.setattr(source_page, "_render", lambda *a, **k: (2, b"png"))
     q = request()
     assert scan(q) == ("image/png", b"png")
     assert scan({k: v for k, v in q.items() if k != "revision"}) == ("image/png", b"png")
@@ -125,13 +129,13 @@ def test_legacy_signed_source_without_separate_signature(monkeypatch):
     text = "Пояснение к таблице"
     digest = sha(text.encode())
     paths = setup(changes={"doc_sha": digest.upper()})
-    raw_sha = sha(b"original")
+    raw_sha = sha(STUB)
     write(paths["index_state"], dict(status="done", files={FILE: dict(status="done", raw_sha=raw_sha, chunks=1)}))
     payload = dict(file=FILE, project=PROJECT, raw_sha=raw_sha, doc_sha=digest, loc=LOC, chunk_index=0)
     sample = dict(count=1, texts=[text], ids=[deterministic_id(FILE, LOC, "0", text)], payloads=[payload])
     cache = paths["root"] / "bm25_corpus.pkl"
     cache.write_bytes(pickle.dumps(sample))
-    monkeypatch.setattr(registry, "render_source_page", lambda *a: b"png")
+    monkeypatch.setattr(source_page, "_render", lambda *a, **k: (2, b"png"))
     assert scan(request()) == ("image/png", b"png")
     payload["doc_sha"] = "0" * 64
     cache.write_bytes(pickle.dumps(sample))
@@ -142,7 +146,7 @@ def test_legacy_signed_source_without_separate_signature(monkeypatch):
 def test_no_ambiguous_signature_or_cross_section(monkeypatch):
     name = "Том/Фото.png"
     digest = sha(b"text")
-    paths = setup(name, "", changes={"doc_sha": digest, "section": "OOS"})
+    paths = setup(name, "", changes={"doc_sha": digest, "section": "OOS"}, raw=b"original")
     write(paths["root"] / "content_sigs.json", {"Фото.png": {"doc_sha": digest.upper()}})
     first = dict(status="done", raw_sha=sha(b"original"), section="OOS")
     index = dict(status="done", files={name: first, "ПОС/Фото.png": dict(status="done")})
@@ -162,7 +166,7 @@ def test_no_ambiguous_signature_or_cross_section(monkeypatch):
 @pytest.mark.parametrize("problem", ["disabled", "corrupt", "missing", "ambiguous", "error", "in_progress"])
 def test_invalid_index_or_registry_does_not_render(problem, monkeypatch):
     paths = setup()
-    monkeypatch.setattr(registry, "render_source_page", lambda *a: pytest.fail("нельзя открывать"))
+    monkeypatch.setattr(source_page, "_render", lambda *a, **k: pytest.fail("нельзя открывать"))
     if problem == "disabled":
         editions(paths, active=False)
     elif problem == "corrupt":
@@ -187,7 +191,7 @@ def test_recheck_before_returning_image(changed, monkeypatch):
     paths = setup()
     q = request()
 
-    def render(*_):
+    def render(*_, **kwargs):
         if changed == "versions":
             editions(paths, active=False)
         elif changed == "index":
@@ -198,8 +202,8 @@ def test_recheck_before_returning_image(changed, monkeypatch):
             data = block1_answers.load_answers(PROJECT)
             data["answers"][0]["answer"] = "Другая запись."
             block1_answers._save(PROJECT, data)
-        return b"png"
+        return 2, b"png"
 
-    monkeypatch.setattr(registry, "render_source_page", render)
+    monkeypatch.setattr(source_page, "_render", render)
     with pytest.raises(ValueError, match="изменил"):
         scan(q)

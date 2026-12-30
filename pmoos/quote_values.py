@@ -52,7 +52,7 @@ def _unit(text):
     return val.replace("^", "").translate(_POWER).replace("⋅", "·")
 
 
-def _parts(text, start=0, stop=None):
+def _parts(text, start=0, stop=None, *, positions=False):
     """Отбираем целые значения даже на стыках с краями ожидаемой цитаты."""
     if stop is None:
         stop = len(text)
@@ -87,7 +87,10 @@ def _parts(text, start=0, stop=None):
         if tail:
             label += "|" + " ".join(tail[0].lower().split())
         a = left + limit.start() if limit else m.start()
-        yield ((label, op, value, _unit(unit[0]) if unit else ""), text[a:end])
+        if positions:
+            yield a, end
+        else:
+            yield ((label, op, value, _unit(unit[0]) if unit else ""), text[a:end])
 
 
 def difference(quote: str, actual: str, start: int = 0, stop: int | None = None) -> str:
