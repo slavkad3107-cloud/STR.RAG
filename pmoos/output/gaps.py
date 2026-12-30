@@ -84,7 +84,7 @@ def distinct_needs(lines):
 def work_for_answer(a: dict) -> dict[str, Any]:
     """То же действие в дозагрузке и в ведомости. Наличие задания не доказывает результат."""
     from ..pipeline.block1_answers import CALC_TASK_TEMPLATE
-    from ..pipeline.calc_text import display
+    from ..pipeline.calc_tasks import for_work
     from .answer_pending import missing_text, pending_reason, requested_text
     from .answers_table import calc_real, mark_text
 
@@ -96,7 +96,7 @@ def work_for_answer(a: dict) -> dict[str, Any]:
     if a.get("status") == "rejected":
         return dict(requests=requests, request=request, action="", calc_task="", check_calculation="", note="")
     calc = str(a.get("calc_task") or "").strip() if calc_real(a) else ""
-    template = calc.startswith(CALC_TASK_TEMPLATE)
+    template = calc.startswith(CALC_TASK_TEMPLATE) and "calc_task" not in (a.get("expert_fields") or ())
     if template:
         calc = ""
     action = pending_reason(a)
@@ -115,7 +115,7 @@ def work_for_answer(a: dict) -> dict[str, Any]:
             note = "Сверить результат с заданием и актуальной редакцией исходных данных."
     if note:
         action = (action.rstrip(" .") + ". " if action else "") + note
-    return dict(requests=requests, request=request, action=action, calc_task=mark_text(display(calc), a), note=note,
+    return dict(requests=requests, request=request, action=action, calc_task=mark_text(for_work(a), a) if calc else "", note=note,
                 check_calculation="template" if template else ("task" if calc else ""))
 
 

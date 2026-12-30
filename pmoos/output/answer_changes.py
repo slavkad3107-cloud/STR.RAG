@@ -123,6 +123,9 @@ def unsafe_replacement(a, volume, was, shall, *, defer_formula=False):
     from .quote_location import conflict as quote_conflict
     if reason := quote_conflict(a):
         return reason
+    from ..pipeline.calc_tasks import problem as task_problem
+    if reason := task_problem(a):
+        return reason
     from .mass_product import field_problem
     if reason := field_problem(shall, "Стало"):
         return reason
@@ -152,6 +155,9 @@ def issues(a, *, working=False):
             results.append(reason)
         from .quote_location import reason as quote_reason
         if mismatch := quote_reason(a):
+            results.append(mismatch)
+        from ..pipeline.calc_tasks import problem as task_problem
+        if mismatch := task_problem(a):
             results.append(mismatch)
         edits = list(_edits(a))
         for token, was, shall in edits:

@@ -301,11 +301,14 @@ def _summary(a):
     from .source_context import current_issues
     from ..output.answers_table import mark_text
     from ..output.gaps import work_for_answer
+    from .calc_tasks import history
     fields = ("edit_location", "edit_was", "edit_shall", "volume_edits", "correction", "sources",
               "missing_data", "attachments", "status", "context_gaps", "ai_model")
     return dict({k: a.get(k) for k in fields}, answer=answer_value(a),
                 attachment_labels=[mark_text(str(x), a) for x in a.get("attachments") or []],
-                work=work_for_answer(a), source_issues=current_issues(a))
+                work=work_for_answer(a), source_issues=current_issues(a),
+                calc_manual="calc_task" in (a.get("expert_fields") or ()),
+                calc_option=next((r["text"] for r in reversed(history(a)) if r["proposal"]), ""))
 
 
 def _draft(item, restoring):
@@ -330,6 +333,8 @@ def _draft(item, restoring):
         if mismatch(new) or new.get("needs_ai") or not answer_value(new):
             raise ValueError("Проверьте назначение томов и текст. Запросите новый вариант ответа.")
         new.pop("expert_fields", None)
+        from .calc_tasks import keep_after_search
+        keep_after_search(old, new)
         if old.get("destination_choice"):
             # Новый ответ модели не отменяет выбор специалиста. Его прежний
             # вариант доступен для восстановления через reask_previous.

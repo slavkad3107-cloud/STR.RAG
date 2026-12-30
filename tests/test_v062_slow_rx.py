@@ -33,6 +33,7 @@ def test_patterns_linear_on_long_whitespace(name):
     t = time.time()
     for rx in list(G._G_MASKS) + list(V._NOT_VALUE_RXS) + [G._SRCREF_HEAD_RX, DW._TITLE_AFTER_REF_RX]:
         list(rx.finditer(s))
+    V._mask_pages(s)
     G._pk_scope(s)
     assert time.time() - t < 3.0, f"{name}: {time.time() - t:.1f} с"
 
@@ -77,5 +78,12 @@ def test_rewritten_patterns_match_as_before():
         assert _sp(new_pk, s) == _sp(old_pk, s), s
         assert _sp(G._SRCREF_HEAD_RX, s) == _sp(old_head, s), s
         assert _sp(DW._TITLE_AFTER_REF_RX, s) == _sp(old_title, s), s
-        assert _sp(V._NOT_VALUE_RXS[-1], s) == _sp(old_nv, s), s
+        # Номера страниц теперь проверяются по соседним единицам отдельно.
+        # Сверяем границы остальных ссылок и все исключённые цифры в сумме.
+        prior = [m for m in old_nv.finditer(s) if not m[0].lower().startswith("стр.")]
+        assert _sp(V._NOT_VALUE_RXS[-1], s) == [(m.span(), m.groups()) for m in prior], s
+        old = old_nv.sub(lambda m: " " * len(m[0]), s)
+        new = V._NOT_VALUE_RXS[-1].sub(lambda m: " " * len(m[0]), V._mask_pages(s))
+        assert [(i, c) for i, c in enumerate(new) if c.isdigit()] == [
+            (i, c) for i, c in enumerate(old) if c.isdigit()], s
     assert G._pk_scope("во 2-м пусковом комплексе") == {"2"}

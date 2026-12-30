@@ -901,6 +901,7 @@ def api_answers(q, body):
     from pmoos.output.text_signs import findings as text_checks
     from pmoos.output import quote_location
     from pmoos.pipeline.calc_text import display as calc_display
+    from pmoos.pipeline import calc_tasks
     from pmoos.pipeline.table_location import other_struct, reason as table_reason
     from pmoos.pipeline.input_recovery import overview
     from pmoos.pipeline.remark_review import manual
@@ -1054,6 +1055,10 @@ def api_answers(q, body):
                "ai_fallback": failure_reason(a["ai_fallback"]) if a.get("ai_fallback") else "",
                "context_gaps": [str(x) for x in (a.get("context_gaps") or [])],
                "calc_task": calc_display(a.get("calc_task") or ""),
+               "calc_history": calc_tasks.history(a),
+               "calc_sources": calc_tasks.compare(a),
+               "calc_problem": calc_tasks.problem(a),
+               "calc_manual": "calc_task" in (a.get("expert_fields") or ()),
                "calc_numbers": a.get("calc_numbers") or [],
                "was_kept_from_previous": bool(a.get("was_kept_from_previous")),
                "edit_was_candidates": a.get("edit_was_candidates") or [],
@@ -1358,6 +1363,7 @@ def _force_map(raw) -> dict:
 # перепроверки флагов после отметки (до 30 с, вне замка) хоть одно из них изменилось — флаги, посчитанные по старому
 # «стало», в файл не сливаются (их уже пересчитала сама правка эксперта)
 _EXPERT_KEYS = ("sources", "source_history", "source_journal", "error", "generation_errors", "needs_ai",
+                "calc_task", "calc_history",
                 "recovery_note",
                 "target_volumes", "destination_choice", "destination_history", "review_volumes",
                 "source_target_files", "oos_volume",

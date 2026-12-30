@@ -58,7 +58,8 @@ def _fields(a):
         text = re.split(r"черновик ответа\s*:", text, maxsplit=1, flags=re.I)[-1]
     yield "answer", "", text
     yield "missing_data", "", request_text(a.get("missing_data"))
-    yield "calc_task", "", str(a.get("calc_task") or "")
+    from ..pipeline.calc_text import display
+    yield "calc_task", "", display(a.get("calc_task") or "")
     if a.get("no_change"):
         return
     from .answer_changes import _edits

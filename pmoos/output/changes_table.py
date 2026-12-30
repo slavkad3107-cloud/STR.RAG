@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 from ..paths import project_paths
-from ..pipeline.calc_text import display as calc_display
+from ..pipeline.calc_tasks import for_work as task_for_work
 from ..pipeline import table_location
 
 
@@ -174,7 +174,7 @@ def changes_rows(project: str) -> list[dict]:
                 "flags": review_flags(a),
                 # «стало» расчётного ответа — шаблон с полями: что считать, видно только из задания расчётчику;
                 # числа в нём — с пометками (Т8, C2: «… в задании расчётчику»)
-                "calc_task": mark_text(calc_display(a.get("calc_task") or "").strip(), a),
+                "calc_task": mark_text(task_for_work(a).strip(), a),
                 # что сделать, чтобы правку можно было внести (выдумки в причине — «____ (уточнить)», как везде)
                 "reason": _mark_unconfirmed(fkko_not_number(why), a) if why else "",
             })
@@ -244,7 +244,7 @@ def _write_issue_changes(answers: list[dict], out_path: Path, warning: str) -> P
                 plan_after=part["plan_after"], sources=_sources_ru(a),
                 attachments=files, status=a.get("status", "proposed"), flags=review_flags(a),
                 issue_status=_status_ru(a) + "\n" + part["label"],
-                calc_task=mark_text(calc_display(a.get("calc_task") or "").strip(), a), reason=reason,
+                calc_task=mark_text(task_for_work(a).strip(), a), reason=reason,
             ))
     rows.sort(key=lambda r: (len(r["number"]), r["number"]))
     return _write_changes_xlsx(rows, out_path, warning, issue=True)

@@ -89,7 +89,11 @@ def test_p2_calc_task_and_ai_was_shown_in_full(tmp_path):
 """)
     html = out["html"]
     assert "ХВОСТ-ЗАДАНИЯ &lt;b&gt;" in html                      # раньше текст обрывался на 600-м знаке без пометки
-    assert f"показать полностью (ещё {len(task) - 600} зн.)" in html
+    # В редакторе текст доступен полностью, включая конец строки и спецсимволы.
+    from html import unescape
+    box = re.search(r'<textarea id="calcReview"[^>]*>\n(.*?)</textarea>', html, re.S)
+    assert box and unescape(box[1]) == task
+    assert 'id="calcExpand"' in html and "Развернуть поле" in html
     assert html.count("ХВОСТ-БЫЛО") == 2                          # общее «было» ИИ и «было» правки по тому
     assert f"показать полностью (ещё {len(was) - 300} зн.)" in html
     assert "п" * 50 + "…»" in html and "з" * 60 + "…»" in html     # выдержка подставленного значения — с «…»

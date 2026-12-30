@@ -507,9 +507,12 @@ def test_t8_n19_card_fields_all_delivered_by_server(data_dir):
     html = HTML.read_text(encoding="utf-8")
     js = re.search(r"<script>\s*(.*?)\s*</script>", html, re.S).group(1)
     card = "".join(re.search(r"^function " + n + r"\(.*?^}\n", js, re.S | re.M).group(0)
-                   for n in ("showAns", "flagged", "flagCls", "flagShort", "answerUnconfirmed", "candAnswerWarn"))
+                   for n in ("showAns", "flagged", "flagCls", "flagShort", "answerUnconfirmed", "candAnswerWarn",
+                             "calcTaskEditor", "bindCalcTask"))
     used = set(re.findall(r"\ba\.([a-z_]+)\b", card)) - {"number"}
-    assert {"unsupported_entities_att", "unsupported_numbers_side", "calc_task"} <= used
+    assert {"unsupported_entities_att", "unsupported_numbers_side", "calc_task", "calc_history",
+            "calc_problem", "calc_manual", "calc_sources"} <= used
+    assert row["calc_task"] == "Пересчитать для расхода 30 л/с"
     assert used <= set(row), sorted(used - set(row))
     assert "a.unsupported_entities_att" in card and "a.unsupported_numbers_side.calc_task" in card
 

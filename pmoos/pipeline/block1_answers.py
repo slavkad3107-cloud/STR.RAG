@@ -1607,6 +1607,8 @@ def recheck_category(a: dict) -> str:
         a["category"] = new
         state = "cat"
     ct = str(a.get("calc_task") or "").strip()
+    if "calc_task" in (a.get("expert_fields") or ()):
+        return state
     if new != "Перерасчёт" and ct.startswith(CALC_TASK_TEMPLATE.strip()):
         a["calc_task"] = ""
         a["calc_numbers"] = []
@@ -3122,6 +3124,7 @@ def _save_locked(project: str, data: dict) -> Path:
 # accept_placement / set_decisions / set_force_apply / api_reask). Если за время долгой перепроверки они изменились — её
 # результат для этого ответа не сливается (правка эксперта уже перепроверила ответ сама, отметка — тоже)
 REVERIFY_KEEP_KEYS = ("sources", "source_history", "source_journal", "answer", "correction", "edit_location", "edit_was", "edit_shall", "missing_data", "attachments",
+                      "calc_task", "calc_history",
                       "volume_edits", "status", "user_answer", "expert_fields", "placements", "force_apply", "needs_ai",
                       "target_volumes", "destination_choice", "destination_history", "review_volumes",
                       "source_target_files", "oos_volume",
@@ -3423,7 +3426,7 @@ def _part_loc(h: dict, ht: str, pos: int, t: str, *, spans=None) -> tuple[str, b
 
 
 _EDIT_FIELDS = ("answer", "correction", "edit_location", "edit_was", "edit_shall",
-                "missing_data")
+                "missing_data", "calc_task")
 
 
 def accept_placement(project: str, number: str, volume: str, text: str, mode: str = "replace",
@@ -3625,6 +3628,17 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
         if view.get("recovery_note"):
             a["recovery_note"] = view["recovery_note"]
     _before = {k: view.get(k) for k in _EDIT_FIELDS + ("attachments",)}
+    if "calc_task" in fields:
+        from .calc_text import display
+        if not isinstance(fields["calc_task"], str):
+            raise ValueError("Введите задание расчётчику текстом.")
+        # Форма показывает и старый словарь в читаемом виде. Сохранение
+        # соседнего поля не должно превращать его в авторский текст.
+        original_task = a.get("calc_task")
+        _before["calc_task"] = display(original_task)
+        if (_edit_lines(fields["calc_task"]) == _edit_lines(_before["calc_task"])
+                or _edit_lines(fields["calc_task"]) == _edit_lines(original_task)):
+            fields = {k: v for k, v in fields.items() if k != "calc_task"}
     if "missing_data" in fields:
         from copy import deepcopy
         request_before = deepcopy(a)
@@ -3653,6 +3667,12 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     _changed_f = [k for k in _before if k in fields and not _same(_before[k], a.get(k))]
     layout = [k for k in _EDIT_FIELDS if k in fields and k not in _changed_f
               and _edit_lines(_before[k]) != _edit_lines(a.get(k))]
+    if "calc_task" in _changed_f or "calc_task" in layout:
+        from .calc_tasks import remember as remember_task
+        remember_task(a, original_task)
+        renew_approval = True
+        if any((force_changes or {}).values()):
+            raise ValueError("Сохраните задание отдельно и сверьте ответ перед внесением правки.")
     if "missing_data" in fields:
         if "missing_data" in _changed_f or "missing_data" in layout:
             from .request_history import remember
@@ -3757,11 +3777,11 @@ def _edit_answer(project: str, number: str, fields: dict, *, renew_approval: boo
     # ответа ИИ, «исправления», «не хватает», «что приложить», «где» или «было», остаётся «от ИИ» и после того, как эксперт
     # поправил само это поле (docx_writer._req_ai_texts). Поле, правленное до этой версии, — текст ИИ неизвестен:
     # не записывается, и нынешний текст такого поля считается текстом ИИ
-    for _k in ("answer", "correction", "missing_data", "attachments", "edit_location", "edit_was"):
+    for _k in ("answer", "correction", "missing_data", "attachments", "edit_location", "edit_was", "calc_task"):
         if _k in _changed_f and _k not in _prev_expert:
             _at = a.get("ai_text") if isinstance(a.get("ai_text"), dict) else {}
             if _k not in _at:
-                _v = _before.get(_k)
+                _v = original_task if _k == "calc_task" else _before.get(_k)
                 _at[_k] = "; ".join(str(x) for x in _v) if isinstance(_v, list) else str(_v or "")
                 a["ai_text"] = _at
     for _f in _changed_f:

@@ -36,6 +36,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from ..paths import project_paths
 from ..answer_fields import request_view, request_text
 from ..pipeline.calc_text import display as calc_display
+from ..pipeline.calc_tasks import for_work as task_for_work
 from ..pipeline import table_location
 from ..organization_names import _QNAME_RX, _QNAME_STR_RX, named_organization
 from .common import clean_ctrl  # v0.62 (аудит, C-07)
@@ -2035,6 +2036,9 @@ def _req_ai_texts(a: dict, field: str = "") -> list:
     for event in a.get("archive_returns") or []:
         if isinstance(event, dict):
             add(event.get("imported"))
+    for event in a.get("calc_history") or []:
+        if isinstance(event, dict) and not event.get("manual"):
+            add(event.get("text"), "calc_task")
     for key in ("ai_shall", "ai_text"):
         d = a.get(key) if isinstance(a.get(key), dict) else {}
         for k, v in d.items():
@@ -2612,7 +2616,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: 
              "sources": [f"{s.get('file', '')} {s.get('loc', '')}".strip()
                          for s in (a.get("sources") or [])[:4]],
              "is_table": _is_md_table(shall), "via": "", "remark": remark,
-             "calc_task": str(a.get("calc_task") or "").strip(),
+             "calc_task": task_for_work(a).strip(),
              # текст, которым правка подтверждается: замечание + фрагменты-источники
              "basis": remark + " " + " ".join(str(s.get("snippet") or "") for s in (a.get("sources") or [])[:8]),
              # документы, которых не хватает, — под них резервируется место
@@ -10515,6 +10519,8 @@ def _b_tokens(s: str, s2: str, pos: list, pools: tuple, pools_req: tuple, out: l
                 or re.fullmatch(r"\d+[.,]\d+", m.group("num")):
             continue                          # «ПОС 3.397 км» — значение, а не код документа
         lab = span(m.start(), m.end())
+        if fam == "PDF" and re.fullmatch(r"PDF\s+\d{1,5}(?:[-‐–—‑]\d{1,5})?", lab, re.I):
+            continue                          # адрес страницы, не шифр договора «PDF-…»
         if _METH_CODE_RX.fullmatch(lab):
             continue                          # «МРР-2017» — прежняя проверка кода методики
         tok = _tok_norm(lab).strip()

@@ -3485,7 +3485,9 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
             # уже стоит рядом с тем же смыслом в контексте ответа, томе-адресате или базе проекта (calc_known) —
             # ИИ переписал существующий текст, а не угадал результат (приёмка Т9-А: №34, 35, 55, 61, 62, 70)
             calc_old = list(a.get("calc_numbers") or [])
-            if str(a.get("calc_task") or "").strip() and not calc_real(a.get("calc_task")):
+            edited_task = "calc_task" in (a.get("expert_fields") or ())
+            real_task = calc_real(a.get("calc_task"))
+            if not edited_task and str(a.get("calc_task") or "").strip() and not real_task:
                 # Т9: расчётность — по ОДНОМУ правилу (docx_writer.calc_task_real): задание не по существу («Нет
                 # расчётных задач…», 6.3 №66) — чисел «до расчёта» нет (шаблонное задание, снятое классификатором,
                 # recheck_category снимает вместе с ними). Пустое задание при уже помеченных числах (старые данные) —
@@ -3495,7 +3497,11 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
                 _ctext = _calc_text(a)
                 # задание только что поставлено классификатором (замечание стало расчётным) — числа ищутся заново, как
                 # при генерации; иначе — только те, что ИИ уже пометил и что ещё стоят в его «стало» (Т8, B1(1))
-                calc_now = calc_candidates(_ctext) if cat_state == "set" else _calc_still_present(calc_old, a)
+                # Добавленное задание требует проверки прежнего текста ИИ. Снятие
+                # задания само по себе не подтверждает уже отмеченные значения.
+                calc_now = (_calc_still_present(calc_old, a) if cat_state != "set" else [])
+                if cat_state == "set" or (edited_task and real_task):
+                    calc_now = list(dict.fromkeys(calc_now + calc_candidates(_ctext)))
                 # Т9: число из контекста ответа, тома-адресата или базы проекта рядом с тем же смыслом — не догадка ИИ
                 _known = ctx + "\n" + (a.get("edit_was") or "") + "\n" + "\n".join(
                     str(ed.get("edit_was") or "") for ed in (a.get("volume_edits") or {}).values() if isinstance(ed, dict))
@@ -4083,7 +4089,7 @@ _NOT_VALUE_RXS = [
     re.compile(r"(?m)^[ \t]*\d{1,3}[.)](?=[ \t]+\S)"),
     re.compile(r"\b\d+(?:[/\-–‑]\d+)+(?:[/\-–‑][А-ЯA-Zа-яa-z\d.]+)+"),                   # 002-20/С
     re.compile(r"\b(?:ст|стать\w+|п|пп|пункт\w*|табл\w*|таблиц\w*|рис\w*|прил\w*|приложени\w*|раздел\w*|глав\w*|"
-               r"том\w*|лист\w*|стр|ИЗА|источник\w*(?:\s*№|\s*(?=\.))?)\.?\s*(?:№\s*)?\d+(?:\.\d+)*"
+               r"том\w*|лист\w*|ИЗА|источник\w*(?:\s*№|\s*(?=\.))?)\.?\s*(?:№\s*)?\d+(?:\.\d+)*"
                r"(?:\s*(?:,|и|–|-|‑|—)\s*(?:№\s*)?\d+(?:\.\d+)*)*", re.I),
 ]
 _UNIT_FAMILIES = [
@@ -4153,12 +4159,39 @@ def _list_marker_spans(s: str) -> list[tuple[int, int]]:
     return out
 
 
+# В примечании «страницы PDF 197–198, 198 м» последние 198 м остаются
+# величиной. Не поглощаем продолжения шифров, дроби и интервалы с единицей.
+_PAGE_LABEL = re.compile(r"\b(?:стр\.?\s*|страниц(?:а|ы|е|у|ах|ам|ами)?\s+|PDF\s+)(?:№\s*)?(?=\d)", re.I)
+_PAGE_NUMBER = r"[0-9]{1,5}(?!\w|[.,/]\d)"
+_PAGE_ITEM = re.compile(_PAGE_NUMBER + r"(?:[ \t ]*[-‐–—‑][ \t ]*(?:№\s*)?" + _PAGE_NUMBER + r")?")
+_PAGE_NEXT = re.compile(r"(?:[ \t ]*,\s+|\s+и\s+)(?:№\s*)?", re.I)
+_PAGE_MORE = re.compile(r"(?:\s*[-‐–—‑/]\s*\d|[  \u202f]\d{3}(?!\d))")
+
+
+def _mask_pages(text: str) -> str:
+    parts = []
+    start = 0
+    for label in _PAGE_LABEL.finditer(text):
+        i = label.end()
+        while item := _PAGE_ITEM.match(text, i):
+            end = item.end()
+            if _PAGE_MORE.match(text, end) or _UNIT_AFTER_RX.match(text[end:end+40].lstrip()):
+                break
+            parts.extend((text[start:i], " " * (end-i)))
+            start = end
+            sep = _PAGE_NEXT.match(text, end)
+            if not sep:
+                break
+            i = sep.end()
+    return "".join(parts) + text[start:] if parts else text
+
+
 def _mask_not_values(s: str) -> str:
     from .source_designations import mask_designations
     # номера пунктов списка — по исходному тексту (маски ниже затирают «п.», «т.ч.» и конец фразы пробелами);
     # все замены сохраняют длину, позиции совпадают
     spans = _list_marker_spans(s or "")
-    s = mask_designations(s or "")
+    s = mask_designations(_mask_pages(s or ""))
     for rx in _NOT_VALUE_RXS:
         s = rx.sub(lambda m: " " * len(m.group(0)), s)
     for a, b in spans:

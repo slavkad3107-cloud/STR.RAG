@@ -34,6 +34,13 @@ input[type=text],textarea,select.inp{font:inherit;padding:6px 8px;border:1px sol
 #ansDetail textarea{box-sizing:border-box;display:block;width:100%;resize:vertical;overflow-wrap:anywhere}
 #ansDetail :is(#edLoc,#edAtt,#edMiss,[id^=veLoc]){field-sizing:content;min-height:2.5em;max-height:40vh;line-height:1.4}
 #ansDetail #edMiss{min-height:5.5em}
+#ansDetail .taskEditor{border-left:3px solid #33778b;background:var(--card,#f6fafb);padding:9px 12px;margin:9px 0;white-space:normal;overflow-wrap:anywhere}
+.taskEditor summary{cursor:pointer;line-height:1.55}.taskEditor label{display:block;margin:7px 0 4px}
+#calcReview{display:block;box-sizing:border-box;width:100%;min-height:6em;line-height:1.5;resize:vertical;max-height:62vh}
+#calcReview.expanded{height:55vh}
+.calcOld{margin-top:8px;padding:8px;border-top:1px solid var(--line)}
+.calcCompare{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,228px),1fr));gap:8px;margin:8px 0}
+.calcCompare>div{border:1px solid var(--line);border-radius:6px;padding:8px}
 .requestText{white-space:pre-wrap;overflow-wrap:anywhere}
 table{border-collapse:collapse;width:100%;font-size:13.5px;background:#fff}
 th,td{border:1px solid var(--line);padding:5px 7px;text-align:left;vertical-align:top}
@@ -1386,6 +1393,8 @@ function reaskText(a) {
   return `${field("Ответ",a.answer||"Нет текста")}${field("Место правки",a.edit_location)}${field("Было",a.edit_was)}${field("Стало",a.edit_shall||a.correction)}
     ${places}${field("Недостающие данные",a.work?a.work.request:a.missing_data)}${field("Приложения",(a.attachment_labels||a.attachments||[]).join("\n"))}
     ${field("Задание расчётчику",a.work?.calc_task||"Отдельного задания нет")}
+    ${a.calc_manual?'<div class="msg">Выбор ответа сохраняет ручное решение по заданию, включая снятие задания.</div>':""}
+    ${a.calc_option?field("Последнее предложение из истории задания · отдельно, для сверки",a.calc_option):""}
     ${field("Проверить",a.work?.action)}
     ${[...(a.context_gaps||[]),...(a.source_issues||[])].map(t=>`<p class="warn">${esc(t)}</p>`).join("")}
     <details><summary>Источники · ${sources.length}</summary><ol>${sources.join("")}</ol></details>`;
@@ -2342,7 +2351,7 @@ function recoveryPanel(d){
     items.map((i,n)=>`<button class="sec" onclick="viewInput(${n})">№${esc(i.number)} · ${esc(i.date.slice(0,10).split("-").reverse().join("."))} ${esc(i.date.slice(11,19))}</button>`).join(" ")+'</div>';
 }
 function inputPairs(fields) {
-  const names={answer:"Ответ",correction:"Описание правки",attachments:"Приложения",missing_data:"Недостающие данные",
+  const names={answer:"Ответ",calc_task:"Задание расчётчику",correction:"Описание правки",attachments:"Приложения",missing_data:"Недостающие данные",
                edit_location:"Где изменить",edit_was:"Было",edit_shall:"Стало"};
   const pairs=[];
   for(const [k,v] of Object.entries(fields)){
@@ -2358,7 +2367,7 @@ function inputElement(a,p){
     const i=veList(a).findIndex(([t])=>t===p.t);
     return i<0?null:$(({edit_was:"veWas",edit_location:"veLoc",edit_shall:"veShall"})[p.field]+i);
   }
-  return $(({answer:"edAnswer",correction:"edCorrection",attachments:"edAtt",missing_data:"edMiss",edit_was:"edWas",
+  return $(({answer:"edAnswer",calc_task:"calcReview",correction:"edCorrection",attachments:"edAtt",missing_data:"edMiss",edit_was:"edWas",
              edit_shall:"edShall",edit_location:"edLoc"})[p.field]);
 }
 async function viewInput(n) {
@@ -2426,7 +2435,14 @@ async function viewInput(n) {
       if(!answerCurrent(a))return;
       const fields=pairs.map(p=>inputElement(a,p));
       if(fields.some(f=>!f))throw Error("В этой карточке есть другие поля. Скопируйте нужный текст вручную.");
-      pairs.forEach((p,i)=>{fields[i].value=p.value;fields[i].refreshTextSigns?.();});
+      pairs.forEach((p,i)=>{
+        const field=fields[i];
+        field.value=p.value;field.refreshTextSigns?.();field.refreshTask?.();
+        if(p.field==="calc_task"){
+          const section=field.closest?.("details");
+          if(section)section.open=true;
+        }
+      });
       // При конфликте двух окон проверка etag не даст второму затереть свежую копию.
       const s=window._inputSession;
       s.key=record.key;s.etag=record.etag;
@@ -2461,7 +2477,7 @@ function resetAnswerView({projectChanged=false}={}) {
 function readAnswerFields(a) {
   return {answer: $("edAnswer").value, ...(a.correction&&$("edCorrection")?{correction:$("edCorrection").value}:{}), edit_was: $("edWas").value, edit_location: $("edLoc").value,
           edit_shall: $("edShall").value, attachments: $("edAtt").value, missing_data: $("edMiss").value,
-          volume_edits: veRead(a)};
+          ...($("calcReview")?{calc_task:$("calcReview").value}:{}),volume_edits: veRead(a)};
 }
 function answerChanges(a, withVolumes=true, base=window._ansBase) {
   if (!base || !a || !$("edAnswer")) return {};
@@ -2757,6 +2773,7 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
       <option value="withoutBasis">Без выбранных источников (${withoutBasis.length})</option>
       <option value="sources">Сверить источники (${d.answers.filter(a=>a.source_issues?.length&&a.status!=="rejected").length})</option>
       <option value="changes">Сверить ответ с правкой (${d.answers.filter(a=>a.change_issues?.length&&a.status!=="rejected").length})</option>
+      <option value="calc">Задания расчётчику (${d.answers.filter(a=>a.calc_task&&a.status!=="rejected").length})</option>
       <option value="quote">Расхождение в «Было» (${d.answers.filter(a=>a.quote_problem&&a.status!=="rejected").length})</option>
       <option value="signs">Сверить знаки в тексте (${d.answers.filter(a=>a.text_checks?.length&&a.status!=="rejected").length})</option>
       <option value="topic">Сверить тему ответа (${d.answers.filter(a=>a.topic_checks?.length&&a.status!=="rejected").length})</option>
@@ -2817,6 +2834,7 @@ function filterAnswers(){
       pending:a.pending_reason&&a.status!=="rejected",
       preview:!!previewCheck(a),
       changes:a.change_issues?.length&&a.status!=="rejected",
+      calc:a.calc_task&&a.status!=="rejected",
       quote:a.quote_problem&&a.status!=="rejected",
       signs:a.text_checks?.length&&a.status!=="rejected",
       topic:a.topic_checks?.length&&a.status!=="rejected",
@@ -2824,7 +2842,7 @@ function filterAnswers(){
       withoutBasis:a.basis_missing&&a.status!=="rejected",
       sources:a.source_issues?.length&&a.status!=="rejected",
       empty:a.needs_ai||!(a.answer||"").trim(),edits:a.edit_shall||Object.keys(a.volume_edits||{}).length};
-    const show=!!cond[f] && matches(a,a.remark,a.answer,a.missing_data,a.pending_reason,a.edit_was,a.quote_problem,
+    const show=!!cond[f] && matches(a,a.remark,a.answer,a.missing_data,a.pending_reason,a.edit_was,a.quote_problem,a.calc_task,a.calc_problem,
       ...(a.text_checks||[]).map(h=>textSignField(a,h)||""),
       ...(a.source_issues||[]),...(a.change_issues||[]),...(a.topic_checks||[]).map(h=>h.quote+" "+h.message));
     $("ansRow"+i).hidden=!show;
@@ -6684,6 +6702,66 @@ async function returnPlacement(a,volume) {
   } catch(e) { if (P===project) err(e); }
   finally {unlock();}
 }
+function calcTaskEditor(a,ta){
+  const previous=a.calc_history||[], diff=a.calc_sources||{}, active=!!a.calc_task;
+  const list=vs=>esc(vs?.join(", ")||"перечень не указан");
+  const check=diff.expected?.length?`<div class="calcCompare">
+    <div><b>ИЗА в замечании</b><br>${list(diff.expected)}</div>
+    <div><b>В сохранённом задании</b><br>${list(diff.actual)}</div></div>
+    ${a.calc_problem?`<div class="warn">Задание приостановлено. Нужно ${esc(a.calc_problem)}</div>`:
+      diff.extra?.length?`<div class="warn">Дополнительно указаны ${list(diff.extra)}. Проверьте основание.</div>`:""}
+    <div class="msg">Сверьте названия, период и параметры с исходной таблицей. Программа сравнивает только явные номера.</div>`:"";
+  return `<details class="taskEditor" ${active?"open":""}>
+    <summary><b>Задание расчётчику</b> · ${active?(a.calc_manual?"правка специалиста":"проверьте исходные данные"):previous.length?"снято, есть история":"добавить"}</summary>
+    ${check}
+    <label for="calcReview">Что пересчитать и по каким документам</label>
+    ${ta("calcReview",a.calc_task,active?6:3)}
+    <div class="reviewBtns">
+      <button class="sec" type="button" id="calcExpand" aria-expanded="false">Развернуть поле</button>
+      ${a.calc_problem?'<button type="button" class="sec" id="calcPoint">К расхождению</button>':""}
+      <button class="sec" id="calcRevert" type="button" hidden>Отменить ввод в задании</button>
+    </div>
+    <div class="msg" id="calcHelp" role="status">Изменения сохраняются вместе с правкой карточки. Задание не заменяет результат расчёта.</div>
+    ${previous.length?`<details id="calcVersions"><summary>Предыдущие задания (${previous.length})</summary>
+      ${previous.map((row,i)=>`<div class="calcOld"><b>${row.proposal?"Предложение при повторном поиске":row.manual?"Правка специалиста":"Исходное задание"}</b>${row.at?(row.proposal?" · ":" · заменено ")+esc(String(row.at).replace("T"," ")):""}
+        <div class="calcTask">${esc(row.text||"Задания не было")}</div>
+        <button type="button" class="sec" data-calc-back="${i}">Вернуть в поле</button></div>`).reverse().join("")}</details>`:""}
+  </details>`;
+}
+function bindCalcTask(a){
+  const box=$("calcReview"), expand=$("calcExpand"), back=$("calcRevert"), note=$("calcHelp");
+  if(!box||!expand||!back||!note)return;
+  const before=String(a.calc_task||"").replace(/\r\n?/g,"\n"), initial=note.textContent;
+  const sync=()=>{
+    back.hidden=box.value===before;
+    note.textContent=back.hidden?initial:box.value.trim()?
+      "Сохраните правку карточки и сверьте новое задание. Предыдущий текст останется в истории.":
+      "При сохранении задание будет снято. Предыдущий текст останется в истории. Снятие задания не подтверждает расчёт.";
+  };
+  box.refreshTask=sync;
+  box.addEventListener("input",sync);sync();
+  expand.onclick=()=>{
+    const large=expand.getAttribute("aria-expanded")!=="true";
+    expand.setAttribute("aria-expanded",String(large));box.classList.toggle("expanded",large);
+    expand.textContent=large?"Свернуть поле":"Развернуть поле";
+    box.focus({preventScroll:true});box.scrollIntoView({block:"nearest"});
+  };
+  const set=text=>{
+    if(!answerCurrent(a,true)||box.disabled||box.readOnly)return;
+    if(box.value!==before&&!confirm("Заменить несохранённый ввод только в задании расчётчику?"))return;
+    box.value=text;box.dispatchEvent(new Event("input",{bubbles:true}));
+    captureInput(window._inputSession,true);box.focus();box.scrollIntoView({block:"center"});
+  };
+  back.onclick=()=>set(before);
+  $("calcVersions")?.querySelectorAll("[data-calc-back]").forEach(b=>b.onclick=()=>set(a.calc_history[Number(b.dataset.calcBack)].text));
+  if($("calcPoint"))$("calcPoint").onclick=()=>{
+    const id=a.calc_sources.extra[0];
+    const pos=id?box.value.indexOf(id):-1;
+    box.focus();box.scrollIntoView({block:"center"});
+    if(pos>=0)revealTopicField(box,pos,pos+id.length);
+    else note.textContent="Сверьте перечень с замечанием. В сохранённом задании отсутствуют "+a.calc_sources.missing.join(", ")+".";
+  };
+}
 function quoteLocationPanel(a,suffix=""){
   const pdf=/\.pdf$/i.test(a.edit_was_src?.file||"");
   const why=a.top_quote_problem??a.quote_problem;
@@ -6906,7 +6984,6 @@ function bindTopics(a){
     if(pos<0){status.textContent="Фрагмент изменён. Сохраните карточку и проверьте её заново.";return;}
     status.textContent="";
     for(let node=dest.parentElement;node;node=node.parentElement)if(node.tagName==="DETAILS")node.open=true;
-    if(hit.field==="calc_task")dest.querySelector("span[hidden] + a")?.click();
     dest.focus({preventScroll:true});
     dest.scrollIntoView({block:"center"});
     if(dest.setSelectionRange)revealTopicField(dest,pos,pos+quote.length);
@@ -7031,7 +7108,7 @@ function showAns(i) {
     ${checkFailNote(a)}
     ${a.unchecked_reqs ? `<div class="warn">⚠ Реквизиты проверены не полностью: в тексте слишком много номеров и записей — программа сверила с источниками не все. Проверьте по источникам${a.unchecked_shall ? "; «стало» с таким текстом в том вносится только вручную («Проверено — внести» не сработает)" : ""}.</div>` : ""}
     ${Object.keys(a.unsupported_numbers_side||{}).length ? `<div class="warn">⚠ Числа без источника ${a.unsupported_numbers_side.calc_task ? "в задании расчётчику: " + esc(a.unsupported_numbers_side.calc_task.join("; ")) : ""}${a.unsupported_numbers_side.correction ? " в описании правки: " + esc(a.unsupported_numbers_side.correction.join("; ")) : ""} — проверить по тому/изысканиям.</div>` : ""}
-    ${a.calc_task ? `<div class="warn">📐 Задание расчётчику · проверьте исходные данные и расчёт<div class="calcTask" tabindex="-1" id="calcReview">${longText(a.calc_task, 600)}</div></div>` : ""}
+    ${calcTaskEditor(a,ta)}
     ${(a.calc_numbers||[]).length ? `<div class="warn">⚠ В расчётном ответе ИИ подставил числа без расчёта: ${esc(a.calc_numbers.join("; "))} — правка в том не вносится.</div>` : ""}
     ${a.no_change ? `<div class="warn">⚠ «Стало» совпадает с «было» — менять нечего, проверьте ответ.</div>` : ""}
     ${notReadyWarn(a)}
@@ -7100,6 +7177,7 @@ function showAns(i) {
   $("edShall").addEventListener("input", () => { $("veTopWarn").innerHTML = veTopWarn(a, $("edShall").value); });
   if(a.text_checks?.length)bindTextSigns(a);
   if(a.topic_checks?.length)bindTopics(a);
+  bindCalcTask(a);
   $("ansDetail").querySelectorAll("[data-wascand]").forEach(b => b.onclick = () => {
     $("edWas").value = (quotes[+b.dataset.wascand] || {}).quote || "";
     if($("quoteDirty"))$("quoteDirty").hidden=$("edWas").value===a.edit_was;

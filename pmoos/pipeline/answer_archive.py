@@ -8,12 +8,15 @@ from .volnum import standalone_numbers
 
 _TITLES = {"answer": "Ответ", "edit_location": "Где править", "edit_shall": "Стало",
            "correction": "Корректировка", "missing_data": "Не хватает", "edit_was": "Было",
-           "attachments": "Приложения"}
+           "attachments": "Приложения", "calc_task": "Задание расчётчику"}
 _STALE = "Данные изменились. Откройте архив заново и сравните карточки."
 
 
 def _text(a, field):
     value = a.get(field)
+    if field == "calc_task":
+        from .calc_text import display
+        return display(value)
     if field == "answer" and str(a.get("user_answer") or "").strip():
         value = a["user_answer"]
     if isinstance(value, list):

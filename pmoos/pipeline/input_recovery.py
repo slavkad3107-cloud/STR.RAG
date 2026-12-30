@@ -15,7 +15,7 @@ from ..ingest.remark_files import current_file
 from ..paths import check_directory, data_root, is_link_like, project_paths
 from .remark_review import _file_id
 
-TEXT = {"answer", "correction", "attachments", "missing_data", "edit_location", "edit_was", "edit_shall"}
+TEXT = {"answer", "correction", "attachments", "missing_data", "edit_location", "edit_was", "edit_shall", "calc_task"}
 PER_VOLUME = {"edit_location", "edit_was", "edit_shall"}
 LIMIT = 2 * 1024 * 1024
 CONFLICT = "Копия ввода изменилась в другом окне. Обновите список."
