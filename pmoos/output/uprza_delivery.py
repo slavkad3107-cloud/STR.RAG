@@ -38,7 +38,7 @@ def describe(info, groups, names):
             warning = "Номера источников не найдены. Проверьте приложение с параметрами."
     summary = [
         f"Строк в перечнях с итогами — {listed}. Отдельно в расчётных листах — {sheets}.",
-        f"Записей ИЗА по томам — {len(sources)}. В таблицах параметров найдены {known}.",
+        f"Записей ИЗА по томам — {len(sources)}. У {known} есть указание на таблицу параметров в индексе.",
     ]
     if sheets or listed:
         summary.append("Строк с проверкой кода и чисел по странице PDF — "
@@ -46,7 +46,11 @@ def describe(info, groups, names):
     if checks:
         summary.append(f"Сверьте с итогами блоков строки с пометкой «проверить» — {checks}.")
     if len(sources) > known:
-        summary.append(f"ИЗА без подтверждённой строки параметров — {len(sources)-known}. Уточните их по тому.")
+        summary.append(f"ИЗА без отдельной строки параметров в индексе — {len(sources)-known}. Уточните их по тому.")
+    participation = info.get("participation", [])
+    if participation:
+        count = sum(r["status"] == "read" for r in participation)
+        summary.append(f"Строк с проверкой графы учёта по легенде — {count}. См. «Участие источников в расчёте».")
     if warning:
         summary.append(warning)
     if rows or sources:
@@ -54,7 +58,7 @@ def describe(info, groups, names):
     summary.append("Рассеивание не рассчитывалось. Не складывайте этапы, итоги и расчётные листы.")
     return dict(title=title, lines=summary, origin=info.get("origin", ""), rows=len(rows), listed=listed,
                 sheet_rows=sheets, sources=len(sources), parameters=known, confirmed_pdf=info.get("confirmed_pdf", 0),
-                codes=names if rows else 0, checks=checks, warning=warning,
+                codes=names if rows else 0, checks=checks, warning=warning, participation=participation,
                 groups=[dict(label=k, rows=len(v), sheets=sum(r.get("kind") == KIND_SHEET for r in v))
                         for k, v in groups.items()])
 

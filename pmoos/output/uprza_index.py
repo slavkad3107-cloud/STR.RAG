@@ -156,6 +156,8 @@ def read(project, cfg, target, requested, parse):
             raise ExportSourceError("Проверьте единицы и порядок столбцов в таблице выбросов. "
                                     "Ожидаются г/с, затем т/год. Прежняя выгрузка сохранена.")
         details["confirmed_pdf"] = _verify_pdf(root, details.get("rows", ()), originals)
+        from .uprza_participation import participation
+        details["participation"] = participation(root, originals, details.get("iza", ()))
         _check(docs._root(project) == root and stamp == _stamp(root) and all(
             docs._hash(docs._upload(root, name)) == sha for name, sha in originals.items()),
             "Документы изменились во время чтения. Сверьте редакции и повторите выгрузку.")

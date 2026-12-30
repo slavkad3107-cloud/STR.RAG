@@ -269,7 +269,7 @@ def _write_sources_csv(path: Path, iza: list[dict] | None = None, writer: _Write
     высоту, диаметр, координаты и ГВС заполняет расчётчик по приложению тома. «Примечание» — где брать
     параметры; у номера, известного только из диапазона («5501-5510»), — что в приложении его нет."""
     headers = [
-        "N_источника", "Тип (1-точечный,2-линейный,3-площадной)", "Наименование",
+        "N_источника", "Тип (по легенде тома)", "Наименование",
         "Высота_м", "Диаметр_м", "X1", "Y1", "X2", "Y2",
         "Скорость_ГВС_м_с", "Объём_ГВС_м3_с", "Температура_ГВС_C", "Где_в_томе", "Том", "Примечание",
     ]
@@ -658,6 +658,8 @@ def _write_task_txt(path: Path, project: str, rows: list[dict], extra: dict,
     for ordinary, actual in (extra.get("renamed") or {}).items():
         if ordinary in ("uprza_istochniki.csv", "uprza_vybrosy.csv"):
             lines = [text.replace(ordinary, actual) for text in lines]
+    from .uprza_participation import assignment
+    lines.extend(assignment(extra.get("report", {}).get("participation", [])))
     busy = extra.get("busy") or []
     if busy:
         ren = extra.get("renamed") or {}
@@ -703,6 +705,12 @@ def _build(project: str, out_dir: Path | str | None) -> dict[str, Any]:
     except Exception as exc:
         raise ExportSourceError("Не удалось прочитать данные УПРЗА. Сверьте индекс и повторите выгрузку.") from exc
     extra["iza"] = info.get("iza") or []
+    uncertain = {(r["file"], r["iza"]) for r in info.get("participation", []) if r["status"] != "read"}
+    extra["iza"] = [
+        dict(it, note="Возможный адрес по индексу. Сверьте строку и графу учёта в оригинале.")
+        if it.get("in_params") and (it["file"], it["iza"]) in uncertain else it
+        for it in extra["iza"]
+    ]
     if irows:
         from ..pipeline.volumes import volume_token
         from .uprza_emissions import period_key

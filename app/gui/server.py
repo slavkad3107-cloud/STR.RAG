@@ -2914,6 +2914,11 @@ def api_uprza(q, body):
     return out
 
 
+def api_uprza_page(q, body):
+    from pmoos.output.uprza_participation import read_page
+    return read_page(body)
+
+
 def api_open(q, body):
     """Открыть файл/папку в проводнике — локальное приложение, как в ЭКО.DOC."""
     import os
@@ -3355,6 +3360,7 @@ ROUTES_JSON = {
     "answers_ctl": api_answers_ctl, "answers_state": api_answers_state,
     "answers": api_answers, "answer_input": api_answer_input, "decide": api_decide, "export": api_export,
     "uprza": api_uprza, "open": api_open, "health": api_health,
+    "uprza_page": api_uprza_page,
     "corr_list": api_corr_list, "corr_preview": api_corr_preview, "save_check": api_save_check,
     "corr_write": api_corr_write, "corr_delete": api_corr_delete,
     "corr_review": api_corr_review,
@@ -3564,6 +3570,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "Откройте программу в её собственном окне."}, 403)
         if name == "ai_select" and method != "POST":
             return self._json({"error": "Настройки меняются только из формы."}, 405)
+        if name == "uprza_page" and method != "POST":
+            return self._json({"error": "Откройте источник из выгрузки УПРЗА."}, 405)
         if name in ("source_page", "source_review") and method != "POST":
             return self._json({"error": "Откройте источник из карточки ответа."}, 405)
         if name in ("corr_compare", "corr_return", "corr_issue", "corr_attachment") and method != "POST":

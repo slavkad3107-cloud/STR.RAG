@@ -59,6 +59,35 @@ th{background:#eef2f7;position:sticky;top:46px}
 .uprFile span{font-size:12px;color:#415d6c}
 .uprSummary>button{justify-self:start}
 .uprSummary [data-upr-error]:empty{display:none}
+.uprSources{background:#fff;border:1px solid #c8dce2;border-radius:10px;padding:12px;min-width:0;color:#163f51}
+.uprSources summary{font-weight:650;cursor:pointer;font-size:16px}
+.uprFilters{display:grid;grid-template-columns:2fr 1fr 1.5fr;gap:8px;margin:12px 0}
+.uprFilters label{font-size:13px;font-weight:600;min-width:0}
+.uprFilters :is(input,select){margin-top:4px;width:100%;min-width:0;box-sizing:border-box;font:inherit;font-weight:400;font-size:14px;padding:8px 9px;border-radius:6px;border:1px solid #aebfc8;background:white;color:#163f51;min-height:38px}
+.uprCountBar{display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap;margin-bottom:8px}
+.uprCountBar button.sec{margin:0;padding:5px 10px;font-size:13px}
+.uprFound{border:1px solid #dfe8ec;max-height:min(65vh,690px);overflow:auto;border-radius:8px;overscroll-behavior:contain}
+.uprFound article{padding:12px;line-height:1.55;border-bottom:1px solid #dfe8ec;display:grid;gap:5px;font-size:14px}
+.uprFound article:last-child{border-bottom:0}
+.uprFound article:nth-child(even){background:#f6fafb}
+.uprFound header{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;justify-content:space-between;padding:0;background:transparent;color:#143f52;position:static;height:auto}
+.uprFound strong{font-size:15px}
+.uprFound .uprSign{padding:3px 8px;font-size:13px;color:#085853;background:#e4f6f1;border-radius:6px;font-weight:600}
+.uprFound .uprOff{color:#5b4a1f;background:#fff2d6}
+.uprFound .uprCheck{color:#883c1f;background:#fbe9df}
+.uprFound .uprRefs{display:flex;flex-wrap:wrap;gap:6px}
+.uprRefs button.sec{margin:0;font-size:13px;white-space:normal;padding:6px 9px;background:white}
+dialog#uprViewer{width:min(1360px,96vw);max-width:96vw;height:93vh;max-height:93vh;box-sizing:border-box;padding:0;border:0;border-radius:12px;background:#edf3f6;color:#113e52;overflow:hidden}
+dialog#uprViewer[open]{display:flex;flex-direction:column}
+#uprViewer::backdrop{background:#132932a8}
+.uprTools{display:flex;align-items:center;gap:8px;padding:13px;flex-wrap:wrap;background:white}
+.uprTools div{flex:1;min-width:min(220px,100%);overflow-wrap:anywhere}
+.uprTools button{margin:0}
+.uprScroll{overflow:auto;min-height:0;flex:1;overscroll-behavior:contain}
+.uprSheet{position:relative;margin:0 auto}
+.uprSheet img{width:100%;max-width:none;display:block}
+.uprMark{position:absolute;left:1.7%;right:2%;outline:2px solid #db681d;background:#ffca461f;pointer-events:none}
+@media(max-width:680px){.uprFilters{grid-template-columns:minmax(0,1fr) minmax(0,1.4fr)}.uprFilters label:first-child{grid-column:1/-1}.uprSummary,.uprSources,.uprFound article{padding:8px}.uprTools{padding:10px;font-size:14px}.uprTools div{flex-basis:100%}}
 #uprResults th{top:0}
 #sourceLookup .pkInfo{color:#145c63;margin:4px 0}
 .nowrap{white-space:nowrap}
@@ -10112,6 +10141,113 @@ function uprTraffic(lines,groups){
     ${values}<details style="margin-top:9px"><summary>Подробности задания по автодороге</summary>
     <div style="white-space:pre-line">${esc(lines.join("\n"))}</div></details></section>`;
 }
+async function showUprPage(project,revision,index,part,row,origin) {
+  if($("uprViewer") || !origin.isConnected || project!==P)return;
+  const dlg=document.createElement("dialog");
+  dlg.id="uprViewer";dlg.setAttribute("aria-labelledby","uprViewerTitle");
+  const caption={hd:"Вид расчёта",pdf:"Параметры",site_pdf:"Площадка и цех",legend_pdf:"Легенда",mention:"Упоминание"};
+  dlg.innerHTML=`<div class="uprTools"><div><b id="uprViewerTitle">ИЗА ${esc(row.iza)} · ${esc(caption[part])} · PDF ${esc(row[part])}</b>
+    <div>${esc(row.file)}${row.period?" · "+esc(row.period):""}</div></div>
+    <button id="uprZoom" type="button" class="sec" disabled>Увеличить</button>
+    <button id="uprClose" type="button" class="act" autofocus>Закрыть</button></div>
+    <div class="uprScroll" tabindex="0"><p class="msg" role="status">Проверяю редакцию и открываю страницу…</p></div>`;
+  const scroll=dlg.querySelector(".uprScroll"), zoom=dlg.querySelector("#uprZoom");
+  const close=()=>{if(dlg.open)dlg.close();dlg.remove();if(origin.isConnected)origin.focus({preventScroll:true});};
+  dlg.querySelector("#uprClose").onclick=close;
+  dlg.oncancel=e=>{e.preventDefault();close();};
+  document.body.appendChild(dlg);dlg.showModal();
+  const current=()=>dlg.open&&origin.isConnected&&project===P;
+  try {
+    const data=await api("uprza_page",{project,revision,index,part});
+    if(!current()){close();return;}
+    if(data.file!==row.file || data.sha256!==row.sha || data.page!==row[part] ||
+       !String(data.image||"").startsWith("data:image/png;base64,"))
+      throw new Error("Не удалось подтвердить страницу. Откройте выгрузку заново.");
+    const image=new Image(),sheet=document.createElement("div");
+    sheet.className="uprSheet";image.alt=caption[part]+" · PDF "+data.page;image.src=data.image;
+    await image.decode();
+    if(!current()){close();return;}
+    sheet.appendChild(image);
+    const marked=part==="pdf" && row.top>0 && row.bottom>row.top && row.bottom<=1;
+    if(marked){
+      const mark=document.createElement("div");mark.className="uprMark";
+      mark.style.top=(100*row.top)+"%";mark.style.height=(100*(row.bottom-row.top))+"%";
+      sheet.appendChild(mark);
+    }
+    scroll.replaceChildren(sheet);
+    let enlarged=false;
+    const size=()=>{
+      sheet.style.width=enlarged?Math.max(1250,scroll.clientWidth*1.65)+"px":"100%";
+      zoom.textContent=enlarged?"По ширине":"Увеличить";
+      scroll.scrollLeft=0;
+      scroll.scrollTop=marked ? (row.top+row.bottom)/2*image.offsetHeight-scroll.clientHeight*.46 : 0;
+    };
+    zoom.disabled=false;zoom.onclick=()=>{enlarged=!enlarged;size();};size();
+  } catch(e) {
+    if(!current()){close();return;}
+    const error=document.createElement("p");error.className="warn";error.setAttribute("role","alert");
+    error.textContent=e.name==="TypeError"?"Нет связи с программой. Проверьте запуск и повторите открытие.":e.message;
+    scroll.replaceChildren(error);
+  }
+}
+
+function uprSources(m,r,project) {
+  const rows=r.report?.participation, box=m.querySelector("#uprSources");
+  if(!box||!Array.isArray(rows)||!rows.length)return;
+  const total=rows.filter(x=>x.status==="read").length;
+  const distinct=new Set(rows.filter(x=>x.status==="read").map(x=>JSON.stringify([x.file,x.iza]))).size;
+  const volumes=[...new Set(rows.map(x=>x.volume))];
+  const options=volumes.map(v=>`<option value="${esc(v)}">Том ${esc(v)}</option>`).join("");
+  box.innerHTML=`<summary>Участие источников в расчёте · проверено по легенде — ${total} · уточнить — ${rows.length-total}</summary>
+    <p class="msg">${total>distinct?`Отдельных ИЗА по томам с прочитанным знаком — ${distinct}. У одного номера может быть несколько строк по разным периодам или вариантам. `:""}Знак относится только к выбранной таблице. Сверьте период и вариант по заголовку. Нажмите «Параметры», чтобы увидеть строку в томе.</p>
+    <div class="uprFilters"><label>Номер ИЗА, название или год<input id="uprFind" type="search" autocomplete="off" placeholder="Например, 6001"></label>
+    <label>Документ<select id="uprVolume"><option value="">Все тома</option>${options}</select></label>
+    <label>Отметка<select id="uprFlag"><option value="">Все строки</option><option value="+">+ Без исключения</option>
+    <option value="%">% С исключением</option><option value="-">− Вклад исключён</option><option value="blank">Графа пуста</option>
+    <option value="missing">Уточнить вручную</option></select></label></div>
+    <div class="uprCountBar"><span class="msg" role="status" id="uprCount"></span>
+      <button type="button" class="sec" id="uprReset">Сбросить фильтры</button></div>
+    <div class="uprFound" tabindex="0" aria-label="Строки по источникам"></div>`;
+  const el=id=>box.querySelector("#"+id), list=box.querySelector(".uprFound");
+  const simplify=s=>s.toLowerCase().replaceAll("ё","е");
+  const draw=()=>{
+    const query=simplify(el("uprFind").value).replace(/(?:иза\s*)?№+\s*(?=\d)|иза\s*(?=\d)/g," ").trim().split(/[\s,;]+/);
+    const vol=el("uprVolume").value, flag=el("uprFlag").value;
+    const cards=[];
+    rows.forEach((v,i)=>{
+      const read=v.status==="read", sign=read?(v.flag||"blank"):"missing";
+      if(vol&&v.volume!==vol || flag&&flag!==sign)return;
+      const fields=simplify(["ИЗА",v.iza,v.name,v.period,v.type_name,"том",v.volume,v.method].join(" "));
+      if(!query.every(q=>fields.includes(q)))return;
+      const links=Object.entries({pdf:"Параметры",hd:"Вид расчёта",legend_pdf:"Легенда",site_pdf:"Площадка и цех",mention:"Упоминание"})
+        .filter(([k])=>v.sha&&v[k]&&!(k==="site_pdf"&&v.site_pdf===v.pdf))
+        .map(([k,t])=>`<button type="button" class="sec" data-part="${k}" data-idx="${i}">${t} · PDF ${esc(v[k])}</button>`).join("");
+      const title=read||v.status==="repeat"?((v.flag??"?")||"Пусто")+" · "+v.meaning:v.meaning;
+      const cls=!read?"uprCheck":v.flag==="+"||v.flag==="%"?"":"uprOff";
+      cards.push(`<article data-iza="${esc(v.iza)}">
+        <header><strong>Том ${esc(v.volume)} · ИЗА ${esc(v.iza)}${v.name?" · "+esc(v.name):""}</strong>
+        <span class="uprSign ${cls}">${esc(title)}</span></header>
+        ${v.hd?`<div><b>${esc(v.period)}</b> · ВИД ${esc(v.kind)} · ВР ${esc(v.variant)} · ${esc(v.method)}</div>
+          <div>Площадка ${esc(v.site)} · цех ${esc(v.shop)} · вариант источника ${esc(v.var)} · тип ${esc(v.type)} ${esc(v.type_name)} · высота ${esc(v.h)} м</div>`:""}
+        ${links?`<div class="uprRefs">${links}</div>`:`<div>Откройте исходный документ ${esc(v.file)} для проверки.</div>`}
+        </article>`);
+    });
+    el("uprCount").textContent=cards.length?"Показано строк — "+cards.length+" из "+rows.length:"Нет таких строк. Измените поиск или фильтр.";
+    list.innerHTML=cards.join("");list.hidden=!cards.length;list.scrollTop=0;
+  };
+  list.onclick=e=>{
+    const b=e.target.closest("[data-part]");if(!b || !list.contains(b))return;
+    const i=Number(b.dataset.idx);
+    showUprPage(project,r.revision,i,b.dataset.part,rows[i],b);
+  };
+  el("uprFind").oninput=draw;el("uprVolume").onchange=draw;el("uprFlag").onchange=draw;
+  el("uprReset").onclick=()=>{
+    for(const id of ["uprFind","uprVolume","uprFlag"])el(id).value="";
+    draw();el("uprFind").focus();
+  };
+  draw();
+}
+
 function showUprFiles(m,r,project) {
   if (!m || project!==P || !r) return;
   if (r.unavailable) { m.textContent=r.unavailable; return; }
@@ -10139,6 +10275,7 @@ function showUprFiles(m,r,project) {
     <div class="uprGrid">${names(k=>k==="zadanie")}${names(k=>k==="istochniki"||k==="vybrosy")}</div>
     ${groups.length?`<b>По томам и периодам</b><div class="uprGrid">${names(k=>k.startsWith("vybrosy_"))}</div>`:""}
     <button type="button" class="sec" data-upr-folder>Открыть папку выгрузки</button>
+    ${report.participation?.length?'<details id="uprSources" class="uprSources"></details>':""}
     <div class="warn" role="status" data-upr-error></div></div>` +
     (review.length?`<section class="nextAction"><b>Перенос из расчётных листов в УПРЗА</b>
       <div style="white-space:pre-line;overflow-wrap:anywhere">${esc(review.join("\n"))}</div></section>`:"") +
@@ -10150,6 +10287,7 @@ function showUprFiles(m,r,project) {
   };
   m.querySelectorAll("[data-upr-open]").forEach(b=>b.onclick=()=>open(files[Number(b.dataset.uprOpen)][1]));
   m.querySelector("[data-upr-folder]").onclick=()=>open(paths.zadanie,true);
+  if(report.participation?.length)uprSources(m,r,project);
   return open;
 }
 async function doExport2() {
