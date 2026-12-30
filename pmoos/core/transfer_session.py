@@ -46,6 +46,8 @@ def use_default_key_source():
     """При переносе с внешнего диска не подменять доступ из другой облачной копии."""
     try:
         p = _last_path(data_root())
+        if os.path.lexists(p.with_name("restored.json")):
+            return False
         if not p.exists():
             return True
         meta = t._read_json(p)
@@ -79,6 +81,8 @@ def remember(root, path, received):
             meta.update(received=str(path), pending=False)
         meta.update(folder=str(path))
         snap.atomic_text(p, json.dumps(meta, ensure_ascii=False))
+        if received:
+            p.with_name("restored.json").unlink(missing_ok=True)
         return ""
     except (OSError, ValueError):
         return " Путь запомнить не удалось. В следующий раз укажите его заново."
@@ -345,8 +349,8 @@ class TransferSession:
             ok, message = t._guarded(
                 install if receive else t._sync_out, str(folder), True, stamp, in_app=True
             )
-            if ok:
-                message += remember(stamp[0], folder, receive)
+            if receive and t.recovery.pending(stamp[0]):
+                self.sealed = True
             self.result = {
                 "ok": ok,
                 "message": message,

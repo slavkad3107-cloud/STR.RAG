@@ -30,13 +30,16 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import os
 import sqlite3
 import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from ..paths import data_root, qdrant_dir
+from .. import paths
+from ..paths import data_root, profile_location, qdrant_dir, require_ready
+from . import transfer_recovery as recovery
 from . import transfer_snapshot as snap
 
 EXCLUDE_DIR_NAMES = ("venv", "pip-cache", "models")
@@ -183,7 +186,7 @@ def _xd_paths(src: Path, dst: Path) -> list[str]:
     """Абсолютные пути исключаемых каталогов С ОБЕИХ СТОРОН: точное совпадение,
     проект с именем «models» глубже по дереву под исключение не попадает."""
     out: list[str] = []
-    for name in EXCLUDE_DIR_NAMES:
+    for name in (*EXCLUDE_DIR_NAMES, "_transfer", "_answer_input"):
         out += [str(src / name), str(dst / name)]
     # Исключаем временные загрузки томов. Файлы корректировки, включая
     # corr_sources/_orig, нужны на другом компьютере и входят в перенос.
@@ -224,9 +227,12 @@ def _robocopy(src: Path, dst: Path) -> tuple[bool, str]:
     # с text=True по умолчанию поток-читатель падал UnicodeDecodeError на кириллице
     # в выводе (имена файлов/ошибки), и res.stdout ломался. Декодируем как OEM с
     # заменой нечитаемого — stdout нужен лишь для диагностического «хвоста».
-    res = subprocess.run(
-        cmd, capture_output=True, text=True, encoding="oem", errors="replace", creationflags=flags
-    )
+    guard = recovery.writer(dst) if recovery.pending(dst) else nullcontext({})
+    with guard as handles:
+        res = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="oem", errors="replace", creationflags=flags,
+            **handles,
+        )
     if res.returncode >= 8:  # 0-7 успех, >=8 ошибка
         tail = (res.stdout or "").strip().splitlines()[-6:]
         return False, "robocopy code %d: %s" % (res.returncode, " | ".join(tail))
@@ -400,6 +406,9 @@ def _preview_stamp(folder):
     )
 
 
+_open_profiles = ContextVar("transfer_open_profiles", default=frozenset())
+
+
 @contextmanager
 def application_lock(root):
     """Запуск и внешняя команда переноса не могут открыть один профиль одновременно."""
@@ -408,9 +417,16 @@ def application_lock(root):
     marker = root.with_name(root.name + ".app.lock")
     if os.path.lexists(marker):
         snap._check(marker.lstat())
+    key = root.resolve()
+    if key in _open_profiles.get():
+        raise snap.Incomplete("Профиль занят. Сначала завершите операцию с этой базой.")
     try:
         with file_lock(marker, timeout=0.25, what="профиль СтройРАГ"):
-            yield
+            token = _open_profiles.set(_open_profiles.get() | {key})
+            try:
+                yield
+            finally:
+                _open_profiles.reset(token)
     except LockBusy as exc:
         raise snap.Incomplete(
             "Профиль занят. Завершите перенос или откройте его из работающего СтройРАГ."
@@ -432,11 +448,18 @@ def _guarded(operation, dest, force, expected, *, in_app=False):
             return False, "Перенос недоступен в проверочной копии. Откройте рабочий профиль."
         own = nullcontext() if in_app else application_lock(root)
         with own, file_lock(marker, timeout=1, what="перенос базы"):
+            require_ready(root)
+            if recovery.pending(folder):
+                return False, "В этой папке приём базы не завершён. Используйте отдельную папку переноса."
             snap.check_path(root.with_name(root.name + BACKUPS_SUFFIX))
             if expected is not None and _preview_stamp(folder) != expected:
                 return False, "Копия изменилась после просмотра. Проверьте её заново."
-            return operation(str(folder), force, expected)
-    except (LockBusy, snap.Incomplete) as exc:
+            ok, msg = operation(str(folder), force, expected)
+            if ok and expected is not None and operation is _sync_out:
+                from .transfer_session import remember
+                msg += remember(root, folder, False)
+            return ok, msg
+    except (LockBusy, snap.Incomplete, paths.TransferPending) as exc:
         return False, str(exc)
     except (OSError, ValueError, RuntimeError) as exc:
         return False, f"Перенос не завершён ({type(exc).__name__}). Проверьте путь, место и доступ к файлам."
@@ -449,6 +472,8 @@ def _verified_copy(src, dst, expected):
     try:
         if dst.exists():
             snap.capture(dst, inspect_only=True)
+        else:
+            dst.mkdir(parents=True, exist_ok=False)
         ok, reason = _robocopy(src, dst)
         if not ok:
             return False, reason
@@ -614,7 +639,7 @@ def _dated(base: Path):
 def _backup_dir() -> Path:
     """Последняя страховочная копия (D-13: копии — в папках с датой внутри <данные>.backups;
     нет ни одной — прежняя единственная папка <данные>.backup)."""
-    root = data_root()
+    root = profile_location()
     base = root.parent / (root.name + BACKUPS_SUFFIX)
     try:
         dated = _dated(base)
@@ -661,9 +686,13 @@ def _sync_in(dest: str, force: bool, expected, *, before_install=None) -> tuple[
         if _read_json(dpath / MANIFEST_NAME) != man or snap.capture(dpath) != incoming:
             return False, "Копия изменилась после просмотра. Проверьте её заново."
         _write_last(man, incoming)
+        note = ""
+        if expected is not None:
+            from .transfer_session import remember
+            note = remember(root, dpath, True)
         return True, (
             f"Файлы уже совпадают. Данные и незавершённый ввод не менялись. "
-            f"Прежняя страховочная копия сохранена в {prior}. " + (_LEGACY_NOTICE if snap.legacy(man) else "")
+            f"Прежняя страховочная копия сохранена в {prior}. " + (_LEGACY_NOTICE if snap.legacy(man) else "") + note
         )
     short = _backup_space_problem()
     if short:
@@ -680,7 +709,7 @@ def _sync_in(dest: str, force: bool, expected, *, before_install=None) -> tuple[
             f"Не удалось сделать страховочную копию ({err}). Перенос отменён, локальная база не тронута."
         )
     result = _install_snapshot(root, dpath, man, incoming, bdir, previous, expected, before_install)
-    if not result[0] and prior.is_dir():
+    if not result[0] and prior.is_dir() and not recovery.pending(root):
         # Убираем лишь новый дубликат после отказа или успешного отката.
         # Если данные изменились либо откат не доказан, сохраняем обе копии.
         import shutil
@@ -696,6 +725,7 @@ def _sync_in(dest: str, force: bool, expected, *, before_install=None) -> tuple[
 def _install_snapshot(root, dpath, man, incoming, bdir, previous, expected, before_install):
     from ..pipeline.input_recovery import generation, new_generation
 
+    record = None
     try:
         if (
             snap.capture(bdir) != previous
@@ -705,8 +735,8 @@ def _install_snapshot(root, dpath, man, incoming, bdir, previous, expected, befo
             or (expected is not None and _local_state(root) != expected[4])
         ):
             return False, "Копия или локальная база изменилась до замены. Проверьте заново."
-        snap.atomic_text(bdir / LAST_NAME, json.dumps({"backup_digest": snap.fingerprint(previous)}))
         previous_generation = generation(root)
+        record = recovery.begin(root, bdir, previous, previous_generation)
         if expected is not None:
             from .transfer_session import protect_received_settings
 
@@ -714,16 +744,19 @@ def _install_snapshot(root, dpath, man, incoming, bdir, previous, expected, befo
         if before_install:
             before_install()
         new_generation(root)
-    except snap.Incomplete as exc:
-        return False, str(exc)
-    except (OSError, ValueError):
-        return False, "Не удалось сверить страховку или отделить незавершённый ввод. Перенос отменён."
+        next_generation = generation(root)
+        if next_generation == previous_generation:
+            raise snap.Incomplete("Не удалось отделить ввод до переноса. База не заменена.")
+    except (OSError, ValueError) as exc:
+        if record:
+            recovery.finish(root, record, restored=True, started=False)
+        return False, str(exc) if isinstance(exc, snap.Incomplete) else "Не удалось подготовить страховку и ввод. Перенос отменён."
     try:
         if snap.capture(root) != previous:
             raise snap.Incomplete("Локальная база изменилась")
     except (KeyboardInterrupt, ValueError, OSError):
         try:
-            new_generation(root, previous_generation)
+            recovery.finish(root, record, restored=True, started=False)
         except (OSError, ValueError):
             return (
                 False,
@@ -745,11 +778,11 @@ def _install_snapshot(root, dpath, man, incoming, bdir, previous, expected, befo
             r_ok, r_err = False, "не удалось подтвердить содержимое страховочной копии"
         if r_ok:
             try:
-                new_generation(data_root(), previous_generation)
+                recovery.finish(root, record, restored=True)
             except (OSError, ValueError):
                 return False, (
-                    "Прежняя база восстановлена. Ввод до нажатия «Сохранить правку» "
-                    "сохранён отдельно, но привязку восстановить не удалось."
+                    "Прежние файлы восстановлены. Привязка ввода или настройки не подтверждены. "
+                    "Повторите запуск рабочим ярлыком."
                 )
             return False, (
                 f"Получение копии прервано ({err}) — локальная "
@@ -759,11 +792,23 @@ def _install_snapshot(root, dpath, man, incoming, bdir, previous, expected, befo
         return False, (
             f"Копирование сорвалось ({err}), и откат тоже ({r_err}). "
             f"Страховочная копия лежит в {bdir} — не удаляйте её и "
-            f"напишите в поддержку/ассистенту."
+            f"повторите запуск рабочим ярлыком для восстановления."
+        )
+    warning = ""
+    try:
+        _store_last(root, man, incoming)
+        if expected is not None:
+            from .transfer_session import remember
+            warning = remember(root, dpath, True)
+        recovery.finish(root, record, installed=incoming, next_generation=next_generation)
+    except (OSError, ValueError):
+        return False, (
+            f"Завершить сверку не удалось. Не используйте новую базу. Страховочная копия в {bdir}. "
+            "Запустите программу прежним ярлыком для восстановления."
         )
     _prune_backups(keep_dir=bdir)
     extra = (" " + _LEGACY_NOTICE) if snap.legacy(man) else ""
-    _write_last(man, incoming)
+    extra += warning
     from .. import __version__
 
     if str(man.get("version", "")) not in ("", __version__):
@@ -799,12 +844,17 @@ _LEGACY_NOTICE = (
 )
 
 
+def _store_last(root, man, files):
+    dest = root / LAST_NAME
+    text = json.dumps(dict(man, project_files=snap.project_files(files)), ensure_ascii=False)
+    snap.atomic_text(dest, text)
+    if dest.read_bytes() != text.encode("utf8"):
+        raise OSError("Не удалось проверить метку получения")
+
+
 def _write_last(man: dict, files) -> None:
     try:
-        snap.atomic_text(
-            data_root() / LAST_NAME,
-            json.dumps(dict(man, project_files=snap.project_files(files)), ensure_ascii=False),
-        )
+        _store_last(data_root(), man, files)
     except OSError:
         pass
 
@@ -1003,10 +1053,8 @@ def _service_dirs(base: Path) -> list[str]:
     """Служебные папки верхнего уровня каталога данных: имя начинается с «_» (_trash — удалённые объекты,
     _проверка_*, _wt_* — проверки и копии кода). Программе для работы не нужны: не переносятся, не входят в
     страховочную копию, /MIR их не удаляет."""
-    try:
-        return [str(d) for d in base.iterdir() if d.is_dir() and d.name.startswith("_")]
-    except OSError:
-        return []
+    import stat
+    return [str(d) for d in base.iterdir() if d.name.startswith("_") and stat.S_ISDIR(d.lstat().st_mode)]
 
 
 def _backup_space_problem() -> str:
@@ -1083,11 +1131,20 @@ def main(argv: list[str] | None = None) -> int:
     import sys
 
     args = list(sys.argv[1:] if argv is None else argv)
+    if args == ["recover"]:
+        try:
+            ok, text = recovery.recover(profile_location(), _ask)
+        except (KeyboardInterrupt, EOFError):
+            print("Восстановление прервано. Проверьте прежнюю копию и повторите запуск.")
+            return 2
+        print(text)
+        return 0 if ok else 1
     if not args or len(args) > 2 or args[0] not in ("out", "in"):
-        print("Использование: python -m pmoos.core.transfer out|in [папка]")
+        print("Использование: python -m pmoos.core.transfer out|in [папка] или python -m pmoos.core.transfer recover")
         return 1
     dest = args[1] if len(args) > 1 else default_dest()
     try:
+        require_ready(profile_location())
         if not dest:
             dest = input("Укажите полный путь к папке переноса (Enter — отмена): ")
         dest = dest.strip().strip('"')
@@ -1141,16 +1198,12 @@ def main(argv: list[str] | None = None) -> int:
             print("Перенос отменён. Обе базы сохранены без изменений.")
             return 2
         ok, msg = operation(str(dpath), force=True, expected=stamp)
-        if ok:
-            from .transfer_session import remember
-
-            msg += remember(root, dpath, args[0] == "in")
         print(msg)
         return 0 if ok else 1
     except (KeyboardInterrupt, EOFError):
         print("Перенос прерван. Перед повтором проверьте копии.")
         return 2
-    except snap.Incomplete as exc:
+    except (snap.Incomplete, paths.TransferPending) as exc:
         print(str(exc))
         return 1
     except (OSError, ValueError, RuntimeError) as exc:

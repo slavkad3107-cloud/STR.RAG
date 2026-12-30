@@ -4195,6 +4195,9 @@ def main(open_browser: bool = True):
     import time
     import webbrowser
     _START_MSG = None
+    from pmoos.paths import profile_location, require_ready
+    from pmoos.core.transfer_recovery import on_start
+    on_start(profile_location(), open_browser and not os.environ.get("STRRAG_REVIEW_PROJECT"))
     me = os.getpid()
     PORT = _parse_port(sys.argv) or PORT
     # D-10: сперва порт прошлого экземпляра на том же каталоге данных (он мог занять не первый порт)
@@ -4261,6 +4264,7 @@ def main(open_browser: bool = True):
     previous=_TRANSFER
     try:
         with application_lock(data_root()):
+            require_ready(data_root())
             _TRANSFER=TransferSession()
             try:
                 _run_application(open_browser)
@@ -4403,10 +4407,16 @@ def _log_file() -> str:
 
 
 if __name__ == "__main__":
+    from pmoos.paths import TransferPending
     _log(f"старт процесса pid={__import__('os').getpid()} argv={sys.argv}")
     _UI_NOTES = True
     try:
         main(open_browser="--no-browser" not in sys.argv)
+    except TransferPending as exc:
+        _log(str(exc))
+        if "--no-browser" not in sys.argv:
+            _start_box(str(exc), 0x30)
+        raise SystemExit(1)
     except Exception as e:  # noqa: BLE001 — под pythonw иначе «тихо падает»
         import traceback
         _log("КРИТИЧЕСКИЙ СБОЙ ЗАПУСКА: " + traceback.format_exc())

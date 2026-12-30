@@ -68,6 +68,8 @@ def _members(root, names, omitted, include_machine):
                     continue
                 stack.append(path)
             else:
+                if folder == root and name in {"_transfer", "_answer_input"}:
+                    raise Incomplete("Файл занимает место служебной папки переноса или ввода.")
                 if folder == root and not include_machine and machine_file(name):
                     continue
                 if name not in names and not name.endswith(".lock"):
@@ -171,7 +173,7 @@ def validate(manifest, files):
 def atomic_text(path: Path, text: str):
     tmp = path.with_name(f".transfer-{uuid.uuid4().hex}.tmp")
     try:
-        with tmp.open("x", encoding="utf-8") as fh:
+        with tmp.open("x", encoding="utf-8", newline="") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())

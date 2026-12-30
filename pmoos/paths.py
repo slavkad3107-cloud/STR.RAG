@@ -44,10 +44,33 @@ from pathlib import Path
 APP_ROOT = Path(__file__).resolve().parent.parent
 
 
+def profile_location() -> Path:
+    """Адрес профиля до чтения файлов. Восстановление возможно и при незавершённой замене."""
+    env = os.environ.get("PMOOS_DATA_DIR", "").strip()
+    return Path(env).expanduser() if env else (Path.home() / ".pmoos-rag")
+
+
+class TransferPending(ValueError):
+    """Приложение не должно читать смешанные данные, в том числе настройки ИИ."""
+
+
+def require_ready(root: Path) -> None:
+    try:
+        (root / "_transfer" / "receiving.json").lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise TransferPending("Не удалось проверить завершение переноса. Проверьте доступ к профилю.") from exc
+    raise TransferPending(
+        "Получение базы не завершено. Закройте другие окна, запустите СтройРАГ обычным ярлыком "
+        "и подтвердите возврат прежней базы. Сохраните папку со страховочными копиями."
+    )
+
+
 def data_root() -> Path:
     """Корневой каталог данных (вне приложения)."""
-    env = os.environ.get("PMOOS_DATA_DIR", "").strip()
-    root = Path(env).expanduser() if env else (Path.home() / ".pmoos-rag")
+    root = profile_location()
+    require_ready(root)
     if not _READ_EXISTING.get():
         root.mkdir(parents=True, exist_ok=True)
     return root
