@@ -29,6 +29,7 @@ venv, pip-cache и models не переносятся (исключаются п
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager, nullcontext
 import os
 import sqlite3
 import subprocess
@@ -210,6 +211,7 @@ def _robocopy(src: Path, dst: Path) -> tuple[bool, str]:
         "/XF",
         "*.lock",
         *META_FILES,
+        *(str(base / name) for base in (src, dst) for name in snap.MACHINE_FILES),
         "/R:2",
         "/W:2",
         "/NFL",
@@ -231,7 +233,7 @@ def _robocopy(src: Path, dst: Path) -> tuple[bool, str]:
     return True, ""
 
 
-def _measure(root: Path, legacy: bool = False) -> tuple[int, int]:
+def _measure(root: Path, legacy: bool = False, *, include_machine=False) -> tuple[int, int]:
     """(файлов, байт) в дереве без исключаемых каталогов и наших мета-файлов.
     У OneDrive-плейсхолдеров метаданные (имя+размер) доступны без скачивания.
     D-13: служебные папки «_*» верхнего уровня не считаются (legacy=True — как до v0.62, для старых манифестов)."""
@@ -246,6 +248,8 @@ def _measure(root: Path, legacy: bool = False) -> tuple[int, int]:
     for cur, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if str(Path(cur) / d).lower() not in excl]
         for f in files:
+            if not include_machine and Path(cur) == root and snap.machine_file(f):
+                continue
             if f.lower() in {v.lower() for v in META_FILES} or f.lower().endswith(".lock"):
                 continue
             try:
@@ -278,6 +282,68 @@ def _problem(source, files):
         key.startswith("projects/") or (key == "projects.json" and _projects_of(source)) for key in files
     ):
         return "В копии нет базы проектов. Проверьте выбранную папку."
+    from ..projects import _owners, ProjectsUnreadable
+
+    registry = _read_json(source / "projects.json")
+    if registry:
+        try:
+            _owners(registry)
+        except ProjectsUnreadable:
+            return "Реестр projects.json неоднозначен. Проверьте имена и папки объектов."
+    if not registry or not all(isinstance(v, str) and v.strip() for v in registry.values()):
+        return "Не удалось подтвердить реестр объектов projects.json. Откройте и проверьте исходную базу."
+    from ..paths import slugify
+
+    for name in registry.values():
+        if not (source / "projects" / slugify(name)).is_dir():
+            return f"Не найдена папка объекта «{name}». Проверьте реестр projects.json и комплектность базы."
+
+
+def _permissions(source):
+    """Режим следующего старта. Не загружаем настройки другой базы в процесс."""
+    import yaml
+    from ..config import Config
+    from .local_ai import configured_local_only
+
+    path = source / "config.yaml"
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except (OSError, ValueError, yaml.YAMLError, RecursionError):
+        raise snap.Incomplete(
+            "Не удалось прочитать config.yaml. Проверьте настройки в исходной базе."
+        ) from None
+    if not isinstance(raw, dict) or not isinstance(raw.get("ai", {}), dict):
+        raise snap.Incomplete("Проверьте раздел ИИ в config.yaml исходной базы.")
+    cfg = Config(raw)
+    return 0 if configured_local_only(cfg) else 2 if cfg.get("ai.allow_paid") is True else 1
+
+
+def _policy_change(folder):
+    local = _permissions(data_root())
+    received = _permissions(folder)
+    return {
+        "cloud": received > 0 and local == 0,
+        "paid": received == 2 and local < 2,
+        "mode": (
+            "только локальные модели",
+            "облачные запросы без платного резерва",
+            "облачные запросы с платным резервом",
+        )[received],
+    }
+
+
+def _verify_destination(folder, stamp):
+    if not folder.exists() or not any(folder.iterdir()):
+        return
+    try:
+        man, files = _incoming(folder)
+        if man != stamp[1] or files != stamp[2]:
+            raise snap.Incomplete("Папка изменилась.")
+    except (OSError, ValueError) as exc:
+        raise snap.Incomplete(
+            "Прежняя копия неполная или в папку добавили файлы. "
+            "Чтобы ничего не потерять, укажите другую пустую папку."
+        ) from exc
 
 
 def _incoming(dpath):
@@ -289,21 +355,38 @@ def _incoming(dpath):
     man = _read_json(dpath / MANIFEST_NAME)
     if not snap.valid_header(man) or not _man_time(man):
         raise snap.Incomplete("Манифест выгрузки не читается. Повторите выгрузку на исходном компьютере.")
-    n_files, n_bytes = _measure(dpath)
+    # До 0.191 метка запуска и журнал входили в исходную опись, но не
+    # должны заменять данные данного ПК. Сначала проверяем полную опись.
+    old = man.get("schema") != 3
+    n_files, n_bytes = _measure(dpath, include_machine=old)
     if (n_files, n_bytes) != (man["files"], man["bytes"]) and snap.counted_service_dirs(man):
         # Старые версии считали и служебные папки верхнего уровня.
-        n_files, n_bytes = _measure(dpath, legacy=True)
+        n_files, n_bytes = _measure(dpath, legacy=True, include_machine=True)
     if (n_files, n_bytes) != (man["files"], man["bytes"]):
         raise snap.Incomplete(
             f"Папка неполная или OneDrive ещё не досинхронизировал данные. "
             f"В ней {n_files} файлов ({n_bytes:,} байт), а выгружено "
             f"{man['files']} ({man['bytes']:,}). Дождитесь окончания копирования."
         )
-    incoming = snap.capture(dpath)
+    incoming = snap.capture(dpath, include_machine=old)
     snap.validate(man, incoming)
+    if old:
+        incoming = {name: value for name, value in incoming.items() if not snap.machine_file(name)}
     if reason := _problem(dpath, incoming):
         raise snap.Incomplete(reason)
     return man, incoming
+
+
+def _local_state(root):
+    """Метка текущей установки и ввод, который ещё не попал в ответы."""
+    from ..pipeline.input_recovery import generation
+
+    key = generation(root)
+    history = root / "_answer_input"
+    notes = snap.fingerprint(snap.capture(history)) if history.is_dir() else None
+    marker = root / "Профиль.txt"
+    identity = snap._hash(marker, marker.lstat()) if marker.exists() else None
+    return key, notes, identity
 
 
 def _preview_stamp(folder):
@@ -313,10 +396,28 @@ def _preview_stamp(folder):
         _read_json(folder / MANIFEST_NAME),
         snap.capture(folder) if folder.exists() else None,
         snap.capture(root),
+        _local_state(root),
     )
 
 
-def _guarded(operation, dest, force, expected):
+@contextmanager
+def application_lock(root):
+    """Запуск и внешняя команда переноса не могут открыть один профиль одновременно."""
+    from .filelock import LockBusy, file_lock
+
+    marker = root.with_name(root.name + ".app.lock")
+    if os.path.lexists(marker):
+        snap._check(marker.lstat())
+    try:
+        with file_lock(marker, timeout=0.25, what="профиль СтройРАГ"):
+            yield
+    except LockBusy as exc:
+        raise snap.Incomplete(
+            "Профиль занят. Завершите перенос или откройте его из работающего СтройРАГ."
+        ) from exc
+
+
+def _guarded(operation, dest, force, expected, *, in_app=False):
     from .filelock import LockBusy, file_lock
 
     try:
@@ -327,7 +428,10 @@ def _guarded(operation, dest, force, expected):
         marker = root.with_name(root.name + ".transfer.lock")
         if os.path.lexists(marker):
             snap._check(marker.lstat())
-        with file_lock(marker, timeout=1, what="перенос базы"):
+        if os.environ.get("STRRAG_REVIEW_PROJECT"):
+            return False, "Перенос недоступен в проверочной копии. Откройте рабочий профиль."
+        own = nullcontext() if in_app else application_lock(root)
+        with own, file_lock(marker, timeout=1, what="перенос базы"):
             snap.check_path(root.with_name(root.name + BACKUPS_SUFFIX))
             if expected is not None and _preview_stamp(folder) != expected:
                 return False, "Копия изменилась после просмотра. Проверьте её заново."
@@ -436,6 +540,8 @@ def _sync_out(dest: str, force: bool, expected) -> tuple[bool, str]:
         if reason := _problem(src, files):
             return False, reason
         if expected is not None:
+            if _local_state(src) != expected[4]:
+                return False, "Профиль или незавершённый ввод изменился. Проверьте заново."
             current = snap.capture(dpath) if dpath.exists() else None
             if (
                 src != expected[0]
@@ -464,7 +570,7 @@ def _sync_out(dest: str, force: bool, expected) -> tuple[bool, str]:
             "host": os.environ.get("COMPUTERNAME", "?"),
             "time": datetime.now().strftime("%d.%m.%Y %H:%M"),
             "id": uuid.uuid4().hex,
-            "schema": 2,
+            "schema": 3,
             "content_sha256": snap.fingerprint(files),
         }
         snap.atomic_text(
@@ -521,7 +627,7 @@ def sync_in(dest: str, force: bool = False, *, expected=None) -> tuple[bool, str
     return _guarded(_sync_in, dest, force, expected)
 
 
-def _sync_in(dest: str, force: bool, expected) -> tuple[bool, str]:
+def _sync_in(dest: str, force: bool, expected, *, before_install=None) -> tuple[bool, str]:
     """Заменить локальную базу копией из папки переноса. Возвращает (ok, сообщение).
     D-13: если пропадут объекты или локальные изменения после последнего переноса — без force
     отказ (сообщение начинается с NEED_CONFIRM и перечисляет, что придёт и что пропадёт)."""
@@ -573,7 +679,7 @@ def _sync_in(dest: str, force: bool, expected) -> tuple[bool, str]:
         return False, (
             f"Не удалось сделать страховочную копию ({err}). Перенос отменён, локальная база не тронута."
         )
-    result = _install_snapshot(root, dpath, man, incoming, bdir, previous)
+    result = _install_snapshot(root, dpath, man, incoming, bdir, previous, expected, before_install)
     if not result[0] and prior.is_dir():
         # Убираем лишь новый дубликат после отказа или успешного отката.
         # Если данные изменились либо откат не доказан, сохраняем обе копии.
@@ -587,7 +693,7 @@ def _sync_in(dest: str, force: bool, expected) -> tuple[bool, str]:
     return result
 
 
-def _install_snapshot(root, dpath, man, incoming, bdir, previous):
+def _install_snapshot(root, dpath, man, incoming, bdir, previous, expected, before_install):
     from ..pipeline.input_recovery import generation, new_generation
 
     try:
@@ -596,11 +702,20 @@ def _install_snapshot(root, dpath, man, incoming, bdir, previous):
             or _read_json(dpath / MANIFEST_NAME) != man
             or snap.capture(dpath) != incoming
             or snap.capture(root) != previous
+            or (expected is not None and _local_state(root) != expected[4])
         ):
             return False, "Копия или локальная база изменилась до замены. Проверьте заново."
         snap.atomic_text(bdir / LAST_NAME, json.dumps({"backup_digest": snap.fingerprint(previous)}))
         previous_generation = generation(root)
+        if expected is not None:
+            from .transfer_session import protect_received_settings
+
+            protect_received_settings(root, dpath)
+        if before_install:
+            before_install()
         new_generation(root)
+    except snap.Incomplete as exc:
+        return False, str(exc)
     except (OSError, ValueError):
         return False, "Не удалось сверить страховку или отделить незавершённый ввод. Перенос отменён."
     try:
@@ -637,9 +752,9 @@ def _install_snapshot(root, dpath, man, incoming, bdir, previous):
                     "сохранён отдельно, но привязку восстановить не удалось."
                 )
             return False, (
-                f"Копирование из облака сорвалось ({err}) — локальная "
+                f"Получение копии прервано ({err}) — локальная "
                 f"база АВТОМАТИЧЕСКИ ВОССТАНОВЛЕНА из страховочной "
-                f"копии. Проверьте OneDrive и повторите."
+                f"копии. Проверьте выбранную папку и повторите."
             )
         return False, (
             f"Копирование сорвалось ({err}), и откат тоже ({r_err}). "
@@ -805,13 +920,13 @@ def sync_in_preview(dest: str, *, stamp=None) -> dict:
     if new:
         lines.append("Новые объекты: " + ", ".join(new) + ".")
     if lost:
-        lines.append("ПРОПАДУТ объекты, которых нет в облаке: " + ", ".join(lost) + ".")
+        lines.append("ПРОПАДУТ объекты, которых нет в получаемой копии: " + ", ".join(lost) + ".")
     if changes:
         lines.append(
             "ПРОПАДУТ изменения на этом компьютере после последнего переноса: " + "; ".join(changes) + "."
         )
     if own_lost:  # перепроверка R-E-16: собственные файлы каталога данных (настройки, справочник, выгрузки)
-        lines.append("ПРОПАДУТ (их нет в облаке): " + "; ".join(own_lost) + ".")
+        lines.append("ПРОПАДУТ (их нет в получаемой копии): " + "; ".join(own_lost) + ".")
     if own_repl:
         lines.append("Будут заменены облачными: " + "; ".join(own_repl) + ".")
     from ..pipeline.input_recovery import has_input
@@ -990,6 +1105,9 @@ def main(argv: list[str] | None = None) -> int:
                 print("Укажите пустую папку или папку предыдущей выгрузки СтройРАГ.")
                 return 1
             stamp = _preview_stamp(dpath)
+            if stamp[1] and snap.legacy(stamp[1]):
+                print(_LEGACY_NOTICE)
+            _verify_destination(dpath, stamp)
             if reason := _problem(root, stamp[3]):
                 print(reason)
                 return 1
@@ -1002,9 +1120,15 @@ def main(argv: list[str] | None = None) -> int:
             operation = sync_out
         else:
             man, files = _incoming(dpath)
-            stamp = (root, man, files, snap.capture(root))
+            stamp = (root, man, files, snap.capture(root), _local_state(root))
             print(sync_in_preview(str(dpath), stamp=stamp)["text"])
             source = dpath
+            policy = _policy_change(dpath)
+            print("Режим ИИ после запуска — " + policy["mode"])
+            if policy["cloud"] and not _ask("Разрешить передачу фрагментов облачной модели?"):
+                return 2
+            if policy["paid"] and not _ask("Разрешить платные запросы?"):
+                return 2
             prompt = "Заменить локальную базу проверенной копией?"
             operation = sync_in
         print(
@@ -1017,6 +1141,10 @@ def main(argv: list[str] | None = None) -> int:
             print("Перенос отменён. Обе базы сохранены без изменений.")
             return 2
         ok, msg = operation(str(dpath), force=True, expected=stamp)
+        if ok:
+            from .transfer_session import remember
+
+            msg += remember(root, dpath, args[0] == "in")
         print(msg)
         return 0 if ok else 1
     except (KeyboardInterrupt, EOFError):

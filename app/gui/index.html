@@ -397,6 +397,37 @@ body:not(:has(#tab3.on)) #toast[data-answer-bound]{display:none}
 .ledgerRows th:nth-child(n+3){text-align:right}
 .ledgerRows .basis{display:block;color:#405a68;font-variant-numeric:tabular-nums;margin-top:3px}
 .ledgerRows .marked{background:#fff4d9}
+.transferEntry{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.transferEntry>div{flex:1 1 270px;min-width:0}
+.transferEntry h3{margin-bottom:3px}
+#transferBox{width:min(690px,96vw);max-width:96vw;max-height:92dvh;border:1px solid #b9cadb;border-radius:12px;
+  color:#182f42;margin:auto;padding:0;box-shadow:0 12px 40px #102e4c33}
+#transferBox::backdrop{background:#10294472}
+#transferBox .txInside{display:flex;flex-direction:column;max-height:91dvh}
+#transferBox h2{color:var(--b);font-size:20px;margin:0;padding:16px 21px 12px;border-bottom:1px solid var(--line)}
+#transferBox .txBody{padding:14px 21px;overflow:auto;min-height:0;overflow-wrap:anywhere;scrollbar-gutter:stable}
+#transferBox .txFoot{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  padding:12px 20px;background:#f4f7fb;border-top:1px solid var(--line)}
+#transferBox .txBody p{margin:0 0 10px}
+#transferBox label{display:block;font-weight:600}
+#transferBox input[type=text]{min-width:0;width:100%;margin:5px 0;padding:9px;font:inherit;border:1px solid #849fb9;border-radius:5px}
+#transferBox input[type=checkbox]{width:17px;height:17px;vertical-align:middle}
+#transferBox small{color:#405e74;font-size:13px;font-weight:400}
+#transferBox .txPath{border-left:3px solid #3c728f;background:#eef5fb;padding:8px 11px;margin:4px 0 13px;
+  user-select:text;white-space:pre-wrap;overflow-wrap:anywhere}
+#transferBox .txPath b{display:block;font-size:13px;color:#36576d}
+#transferBox .txWarning{padding:11px 12px;background:#fff5e3;border-left:3px solid #b47720;margin:10px 0;color:#603e08}
+#transferBox .txText{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45}
+#transferBox button:focus-visible,#transferBox input:focus-visible{outline:3px solid #997000;outline-offset:2px}
+#transferBox .txStat{border:1px solid #c8d9de;border-radius:6px;padding:12px;margin:12px 0;background:#f0f9f8}
+#transferBox .txProgress{width:100%;accent-color:var(--b)}
+#transferBox [hidden]{display:none}
+@media(max-width:550px){
+ #transferBox .txBody,#transferBox h2,#transferBox .txFoot{padding:10px 12px}
+ #transferBox .txFoot{gap:4px} #transferBox .txFoot button{font-size:14px;margin:0;min-height:39px}
+ #transferBox .txFoot>div{display:flex;flex-wrap:wrap;gap:4px}
+ #transferBox .txFoot .act{flex:1}
+}
 .indexInspection{padding:14px 0;overflow-wrap:anywhere}
 .indexInspection .feeSums{grid-template-columns:repeat(auto-fit,minmax(170px,1fr));margin:12px 0}
 .indexInspection summary{cursor:pointer;font-weight:600;margin:8px 0}
@@ -787,6 +818,8 @@ body.review #ansDetail .reviewWarnings li {margin:5px 0}
 /* ── каркас: состояние, api, вкладки ── */
 let P = "";                       // текущий проект
 let META = {};
+const STRRAG_INSTANCE = "__STRRAG_SESSION__";
+function instanceHeaders(){return {"X-STRRAG-Session":STRRAG_INSTANCE};}
 let remarksPath = "";             // выбранный файл замечаний
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g,
@@ -817,11 +850,13 @@ async function api(name, body, q) {
   // Подтверждённое завершение ввода иногда совпадает с перезагрузкой окна.
   // Только короткий запрос с ключом и etag, даже при уходе со страницы.
   if(name==="answer_input" && body?.action==="discard")options.keepalive=true;
+  if(typeof instanceHeaders==="function")options.headers=instanceHeaders();
   let d,r;
   try {
     r = await fetch(`/api/${name}${qs ? "?" + qs : ""}`,options);
     d = await r.json();
   } catch(e) {
+    if(name==="transfer"){e.transferUnknown=true;throw e;}
     if(name==="answer_edit"){
       const error=new Error("Программа не подтвердила запись. Сверьте текст с последней редакцией.");
       error.deliveryUnknown=true;
@@ -832,13 +867,14 @@ async function api(name, body, q) {
     err.deliveryUnknown=true;
     throw err;
   }
+  if(d?.transfer_status){const e=new Error(d.error);e.transferState=true;throw e;}
   if (d && d.error) throw new Error(d.error);
   return d;
 }
 async function apiRaw(name, q, blob) {   // загрузка файлов сырым телом
   if (!P) throw new Error("сначала создайте объект («+ Новый»)");
   const qs = new URLSearchParams(Object.assign({project: P}, q)).toString();
-  const r = await fetch(`/api/${name}?${qs}`, {method: "POST", body: blob});
+  const r = await fetch(`/api/${name}?${qs}`, {method: "POST", body: blob,headers:typeof instanceHeaders==="function"?instanceHeaders():{}});
   const d = await r.json();
   if (d && d.error) throw new Error(d.error);
   return d;
@@ -950,12 +986,13 @@ function showTab(i, findAnswer=false) {
     $("tab"+k).classList.toggle("on", k===i);
   });
   if (!P && i!==6) {
-    $("tab"+i).innerHTML=`<div class="card welcome">
+    $("tab"+i).innerHTML=`${i===1?transferCard():""}<div class="card welcome">
       <div class="mut">${esc(META.version)}</div>
       <h1>Ответы на замечания экспертизы</h1>
       <p>Создайте объект для проектных томов и замечаний. У каждого объекта своя база, история решений и выгрузка.</p>
       <button class="act" onclick="newProject()">Создать объект</button>
       <button class="sec" onclick="$('impInp').click()">Открыть архив ZIP</button>
+      ${i===0?'<button class="sec" type="button" onclick="openTransfer()">Перенести всю базу</button>':""}
       <div class="steps"><div><b>1. Загрузите тома</b>Добавьте документы и соберите базу поиска.</div>
       <div><b>2. Проверьте ответы</b>Загрузите замечания. Сопоставьте предложения ИИ с источниками.</div>
       <div><b>3. Выпустите комплект</b>Согласуйте правки, проверьте их внесение и откройте результат.</div></div>
@@ -977,6 +1014,7 @@ function showTab(i, findAnswer=false) {
 async function boot() {
   try { META = await api("meta"); }
   catch (e) {   // D-17: раньше — пустая страница без единого слова (ошибка только в консоли браузера)
+    if(e.transferState){await openTransfer(true);return;}
     $("main").innerHTML = `<div class="card"><div class="warn">Сервер ответил ошибкой: ${esc(e.message)} — ` +
       `перезапустите СТРОЙРАГ.bat. Если повторяется — пришлите текст ошибки и файл gui_server.log из папки данных.</div></div>`;
     toast("Сервер ответил ошибкой: " + e.message, true);
@@ -1186,7 +1224,7 @@ async function importProject(f) {
   const origin=P;
   try {
     const qs = new URLSearchParams({name: encodeURIComponent(f.name)});
-    const send=async()=> (await fetch(`/api/project_import?${qs}`, {method:"POST",body:f})).json();
+    const send=async()=> (await fetch(`/api/project_import?${qs}`, {method:"POST",body:f,headers:typeof instanceHeaders==="function"?instanceHeaders():{}})).json();
     let d=await send();
     if(d?.choices){
       const selected=await pickArchivedForm(d.choices);
@@ -1977,6 +2015,219 @@ async function verifyIndexCopy(button) {
   }
 }
 
+function transferCard() {
+  if(META.review_project)return "";
+  return `<div class="card transferEntry"><div><h3>Перенос всей базы</h3>
+    <div class="msg">Все объекты и настройки на другой компьютер через личную папку или внешний диск.</div></div>
+    <button class="sec" type="button" onclick="openTransfer()">Перенести базу</button></div>`;
+}
+
+async function openTransfer(resume=false) {
+  if(META.review_project || $("transferBox")?.open)return;
+  const dlg=document.createElement("dialog");
+  dlg.id="transferBox";
+  dlg.setAttribute("aria-labelledby","txTitle");
+  dlg.innerHTML=`<div class="txInside"><h2 id="txTitle">Перенос всей базы</h2>
+    <div class="txBody"><div id="txPanel"></div><div id="txError" class="warn txText" role="alert" hidden></div></div>
+    <div class="txFoot" id="txActions"></div></div>`;
+  document.body.append(dlg);
+  const title=$("txTitle"), panel=$("txPanel"), foot=$("txActions"), warning=$("txError");
+  const call=body=>api("transfer",body);
+  const btn=(id,label,primary=false)=>`<button id="${id}" type="button" class="${primary?"act":"sec"}">${label}</button>`;
+  const path=(name,value)=>`<div class="txPath"><b>${name}</b>${esc(value)}</div>`;
+  let busy=false, sealed=false, options, chosen="", pending=null, end=false, submitted="";
+  let resize=null;
+  function stopPreview(){
+    resize?.disconnect();
+    resize=null;
+    panel.parentElement.onscroll=null;
+  }
+  const leave=e=>{if(busy){e.preventDefault();e.returnValue="";}};
+  window.addEventListener("beforeunload",leave);
+  const cancel=()=>{
+    if(pending)call({action:"cancel",ticket:pending.ticket}).catch(()=>{});
+    pending=null;
+  };
+  dlg.oncancel=e=>{if(busy||sealed)e.preventDefault();};
+  dlg.onclose=()=>{
+    stopPreview();
+    cancel();
+    window.removeEventListener("beforeunload",leave);
+    dlg.remove();
+    if(resume && !sealed)location.reload();
+  };
+  dlg.showModal();
+  function screen(heading,html,actions){
+    stopPreview();
+    title.textContent=heading;
+    warning.hidden=true;
+    warning.textContent="";
+    panel.after(warning);
+    panel.innerHTML=html;
+    panel.parentElement.scrollTop=0;
+    foot.innerHTML=actions;
+    if($("txCancel"))$("txCancel").onclick=()=>dlg.close();
+  }
+  function showError(msg){
+    const field=$("txFolder");
+    warning.hidden=false;
+    warning.textContent=msg;
+    if(field){
+      field.after(warning);
+      field.setAttribute("aria-invalid","true");
+      field.setAttribute("aria-describedby","txError txHelp");
+      field.focus({preventScroll:true});
+      field.scrollIntoView({block:"center"});
+    }
+    warning.scrollIntoView({block:"nearest"});
+  }
+  function progress(msg){
+    busy=true;
+    screen("Перенос всей базы",`<p role="status">${esc(msg)}</p><progress class="txProgress" aria-label="Выполняется перенос"></progress>
+      <p class="msg">Дождитесь результата. Не закрывайте программу и не изменяйте документы в других окнах.</p>`,"");
+  }
+  function choose(){
+    busy=false;
+    screen("Перенос всей базы",path("Рабочий профиль на этом компьютере",options.profile)+
+      `<label for="txFolder">Папка переноса</label>
+      <input id="txFolder" type="text" autocomplete="off" spellcheck="false" aria-describedby="txHelp" maxlength="2048">
+      <p id="txHelp"><small>В проводнике выберите отдельную папку и скопируйте полный путь. Кавычки можно оставить.</small></p>
+      ${options.default?btn("txDefault","Подставить папку OneDrive"):""}
+      <p class="txWarning">Проверьте доступ к папке. В копию могут войти документы и настройки доступа к ИИ.</p>
+      <p>Сначала программа проверит состав и покажет изменения. Для записи потребуется подтверждение.</p>`,
+      btn("txCancel","Отмена")+`<div>${btn("txOut","Выгрузить базу")}${btn("txIn","Получить базу",true)}</div>`);
+    const field=$("txFolder");
+    field.value=chosen;
+    field.oninput=()=>{chosen=field.value;};
+    if($("txDefault"))$("txDefault").onclick=()=>{chosen=field.value=options.default;field.focus();};
+    $("txOut").onclick=()=>preview("out");
+    $("txIn").onclick=()=>preview("in");
+    field.focus();
+  }
+  async function preview(direction){
+    if(busy)return;
+    chosen=$("txFolder").value.trim();
+    if(!chosen){showError("Укажите полный путь к папке переноса.");return;}
+    progress("Проверяем файлы и сравниваем содержимое папок…");
+    try{
+      pending=await call({action:"preview",direction,folder:chosen});
+      const d=pending, receive=direction==="in";
+      chosen=d.folder;
+      const size=d.bytes.toLocaleString("ru-RU");
+      const target=receive?d.profile:d.folder;
+      busy=false;
+      screen(receive?"Проверка перед получением":"Проверка перед выгрузкой",
+        path("Откуда",d.source)+path("Куда",target)+
+        `<div class="txStat"><b>${receive?"В копии":"Сейчас в профиле"} · файлов — ${d.count} · ${size} байт</b>${receive?"":"<br>Объекты — "+esc(d.projects.join(", ")||"нет")}</div>
+        <div class="txText">${esc(d.note)}</div>
+        <div class="txWarning">Сохраните правки и закройте другие окна СтройРАГ. ${receive?"Текущая база будет заменена. Прежняя база сохранится в страховочной копии.":"В папке переноса будут заменены файлы предыдущей выгрузки."}</div>
+        ${d.policy?.cloud?'<label><input id="txCloud" type="checkbox"> Разрешаю передавать фрагменты документов облачным моделям</label>':""}
+        ${d.policy?.paid?'<label><input id="txPaid" type="checkbox"> Разрешаю платные запросы к моделям ИИ</label>':""}
+        ${d.detached?'<label><input id="txDetached" type="checkbox"> Непривязанные или нечитаемые черновики ('+d.detached+') останутся в папке _answer_input на этом компьютере. Согласен продолжить без их открытия в новой базе.</label>':""}
+        <label><input id="txConsent" type="checkbox"> ${receive?"Подтверждаю замену локальной базы и настроек":"Подтверждаю запись в выбранную папку"}</label>`,
+        btn("txBack","Назад")+btn("txJump","К подтверждению")+btn("txApply",receive?"Заменить базу":"Выгрузить базу",true));
+      $("txApply").disabled=true;
+      const checks=[...panel.querySelectorAll("input[type=checkbox]")];
+      const body=panel.parentElement;
+      function reveal(c){
+        const label=c.closest("label");
+        const rect=label.getBoundingClientRect(), view=body.getBoundingClientRect();
+        if(rect.top<view.top||rect.bottom>view.bottom)
+          label.scrollIntoView({block:rect.height>view.height?"start":"center"});
+      }
+      function refresh(){
+        const first=checks.find(c=>!c.checked);
+        $("txApply").disabled=!!first;
+        $("txJump").hidden=!first||first.closest("label").getBoundingClientRect().bottom<=body.getBoundingClientRect().bottom;
+      }
+      checks.forEach(c=>{
+        c.onchange=refresh;
+        c.onfocus=()=>requestAnimationFrame(()=>{
+          if(c.isConnected&&c.matches(":focus-visible"))reveal(c);
+        });
+      });
+      resize=new ResizeObserver(()=>{
+        if(!panel.isConnected||!$("txApply"))return;
+        if(checks.includes(document.activeElement))reveal(document.activeElement);
+        refresh();
+      });
+      resize.observe(body);
+      $("txJump").onclick=()=>{
+        const first=checks.find(c=>!c.checked);
+        if(first){first.focus({preventScroll:true});reveal(first);refresh();}
+      };
+      body.onscroll=refresh;
+      refresh();
+      $("txBack").onclick=()=>{cancel();choose();};
+      $("txApply").onclick=apply;
+      $("txBack").focus();
+    }catch(e){choose();showError(e.message);}
+  }
+  function result(d){
+    busy=false;sealed=d.restart;
+    screen(d.ok?(d.direction==="in"?"Проверка и получение завершены":"База выгружена"):"Перенос не выполнен",
+      `<div role="status" class="txText ${d.ok?"txStat":"txWarning"}">${esc(d.message)}</div>`+
+      (sealed?(d.ok?"<p>Завершите СтройРАГ, затем запустите программу прежним ярлыком. Для работы используйте новое окно.</p>":"<p>Сохраните это сообщение. Перед следующим запуском проверьте восстановление прежней базы и страховочную копию.</p>"):""),
+      sealed?btn("txFinish","Завершить СтройРАГ",true):btn("txCancel","Закрыть",true)+(d.ok?"":btn("txRetry","Проверить заново")));
+    if($("txRetry"))$("txRetry").onclick=setup;
+    if($("txFinish"))$("txFinish").onclick=async()=>{
+      if(end)return;
+      end=true;
+      try{
+        await call({action:"finish"});
+        foot.replaceChildren();
+        title.textContent="СтройРАГ завершает работу";
+        if(d.ok)panel.insertAdjacentHTML("afterbegin","<p>Закройте эту вкладку. Через несколько секунд снова запустите программу.</p>");
+      }catch(e){end=false;showError("Проверьте, завершена ли программа. Сохраните сообщение о результате переноса.");}
+    };
+    foot.querySelector("button")?.focus();
+  }
+  async function recover(){
+    if(!dlg.open)return;
+    try{
+      const s=await call({action:"status"});
+      if(s.busy){progress("Дожидаемся окончания операции…");setTimeout(recover,1200);return;}
+      if(s.result){
+        if(submitted && submitted!==s.result.ticket){
+          const message="Это результат переноса из другого окна. Сверьте обе папки перед повтором.\n"+s.result.message;
+          result({...s.result,ok:false,message});return;
+        }
+        result(s.result);return;
+      }
+      if(resume){location.reload();return;}
+      result({ok:false,message:"Не удалось подтвердить результат. Перед повтором сверьте обе папки."});
+    }catch(e){
+      busy=false;
+      screen("Нет связи с программой","<p>Не повторяйте замену до проверки результата. Дождитесь завершения операции и проверьте состояние.</p>",btn("txStatus","Проверить состояние",true));
+      $("txStatus").onclick=recover;
+    }
+  }
+  async function apply(){
+    if(!pending||busy||!$("txConsent").checked)return;
+    const {folder,direction,ticket}=pending;
+    submitted=ticket;
+    const permissions={confirm_cloud:$("txCloud")?.checked===true,confirm_paid:$("txPaid")?.checked===true,confirm_detached:$("txDetached")?.checked===true};
+    pending=null;
+    progress(direction==="in"?"Создаём страховочную копию и проверяем замену…":"Копируем файлы и проверяем содержимое…");
+    try{
+      const answer=await call({action:"apply",direction,folder,ticket,confirm:true,...permissions});
+      result(answer);
+    }catch(e){
+      if(e.transferUnknown)await recover();
+      else result({ok:false,message:e.message});
+    }
+  }
+  async function setup(){
+    progress("Проверяем рабочую папку…");
+    try{
+      options=await call({action:"setup"});
+      chosen=chosen||options.folder;
+      choose();
+    }catch(e){result({ok:false,message:e.message});}
+  }
+  if(resume)await recover();else await setup();
+}
+
 function renderIndex() {
   const ot = (window._info||{}).object_type || "площадной";
   $("tab1").innerHTML = `
@@ -2003,6 +2254,7 @@ function renderIndex() {
     <div id="indexInspection" class="indexInspection" role="status" hidden></div>
     <div id="idxLog"></div>
   </div>
+  ${transferCard()}
   <div class="card"><h3>Найденные данные (после индексации — подробно в ДАННЫХ)</h3>
     <div id="foundBox">—</div>
   </div>`;
@@ -6924,7 +7176,7 @@ async function showSavedSheet(a,b){
   dlg.showModal();
   try{
     const url=query+"&"+new URLSearchParams({number:a.number,revision:a.revision});
-    const res=await fetch(url,{cache:"no-store",signal:abort.signal});
+    const res=await fetch(url,{cache:"no-store",signal:abort.signal,headers:typeof instanceHeaders==="function"?instanceHeaders():{}});
     if(!res.ok)throw new Error((await res.json()).error||"Лист недоступен.");
     const blob=await res.blob();
     if(!dlg.open)return;
@@ -10020,6 +10272,7 @@ function genSummary(r, legacy) {
       }).join("");
 }
 async function pollGen() {
+  if($("transferBox")?.open)return;
   const box = $("genBox"), project = P, target = $("tgt")?.value;
   if (!box || !project || box.starting) return;
   const current = () => box === $("genBox") && project === P && target === $("tgt")?.value;
@@ -10480,7 +10733,10 @@ async function renderService(reset=false) {
   clearTimeout(serviceTimer);
   const load=++serviceLoad;
   let d;
-  try { d = await api("ai_options"); } catch (e) { err(e); return; }
+  try { d = await api("ai_options"); } catch (e) {
+    if(load===serviceLoad && !$("tab6").querySelector(".transferEntry")) $("tab6").insertAdjacentHTML("afterbegin",transferCard());
+    err(e); return;
+  }
   if(load!==serviceLoad || !$("tab6").classList.contains("on"))return;
   if(serviceBusy){
     serviceTimer=setTimeout(()=>renderService(),500);
@@ -10511,6 +10767,7 @@ async function renderService(reset=false) {
   }).join("");
   const layout=document.createElement("div");
   layout.innerHTML = `
+  ${transferCard()}
   <div class="card"><h3>Где обрабатываются документы</h3>
     <select id="privacy" class="inp" aria-label="Режим обработки" ${d.mode.locked?"disabled":""} onchange="changeMode(this.value)">
       <option value="free" ${!d.mode.local_only&&!d.mode.allow_paid?"selected":""}>Бесплатные облачные модели, затем локальные · без платного резерва</option>
@@ -10645,6 +10902,7 @@ async function aiSet() {
 
 /* ── опрос фоновых процессов ── */
 async function pollStartup() {
+  if($("transferBox")?.open)return;
   // проверка моделей при запуске (как в ЭКО.DOC): пока идёт — подсказка в шапке,
   // по завершении — обновить шапку и сообщить, что выбрано
   if (window._startupDone) return;
@@ -10678,6 +10936,7 @@ function applyUploadRows(rows,s){
   if(window._infoProject===P && window._info)window._info.uploads=s.uploads;
 }
 async function pollStates() {
+  if($("transferBox")?.open)return;
   pollStartup();
   if (!P) return;
   const project=P, epoch=window._ansEpoch, order=window._pollOrder=(window._pollOrder||0)+1;

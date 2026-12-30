@@ -17,6 +17,14 @@ import uuid
 
 from ..paths import check_directory, is_link_like
 
+# Только в корне профиля. Одноимённые документы внутри объектов переносим.
+MACHINE_FILES = ("Профиль.txt", "session.pid", "gui_server.log", "gui_server.log.1", "provider_health.json")
+_MACHINE = {name.lower() for name in MACHINE_FILES}
+
+
+def machine_file(relative):
+    return relative.lower() in _MACHINE
+
 
 class Incomplete(ValueError):
     """Файлы недоступны, не совпадают или изменились в процессе чтения."""
@@ -38,7 +46,7 @@ def _check(info):
         raise Incomplete("Нужны обычные файлы базы без связанных копий.")
 
 
-def _members(root, names, omitted):
+def _members(root, names, omitted, include_machine):
     check_path(root)
     stack = [root]
     while stack:
@@ -48,6 +56,8 @@ def _members(root, names, omitted):
             name = path.name.lower()
             _check(st)
             if stat.S_ISDIR(st.st_mode):
+                if folder == root and machine_file(name):
+                    raise Incomplete("Папка занимает место локального служебного файла. Проверьте копию.")
                 if folder == root and (name in omitted or name.startswith("_")):
                     continue
                 if (
@@ -58,6 +68,8 @@ def _members(root, names, omitted):
                     continue
                 stack.append(path)
             else:
+                if folder == root and not include_machine and machine_file(name):
+                    continue
                 if name not in names and not name.endswith(".lock"):
                     yield path.relative_to(root).as_posix(), st
 
@@ -74,23 +86,23 @@ def _hash(path, before):
     return before.st_size, value.hexdigest()
 
 
-def capture(root, *, inspect_only=False):
+def capture(root, *, inspect_only=False, include_machine=False):
     from .transfer import EXCLUDE_DIR_NAMES, META_FILES
 
     names = {f.lower() for f in META_FILES}
     omitted = {d.lower() for d in EXCLUDE_DIR_NAMES}
     if inspect_only:
-        for _ in _members(root, names, omitted):
+        for _ in _members(root, names, omitted, include_machine):
             pass
         return
-    before = dict(_members(root, names, omitted))
+    before = dict(_members(root, names, omitted, include_machine))
     files = {}
     for key, st in before.items():
         try:
             files[key] = _hash(root / key, st)
         except OSError as exc:
             raise Incomplete(f"Не удалось прочитать файл «{key}». Закройте его и проверьте доступ.") from exc
-    after = dict(_members(root, names, omitted))
+    after = dict(_members(root, names, omitted, include_machine))
     if before.keys() != after.keys() or any(_identity(st) != _identity(after[k]) for k, st in before.items()):
         raise Incomplete("Состав базы изменился. Закройте программу и повторите перенос.")
     return files
@@ -126,7 +138,7 @@ def valid_header(manifest):
             legacy(manifest)
             or (
                 type(manifest.get("schema")) is int
-                and manifest["schema"] == 2
+                and manifest["schema"] in (2, 3)
                 and isinstance(manifest.get("content_sha256"), str)
                 and re.fullmatch(r"[a-f0-9]{64}", manifest["content_sha256"])
                 and isinstance(manifest.get("id"), str)
@@ -149,7 +161,7 @@ def validate(manifest, files):
         raise Incomplete("Неполный манифест выгрузки. Повторите выгрузку на исходном компьютере.")
     if legacy(manifest):
         return
-    if manifest.get("schema") != 2 or manifest.get("content_sha256") != fingerprint(files):
+    if manifest.get("content_sha256") != fingerprint(files):
         raise Incomplete(
             "Содержимое или имена файлов не совпадают с манифестом. "
             "Дождитесь окончания копирования или повторите выгрузку на исходном компьютере."

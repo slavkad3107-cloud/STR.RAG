@@ -223,7 +223,7 @@ def _review_request(name, params):
     if name in {"project_import", "project_new", "project_delete", "project_export",
                 "fetch_url", "copy_folder", "index", "version_set", "version_recovery",
                 "upload", "remarks_upload", "remarks_review", "answers_ctl", "corr_upload",
-                "corr_delete", "ai_select", "ai_probe", "object_type", "org", "target"}:
+                "corr_delete", "ai_select", "ai_probe", "object_type", "org", "target", "transfer"}:
         raise ValueError("В этой копии доступны сверка и правка ответов по сохранённым томам. "
                          "Для смены проекта, документов или модели откройте рабочую сборку.")
     if (name == "decide" and params.get("status", "accepted") != "proposed"
@@ -3494,6 +3494,16 @@ def _client_gone(exc: OSError) -> bool:
             or getattr(exc, "winerror", None) in (10053, 10054))
 
 
+from pmoos.core.transfer_session import Busy as _TransferBusy, TransferSession
+_TRANSFER = TransferSession()
+
+
+def _transfer_background():
+    with _JOBS_LOCK:
+        return bool(_STARTUP.get("running") or any(
+            job.get("running") for group in (_JOBS,_SYNC_JOBS) for job in group.values()))
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "STRRAG"
 
@@ -3543,11 +3553,49 @@ class Handler(BaseHTTPRequestHandler):
                    json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
     def _route(self, method: str):
-        if not _review_project():
+        path=urllib.parse.urlparse(self.path).path.strip("/")
+        instance=self.headers.get("X-STRRAG-Session")
+        browser_request = self.headers.get("Origin") or self.headers.get("Sec-Fetch-Mode")=="cors"
+        if (path.startswith("api/") and path!="api/transfer" and
+                (instance or browser_request) and instance!=_TRANSFER.instance):
+            return self._json({"error":"Это окно предыдущего запуска. Сохраните текст отдельно и откройте новое окно СтройРАГ."},409)
+        # Вход в обслуживание только из окна текущего локального процесса.
+        if path=="api/transfer":
+            if method!="POST":
+                return self._json({"error":"Откройте перенос из формы СтройРАГ."},405)
+            if (instance!=_TRANSFER.instance or _review_project() or
+                    self.headers.get("Origin")!="http://"+self.headers.get("Host","")):
+                return self._json({"error":"Перенос доступен только в текущем рабочем окне."},403)
             return self._serve(method)
-        from pmoos.paths import existing_project_only
-        with existing_project_only():
+        if path in ("","index.html"):
             return self._serve(method)
+        try:
+            with _TRANSFER.request():
+                if not _review_project():
+                    return self._serve(method)
+                from pmoos.paths import existing_project_only
+                with existing_project_only():
+                    return self._serve(method)
+        except _TransferBusy as exc:
+            return self._json({"error":str(exc),"transfer_status":True},409)
+
+    def _transfer_call(self,body):
+        if isinstance(body,dict) and body.get("action")=="finish":
+            status=_TRANSFER.handle({"action":"status"},_transfer_background)
+            if not status["sealed"] or status["busy"]:
+                return self._json({"error":"Сначала дождитесь окончания переноса."},409)
+            self._json({"closed":True})
+            self.server.shutdown()
+            return
+        try:
+            result=_TRANSFER.handle(body,_transfer_background)
+        except _TransferBusy as exc:
+            return self._json({"error":str(exc)},409)
+        except ValueError as exc:
+            return self._json({"error":str(exc)},400)
+        except (OSError, RuntimeError):
+            return self._json({"error":"Не удалось проверить базу. Убедитесь, что путь доступен и документы закрыты."},409)
+        return self._json(result)
 
     def _serve(self, method: str):
         # ЗАЩИТА ОТ DNS-REBINDING (ревью): чужой сайт, чей домен резолвится в
@@ -3560,7 +3608,8 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         name = u.path.strip("/")
         if name in ("", "index.html"):
-            return self._send(200, "text/html; charset=utf-8", _HTML.read_bytes())
+            return self._send(200, "text/html; charset=utf-8", _HTML.read_bytes().replace(
+                b"__STRRAG_SESSION__",_TRANSFER.instance.encode("ascii")))
         if not name.startswith("api/"):
             return self._send(404, "text/plain", b"not found")
         name = name[4:]
@@ -3616,6 +3665,15 @@ class Handler(BaseHTTPRequestHandler):
                 res = ROUTES_RAW[name](q, raw)
                 _log_api_ok(name, q, None, res)
                 return self._json(res)
+            if name=="transfer":
+                length=self._length()
+                if not 0<length<=16384:
+                    return self._json({"error":"Проверьте параметры переноса."},400)
+                try:
+                    body=json.loads(self._receive(length,name))
+                except (ValueError,RecursionError):
+                    return self._json({"error":"Не удалось прочитать параметры переноса."},400)
+                return self._transfer_call(body)
             if name in ROUTES_JSON:
                 body = {}
                 if method == "POST":
@@ -3693,7 +3751,8 @@ def startup_background():
         from pmoos.core.keysync import sync_keys_from_transfer
         from pmoos.core.local_ai import local_only
         cfg = _cfg()
-        if not local_only(cfg) and cfg.get("ai.sync_keys", True):
+        from pmoos.core.transfer_session import use_default_key_source
+        if not local_only(cfg) and cfg.get("ai.sync_keys", True) and use_default_key_source():
             sync_keys_from_transfer()
     except Exception:  # noqa: BLE001
         pass
@@ -4196,9 +4255,30 @@ def main(open_browser: bool = True):
                       "Закройте лишние программы (или перезагрузите компьютер) и запустите "
                       "СТРОЙРАГ.bat снова.", 0x10)
         return
+    from pmoos.paths import data_root
+    from pmoos.core.transfer import application_lock
+    global _TRANSFER
+    previous=_TRANSFER
+    try:
+        with application_lock(data_root()):
+            _TRANSFER=TransferSession()
+            try:
+                _run_application(open_browser)
+            finally:
+                _TRANSFER.wait_on_close()
+    finally:
+        _TRANSFER=previous
+
+
+def _run_application(open_browser):
+    import time
+    import webbrowser
     _initialize_profile()
     _preload_word()
-    threading.Thread(target=startup_background, daemon=True).start()
+    def prepare():
+        with _TRANSFER.request():
+            startup_background()
+    threading.Thread(target=prepare, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     if open_browser:
         # открываем браузер ТОЛЬКО когда сервер реально отвечает (не по таймеру:

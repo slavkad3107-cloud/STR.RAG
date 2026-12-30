@@ -33,12 +33,26 @@ def _load_env() -> None:
     app/.env (override=True), чтобы пользовательские ключи всегда побеждали."""
     if load_dotenv is None:
         return
-    for p in (APP_ROOT / ".env", Path.cwd() / ".env"):
-        if p.exists():
-            load_dotenv(p, override=False)
-    user_env = data_root() / ".env"
-    if user_env.exists():
-        load_dotenv(user_env, override=True)
+    # Адрес профиля и ограничения запуска задаёт текущая установка.
+    # Файл доступа из другой копии не должен переключать эти параметры.
+    protected = ("PMOOS_DATA_DIR","STRRAG_REVIEW_PROJECT","STRRAG_REVIEW_MANIFEST","STRRAG_LOCAL_ONLY",
+                 "USERPROFILE","HOME","HOMEDRIVE","HOMEPATH","OneDrive","OneDriveConsumer","OneDriveCommercial",
+                 "COMPUTERNAME","HF_HUB_OFFLINE","TRANSFORMERS_OFFLINE","STRRAG_RELEASES_DIR")
+    profile=data_root()
+    before={k:os.environ.get(k) for k in protected}
+    try:
+        for p in (APP_ROOT / ".env", Path.cwd() / ".env"):
+            if p.exists():
+                load_dotenv(p, override=False)
+        user_env = profile / ".env"
+        if user_env.exists():
+            load_dotenv(user_env, override=True)
+    finally:
+        for k,value in before.items():
+            if value is None:
+                os.environ.pop(k,None)
+            else:
+                os.environ[k]=value
 
 
 _load_env()

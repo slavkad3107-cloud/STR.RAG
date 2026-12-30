@@ -22,6 +22,11 @@ def local_only(cfg):
     locked = os.getenv("STRRAG_LOCAL_ONLY") == "1"
     if locked or getattr(cfg, "unread", ""):
         return True
+    return configured_local_only(cfg)
+
+
+def configured_local_only(cfg):
+    """Постоянное правило в файле. Для реальных запросов действует также запрет запуска."""
     # Явное разрешение облака требуется также для уже существующей
     # конфигурации с закреплённой Ollama.
     mode = cfg.get("ai.local_only", None)
