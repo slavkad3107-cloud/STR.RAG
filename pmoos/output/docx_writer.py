@@ -6889,7 +6889,6 @@ def _aux_table(aux, par, rows: list[list[str]]) -> None:
     """Таблица Word в служебном документе сразу после абзаца par (ручной раздел)."""
     if not rows:
         return
-    from docx.oxml.ns import qn as _qn
     from docx.shared import Pt
     ncols = max(len(r) for r in rows)
     tbl = aux.add_table(rows=len(rows), cols=ncols)
@@ -6902,12 +6901,15 @@ def _aux_table(aux, par, rows: list[list[str]]) -> None:
             cell = tbl.cell(i, j)
             cell.text = row[j] if j < len(row) else ""
             for p_ in cell.paragraphs:
+                p_.paragraph_format.space_before = Pt(2)
+                p_.paragraph_format.space_after = Pt(2)
+                p_.paragraph_format.keep_with_next = i == 0 and len(rows) > 1
                 for r_ in p_.runs:
                     _std_run(r_)
                     r_.font.size = Pt(9)
                     r_.bold = (i == 0)
+    # Это таблица верхнего уровня. Пустой абзац после неё мог уйти на отдельную страницу.
     par._p.addnext(tbl._tbl)
-    tbl._tbl.addnext(par._p.makeelement(_qn("w:p"), {}))
 
 
 def _docx_text(text: str) -> str:
@@ -7037,6 +7039,78 @@ def _prepare_replacement(ix, entry):
             return []
         prepared.append((idx, count, window.get("keep_lines") or [], change))
     return prepared
+
+
+def _manual_paragraph(aux, *, before=0, follow=False, new_page=False):
+    """Верстать служебные записи без изменения стилей исходного тома."""
+    p = aux.add_paragraph()
+    fmt = p.paragraph_format
+    fmt.space_before, fmt.space_after = Pt(before), Pt(3)
+    fmt.line_spacing = 1.05
+    fmt.keep_with_next = follow
+    fmt.keep_together = False  # длинная цитата может занимать несколько страниц
+    fmt.widow_control = True
+    if new_page:
+        fmt.page_break_before = True
+    return p
+
+
+def _manual_run(p, text, *, label=False, line=False):
+    if line:
+        p.add_run().add_break()
+    r = p.add_run(text.replace("\r\n", "\n"))
+    _std_run(r)
+    if label:
+        r.bold = True
+        r.font.color.rgb = RGBColor(0x18, 0x3D, 0x57)
+    return r
+
+
+def _manual_record(aux, e):
+    """Один абзац на номер, как в прежних файлах. Поля начинаются с новой строки."""
+    from docx.enum.text import WD_COLOR_INDEX
+
+    p = _manual_paragraph(aux, before=6)
+    _manual_run(p, f"№{e['number']}. Куда: ", label=True)
+    _manual_run(p, where_for_volume(e) or NO_PLACE_TEXT)
+
+    # Указание страницы PDF и листа в штампе относится именно к этому тому.
+    pdf = e.get("pdf_note") or ""
+    if e.get("pdf_page"):
+        page = f"стр. {e['pdf_page']}{e.get('pdf_sheet') or ''}"
+        pdf = f"{page} — {pdf}" if pdf else page
+    if pdf:
+        _manual_run(p, "PDF: ", label=True, line=True)
+        _manual_run(p, pdf)
+    hint = dedup_reasons(e.get("hint") or "")
+    if hint:
+        _manual_run(p, "Причина: ", label=True, line=True)
+        _manual_run(p, hint)
+    if e.get("related_note"):
+        _manual_run(p, f"⚠ {e['related_note']}", label=True, line=True)
+    if e.get("instr_removed"):
+        # Указания из «Стало» не должны оборваться на 200-м знаке.
+        _manual_run(p, "УКАЗАНИЕ ИСПОЛНИТЕЛЮ: ", label=True, line=True)
+        _manual_run(p, "\n".join(dict.fromkeys(str(x) for x in e["instr_removed"])))
+    if e.get("was"):
+        _manual_run(p, "БЫЛО: ", label=True, line=True)
+        _manual_run(p, e["was"])
+
+    # У добавлений нет «Было». Подпись «Стало» обязательна и для них.
+    _manual_run(p, "СТАЛО: ", label=True, line=True)
+    shall = filled_mark(_marked(e["shall"], e), e.get("filled"))
+    if re.search(r"^\s*(?:edit_shall|edit_was|attachments)\s*$|см\.\s*поле\s+edit_", shall or "", re.I):
+        shall = "(текст правки ИИ не составил — написать вручную по замечанию)"
+    rows = _md_table_rows(shall) if e.get("is_table") else []
+    if rows:
+        shall = "\n".join(s for s in shall.splitlines() if s.strip() and s.count("|") < 2) or "(таблица ниже)"
+    _manual_run(p, shall).font.highlight_color = WD_COLOR_INDEX.YELLOW
+    if e.get("calc_task"):
+        _manual_run(p, "ЗАДАНИЕ РАСЧЁТЧИКУ: ", label=True, line=True)
+        _manual_run(p, _marked(calc_display(e["calc_task"]), e))
+    if rows:
+        p.paragraph_format.keep_with_next = True
+        _aux_table(aux, p, rows)
 
 
 def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
@@ -7226,76 +7300,18 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
         if e.get("forced"):
             stats["forced"] = stats.get("forced", 0) + 1      # v0.59, п.2: из них по решению эксперта
 
+    # В томе отделяем служебные разделы от основного текста. В отдельном
+    # файле шапка, первая правка и места для приложений идут подряд.
+    in_volume = aux is doc
     if manual:
-        from docx.enum.text import WD_BREAK
-        aux.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
-        h = aux.add_paragraph()
-        hr = h.add_run("ПРАВКИ ПО ЗАМЕЧАНИЯМ, ТРЕБУЮЩИЕ РУЧНОГО РАЗМЕЩЕНИЯ "
-                       "(подтверждённое место в томе не найдено — перенести в "
-                       "указанный пункт и удалить этот раздел)")
-        _std_run(hr)
-        hr.bold = True
+        h = _manual_paragraph(aux, before=6, follow=True, new_page=in_volume)
+        _manual_run(h, "ПРАВКИ ПО ЗАМЕЧАНИЯМ, ТРЕБУЮЩИЕ РУЧНОГО РАЗМЕЩЕНИЯ", label=True)
+        if in_volume:
+            _manual_run(h, "После переноса правок удалите этот раздел.", line=True)
         for e in manual:
-            p = aux.add_paragraph()
-            r1 = p.add_run(f"№{e['number']}. ")
-            _std_run(r1)
-            r1.bold = True
-            # v0.58, Т13в, п.1: «Куда» — по ЭТОМУ тому (в 6.2/6.3 у №5 стоял «Том 6.1, п. 6.6, п. 6.7» из ответа)
-            where = where_for_volume(e) or NO_PLACE_TEXT                 # v0.62 (A-13): одни слова везде
-            if e.get("pdf_page"):
-                where += f"; в PDF тома — стр. {e['pdf_page']}{e.get('pdf_sheet') or ''}" +                     (f" ({e['pdf_note']})" if e.get("pdf_note") else "")
-            elif e.get("pdf_note"):
-                where += f"; {e['pdf_note']}"
-            if e.get("hint"):
-                where += f" ({dedup_reasons(e['hint'])})"
-            r2 = p.add_run(f"Куда: {where}. ")
-            _std_run(r2)
-            r2.italic = True
-            if e.get("related_note"):
-                # Т9 (6.1 №1 и №7): та же тема во внесённой правке другого номера — согласовать формулировки
-                rl = p.add_run(f"⚠ {e['related_note']}. ")
-                _std_run(rl)
-                rl.bold = True
-            if e.get("instr_removed"):
-                # Т8, A8: указание исполнителю, вырезанное из «стало», не теряется, если строка ушла вручную по
-                # другой причине
-                ri = p.add_run("УКАЗАНИЕ ИСПОЛНИТЕЛЮ (вынесено из «стало», выполнить вручную): "
-                               + "; ".join(str(x)[:200] for x in e["instr_removed"]) + " ")
-                _std_run(ri)
-                ri.italic = True
-            if e.get("was"):
-                # v0.62 (аудит, C-02): «было» целиком — раньше обрывалось на 600 знаках без пометки (у правки таблицы —
-                # посреди ячейки, и эксперт не видел, где кончается заменяемый фрагмент)
-                rw = p.add_run(f"БЫЛО: {e['was']} ")
-                _std_run(rw)
-                rw.italic = True
-            # Т9 (приёмка: у 29 из 89 записей без «было» — расчётные, заглушки, добавления — текст правки шёл сразу за
-            # причиной без подписи): подпись «СТАЛО:» у каждой записи
-            rs = p.add_run("СТАЛО: ")
-            _std_run(rs)
-            rs.bold = True
-            shall_txt = _marked(e["shall"], e)          # Т8, Б-Т8-5: пометка у самого значения
-            # v0.59, п.3: значения, подставленные программой вместо заглушек ИИ, — «[◈ подставлено из …, стр. N — проверить]»
-            shall_txt = filled_mark(shall_txt, e.get("filled"))
-            if re.search(r"^\s*(?:edit_shall|edit_was|attachments)\s*$|см\.\s*поле\s+edit_", shall_txt or "", re.I):
-                shall_txt = "(текст правки ИИ не составил — написать вручную по замечанию)"
-            md_rows = _md_table_rows(shall_txt) if e.get("is_table") else []
-            if md_rows:
-                # таблица — таблицей Word, а не строками «|---|» (приёмка Т7: 8 таблиц текстом)
-                head = "\n".join(l for l in shall_txt.splitlines() if l.strip() and l.count("|") < 2)
-                r3 = p.add_run(head or "(таблица ниже)")
-            else:
-                r3 = p.add_run(shall_txt)
-            _std_run(r3)
-            _yellow(r3)
-            if e.get("calc_task"):
-                r4 = p.add_run(f" ЗАДАНИЕ РАСЧЁТЧИКУ: {_marked(calc_display(e['calc_task']), e)}")
-                _std_run(r4)
-                r4.italic = True
-            if md_rows:
-                _aux_table(aux, p, md_rows)
-    # ЗАРЕЗЕРВИРОВАННЫЕ ПРИЛОЖЕНИЯ: под каждый недостающий документ — отдельный
-    # лист с выделенной пустой рамкой-заглушкой (ТЗ 08.09)
+            _manual_record(aux, e)
+
+    # ТЗ 08.09: под каждый недостающий документ — выделенное место.
     # выдуманные организации и реквизиты в названиях документов — заглушкой (приёмка Т7: в 7 заготовках
     # приложений «ЭкологТранс», «ЭкоТех», «ЭкоЛаб», «№ П-2024-09»)
     # Т8, Б-Т8-5: что заглушкой не заменить (нормативы, коды методик), — с пометкой «[⚠ нет в источниках]»
@@ -7308,14 +7324,9 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
         # один раздел-перечень с выделенным пустым местом под КАЖДЫЙ документ
         # (15.09: по 70 документов на том — отдельный лист под каждый раздувал
         # том на 70 страниц; юзеру нужно «пустое место, выделенное»)
-        from docx.enum.text import WD_BREAK
-        aux.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
-        h = aux.add_paragraph()
-        hr = h.add_run("ПРИЛОЖЕНИЯ (ЗАРЕЗЕРВИРОВАНО) ПОД ДОКУМЕНТЫ ПО ЗАМЕЧАНИЯМ "
-                       "(вложить после получения, заглушки удалить)")
-        _std_run(hr)
-        hr.bold = True
-        _yellow(hr)
+        h = _manual_paragraph(aux, before=9, follow=True, new_page=in_volume)
+        _manual_run(h, "ПРИЛОЖЕНИЯ (ЗАРЕЗЕРВИРОВАНО)", label=True)
+        _manual_run(h, "Вложите документы после получения.", line=True)
         seen: dict[str, list[str]] = {}
         order: list[str] = []
         for num, att in reserved:
@@ -7327,15 +7338,13 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
                 seen[key].append(str(num))
         stats["reserved"] = len(order)
         for n, att in enumerate(order, start=1):
-            p = aux.add_paragraph()
-            r = p.add_run(f"Приложение (зарезервировано) {n}. {att} — по замечаниям № "
-                          f"{', '.join(seen[att.strip().lower()])}")
-            _std_run(r)
-            r.bold = True
-            pe = aux.add_paragraph()
-            re_ = pe.add_run("МЕСТО ДЛЯ ВСТАВКИ: " + "_" * 60)
-            _std_run(re_)
-            _yellow(re_)
+            p = _manual_paragraph(aux, before=6, follow=True)
+            numbers = seen[att.strip().lower()]
+            ref = "по замечанию" if len(numbers) == 1 else "по замечаниям"
+            _manual_run(p, f"{n}. {att}", label=True)
+            _manual_run(p, f" — {ref} № {', '.join(numbers)}")
+            pe = _manual_paragraph(aux)
+            _yellow(_manual_run(pe, "МЕСТО ДЛЯ ВСТАВКИ: " + "_" * 24))
     # Путь вычисляем после всех вставок и удалений. Он включает таблицу,
     # строку, конкретную ячейку, вложенную рамку и абзац внутри неё.
     for entry, target, body, rows, in_box, removed in targets:
@@ -9033,7 +9042,7 @@ def _prepare_volumes(project: str, srcs: list[Path], data: dict, out_dir: Path, 
                                          else _pdf_label_note(r.get("label")))
                     elif r and r.get("status") == "сводка на стр. 1":
                         # строка без страницы (приёмка Т7: 4 такие строки) — где её искать в PDF
-                        e["pdf_note"] = "в PDF тома — в сводке правок без места на стр. 1"
+                        e["pdf_note"] = "стр. 1, сводка правок без точного места"
                         if r.get("reason") and r["reason"] not in (e.get("hint") or ""):
                             e["pdf_note"] += ". " + r["reason"]
             except Exception as ex:  # noqa: BLE001
@@ -9042,11 +9051,13 @@ def _prepare_volumes(project: str, srcs: list[Path], data: dict, out_dir: Path, 
         from docx import Document as _Doc
         aux = _Doc()
         _a4_like_volume(aux, doc)
-        _h = aux.add_paragraph()
-        _hr = _h.add_run(f"СЛУЖЕБНЫЙ ДОКУМЕНТ К ТОМУ «{src.stem}»: правки для ручного размещения и место под "
-                         f"приложения. В сам том не входит — после внесения правок удалить. {_page_note()}.")
-        _std_run(_hr)
-        _hr.bold = True
+        # Шапка и пояснение составляют один абзац. Без правок и приложений
+        # файл по-прежнему не создаётся (ниже проверяем число абзацев).
+        _h = _manual_paragraph(aux, follow=True)
+        _manual_run(_h, f"СЛУЖЕБНЫЙ ДОКУМЕНТ К ТОМУ «{src.stem}»", label=True)
+        _manual_run(_h, "В состав тома не входит. Сверьте изменения с оригиналом перед переносом.", line=True)
+        if orig_pdf.exists():
+            _manual_run(_h, _page_note() + ".", line=True)
         stats = _apply_plan(doc, plan, ix, aux_doc=aux)
         fixes = repair_structure(doc)
         if fixes:

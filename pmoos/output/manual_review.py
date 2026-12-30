@@ -283,5 +283,9 @@ def export_review(project, body):
         dest = project_paths(project)["out"] / "РАБОЧИЙ_СПИСОК_ПРАВОК.xlsx"
         if dest.exists():
             dest = dest.with_stem(dest.stem + datetime.now().strftime("_%Y%m%d_%H%M%S_%f"))
+        from .answers_table import xl_strings_not_formulas
+        from .print_layout import prepare_book
+        prepare_book(book)
+        xl_strings_not_formulas(book)
         _atomic_save(dest, book.save)
         return {"path": str(dest), "count": sheet.max_row-2}

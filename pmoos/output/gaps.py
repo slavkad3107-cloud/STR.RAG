@@ -284,7 +284,7 @@ def build_gaps_xlsx(project: str, *, out_path: str | Path | None = None,
     # не увеличивают число недостающих документов на листе «Сводка».
     if g["tasks"]:
         from textwrap import wrap
-        from .calc_sheet import add_details
+        from .calc_sheet import TITLE, add_details
         todo = wb.create_sheet("Что проверить")
         todo.append(["№ замечания", "Том ООС", "Место правки по карточке", "Действие",
                      "Задание расчётчику для сверки", "Статус ответа и предупреждения",
@@ -302,9 +302,10 @@ def build_gaps_xlsx(project: str, *, out_path: str | Path | None = None,
             if status == "draft":
                 status = "черновик"
             flags = " · ".join([status] + list(item["flags"]))
-            record = [xl_text(x, full="в карточке замечания") for x in (
+            record = [xl_text(x, full=f"на листе «{TITLE}»" if col == 5 else "в карточке замечания")
+                      for col, x in enumerate((
                 item["number"], item["volume"], item["location"], item["action"],
-                item["calc_task"], flags, item["remark"])]
+                item["calc_task"], flags, item["remark"]), 1)]
             todo.append(record)
             n = todo.max_row
             lines = 1

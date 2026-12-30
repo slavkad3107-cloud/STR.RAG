@@ -373,5 +373,7 @@ def write_register(path, view):
                        + [entry.get(k) or "" for k in fields], "DCF3E7" if ok else "FFF1D7")
         if sheet.max_row > 1:
             sheet.auto_filter.ref = sheet.dimensions
+    from .print_layout import prepare_book
+    prepare_book(book)
     table.xl_strings_not_formulas(book)
     book.save(path)

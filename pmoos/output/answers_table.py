@@ -1971,6 +1971,8 @@ def shared_strings(path: str | Path) -> Path:
 def save_xlsx(wb, out: Path) -> Path:
     """Сохранить книгу openpyxl для Excel 2003: строки — в sharedStrings (см. shared_strings). Не вышло перевести
     — остаётся файл openpyxl (его конвертер тоже открывает, если нет форматированных строк)."""
+    from .print_layout import prepare_book
+    prepare_book(wb)
     xl_strings_not_formulas(wb)               # v0.62 (аудит, C-07): текст «=…» — строкой, не формулой
     wb.save(str(out))
     try:

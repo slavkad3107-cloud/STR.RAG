@@ -7587,6 +7587,7 @@ async function renderExport() {
     <button class="act" onclick="doExport('answers_docx')">📋 Таблица ответов (docx)</button>
     <button class="act" onclick="doExport('answers_xlsx')">📋 Таблица ответов (xlsx)</button>
     <button class="act" onclick="doExport('changes')">📋 Таблица изменений «что на что» (xlsx)</button>
+    <p class="msg">Для чтения длинных ответов и правок на A4 откройте лист «Для печати» в Excel. Нажмите номер замечания в таблице, чтобы перейти к записи. Обратно ведёт ссылка с адресом ячейки. Печатный лист показывает данные на момент выгрузки.</p>
     <button class="act" onclick="doExport('gaps')">📋 Ведомость недостающих данных и действий (xlsx)</button>
     <p class="msg">Откройте лист «Что проверить», если есть незавершённые действия и задания расчётчику. Один номер может быть на нескольких листах. Статус относится к ответу, результат расчёта сверяется отдельно.</p>
     <button class="act" onclick="doExport('deliverables')" title="Таблица ответов (docx и xlsx), таблица изменений и ведомость по текущим ответам и пометкам">📋 Обновить все таблицы и ведомость</button>
@@ -8075,7 +8076,7 @@ function renderCorrReport(rep) {
     try{
       const data=await api("corr_review",{action:"export",project,release:rep.review_release});
       if(window._releaseReport===model && P===project) {
-        toast(`Выгружено строк для ручного разбора · ${data.count}`);openPath(data.path);
+        toast(`Выгружено строк для ручного разбора · ${data.count}. В Excel откройте лист «Для печати».`);openPath(data.path);
       }
     }catch(e){if(active()) err(e);}finally{btn.disabled=false;}
   };
