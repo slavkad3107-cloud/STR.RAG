@@ -77,7 +77,10 @@ def test_r1_old_manifest_counting_service_dirs_still_accepted(tr):
     w("_trash/x.json", "{}", cloud)
     n, b = T._measure(cloud, legacy=True)
     man = json.loads((cloud / T.MANIFEST_NAME).read_text(encoding="utf-8"))
-    man.update(files=n, bytes=b)
+    man.pop("schema", None)
+    man.pop("id", None)
+    man.pop("content_sha256", None)
+    man.update(version="0.61.0", files=n, bytes=b)
     (cloud / T.MANIFEST_NAME).write_text(json.dumps(man), encoding="utf-8")
     ok, msg = T.sync_in(str(cloud), force=True)
     assert ok, msg

@@ -248,15 +248,15 @@ def _is_ghost_dir(d) -> bool:
     return True
 
 
-def list_projects() -> list[str]:
+def list_projects(*, cleanup: bool = True) -> list[str]:
     """Имена проектов: из реестра + досканируем каталог projects/ (на всякий случай).
     Незарегистрированные папки-призраки (см. _is_ghost_dir) не показываются и
-    подчищаются."""
+    подчищаются. Для проверки перед переносом cleanup=False оставляет их на месте."""
     with _projects_lock():
-        return _list_projects()
+        return _list_projects(cleanup=cleanup)
 
 
-def _list_projects() -> list[str]:
+def _list_projects(*, cleanup: bool = True) -> list[str]:
     try:
         data, readable = _read(strict=True), True
     except ProjectsUnreadable:
@@ -269,7 +269,8 @@ def _list_projects() -> list[str]:
             continue
         check_directory(d)
         if readable and _is_ghost_dir(d):
-            shutil.rmtree(d, ignore_errors=True)
+            if cleanup:
+                shutil.rmtree(d, ignore_errors=True)
             continue
         try:
             real = _folder_owner(d) or d.name

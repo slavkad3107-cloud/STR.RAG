@@ -2899,8 +2899,20 @@ def test_transfer_sync_roundtrip(tmp_path, monkeypatch):
     assert not (Path(dest) / "venv").exists()          # исключён
     assert T.sync_info(dest) and "Выгружено" in T.sync_info(dest)
 
-    # обратный перенос приносит изменения, venv цела
+    # Правка файла без новой выгрузки при той же длине не должна пройти.
     (Path(dest) / "qdrant" / "x.bin").write_text("вектор-2", encoding="utf-8")
+    ok, msg = T.sync_in(dest)
+    assert not ok and "манифест" in msg.lower()
+    assert (data_root() / "qdrant" / "x.bin").read_text(encoding="utf-8") == "вектор-1"
+    # Штатная выгрузка со второго компьютера приносит изменения, venv цела.
+    import shutil
+    other = tmp_path / "other"
+    shutil.copytree(data_root(), other)
+    with monkeypatch.context() as pc2:
+        pc2.setenv("PMOOS_DATA_DIR", str(other))
+        (other / "qdrant" / "x.bin").write_text("вектор-2", encoding="utf-8")
+        ok, msg = T.sync_out(dest, force=True)
+        assert ok, msg
     ok, msg = T.sync_in(dest)
     assert ok, msg
     assert (data_root() / "qdrant" / "x.bin").read_text(encoding="utf-8") == "вектор-2"

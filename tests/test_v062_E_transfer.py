@@ -103,6 +103,10 @@ def test_d13_backups_are_dated_and_not_overwritten(env, monkeypatch):
     first = T._backup_dir()
     assert r("projects/B/answers.json", first) == '{"b": "только локально"}'
     assert first.parent.name.endswith(".backups")
+    # Повтор без изменений оставляет предыдущую страховочную копию.
+    assert T.sync_in(str(cloud), force=True)[0]
+    assert T._backup_dir() == first and r("projects/B/answers.json", first)
+    w("projects/A/answers.json", '{"a": "новая правка"}')
     # доработка по проверке: копия ОДНА; сорвалась новая — прежняя цела, недоделанной папки нет
     real = T._robocopy
     monkeypatch.setattr(T, "_robocopy", lambda s, d: (False, "robocopy code 16: нет места")
@@ -112,9 +116,10 @@ def test_d13_backups_are_dated_and_not_overwritten(env, monkeypatch):
     assert [d.name for d in first.parent.iterdir()] == [first.name]
     assert r("projects/B/answers.json", first) == '{"b": "только локально"}'
     monkeypatch.setattr(T, "_robocopy", real)
-    ok, msg = T.sync_in(str(cloud), force=True)                            # повтор «на всякий случай»
+    ok, msg = T.sync_in(str(cloud), force=True)
     assert ok, msg
     second = T._backup_dir()
+    assert r("projects/A/answers.json", second) == '{"a": "новая правка"}'
     assert second != first and [d.name for d in first.parent.iterdir()] == [second.name]   # одна копия
 
 
