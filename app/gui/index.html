@@ -498,6 +498,46 @@ dialog.remReview{color:#193545;border:1px solid var(--line);border-radius:14px;w
 .askRow .msg,.askRow .warn{margin:5px 0 0 24px}.askRow button{margin:5px 0 0 24px}
 .remReview .askRow:has(:checked){background:#e6f4f3}
 @media(max-height:610px){.remReview[open]{display:block}.remReview .remRows{max-height:50vh}}
+.remReview.remList,.remReview.remPick{max-height:92dvh;overflow:auto}
+.remReview .remFilters{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px 12px;align-items:center}
+.remReview .remFilters input[type=search],.remReview .remFilters select,.remPick input[data-find]{
+ font:inherit;font-size:16px;padding:8px 10px;box-sizing:border-box;min-width:0;max-width:100%;
+ line-height:1.35;color:#193545;border:1px solid #879fac;border-radius:6px;background:white}
+.remReview .remFilters input[type=search]{width:100%}
+.remPick input[data-find]{flex:1 1 270px}
+.remReview .remFilters [data-count]{font-size:14px}
+.remReview.remList .remRows:not(:empty),.remReview.remPick .remRows:not(:empty){min-height:min(190px,32dvh)}
+.remReview.remList .remFoot button,.remReview.remPick .remFoot button{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.remReview.remList button:focus-visible,.remReview .remFilters :focus-visible,.remReview.remList summary:focus-visible{outline:3px solid #096b83;outline-offset:2px}
+.remReview.remList .remScope{font-size:14px;color:#405966;padding:6px 0}
+.remReview.remList .remScope button{margin:4px 0 2px}
+.remReview.remList .remScope [data-blocked]{color:#8f3401;font-weight:600}
+.remReview.remList .remManual{background:white;border-left:4px solid #177d79;padding:8px 12px;color:#15454a}
+.remReview.remList summary{padding:4px 0}
+.remReview.remList .remCounts{font-size:14px}
+.remReview.remList .remTop,.remReview.remList .remFoot,.remReview.remPick .remTop,.remReview.remPick .remFoot{flex:none}
+.remReview.remPick .askRow label b{white-space:normal}
+.remReview .remJump{display:none}
+@media(max-width:720px),(max-height:720px){
+ .remReview.remList[open],.remReview.remPick[open]{display:block}
+ .remReview.remList .remTop,.remReview.remList .remFoot,.remReview.remPick .remTop,.remReview.remPick .remFoot{padding:10px 12px}
+ .remReview.remList .remCounts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,8.5em),1fr));gap:4px 8px;padding:8px;margin:9px 0}
+ .remReview.remList .remCounts span{overflow-wrap:anywhere}
+ .remReview.remList .remRows,.remReview.remPick .remRows{overflow:visible;max-height:none;padding:0 12px}
+ .remReview.remList .remRows:not(:empty),.remReview.remPick .remRows:not(:empty){min-height:0}
+ .remReview .remJump{display:inline-block;background:transparent;color:var(--b);border:0;padding:7px 0;font:inherit;text-decoration:underline;cursor:pointer}
+ .remReview.remList .remFoot .row{gap:7px}
+}
+@media(max-width:720px){
+ .remReview .remFilters{grid-template-columns:minmax(0,1fr) auto;gap:8px}
+ .remReview .remFilters input[type=search]{grid-column:1/-1}
+ .remReview .remFilters [data-count]{font-size:13px}
+}
+@media(max-width:435px){
+ .remReview .remFilters{grid-template-columns:minmax(0,1fr)}
+ .remReview .remFilters select{width:100%}
+ .remReview.remList .remFoot button:not(.remJump){width:100%;text-align:center}
+}
 #requestVersions{width:100%;margin-top:5px;font:inherit;color:inherit;padding:7px 10px;background:white;border:1px solid #aebfc9;border-radius:6px}
 #requestHistory{margin:4px 0 8px}
 .requestPair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
@@ -1348,19 +1388,70 @@ async function showReask(it,project,parent) {
 }
 
 
+// Сначала проверяем весь номер. Текст соседнего вопроса не должен
+// заслонять такой же буквенный номер, например A15. Значение не меняем.
+function remarkLookup(raw, rows, {longNumbersAsText=false, partialNumber=false}={}){
+  const fold=s=>String(s??"").trim().toLowerCase().replace(/\s+/g," ");
+  const number=s=>fold(s).replace(/^[№#]\s*/,"");
+  const typed=fold(raw), q=number(typed);
+  if(!q)return ()=>true;
+  const exact=/^[№#]/.test(typed) || (longNumbersAsText ? /^\d{1,3}$/ : /^\d+(?:\.\d+)*$/).test(q) ||
+    rows.some(r=>number(r.number)===q);
+  return (r,...values)=>exact ? number(r.number)===q :
+    (partialNumber && number(r.number).includes(q)) || values.some(v=>fold(v).includes(q));
+}
+function bindReviewJumps(box,search){
+  box.querySelector("[data-jump]").onclick=()=>{
+    const foot=box.querySelector(".remFoot");
+    foot.focus({preventScroll:true});
+    const available=Math.min(box.clientHeight,window.visualViewport?.height||window.innerHeight);
+    foot.scrollIntoView({block:foot.offsetHeight>available?"start":"end"});
+  };
+  box.querySelector("[data-top]").onclick=()=>{
+    search.focus({preventScroll:true});search.scrollIntoView({block:"center"});
+  };
+  // При появлении клавиатуры строка поиска может остаться выше диалога.
+  // Не меняем прокрутку при чтении карточки и после закрытия окна.
+  const viewport=window.visualViewport;
+  let scheduled=0;
+  function resize(){
+    if(document.activeElement!==search || scheduled)return;
+    scheduled=requestAnimationFrame(()=>{
+      scheduled=0;
+      if(!box.open || document.activeElement!==search)return;
+      const field=search.getBoundingClientRect(), panel=box.getBoundingClientRect();
+      const top=viewport?.offsetTop||0, bottom=top+(viewport?.height||window.innerHeight);
+      if(field.top<Math.max(top,panel.top) || field.bottom>Math.min(bottom,panel.bottom))
+        search.scrollIntoView({block:"center"});
+    });
+  }
+  window.addEventListener?.("resize",resize);
+  viewport?.addEventListener("resize",resize);
+  box.addEventListener("close",()=>{
+    window.removeEventListener?.("resize",resize);
+    viewport?.removeEventListener("resize",resize);
+    if(scheduled)cancelAnimationFrame(scheduled);
+  },{once:true});
+}
+
+function remarkLabel(value){
+  const raw=String(value??"");
+  return /^[№#]/.test(raw) ? raw : "№"+raw;
+}
+
 async function openProjectSearch(){
   if(!taskCanLeave(true))return;
   if(!P || !answerCanLeave())return;
   const project=P, epoch=window._ansEpoch, dlg=document.createElement("dialog");
-  dlg.className="remReview";
+  dlg.className="remReview remPick";
   dlg.setAttribute("aria-label","Поиск по выбранным замечаниям");
   dlg.innerHTML=`<div class="remTop"><div class="row"><h2>Поиск по выбранным</h2>
     <button class="sec" type="button" data-close>Закрыть</button></div>
     <p>${esc(project)} · Варианты ИИ хранятся отдельно. Заменить ответ можно только после сравнения.</p>
     <div class="row"><input type="search" data-find aria-label="Номер или текст замечания" placeholder="Номер или текст замечания">
     <label><input data-ready type="checkbox"> Для сравнения</label></div></div>
-    <div class="remRows" data-results>Сверяю состав проекта…</div>
-    <div class="remFoot"><div data-note class="warn" role="alert"></div>
+    <button type="button" class="remJump" data-jump>К действиям по списку ↓</button><div class="remRows" data-results>Сверяю состав проекта…</div>
+    <div class="remFoot" tabindex="-1"><button type="button" class="remJump" data-top>К поиску ↑</button><div data-note class="warn" role="alert"></div>
     Поиск использует индекс проекта и прикреплённые документы. При облачной модели вопрос и фрагменты документов передаются провайдеру.
     <div class="row"><button class="act" data-start disabled>Найти варианты</button>
     <button class="sec" data-clear disabled>Снять выбор</button>
@@ -1368,6 +1459,7 @@ async function openProjectSearch(){
   const get=key=>dlg.querySelector("[data-"+key+"]");
   const close=get("close"), find=get("find"), only=get("ready"), list=get("results");
   const run=get("start"), clear=get("clear"), count=get("count"), note=get("note");
+  bindReviewJumps(dlg,find);
   const current=()=>dlg.open && P===project && epoch===window._ansEpoch;
   let busy=false;
   close.onclick=()=>{if(!busy)dlg.close();};
@@ -1387,7 +1479,7 @@ async function openProjectSearch(){
     list.innerHTML=items.map((it,i)=>{
       const p=it.proposal;
       return `<div class="askRow" data-row="${i}"><label><input type="checkbox" data-mark="${i}" ${data.running?"disabled":""}>
-        <b>№${esc(it.number)}</b> <span>${esc(it.remark)}</span></label>
+        <b>${esc(remarkLabel(it.number))}</b> <span>${esc(it.remark)}</span></label>
         <div class="msg">${esc(states[it.status]||it.status||"Без статуса")} · ${it.loaded.length?"Дополнительно — "+it.loaded.map(esc).join(", "):"Документы проекта"}</div>
         ${p?`<div class="${p.message?"warn":"msg"}">${esc(results[p.state]||"Проверьте запрос")} ${esc(p.message||"")}</div>`:""}
         ${compare(it)?`<button class="sec" data-view="${i}">${p.state==="chosen"?"Прежний ответ":"Сравнить ответы"}</button>`:""}
@@ -1398,18 +1490,18 @@ async function openProjectSearch(){
     const marks=Array.from(list.querySelectorAll("[data-mark]"));
     const chosen=()=>items.filter((it,i)=>marks[i].checked);
     function update(){
-      const q=find.value.trim().toLowerCase().replace(/^№\s*/,"");
+      const matches=remarkLookup(find.value,items);
       let shown=0;
       rows.forEach((row,i)=>{
         const it=items[i];
-        const match=/^\d+(?:\.\d+)*$/.test(q)?String(it.number)===q:it.remark.toLowerCase().includes(q);
+        const match=matches(it,it.remark);
         row.hidden=!match || (!!only.checked && !compare(it) && !it.previous_job);
         if(!row.hidden)shown++;
       });
       const sel=chosen();
       run.disabled=clear.disabled=busy || data.running || !sel.length;
       count.textContent=`Показано ${shown} из ${items.length} · Выбрано ${sel.length}`+
-        (sel.length?" · №"+sel.slice(0,8).map(it=>it.number).join(", ")+(sel.length>8?"…":""):"");
+        (sel.length?" · "+sel.slice(0,8).map(it=>remarkLabel(it.number)).join(", ")+(sel.length>8?"…":""):"");
     }
     find.oninput=only.onchange=list.onchange=update;
     clear.onclick=()=>{for(const mark of marks)mark.checked=false;update();};
@@ -2662,7 +2754,7 @@ function filterAnswers(){
   }
   window._ansChoice=(window._ansChoice||0)+1;
   window._ansFilterState={query:$("ansQuery").value,filter:$("ansFilter").value};
-  const q=$("ansQuery").value.toLocaleLowerCase().trim(), f=$("ansFilter").value;
+  const matches=remarkLookup($("ansQuery").value,window._ans,{longNumbersAsText:true,partialNumber:true}), f=$("ansFilter").value;
   let count=0;
   window._ans.forEach((a,i)=>{
     const cond={all:true,warn:flagged(a),held:flagged(a)&&["accepted","edited"].includes(a.status),new:["proposed","draft"].includes(a.status),
@@ -2674,10 +2766,8 @@ function filterAnswers(){
       withoutBasis:a.basis_missing&&a.status!=="rejected",
       sources:a.source_issues?.length&&a.status!=="rejected",
       empty:a.needs_ai||!(a.answer||"").trim(),edits:a.edit_shall||Object.keys(a.volume_edits||{}).length};
-    const id=q.match(/^(?:№|#)?\s*(\d{1,3})$/);
-    const show=!!cond[f] && (id ? String(a.number)===id[1] :
-      [a.number,a.remark,a.answer,a.missing_data,a.pending_reason,...(a.source_issues||[]),...(a.change_issues||[]),
-       ...(a.topic_checks||[]).map(h=>h.quote+" "+h.message)].some(x=>String(x??"").toLocaleLowerCase().includes(q)));
+    const show=!!cond[f] && matches(a,a.remark,a.answer,a.missing_data,a.pending_reason,
+      ...(a.source_issues||[]),...(a.change_issues||[]),...(a.topic_checks||[]).map(h=>h.quote+" "+h.message));
     $("ansRow"+i).hidden=!show;
     if(show)count++;
   });
@@ -6510,7 +6600,7 @@ function showAns(i) {
   const ta = (id, v, rows) => `<textarea id="${id}" rows="${rows}"${id==="edMiss"?' aria-describedby="requestHelp"':""}>\n${esc(v||"")}</textarea>`;
   $("ansDetail").innerHTML = `
     ${previewNotes(check)}
-    <h3>ЗАМЕЧАНИЕ №${esc(a.number)}${address?' <span class="mut" title="'+esc(a.oos_volume||address)+'">· '+esc(address)+'</span>':""}
+    <h3>ЗАМЕЧАНИЕ ${esc(remarkLabel(a.number))}${address?' <span class="mut" title="'+esc(a.oos_volume||address)+'">· '+esc(address)+'</span>':""}
       <span class="badge ${flagCls(a)}">${a.pending_reason&&a.status!=="rejected"?"Ответ не готов":esc(answerStatusName(a.status))}${flagged(a) && !META.review_project ? " · ⚠ " + esc(a.review_flags.map(v=>v.replace(/^⚠\s*/,"")).join(" · ")) : ""}</span></h3>
     ${a.flags_stale && window._checkTokens?.[String(a.number)] ? `<div class="nextAction"><b>Сверьте результат выше.</b>
       <button class="act" onclick="savePreviewCheck()">Сохранить проверку этой карточки</button>
@@ -7030,7 +7120,7 @@ async function openAnswerArchive(){
   dlg.innerHTML=`<div class="remTop">
     <div class="row"><h2 id="oldAnswerTitle">Архив ответов</h2><button class="sec" data-close>Закрыть</button></div>
     <div class="mut">${esc(project)} · Здесь хранятся прежние варианты. Ведомость и согласования остаются текущими до возврата текста.</div>
-    <div class="row"><input type="search" aria-label="Поиск в архиве" placeholder="Номер или текст замечания">
+    <div class="remFilters"><input type="search" aria-label="Поиск в архиве" placeholder="Номер или текст замечания">
     <select aria-label="Фильтр архива"><option value="">Все варианты</option><option value="manual">С отмеченными правками</option>
     <option value="different">Вопрос изменился</option><option value="missing">Нет в ведомости</option></select>
     <span class="mut" aria-live="polite" data-count></span></div></div>
@@ -7053,7 +7143,7 @@ async function openAnswerArchive(){
     if(!a) return `<section><b>${title}</b><p>Нет однозначной текущей карточки.</p></section>`;
     const edits=a.variants.map(row=>`<details><summary>Том ${esc(row.volume)}</summary>
       <p>${esc(row.location)}</p><b>Было</b><p>${esc(row.before)}</p><b>Стало</b><p>${esc(row.after)}</p></details>`).join("");
-    return `<section><b>${title} · №${esc(a.number)}</b><p>${esc(a.remark||"Текст отсутствует")}</p>
+    return `<section><b>${title} · ${esc(remarkLabel(a.number))}</b><p>${esc(a.remark||"Текст отсутствует")}</p>
       <small>Статус «${status(a)}» · Тома ${esc(a.targets.join(", ")||"не указаны")} · Источников ${a.sources}</small>
       ${a.section||a.files.length?`<p>${esc(({OOS:"ООС",IEI:"ИЭИ"})[a.section]||a.section)} ${esc(a.files.join("\n"))}</p>`:""}${edits}</section>`;
   }
@@ -7114,11 +7204,10 @@ async function openAnswerArchive(){
     const render=()=>{
       if(saving||!current())return;
       ++serial; bar.innerHTML="";note.textContent="";
-      const q=search.value.toLowerCase().trim().replace(/^№\s*/,"");
-      const shown=items.filter(a=>(!filter.value||a[filter.value]) &&
-        (!q||a.number.toLowerCase()===q||(!/^\d+(?:\.\d+)*$/.test(q)&&a.remark.toLowerCase().includes(q))));
+      const matches=remarkLookup(search.value,items);
+      const shown=items.filter(a=>(!filter.value||a[filter.value]) && matches(a,a.remark));
       el("[data-count]").textContent="Показано "+shown.length+" из "+items.length;
-      list.innerHTML=shown.map(a=>`<button aria-pressed="false"><b>№${esc(a.number)} · запись ${a.position}</b>
+      list.innerHTML=shown.map(a=>`<button aria-pressed="false"><b>${esc(remarkLabel(a.number))} · запись ${a.position}</b>
         <span>${esc(hint(a))} · ${status(a)}</span><small>${esc(a.edited||"Дата правки неизвестна")}</small>
         ${a.manual?"<span>Есть отметки правок</span>":""}</button>`).join("");
       list.scrollTop=0;
@@ -7154,7 +7243,7 @@ function reviewWindow(d, fresh) {
       esc(change)+'</mark>'+esc(a.slice(a.length-end).join(""));
   }
   const box=document.createElement("dialog");
-  box.className="remReview";
+  box.className="remReview remList";
   box.setAttribute("aria-labelledby","remTitle");
   const count=k=>d.counts[k]||0, risks=count("change")+count("remove")+count("replace");
   const ask=count("new")+count("retry")+count("change")+count("replace");
@@ -7171,13 +7260,15 @@ function reviewWindow(d, fresh) {
     <h2 id="remTitle">${manual?"Ручная работа без ИИ":"Сверка замечаний"}</h2>
     <div>${esc(d.same ? info : old+" "+info)}</div>
     ${d.needs_ai ? '<p class="warn">Разобрать список без ИИ не удалось. Ответов в этом объекте ещё нет. Можно выбрать другую ведомость.</p>' :
-    `<div class="remCounts"><span>В файле <b>${d.total}</b></span><span>Сохранятся <b>${count("keep")}</b></span><span>${manual?"Новых черновиков":"Для поиска"} <b>${ask}</b></span><span>В архив <b>${risks}</b></span></div>
-    <div class="row"><input type="search" aria-label="Номер или текст" placeholder="Номер или текст замечания">
+    `<div class="remCounts"><span>В файле <b>${d.total}</b></span>${count("remove")?`<span>Нет в новой ведомости <b>${count("remove")}</b></span>`:""}<span>Сохранятся <b>${count("keep")}</b></span><span>${manual?"Новых черновиков":"Для поиска"} <b>${ask}</b></span><span>В архив <b>${risks}</b></span></div>
+    <div class="remFilters"><input type="search" aria-label="Номер или текст" placeholder="№31, п.3.5.2 или текст" autocomplete="off">
     <select aria-label="Показать замечания"><option value="">Все строки</option><option value="risk">Перейдут в архив</option>
     <option value="manual">С ручными правками</option><option value="ask">${manual?"Новые черновики":"Для поиска"}</option><option value="keep">Сохранятся</option></select>
-    <span class="mut" aria-live="polite" data-count></span></div>`}</div>
-    <div class="remRows"></div>
-    <div class="remFoot">
+    <span class="mut" aria-live="polite" data-count></span></div>
+    <button type="button" class="remJump" data-jump>К действиям по списку ↓</button>`}</div>
+    <div class="remRows" aria-label="Сравнение замечаний"></div>
+    <div class="remFoot" tabindex="-1">
+      ${!d.needs_ai?'<button type="button" class="remJump" data-top>К поиску ↑</button><div class="remScope" hidden><div data-blocked role="status"></div><button type="button" class="sec" data-show-risk></button></div>':""}
       ${manual?'<div>Для совпавших номеров и вопросов сохранятся все карточки, включая отклонённые. Новые откроются без текста ответа и согласования.</div>':""}
       ${risks ? `<label><input type="checkbox" data-consent> Проверил изменения. При запуске прежние карточки (${risks}) перейдут в архив, их согласование не переносится.</label>` : ""}
       ${d.needs_ai ? '<label><input type="checkbox" data-consent> Разрешаю разбор текста настроенной моделью. Если она облачная, текст уйдёт поставщику.</label>' : ""}
@@ -7192,38 +7283,64 @@ function reviewWindow(d, fresh) {
     </div>`;
   document.body.append(box);
   const el=k=>box.querySelector(k);
+  const approve=el("[data-consent]");
+  const controls=Array.from(box.querySelectorAll("[data-do]"));
+  function updateButtons(){
+    const blocked=!!approve && (approve.disabled || !approve.checked);
+    controls.forEach(button=>button.disabled=blocked);
+  }
   if(!d.needs_ai){
     const search=el('input[type="search"]'), select=el("select"), area=el(".remRows");
     const rows=[...d.rows].sort((a,b)=>(a.action==="keep")-(b.action==="keep"));
+    const toArchive=r=>["change","remove","replace"].includes(r.action);
+    const scope=el(".remScope"), reveal=el("[data-show-risk]"), note=el("[data-blocked]");
     const render=()=>{
-      const q=search.value.toLowerCase().trim().replace(/^№\s*/,"");
-      const key=select.value;
-      const visible=rows.filter(r=>(!key || (key==="risk"?["change","remove","replace"].includes(r.action):
+      const q=search.value.trim(), key=select.value;
+      const matches=remarkLookup(q,rows);
+      const visible=rows.filter(r=>(!key || (key==="risk"?toArchive(r):
         key==="manual"?r.manual:key==="ask"?["new","retry","change","replace"].includes(r.action):key===r.action)) &&
-        (!q || r.number===q || (!/^\d+(?:\.\d+)*$/.test(q) &&
-          [r.text,r.before,r.answer].some(x=>x.toLowerCase().includes(q)))));
+        matches(r,r.text,r.before,r.answer,...(r.manual_fields||[]).map(f=>f.text)));
       el("[data-count]").textContent="Показано "+visible.length+" из "+d.rows.length;
+      const hidden=risks-visible.filter(toArchive).length;
+      // Решение охватывает всю ведомость, независимо от того, что показал фильтр.
+      if(approve){
+        approve.disabled=hidden>0;
+        if(hidden>0)approve.checked=false;
+        updateButtons();
+      }
+      scope.hidden=visible.length===rows.length;
+      note.textContent=hidden>0 ? "Не видны карточки, которые перейдут в архив ("+hidden+" из "+risks+"). Перед подтверждением покажите их все." :
+        "Фильтр меняет только просмотр. Действия применяются ко всей ведомости.";
+      reveal.textContent=hidden>0 ? "Показать все для архива ("+risks+")" : "Показать весь список";
+      reveal.dataset.filter=hidden>0?"risk":"";
       area.innerHTML=visible.map(r=>`<details class="rr-${r.action}" ${q&&visible.length===1?"open":""}>
-        <summary><b>№${esc(r.number)} · ${labels[r.action]}</b> ${r.manual?" · ручная правка":""}
+        <summary><b>${esc(remarkLabel(r.number))} · ${labels[r.action]}</b> ${r.manual?" · ручная правка":""}
           <span>${esc((r.text||r.before).slice(0,130))}${(r.text||r.before).length>130?"…":""}</span></summary>
         ${r.before && r.before!==r.text?`<div><b>Раньше</b><p>${marked(r.before,r.text,false)}</p></div>`:""}
         ${r.text?`<div><b>В ведомости</b><p>${marked(r.text,r.before,true)}</p></div>`:""}
+        ${(r.manual_fields||[]).map(f=>`<div class="remManual"><b>Ручная правка · ${esc(f.title)}</b><p>${esc(f.text||"Поле оставлено пустым")}</p></div>`).join("")}
         ${r.status?`<div><b>Прежний ответ · сохранённый статус «${esc(statuses[r.status]||r.status)}»</b><p>${esc(r.answer||"Текст отсутствует")}</p></div>`:""}
         </details>`).join("") || "<p>Нет строк по выбранным условиям.</p>";
       area.scrollTop=0;
     };
-    search.oninput=render; select.onchange=render; render();
+    search.oninput=render; select.onchange=render;
+    reveal.onclick=()=>{
+      search.value="";select.value=reveal.dataset.filter;
+      render();
+      const first=area.querySelector("summary")||search;
+      first.focus({preventScroll:true});
+      first.scrollIntoView({block:"nearest"});
+    };
+    bindReviewJumps(box,search);
+    render();
   }
   return new Promise(resolve=>{
-    const approve=el("[data-consent]");
     if(el("[data-manual]")) el("[data-manual]").onclick=()=>box.close("manual");
-    for(const button of box.querySelectorAll("[data-do]")){
-      button.disabled=!!approve;
-      button.onclick=()=>{ if(!approve||approve.checked) box.close(button.dataset.do); };
+    for(const button of controls){
+      button.onclick=()=>{ if(!approve||(!approve.disabled && approve.checked)) box.close(button.dataset.do); };
     }
-    if(approve) approve.onchange=()=>{
-      for(const b of box.querySelectorAll("[data-do]")) b.disabled=!approve.checked;
-    };
+    if(approve) approve.onchange=updateButtons;
+    updateButtons();
     el("[data-back]").onclick=()=>box.close("");
     box.onclose=()=>{ const v=box.returnValue; box.remove(); resolve(v); };
     box.showModal();

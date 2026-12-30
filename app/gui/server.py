@@ -3608,6 +3608,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": str(err)}, 400)
         except Exception as e:  # noqa: BLE001 — ошибка уходит в интерфейс
             _log_api_error(name, q, body, e)        # v0.63, D-08: и в журнал программы (раньше — только на страницу)
+            if name == "remarks_review":
+                from pmoos.pipeline.remark_review import ReviewChanged
+                if isinstance(e, ReviewChanged):
+                    return self._json({"error": _err_text(e)}, 409)
             return self._json({"error": _err_text(e)}, 500)
 
     def do_GET(self):

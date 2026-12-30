@@ -5,6 +5,7 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 
 from ..config import load_config
@@ -14,6 +15,13 @@ from ..paths import project_paths, valid_component
 
 _STALE = ("С момента сверки изменился файл, объект или ответы. "
           "Откройте сверку заново. Поиск не запущен.")
+
+
+class ReviewChanged(ValueError):
+    """Версия данных устарела между показом списка и подтверждением."""
+
+    def __init__(self):
+        super().__init__(_STALE)
 
 
 def _digest(*items):
@@ -33,7 +41,6 @@ def _file_id(path):
 
 def _same_upload(name, source, previous):
     """Версия, ранее сохранённая как «Файл (2)», остаётся текущей и при повторном выборе."""
-    import re
     if source == previous:
         return True
     if not previous or source["sha256"] != previous["sha256"]:
@@ -83,15 +90,66 @@ def _index(data):
     return old
 
 
+_VOLUME_EDIT = re.compile(r"volume_edits\.([0-9]{1,3}(?:\.[0-9]{1,3})*)\.(edit_location|edit_was|edit_shall)")
+_PRIVATE_NOTE = re.compile(
+    r"(?i)\b(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|secret|password|passwd|"
+    r"authorization|request_revision|request_history|source_history|ai_text)['\"]?\s*[:=—]|"
+    r"\b(?:bearer|basic)\s+\S{12,}|\b(?:sk-|gsk_|hf_|xai-|csk-|pplx-|r8_|ghp_|glpat-|AIza)[a-z0-9_%+/=-]{16,}")
+
+
+def _manual_fields(a):
+    """Показать только отмеченный ввод специалиста. Ответ уже есть в основной строке."""
+    expert = a.get("expert_fields")
+    if not isinstance(expert, (list, tuple)):
+        return []
+    from ..answer_fields import attachment_list, has_failure_note, request_text
+    from .answer_archive import _TITLES
+
+    marked = {key for key in expert if isinstance(key, str)}
+    fields = []
+
+    def add(source, key, prefix=""):
+        value = source.get(key)
+        if key == "attachments":
+            text = "\n".join(attachment_list(value))
+        elif isinstance(value, str) or value is None:
+            text = value or ""
+        elif key == "missing_data" or isinstance(value, (list, tuple)):
+            text = request_text(value)
+        else:
+            return
+        if has_failure_note(text) or _PRIVATE_NOTE.search(text):
+            return
+        fields.append(dict(title=prefix + _TITLES[key], text=text))
+
+    for key in ("edit_location", "edit_was", "edit_shall", "correction", "missing_data", "attachments"):
+        if key in marked:
+            add(a, key)
+    edits = a.get("volume_edits")
+    if isinstance(edits, dict):
+        for key in sorted(marked):
+            match = _VOLUME_EDIT.fullmatch(key)
+            if match:
+                volume, field = match.groups()
+                edit = edits.get(volume)
+                if isinstance(edit, dict):
+                    add(edit, field, f"Том {volume} · ")
+    return fields
+
+
 def differences(remarks, data):
     from ..answer_fields import answer_value
     old = _index(data)
     rows = []
 
     def add(number, text, a, action):
-        rows.append(dict(number=number, text=text, before=a.get("remark") or "",
-                         answer=answer_value(a),
-                         status=a.get("status") or "", manual=manual(a), action=action))
+        row = dict(number=number, text=text, before=a.get("remark") or "",
+                   answer=answer_value(a),
+                   status=a.get("status") or "", manual=manual(a), action=action)
+        fields = _manual_fields(a)
+        if fields:
+            row["manual_fields"] = fields
+        rows.append(row)
 
     for r in remarks:
         a = old.pop(r.number, None)
@@ -134,7 +192,7 @@ def validate_launch(project, token, source, data, remarks):
         # Единственное исключение — явно выбранное извлечение из произвольного
         # текста в новом объекте. Модель ещё не вызывалась при сверке.
         if data.get("answers") or token != launch_id(project, source, data, None):
-            raise ValueError(_STALE)
+            raise ReviewChanged()
 
 
 def _drafts(project, data, rows, source, object_type):
@@ -167,7 +225,7 @@ def _drafts(project, data, rows, source, object_type):
         out["superseded_answers"] = archived
     check_source(project, source)
     if b.answers_running(project) or data != (b.load_answers(project) or {}):
-        raise ValueError(_STALE)
+        raise ReviewChanged()
     b._save(project, out)
     return created
 
@@ -189,7 +247,7 @@ def review(project, name="", content=b"", *, selected="", stamp="", allow_archiv
         name, content = current.name, current.read_bytes()
     source = {"name": name, "sha256": _sha(content)}
     if not incoming and source != previous:
-        raise ValueError(_STALE)
+        raise ReviewChanged()
     data = b.load_answers(project) or {}
     cfg = load_config()
     needs_ai = False
@@ -220,7 +278,7 @@ def review(project, name="", content=b"", *, selected="", stamp="", allow_archiv
                     counts=counts, total=len(remarks), archive=risk, draft_stamp=draft_stamp,
                     rebind=rebind)
     if stamp != (draft_stamp if drafts else digest):
-        raise ValueError(_STALE)
+        raise ReviewChanged()
     if drafts:
         from ..projects import require_no_leftover
         from ..index.indexer import is_running
@@ -238,14 +296,14 @@ def review(project, name="", content=b"", *, selected="", stamp="", allow_archiv
         if b.answers_running(project):
             raise ValueError("Уже идёт поиск ответов. Дождитесь окончания и повторите сверку.")
         if data != (b.load_answers(project) or {}) or previous != _file_id(current_file(directory)):
-            raise ValueError(_STALE)
+            raise ReviewChanged()
         active = current
         if not same:
             active = save_version(directory, name, content)
             identity = active.stat().st_ino
         actual = _file_id(current_file(directory, active))
         if not actual or actual["sha256"] != source["sha256"]:
-            raise ValueError(_STALE)
+            raise ReviewChanged()
         if drafts:
             if same and not rebind and all(r["action"] in ("keep", "retry", "replace")
                                              for r in rows) and list(_index(data)) == [r["number"] for r in rows]:
