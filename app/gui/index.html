@@ -275,9 +275,12 @@ body:not(:has(#tab3.on)) #toast[data-answer-bound]{display:none}
 #washVariants strong{margin-top:auto;font-size:17px}
 #washVariants span{font-variant-numeric:tabular-nums;color:#193e4e;font-size:15px}
 #washVariants div:first-child{background:#fff2df}
-#washAsk{padding:10px;border:1px solid var(--line);border-radius:8px}
-#washAsk>summary{font-weight:600;cursor:pointer;color:#12587e}
-#washAsk[open]>summary{margin-bottom:10px}
+#washAsk,#posAsk{padding:10px;border:1px solid var(--line);border-radius:8px}
+#washAsk>summary,#posAsk>summary{font-weight:600;cursor:pointer;color:#12587e}
+#washAsk[open]>summary,#posAsk[open]>summary{margin-bottom:10px}
+#washPosBody .reviewAside{overflow-wrap:anywhere}
+#washPosBody summary{cursor:pointer}
+#washPosOpen{margin:8px 0}
 #washPriorTask{white-space:pre-wrap;overflow-wrap:anywhere}
 @media(max-width:540px){#washVariants{grid-template-columns:1fr}#washVariants div{display:grid;grid-template-columns:1fr 1fr}#washVariants b{grid-column:span 2}}
 .feeRows td:nth-child(n+2){font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
@@ -398,7 +401,8 @@ body:not(:has(#tab3.on)) #toast[data-answer-bound]{display:none}
 .noiseCompare td:last-child{vertical-align:middle}
 #noiseText,#readNoiseText{display:block;width:100%;margin-top:8px;font:inherit}
 .noiseDraft textarea{display:block;width:100%;margin-top:6px;resize:vertical;font:inherit;field-sizing:content;max-height:46vh}
-.noiseDraft select{max-width:100%;min-width:0;flex:1 1 190px}
+.noiseDraft select{max-width:100%;min-width:0;flex:1 1 190px;min-height:38px;font:inherit}
+.noiseDraft .selectedLine{white-space:pre-wrap;overflow-wrap:anywhere;border-left:3px solid #5997af;padding:6px 10px;background:#edf4f6}
 .noiseDraft p{margin:6px 0}
 .reviewSheet #readSourceImage{max-height:clamp(195px,calc(92vh - 295px),72vh);line-height:0}
 .wasteList{max-height:clamp(225px,92vh - 292px,58vh);overflow:auto;padding-right:6px;margin:10px 0}
@@ -2024,7 +2028,7 @@ function showRequestHistory(a){
       list.replaceChildren();
       for(const [i,row] of data.items.entries()){
         const date=new Date(row.at).toLocaleString("ru-RU");
-        list.add(new Option((data.items.length-i)+" · "+date+(i===0?" · последняя замена":""),row.id));
+        list.add(new Option((data.items.length-i)+" · "+date,row.id));
       }
       if(!data.selected){
         list.add(new Option("Нет записей",""));
@@ -4489,7 +4493,15 @@ function bindReviewedLine({a,editor,text,preview,add,pick,replace,status,valid,a
   const input=editor.input;
   preview.value=text;
   const lines=editor.before.split("\n");
-  lines.forEach((v,i)=>{if(v.trim())pick.add(new Option((i+1)+". "+v,String(i)));});
+  const selected=document.createElement("p");
+  selected.className="selectedLine";selected.setAttribute("aria-live","polite");selected.hidden=true;
+  pick.parentElement.after(selected);
+  lines.forEach((v,i)=>{
+    if(!v.trim())return;
+    const chars=Array.from(v.trim());
+    const label=chars.length>17?chars.slice(0,16).join("")+"…":v.trim();
+    pick.add(new Option((i+1)+". "+label,String(i)));
+  });
   const same=v=>v.trim().replace(/\s+/g," ");
   let busy=false,done=lines.some(v=>same(v)===same(text));
   function controls(){
@@ -4497,6 +4509,8 @@ function bindReviewedLine({a,editor,text,preview,add,pick,replace,status,valid,a
     replace.disabled=busy||done||!pick.value;
     pick.disabled=busy||done;
     replace.hidden=pick.hidden=pick.options.length===1;
+    selected.hidden=done||!pick.value;
+    selected.textContent=selected.hidden?"":"Будет заменена строка "+(Number(pick.value)+1)+"\n"+lines[Number(pick.value)];
   }
   const ready=()=>valid()&&available()&&!window._answerPosting&&!a._uncertain&&
     editor.epoch===window._ansEpoch&&editor.session===window._inputSession&&answerCurrent(a)&&
@@ -4527,6 +4541,150 @@ function bindReviewedLine({a,editor,text,preview,add,pick,replace,status,valid,a
   replace.onclick=()=>transfer(true);
   if(done)status.textContent="Такой запрос уже есть в карточке.";
   controls();
+}
+function washPosSheets(a,d,r){
+  const h=r?.hits?.[0],m=r?.mapped,o=r?.oos,c=r?.calculation,u=d.inputs;
+  if(!washValid(a,d)||!h||r.hits.length!==1||r.number!==d.number||r.shown_sha!==d.sha256||
+      !r.file||r.oos_file!==d.file||r.volume!==d.volume||!(/^[a-f0-9]{64}$/).test(r.sha256)||
+      r.sha256===d.sha256||r.title?.token!==m?.token||r.title?.code!==m?.code||
+      r.title?.pk!==d.title.pk||o?.token!==d.volume||o?.code!==d.title.code||
+      !Number.isInteger(h.quantity)||h.quantity<1||String(h.quantity)!==h.lines?.[2]||h.model!==h.lines?.[1]||
+      !["sheet","pdf","days","hours","units","humidity","flow","mass"].every(k=>c?.[k]===u[k]))return null;
+  const pos="ПОС "+r.title.token+" · п. "+h.point,book="ООС "+o.token;
+  const sheets={
+    row:[pos+" · лист "+h.sheet+" · PDF "+h.page,h.image,h.size,h.boxes,"Количество"],
+    heading:[pos+" · лист "+h.heading_sheet+" · PDF "+h.heading_page,h.heading_image||h.image,h.size,[h.heading_box],"Начало таблицы"],
+    calculation:[book+" · п. 5.1 · лист "+u.sheet+" · PDF "+u.pdf,d.hits[1].image,d.hits[1].size,[u.box],"Расчёт ООС"],
+    map:[book+" · состав ПД · PDF "+m.page,m.image,m.size,[m.box],"Книга ПОС"],
+    oos:[book+" · состав ПД · PDF "+o.page,o.image||m.image,o.size,[o.box],"Книга ООС"]
+  };
+  if(h.note)sheets.note=[pos+" · PDF "+h.note_page,h.note_image||(h.note_page===h.page?h.image:h.heading_image),
+                         h.size,[h.note_box],"Оговорка о замене"];
+  if(h.boxes?.length!==3||!Object.values(sheets).every(([,image,size,boxes])=>
+       image?.startsWith("data:image/png;base64,")&&size?.length===2&&size.every(v=>Number.isFinite(v)&&v>0)&&
+       boxes.every(b=>b?.length===4&&b.every(Number.isFinite)&&0<=b[0]&&0<=b[1]&&
+         b[0]<b[2]&&b[2]<=size[0]&&b[1]<b[3]&&b[3]<=size[1])))return null;
+  return sheets;
+}
+function washPosPanel(d,r,sheets,editable){
+  const h=r.hits[0],u=d.inputs,m=r.mapped,o=r.oos;
+  return `<div class="feeGrid"><div class="reviewAside">
+    <div class="feeSums">
+      <div><b>ООС ${esc(o.token)} · п. 5.1</b><strong>1 установка</strong>${u.hours} ч/сут · ${u.days} дн.<br>Лист ${u.sheet} · PDF ${u.pdf}</div>
+      <div><b>ПОС ${esc(m.token)} · п. ${esc(h.point)}</b><strong>Количество · ${h.quantity}</strong>${esc(h.model)}<br>Лист ${h.sheet} · PDF ${h.page}</div>
+    </div>
+    <p class="warn">${h.quantity===1?"Числа совпали.":"В документах разное количество."} Число пунктов не определяет время работы каждой установки и общий объём воды. Масса осадка не пересчитана.</p>
+    <div class="reviewBtns">${Object.entries(sheets).map(([k,s])=>`<button type="button" class="sec" data-pos-sheet="${k}" title="${esc(s[0])}" aria-pressed="false">${s[4]}</button>`).join("")}</div>
+    <p><b>${esc(h.lines[0])}</b> · ${esc(h.model)} · ${h.quantity} в графе «Количество». В штампе лист ${h.sheet}, в углу ${h.corner}. Начало таблицы на PDF ${h.heading_page}.</p>
+    ${h.note?`<p class="msg">В ПОС указано «${esc(h.note)}»</p>`:""}
+    <p>Проверьте фактическую марку и паспорт. Нужен расход в м³/ч. Сверьте также источник воды и режим работы по каждому пункту.</p>
+    <details><summary>Как выбраны книги · ПК ${esc(r.title.pk)}</summary>
+      <p>В составе ПД тома ${esc(o.token)} сверены обе строки с титулами.</p>
+      ${[m,o].map(x=>`<p>PDF ${x.page} · ${esc(x.token)} · ${esc(x.code)}<br>${esc(x.description)}</p>`).join("")}
+      <p class="msg">${esc(r.oos_file)}<br>${esc(r.file)}</p>
+    </details>
+    ${editable?`<details id="posAsk" class="noiseDraft"><summary>Уточнить запрос по двум томам</summary>
+      <label>Сейчас в «Не хватает данных»<textarea id="posPrior" readonly rows="3"></textarea></label>
+      <label>Запрос расчётчику<textarea id="posRequest" readonly rows="7"></textarea></label>
+      <p class="msg">Изменится только черновик. До сохранения проверьте его в карточке. Отправки нет.</p>
+      <div class="reviewBtns"><button type="button" class="act" id="posAppend">Добавить строку</button>
+        <select id="posReplaceLine" aria-label="Какую строку заменить"><option value="">Выбрать строку для замены</option></select>
+        <button type="button" class="sec" id="posReplace" disabled>Заменить строку…</button></div>
+      <p id="posTransferStatus" role="status"></p></details>`:""}
+  </div><div class="feeSheet">
+    <div class="reviewBtns"><b id="washPosAddress"></b>
+      <button type="button" class="sec" id="washPosZoom">Увеличить</button>
+      <button type="button" class="sec" id="washPosFrame">Скрыть рамки</button></div>
+    <div class="pdfPageScroll" id="washPosScroll" tabindex="0" aria-label="Проверяемый лист">
+      <div class="pdfPageCanvas" id="washPosCanvas"><img id="washPosImage" alt=""></div>
+    </div>
+  </div></div>`;
+}
+async function inspectWashPos(a,d,parentLive,editor){
+  if(!parentLive())return;
+  const request={project:P,number:d.number,revision:a.revision,shown_sha:d.sha256,action:"wash_pos"};
+  const dlg=document.createElement("dialog");
+  dlg.className="reviewSheet";dlg.id="washPosDialog";dlg.setAttribute("aria-label","Количество пунктов мойки");
+  dlg.innerHTML=`<div class="actions"><b>№ ${esc(d.number)} · Пункты мойки в ООС и ПОС</b>
+    <button type="button" class="sec" id="washPosClose">К расчёту ООС</button></div>
+    <p id="washPosStatus" class="msg" role="status">Сверяю состав проекта, титулы и ведомость ПОС…</p>
+    <div id="washPosBody" hidden></div>`;
+  const el=id=>dlg.querySelector("#"+id),body=el("washPosBody"),status=el("washPosStatus");
+  const live=()=>dlg.open&&parentLive();
+  const close=()=>{dlg.close();dlg.remove();};
+  const fail=msg=>{body.hidden=true;status.className="warn";status.textContent=msg;dlg.scrollTop=0;};
+  document.body.appendChild(dlg);
+  el("washPosClose").onclick=close;dlg.oncancel=e=>{e.preventDefault();close();};dlg.showModal();
+  try{
+    const r=await api("source_review",request);
+    if(!live()){close();return;}
+    const sheets=washPosSheets(a,d,r),stale="Сверка устарела. Вернитесь к ответу и откройте расчёт снова.";
+    if(!sheets)throw new Error(stale);
+    const editable=editor.input&&d.data_request&&typeof r.data_request==="string"&&r.data_request.trim()&&!/[\r\n]/.test(r.data_request);
+    const issued={...request,pos_file:r.file,pos_sha:r.sha256};
+    body.innerHTML=washPosPanel(d,r,sheets,editable);body.hidden=false;
+    const buttons=Array.from(body.querySelectorAll("[data-pos-sheet]")),img=el("washPosImage");
+    const canvas=el("washPosCanvas"),scroll=el("washPosScroll"),address=el("washPosAddress");
+    let zoom=false,marks=true,current="row",seq=0,busy=false;
+    const ready=()=>live()&&!body.hidden&&!busy;
+    function draw(key){
+      const [label,image,[w,h],boxes]=sheets[key],ticket=++seq;
+      current=key;address.textContent=label;
+      const active=buttons.find(b=>b.dataset.posSheet===key);
+      buttons.forEach(b=>{b.className=b===active?"act":"sec";b.setAttribute("aria-pressed",String(b===active));});
+      canvas.querySelectorAll("span").forEach(s=>s.remove());
+      for(const [x,y,right,bottom] of boxes){
+        const mark=document.createElement("span");mark.className="pdfPageMark";mark.hidden=!marks;
+        mark.setAttribute("aria-hidden","true");canvas.appendChild(mark);
+        Object.assign(mark.style,{left:x/w*100+"%",top:y/h*100+"%",width:(right-x)/w*100+"%",height:(bottom-y)/h*100+"%"});
+      }
+      canvas.style.width=zoom?`max(100%, ${Math.round(w*2.15)}px)`:"100%";canvas.style.aspectRatio=w+" / "+h;
+      const focus=boxes[boxes.length-1];
+      function center(){
+        if(!live()||ticket!==seq)return;
+        scroll.scrollTop=Math.max(0,canvas.offsetHeight*focus[1]/h-scroll.clientHeight*.28);
+        scroll.scrollLeft=Math.max(0,canvas.offsetWidth*focus[2]/w-scroll.clientWidth*.91);
+      }
+      img.alt=label+" · "+active.textContent;img.onload=center;
+      img.onerror=()=>{if(live()&&ticket===seq)fail("Не удалось показать лист. Сверьте подлинники вручную.");};
+      if(img.src!==image)img.src=image;
+      center();
+      status.textContent=`Пусковой комплекс ${r.title.pk} · ${d.title.code} · ${r.title.code} · ${r.origin}`;
+    }
+    async function verify(){
+      if(!ready())return false;
+      busy=true;buttons.forEach(b=>b.disabled=true);
+      status.textContent="Повторно сверяю карточку и обе редакции…";
+      try{
+        const check=await api("source_review",issued);
+        if(!live()){close();return false;}
+        if(!washPosSheets(a,d,check)||check.file!==r.file||check.sha256!==r.sha256||
+           check.data_request!==r.data_request||JSON.stringify(check.hits)!==JSON.stringify(r.hits))throw new Error(stale);
+        status.textContent="Карточка и обе редакции проверены.";
+        return true;
+      }catch(e){if(dlg.open)fail(e.message+" Запрос не перенесён.");return false;}
+      finally{busy=false;buttons.forEach(b=>b.disabled=false);}
+    }
+    buttons.forEach(b=>b.onclick=async()=>{
+      if(await verify()&&ready()){
+        draw(b.dataset.posSheet);
+        if(window.innerWidth<900)address.scrollIntoView({block:"center"});
+      }
+    });
+    el("washPosZoom").onclick=e=>{zoom=!zoom;e.currentTarget.textContent=zoom?"По ширине":"Увеличить";draw(current);};
+    el("washPosFrame").onclick=e=>{
+      marks=!marks;e.currentTarget.textContent=marks?"Скрыть рамки":"Показать рамки";
+      canvas.querySelectorAll("span").forEach(s=>s.hidden=!marks);
+    };
+    if(editable){
+      el("posPrior").value=editor.before;
+      bindReviewedLine({a,editor,text:r.data_request,preview:el("posRequest"),add:el("posAppend"),
+        pick:el("posReplaceLine"),replace:el("posReplace"),status:el("posTransferStatus"),valid:ready,verify,
+        available:()=>el("posAsk").open&&el("posPrior").value===editor.before,
+        progress:"Сверяю два оригинала и карточку…",stale});
+    }
+    draw("row");
+  }catch(e){if(dlg.open)fail(e.message);}
 }
 function washDocuments(d){
   const labels={contents:"Содержание",equipment:"Сведения об установке",scan:"Скан после заголовка",protocol:"Приложение "+String(d.inputs.appendix)};
@@ -4573,6 +4731,7 @@ function washPanel(d){
     <p class="msg">Для двух проверок взята плотность ${u.density} т/м³. В третьем варианте использованы пределы концентраций. Результат подтверждает специалист после проверки условий.</p>
     <p class="${c.different?"warn":"msg"}">${c.different?`Расхождение на ${c.delta.replace("-","")} т. В томе масса ${c.delta.startsWith("-")?"меньше":"больше"}.`:"Произведение совпало с массой в томе."} Взята одна установка, как в формуле ООС.</p>
     ${washDocuments(d)}
+    <button id="washPosOpen" type="button" class="act">Сверить количество пунктов мойки по ПОС</button>
     ${washAsk(d)}
     <details class="washTask"><summary>Задание расчётчику с адресами листов</summary>
       <p class="msg">Черновик для передачи специалисту. Прежнее задание, правка и решение сохранятся.</p>
@@ -4625,6 +4784,7 @@ async function inspectWash(a){
     if(!washValid(a,d))throw new Error("Проверьте адрес листа и расчёт в исходном PDF.");
     status.textContent=`${d.file} · ${d.title.code} · ПК ${d.title.pk} · ${d.origin}. Ответ и том не изменены.`;
     body.innerHTML=washPanel(d);body.hidden=false;
+    el("washPosOpen").onclick=()=>inspectWashPos(a,d,live,editor);
     dlg.querySelectorAll("[data-wash-document]").forEach(b=>b.onclick=()=>{
       if(live())openProjectBook(a,{file:d.file,sha256:d.sha256,page:Number(b.dataset.washPage),fromWash:true});
     });

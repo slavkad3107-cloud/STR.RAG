@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
 from contextlib import closing
 import hashlib
 from io import BytesIO
@@ -21,6 +22,21 @@ _MAX_EDGE = 3072
 # PDFium не допускает параллельных обращений даже к разным документам.
 # Берём замок до чтения больших файлов, чтобы не держать несколько копий.
 _PDF_LOCK = threading.Lock()
+# Только результат разбора последних двух книг ООС ↔ ПОС в памяти процесса.
+# Вход сюда под _PDF_LOCK после чтения и хеширования исходного файла.
+# Повторный выбор редакции и проверка байтов обязательны и при попадании.
+_WASH_LAST = {}
+
+
+def _wash_analysis(kind, analyze, raw, page, digest):
+    key = (analyze, page, digest)
+    if kind in _WASH_LAST and _WASH_LAST[kind][0] == key:
+        return deepcopy(_WASH_LAST[kind][1])
+    result = analyze(raw, page)
+    _WASH_LAST[kind] = (key, deepcopy(result))
+    return result
+
+
 _CHANGED = "Источник изменился во время проверки. Откройте страницу ещё раз."
 _BAD_INDEX = "Не удалось подтвердить документ в индексе. Проверьте объект и завершите индексацию."
 _BAD_SHA = "Контрольная сумма PDF не совпадает с индексом. Выберите ту же редакцию документа."
@@ -173,10 +189,10 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
               staff_pos: bool = False, staff_waste: bool = False, mass: bool = False,
               tkr: bool = False, diesel: bool = False, fee: bool = False, wash: bool = False,
               wash_fee: bool = False, fee_summary: bool = False, navigation=None, mass_guard=None,
-              noise_guard=None) -> dict:
+              noise_guard=None, wash_link: bool = False, wash_pos: bool = False) -> dict:
     """Номер физической страницы начинается с 1. Копия из браузера остаётся в памяти."""
     if sum(map(bool, (noise, waste, mass, tkr, staff, staff_pos, staff_waste, diesel,
-                      fee, wash, wash_fee, fee_summary, navigation))) > 1:
+                      fee, wash, wash_fee, fee_summary, navigation, wash_link, wash_pos))) > 1:
         raise ValueError("Выберите один вид проверки страницы.")
     name = _relative(name)
     if not name.lower().endswith(".pdf"):
@@ -213,8 +229,13 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
         if tkr:
             from .tkr_review import analyze
             result = analyze(raw, page, name)
-        elif noise or waste or mass or staff or staff_pos or staff_waste or diesel or fee or wash or wash_fee or fee_summary:
-            if fee_summary:
+        elif (noise or waste or mass or staff or staff_pos or staff_waste or diesel or fee or wash
+              or wash_fee or fee_summary or wash_link or wash_pos):
+            if wash_link:
+                from .wash_link_review import analyze
+            elif wash_pos:
+                from .wash_pos_review import analyze
+            elif fee_summary:
                 from .cost_review import analyze
             elif wash_fee:
                 from .wash_fee import analyze
@@ -236,7 +257,10 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
                 from .waste_review import analyze
             else:
                 from .noise_review import analyze
-            result = analyze(raw, page)
+            if wash_link or wash_pos:
+                result = _wash_analysis("pos" if wash_pos else "oos", analyze, raw, page, digest)
+            else:
+                result = analyze(raw, page)
             if wash:
                 from .wash_documents import links
                 result["documents"] = links(raw, result)
