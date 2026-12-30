@@ -363,6 +363,51 @@ body:not(:has(#tab3.on)) #toast[data-answer-bound]{display:none}
 .staffShares>div:nth-child(even){text-align:right}
 .staffShares small{display:block;color:#465b65}
 .reviewImageBox.zoom img{width:auto;max-width:none}
+.signTools:empty{display:none}
+.signTools{margin:5px 0 8px;line-height:1.4}
+.signTools button.sec{background:#fff5da;border:1px solid #bb823c;color:#603600}
+.signTools small{display:block;color:#734200}
+dialog.pdfSigns{width:min(1020px,96vw);padding:16px 22px 18px;border:0;border-radius:12px;color:#17364a;max-height:92vh;overflow:auto;overflow-wrap:anywhere}
+dialog.pdfSigns::backdrop{background:rgba(15,35,47,.65)}
+.pdfSigns .signBar{display:flex;flex-wrap:wrap;gap:7px;align-items:center}
+.pdfSigns .signBar b{font-size:19px;margin-right:auto}
+.pdfSigns .signBar select{padding:7px;border:1px solid #7899aa;max-width:100%;border-radius:6px;color:inherit;background:white;font:inherit}
+.pdfSigns .signFile{font-size:13px;color:#395766;margin:4px 0 13px}
+.pdfSigns .signGrid{display:grid;grid-template-columns:minmax(0,1fr) 165px;gap:14px;margin:12px 0}
+.pdfSigns .signWindow{border:1px solid #aebfcc;min-width:0;background:#f2f6f7;overflow:auto;height:clamp(170px,36vh,340px);border-radius:6px}
+.pdfSigns .signPlace{margin:auto;min-width:0}
+.pdfSigns .signPart{position:relative;line-height:0}
+.pdfSigns .signPart img{width:100%;height:auto;max-width:none;display:block;margin:0;padding:0;border:0}
+.pdfSigns .signPart span{position:absolute;pointer-events:none;outline:2px solid #c24e0b;outline-offset:5px}
+.pdfSigns .signPlace .signPart{border:1px solid #b2c2ca}
+.pdfSigns .signPlace span{outline-offset:2px}
+.pdfSigns p{line-height:1.48;margin:6px 0}
+.pdfSigns .signHint{padding:10px 12px;border-left:4px solid #b46a12;background:#fff7e2}
+.pdfSigns :focus-visible{outline:3px solid #006e78;outline-offset:-3px}
+@media(max-width:680px){
+ dialog.pdfSigns{padding:12px}
+ .pdfSigns .signBar b{font-size:16px}
+ .pdfSigns .signBar button,.pdfSigns .signBar select{font-size:14px;padding:8px}
+ .pdfSigns .signGrid{display:flex;flex-direction:column;gap:6px}
+ .pdfSigns .signWindow{height:clamp(114px,23vh,185px)}
+ .pdfSigns .signPlace{width:min(34%,116px);margin:0 auto}
+ .pdfSigns .signFile{margin-bottom:8px}
+ .pdfSigns .signHint{font-size:14px}
+}
+@media(max-height:500px){
+ .pdfSigns .signWindow{height:112px}
+ .pdfSigns .signBar{gap:4px}
+ .pdfSigns .signGrid{grid-template-columns:minmax(0,1fr)}
+ .pdfSigns .signPlace{display:none}
+}
+@media(min-width:851px){#sourceToSheet{display:none}}
+@media(min-width:781px){#bookToSheet{display:none}}
+.pdfSigns .signPart.whole span{outline-offset:3px}
+.pdfSigns [aria-pressed=true]{background:#d5eeef;color:#114552;border-color:#207872}
+.reviewSheet:has(#pairPanel:not([hidden])) #sourceToSheet{display:none}
+.pdfSigns .signWindow{overscroll-behavior:contain}
+@media(max-width:420px){.pdfSigns .signBar :is([data-zoom],[data-line],[data-center]){font-size:13px;padding:8px 5px}}
+@media(max-width:360px){.pdfSigns .signBar b{font-size:14px}.pdfSigns .signBar{gap:4px}}
 .sourceCanvas{position:relative;width:100%}
 .sourceCanvas img{display:block;border:0}
 .sourceMarker{position:absolute;background:#ffd64047;outline:2px solid #aa5705;pointer-events:none}
@@ -381,7 +426,8 @@ body:not(:has(#tab3.on)) #toast[data-answer-bound]{display:none}
 .reviewSheet #pairImages article{min-width:0;background:#f1f5f7;border-radius:10px;padding:12px}
 .reviewSheet #pairImages .warn:not(:empty){font-size:13px;margin:0 0 7px}
 @supports(grid-template-rows:subgrid){
-  @media(min-width:851px){.reviewSheet #pairImages article{display:grid;grid-template-rows:subgrid;grid-row:span 4;row-gap:0;align-items:start}}
+  @media(min-width:851px){.reviewSheet #pairImages article{display:grid;grid-template-rows:subgrid;grid-row:span 5;row-gap:0;align-items:start}
+    .reviewSheet #pairImages .signTools:empty{display:block;margin:0}}
 }
 .reviewSheet #pairImages h3{margin:7px 0 10px;overflow-wrap:anywhere;font-size:15px}
 .reviewSheet #pairImages button{margin-left:auto}
@@ -3424,6 +3470,110 @@ function noiseReport(tables) {
     <details><summary>Запросить исходные данные</summary><label>Текст для специалиста<textarea id="noiseText" rows="6" readonly></textarea></label>
       <button class="sec" type="button" id="noiseCopy">Скопировать запрос</button> <span id="noiseNotice" role="status"></span></details>`;
 }
+function validSignBoxes(signs,img){
+  if(!signs||signs.width!==img.naturalWidth||signs.height!==img.naturalHeight||
+     ![signs.width,signs.height].every(n=>Number.isInteger(n)&&n>0&&n<=3072)||
+     typeof signs.partial!=="boolean"||!Array.isArray(signs.marks)||signs.marks.length>100)return false;
+  return signs.marks.every(m=>{
+    if(!m||!["±","œ"].includes(m.char)||!Array.isArray(m.box)||m.box.length!==4||!m.box.every(Number.isInteger))return false;
+    const [x,y,r,b]=m.box;
+    return 0<=x&&x<r&&r<=signs.width&&0<=y&&y<b&&b<=signs.height;
+  });
+}
+function pdfSignTools(host,data,img,valid){
+  host.replaceChildren();
+  const signs=data.signs;
+  if(!signs)return;
+  const ok=validSignBoxes(signs,img),n=ok?signs.marks.length:0;
+  if(n){
+    const button=document.createElement("button");
+    button.type="button";button.className="sec";button.dataset.signs="";
+    button.textContent="Сверить знаки на листе ("+n+")";
+    button.onclick=()=>{
+      if(valid()&&img.isConnected&&img.getAttribute("src")===data.image)openSignView(data,img);
+    };
+    host.appendChild(button);
+  }
+  if(!ok||signs.partial){
+    const small=document.createElement("small");
+    small.textContent="Не все знаки удалось проверить. Сверьте нужные строки на самом листе.";
+    host.appendChild(small);
+  }
+}
+function openSignView(data,img){
+  const {marks,width,height}=data.signs;
+  const dlg=document.createElement("dialog");
+  dlg.className="pdfSigns";dlg.setAttribute("aria-label","Сверка знаков на листе PDF");
+  dlg.innerHTML=`<div class="signBar"><b>Знаки на листе · PDF ${esc(data.page)}</b>
+      <button type="button" class="sec" data-close>К листу</button></div>
+    <div class="signFile"></div>
+    <div class="signBar"><button type="button" class="sec" data-prev>← Назад</button>
+      <select aria-label="Знак на странице"></select><button type="button" class="sec" data-next>Далее →</button>
+      <button type="button" class="sec" data-zoom>Увеличить</button>
+      <button type="button" class="sec" data-line aria-pressed="false">Вся строка</button>
+      <button type="button" class="sec" data-center>К знаку</button></div>
+    <div class="signGrid"><div class="signWindow" role="region" aria-label="Увеличенный фрагмент PDF" tabindex="0">
+      <div class="signPart"><span></span></div></div>
+      <div class="signPlace"><div class="signPart"><span></span></div></div></div>
+    <div class="signHint"><b role="status"></b>
+      <p>В этом окне видна черта. В другой программе знак может выглядеть иначе, а в цитате встречается «œ» или «±». Сверьте запись с исходным документом. По одной черте нельзя отличить минус от тире.</p>
+    </div><p class="msg">Рамка показывает место на исходном изображении. Подсказка не меняет текст или расчёт. Показаны только найденные расхождения.</p>`;
+  const el=q=>dlg.querySelector(q),pick=el("select"),prev=el("[data-prev]"),next=el("[data-next]"),
+        zoom=el("[data-zoom]"),view=el(".signWindow"),detail=el(".signPart");
+  el(".signFile").textContent=data.file;
+  let index=0,large=false,whole=false;
+  for(let i=0;i<marks.length;i++)pick.add(new Option((i+1)+" из "+marks.length,String(i)));
+  function center(){
+    if(!dlg.open)return;
+    const [x,y,r,b]=marks[index].box;
+    view.scrollLeft=(x+r)*detail.clientWidth/(2*width)-view.clientWidth/2;
+    view.scrollTop=(y+b)*detail.clientHeight/(2*height)-view.clientHeight/2;
+  }
+  function show(n){
+    if(n<0||n>=marks.length)return;
+    index=n;pick.selectedIndex=index;
+    prev.disabled=!index;next.disabled=index===marks.length-1;
+    const {box:[x,y,r,b],char}=marks[index];
+    detail.classList.toggle("whole",whole);
+    detail.style.width=whole?"100%":Math.round(width*Math.min(3,Math.max(1,21/(r-x)))*(large?1.8:1))+"px";
+    el("[data-line]").setAttribute("aria-pressed",String(whole));
+    zoom.textContent=large?"Уменьшить":"Увеличить";
+    for(const frame of dlg.querySelectorAll(".signPart span")){
+      Object.assign(frame.style,{left:x*100/width+"%",top:y*100/height+"%",width:(r-x)*100/width+"%",height:(b-y)*100/height+"%"});
+    }
+    el("[role=status]").textContent="Знак "+(n+1)+" из "+marks.length+". При чтении PDF получено «"+char+"».";
+    center();
+  }
+  for(const part of dlg.querySelectorAll(".signPart")){
+    const copy=img.cloneNode(false);
+    copy.alt=part===detail?"Фрагмент страницы PDF "+data.page:"Место на листе";
+    copy.onload=center;
+    copy.onerror=()=>{
+      el(".signGrid").style.display="none";
+      pick.closest(".signBar").style.display="none";
+      el(".signHint").textContent="Не удалось показать фрагмент. Откройте страницу ещё раз.";
+    };
+    part.prepend(copy);
+  }
+  pick.onchange=()=>show(pick.selectedIndex);
+  prev.onclick=()=>show(index-1);next.onclick=()=>show(index+1);
+  zoom.onclick=()=>{whole=false;large=!large;show(index);};
+  el("[data-line]").onclick=()=>{whole=!whole;large=false;show(index);};
+  el("[data-center]").onclick=()=>{whole=false;show(index);};
+  el("[data-close]").onclick=()=>dlg.close();
+  const observer=new ResizeObserver(center);
+  dlg.onclose=()=>{observer.disconnect();dlg.remove();};
+  document.body.appendChild(dlg);dlg.showModal();show(0);observer.observe(view);
+}
+function scrollToPdf(box,limit){
+  if(window.innerWidth>limit||box.hidden)return;
+  const dlg=box.closest("dialog"),header=dlg?.querySelector(".actions");
+  if(!dlg||!header)return;
+  const padding=header.getBoundingClientRect().bottom+8;
+  const signs=box.parentElement.querySelector(".signTools:not(:empty)");
+  const top=(signs||box).getBoundingClientRect().top;
+  dlg.scrollTop+=top-padding;
+}
 async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
   // Чтение поверх открытой карточки. Несохранённые поля и окно цитаты остаются на месте.
   if(!answerCurrent(a))return;
@@ -3431,6 +3581,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
   dlg.className="reviewSheet";dlg.setAttribute("aria-label","Тома проекта");
   dlg.setAttribute("data-source-review","");
   dlg.innerHTML=`<div class="actions"><b>Тома проекта · замечание № ${esc(a.number)}</b>
+    <button class="sec" type="button" id="bookToSheet" hidden>К листу</button>
     <button class="sec" type="button" id="bookClose">${start?.fromWash?"К расчёту мойки":start?"К исходной странице":"К ответу"}</button></div>
     <div class="bookLayout"><aside>
       <label>Документы PDF<input id="bookFilter" type="search" placeholder="Название или номер тома"></label>
@@ -3469,6 +3620,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
       <div id="bookMessage" role="status" class="msg">Сверяю состав томов…</div>
       <label id="bookPick" hidden>Укажите ту же редакцию PDF для просмотра без сохранения.
         <input type="file" id="bookInput" accept="application/pdf,.pdf" style="max-width:100%"></label>
+      <div id="bookSigns" class="signTools"></div>
       <div id="bookImage" class="bookImage" tabindex="0" aria-label="Изображение страницы" hidden></div>
     </article></div>`;
   document.body.appendChild(dlg);
@@ -3479,7 +3631,8 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
   const links=el("bookLinks"),noise=el("bookNoise");
   const mass=el("bookMass");
   const current=()=>dlg.open&&P===args.project&&(window._ans||[])[window._ansSel]===a&&a.revision===args.revision&&String(a.number)===args.number;
-  const close=()=>{seq++;file=null;dlg.close();dlg.remove();};
+  const close=()=>{seq++;file=null;dlg.close();dlg.remove();start?.onReturn?.();};
+  el("bookToSheet").onclick=()=>{if(current())scrollToPdf(box,780);};
   el("bookClose").onclick=close;dlg.oncancel=e=>{e.preventDefault();close();};dlg.showModal();
   function mark() {
     for(const b of hints.children)b.setAttribute("aria-current",String(Number(b.dataset.page)===at));
@@ -3566,7 +3719,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
   function clearPage(){
     noise.disabled=true;caption=null;mark();
     mass.disabled=mass.hidden=true;
-    box.hidden=true;box.replaceChildren();el("bookPick").hidden=true;
+    box.hidden=true;box.replaceChildren();el("bookToSheet").hidden=true;el("bookSigns").replaceChildren();el("bookPick").hidden=true;
     el("bookPrev").disabled=el("bookNext").disabled=zoom.disabled=true;
   }
   function selectBook(n=1,copy=null){
@@ -3583,6 +3736,11 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
   function filter(keep){
     const text=el("bookFilter").value.trim().toLowerCase();
     const rows=list.filter(b=>b.file.toLowerCase().includes(text));
+    if(/^\d+(?:\.\d+)+$/.test(text)){
+      // Например, том 6.1 раньше шёл после 3.6.1.
+      const exact=b=>(b.file.match(/\d+(?:\.\d+)*/g)||[]).includes(text);
+      rows.sort((a,b)=>Number(exact(b))-Number(exact(a)));
+    }
     choices.replaceChildren();choices.disabled=!rows.length;
     for(const b of rows){
       const o=document.createElement("option");o.value=b.book;o.textContent=(b.target?"Исправляемый · ":"")+b.file;
@@ -3590,7 +3748,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
     }
     selectBook();
   }
-  async function load(n,returning=false,hit=null) {
+  async function load(n,returning=false,hit=null,reveal=true) {
     if(!current()||!active||go.disabled)return;
     if(!Number.isInteger(n)||n<1||(total&&n>total)){
       page.value=at||1;message.textContent="Проверьте номер физической страницы PDF.";return;
@@ -3633,7 +3791,10 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
         if(!valid())return;
         noise.disabled=false;
         mass.disabled=mass.hidden=caption?.dataset.mass!=="1";
+        pdfSignTools(el("bookSigns"),data,image,valid);
+        el("bookToSheet").hidden=false;
         center();
+        if(reveal)scrollToPdf(box,780);
       };
       image.alt=chosen.file+" · страница PDF "+n;
       image.onerror=()=>{if(valid()){clearPage();message.textContent="Не удалось показать PDF. Повторите открытие.";}};
@@ -3642,7 +3803,6 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
       image.src=data.image;box.replaceChildren(canvas);box.hidden=false;box.scrollLeft=box.scrollTop=0;
       message.textContent=data.origin+" · PDF "+n+" · редакция совпала с индексом."+
         (hit?" Рамкой отмечена подпись таблицы "+caption.dataset.table+". Сверьте её с замечанием.":"");
-      if(hit&&window.innerWidth<=780)box.scrollIntoView({block:"start"});
     }catch(e){
       if(valid()){
         file=null;message.textContent=e.message;el("bookPick").hidden=false;
@@ -3680,7 +3840,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null) {
     filter(from?.book);
     if(start&&!from){message.textContent="Прежней редакции нет в списке. Проверьте выбор тома.";return;}
     if(from){selectBook(start.page,start.copy);await load(start.page);}
-    else if(active?.target)await load(1);
+    else if(active?.target)await load(1,false,null,false);
   }catch(e){if(current())message.textContent=e.message;}
 }
 function lookupPanel() {
@@ -5694,7 +5854,10 @@ function sourcePairUI(a,el,current,active,dialog){
       viewport.scrollLeft=s.frame.alignStart?Math.max(0,mark.offsetLeft-12):
         Math.max(0,mark.offsetLeft+mark.offsetWidth-viewport.clientWidth+12);
     }
-    img.onload=center;img.onerror=onError;
+    img.onload=()=>{
+      if(!valid())return;
+      pdfSignTools(el("pairSigns"+i),data,img,valid);center();
+    };img.onerror=onError;
     canvas.appendChild(img);
     if(s.frame){
       mark=document.createElement("div");mark.className="sourceMarker";
@@ -5752,6 +5915,7 @@ function sourcePairUI(a,el,current,active,dialog){
         <div class="reviewBtns"><b>${i?"Второй лист":"Закреплённый лист"}</b>
           <button type="button" class="sec" id="pairZoom${i}">Увеличить</button></div>
         <h3 id="pairTitle${i}"></h3><div class="warn" id="pairOrigin${i}"></div>
+        <div class="signTools" id="pairSigns${i}"></div>
         <div class="reviewImageBox" tabindex="0" role="region" aria-label="${i?"Второй лист":"Закреплённый лист"}" id="pairView${i}"></div></article>`).join("");
       const imageFailed=()=>fail("Один из листов не отображается. Откройте документы заново.");
       draw(first,data1,0,valid,imageFailed);draw(second,data2,1,valid,imageFailed);
@@ -5792,6 +5956,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       <button type="button" class="act" id="sourceCompare" hidden disabled>Сравнить рядом</button>
       <button type="button" class="sec" id="sourceUnpin" hidden>Открепить</button>
     </div>
+    <button class="sec" type="button" id="sourceToSheet" hidden>К листу</button>
     <button class="sec" id="sourceClose">К ответу</button></div>
     <section id="pairPanel" hidden>
       <div class="reviewBtns"><h3>Сравнение двух страниц PDF</h3>
@@ -5842,6 +6007,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
         <label id="sourcePick" hidden>Выберите PDF той же редакции. Файл проверяется без сохранения.
           <input id="sourceInput" type="file" accept=".pdf,application/pdf" style="max-width:100%">
         </label>
+        <div class="signTools" id="sourceSigns"></div>
         <div class="reviewImageBox" id="sourceImage"></div>
       </aside>
     </div>`;
@@ -5871,7 +6037,15 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   tkr.hidden=!/ТКР|бортов(?:ого|ых)\s+кам/i.test([source.file,source.snippet,a.remark].join(" "));
   let returnTo=check;
   let shown=null,canvas=null,marker=null,marked=null,task=0,alignStart=false,view;
-  el("sourceBook").onclick=()=>{if(current()&&shown)openProjectBook(a,{...shown,copy:file});};
+  const toSheet=el("sourceToSheet");
+  toSheet.onclick=()=>{if(current()&&shown&&!pair.open())scrollToPdf(imageBox,850);};
+  el("sourceBook").onclick=()=>{
+    if(!current()||!shown)return;
+    const was=shown;
+    openProjectBook(a,{...shown,copy:file,onReturn:()=>{
+      if(current()&&shown===was)scrollToPdf(imageBox,850);
+    }});
+  };
   const pair=reading?{open:()=>false,hide(){},update(){}}:sourcePairUI(a,el,current,()=>{
     if(!current()||!pdf||!shown||saving||check.disabled||at!==Number(pages.value))return null;
     const frame=marker?{alignStart,css:{left:marker.style.left,top:marker.style.top,width:marker.style.width,height:marker.style.height}}:null;
@@ -6068,7 +6242,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     }catch(e){if(valid())report.textContent=e.message;}
     finally{if(valid())disableChecks(false);}
   }
-  async function page(n,hit=null) {
+  async function page(n,hit=null,reveal=true) {
     if(!current()||saving||!pdf) return;
     if(!Number.isInteger(n)||n<1||(total&&n>total)) {
       pages.value=at||"";updateSource();message.textContent="Проверьте номер страницы PDF.";return;
@@ -6077,7 +6251,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     if(!hit)back();
     unmark();shown=null;canvas=null;missingPage=0;disableChecks(true);
     pages.value=n;
-    imageBox.replaceChildren();
+    imageBox.replaceChildren();el("sourceSigns").replaceChildren();toSheet.hidden=true;
     message.textContent="Проверяю редакцию PDF…";
     el("sourcePrev").disabled=el("sourceNext").disabled=el("sourceBook").disabled=zoom.disabled=true;
     try{
@@ -6097,7 +6271,14 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       el("sourcePick").hidden=true;
       const image=document.createElement("img");
       canvas=document.createElement("div");canvas.className="sourceCanvas";
-      image.onload=()=>{if(current()&&seq===request)centerMark();};
+      image.onload=()=>{
+        const valid=()=>current()&&seq===request;
+        if(!valid())return;
+        pdfSignTools(el("sourceSigns"),data,image,valid);
+        toSheet.hidden=!!reading;
+        centerMark();
+        if(reveal&&!hit&&!pair.open())scrollToPdf(imageBox,850);
+      };
       image.onerror=()=>{
         if(!current()||seq!==request)return;
         if(pair.open())pair.back();
@@ -6136,7 +6317,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     check.hidden=reading.kind==="mass";
     el("sourceEvidence").innerHTML="<b>"+esc(source.file)+"</b><p>"+esc(a.remark)+
       "</p><p class='msg'>Сверка по открытой странице. Источники и решение по замечанию не меняются.</p>";
-    await page(reading.page);
+    await page(reading.page,null,false);
     if(current()&&shown&&at===reading.page&&Number(pages.value)===at)await checkPage(reading.kind);
     return;
   }
@@ -6162,9 +6343,9 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       original.onclick=()=>page(view.page);status.appendChild(original);
       if(massPage&&massPage===view.page){
         const request=seq+1;
-        await page(view.page);
+        await page(view.page,null,false);
         if(request===seq&&shown?.page===massPage)await checkPage("mass");
-      }else page(view.page);
+      }else page(view.page,null,false);
     }
     if(view.options.length) {
       opts.innerHTML="<h3>Места в этой редакции</h3>"+view.options.map((o,i)=>

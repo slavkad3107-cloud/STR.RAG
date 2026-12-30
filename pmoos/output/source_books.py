@@ -181,7 +181,7 @@ def read(body, answer, raw):
         result = source_page.read_page(project, name, book["sha256"], int(page), raw=raw or None, noise=True,
                                        noise_guard=guard(body, answer, name, book["sha256"]))
     else:
-        result = source_page.read_page(project, name, book["sha256"], int(page), raw=raw or None,
+        result = source_page.read_page(project, name, book["sha256"], int(page), raw=raw or None, signs=True,
                                        navigation=navigation if body.get("nav") != "0" else None)
     if source_complex.state(root) != initial or _select(body, answer)[0] != book:
         raise ValueError(_CHANGED)

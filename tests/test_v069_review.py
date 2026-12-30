@@ -168,14 +168,26 @@ def test_review_controls_and_late_page(tmp_path):
       querySelector:id=>_el(id.slice(1))}:tag==="div"?{style:{},appendChild(img){this.firstChild=img}}:make(tag);
     const image=_el("sourceImage");
     image.replaceChildren=target=>image.shown=target;
+    const signs=_el("sourceSigns");
+    let cleared=0;
+    signs.replaceChildren=()=>{cleared++; signs.button=null;};
+    signs.appendChild=button=>signs.button=button;
+    window.innerWidth=1200;
     _replies.source_review={page:2,history:[],verified:false,options:[{loc:"стр. 1",page:1,context:"<img>",key:"k"}]};
     const pdf={file:"Том.pdf",sha256:"a".repeat(64),pages:2};
-    _replies.source_page=(url)=>url.includes("page=2")?new Promise(r=>release=r):{...pdf,image:"data:image/png;base64,AB",page:1};
+    _replies.source_page=(url)=>url.includes("page=2")?new Promise(r=>release=r):{...pdf,image:"data:image/png;base64,AB",page:1,
+      signs:{width:200,height:300,partial:false,marks:[{char:"±",box:[20,40,38,42]}]}};
     await inspectSource(a,0);
     out.escape=dialog.innerHTML.includes("&lt;img&gt;") && _el("sourceOptions").innerHTML.includes("&lt;img&gt;");
     await _el("viewPlace0").onclick();
+    if(cleared!==2)throw new Error("Прежние метки надо снять при каждом переходе");
+    Object.assign(image.shown.firstChild,{naturalWidth:200,naturalHeight:300});
+    image.shown.firstChild.onload();
+    const active=signs.button;
+    if(!active?.textContent.includes("(1)"))throw new Error("Нет кнопки сверки на первой странице");
     release({...pdf,image:"data:image/png;base64,BAD",page:2});
     await new Promise(r=>setTimeout(r,5));
+    if(active!==signs.button)throw new Error("Опоздавшая страница изменила метки");
     out.page=image.shown.firstChild.src;
     _el("place0").onchange();out.disabled=_el("sourceApply").disabled;
     _el("sourceNote").value="Сверено";_el("sourceNote").oninput();out.enabled=!_el("sourceApply").disabled;

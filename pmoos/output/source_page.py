@@ -180,7 +180,7 @@ def _indexed(project, name, digest):
     return root, generation
 
 
-def _render(data, number):
+def _render(data, number, *, details=None):
     try:
         import pypdfium2 as pdfium
     except (ImportError, OSError) as exc:
@@ -197,6 +197,9 @@ def _render(data, number):
                     with closing(page.render(scale=scale)) as bitmap, bitmap.to_pil() as image:
                         buf = BytesIO()
                         image.save(buf, format="PNG")
+                        if details is not None:
+                            from .pdf_signs import for_display
+                            details.update(for_display(page, image))
                         return pages, "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
     except Exception as exc:
         raise ValueError("Не удалось показать страницу. Проверьте целостность PDF, размер листа и защиту паролем.") from exc
@@ -208,7 +211,8 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
               staff_pos: bool = False, staff_waste: bool = False, mass: bool = False,
               tkr: bool = False, diesel: bool = False, fee: bool = False, wash: bool = False,
               wash_fee: bool = False, fee_summary: bool = False, navigation=None, mass_guard=None,
-              noise_guard=None, wash_link: bool = False, wash_pos: bool = False) -> dict:
+              noise_guard=None, wash_link: bool = False, wash_pos: bool = False,
+              signs: bool = False) -> dict:
     """Номер физической страницы начинается с 1. Копия из браузера остаётся в памяти."""
     if sum(map(bool, (noise, waste, mass, tkr, staff, staff_pos, staff_waste, diesel,
                       fee, wash, wash_fee, fee_summary, navigation, wash_link, wash_pos))) > 1:
@@ -281,8 +285,9 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
                 # Тот же проверенный буфер под блокировкой PDF, без повторного чтения файла.
                 result = mass_guard(result, raw)
         else:
-            pages, image = _render(raw, page)
-            result = dict(pages=pages, image=image)
+            details = {}
+            pages, image = _render(raw, page, details=details) if signs else _render(raw, page)
+            result = dict(pages=pages, image=image, **details)
             # Составление списка листов может занять время. Перепроверяем
             # подлинник и редакцию только после завершения этой работы.
             if navigation is not None:

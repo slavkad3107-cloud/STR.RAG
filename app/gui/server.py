@@ -1936,7 +1936,7 @@ def api_source_page(q, raw):
         options["noise_guard"] = guard(q, original_answer, name, sha)
     result = source_page.read_page(q["project"], name, sha, int(q.get("page", "0")),
                                    raw=raw or None, noise=review == "noise", waste=review == "waste",
-                                   mass=review == "mass", tkr=review == "tkr", **options)
+                                   mass=review == "mass", tkr=review == "tkr", signs=not review, **options)
     with _ANSWERS_LOCK:
         _citation_card(q)
         source_lookup.recheck(q, ordinal)
