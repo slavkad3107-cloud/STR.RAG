@@ -922,6 +922,29 @@ def _expert_field(a: dict, field: str) -> bool:
     return a.get("status") == "edited" and field == "answer"
 
 
+def reviewed_field(a: dict, field: str) -> bool:
+    """Для сверки содержания недостаточно заменить один нечитаемый знак.
+
+    История правок и запрет автозаполнения всё равно опираются на _expert_field.
+    Если старого текста нет, не пытаемся угадать его по соседнему тому.
+    """
+    if not _expert_field(a, field):
+        return False
+    originals = a.get("ai_shall")
+    if not isinstance(originals, dict) or not originals.get(field):
+        return True
+    if field == "edit_shall":
+        current = a.get(field)
+    elif field.startswith("volume_edits.") and field.endswith(".edit_shall"):
+        token = field[len("volume_edits."):-len(".edit_shall")]
+        edit = (a.get("volume_edits") or {}).get(token)
+        current = edit.get("edit_shall") if isinstance(edit, dict) else None
+    else:
+        return True
+    from ..output.text_signs import signs_only
+    return not signs_only(originals[field], current)
+
+
 def calc_real(calc_task) -> bool:
     """«Задание расчётчику» по существу — ЕДИНОЕ правило docx_writer.calc_task_real (Т9: «Нет расчётных задач…»,
     «Расчёт не требуется» — не задание; block1 брал любое непустое поле, docx_writer — нет, у 6.3 №66 три модуля
@@ -980,7 +1003,7 @@ def expert_shall(a: dict) -> bool:
     «volume_edits.<том>.edit_shall» в expert_fields). Т8 смотрел только на верхнее поле: у 15 ответов с правками
     по томам (№10, 34, 70…) правка эксперта в форме до тома не доходила, и флаги ИИ по ним не снимались никогда."""
     parts = shall_parts(a)
-    return bool(parts) and all(_expert_field(a, f) for _t, _s, f in parts)
+    return bool(parts) and all(reviewed_field(a, f) for _t, _s, f in parts)
 
 
 def checked_shalls(a: dict) -> list[tuple[str, str, str]]:
@@ -994,7 +1017,7 @@ def checked_shalls(a: dict) -> list[tuple[str, str, str]]:
     parts = shall_parts(a)
     top = (a.get("edit_shall") or "").strip()
     if top and not any(f == "edit_shall" for _t, _s, f in parts) and \
-            not (parts and all(_expert_field(a, f) for _t, _s, f in parts)):
+            not (parts and all(reviewed_field(a, f) for _t, _s, f in parts)):
         parts = [("", top, "edit_shall")] + parts
     return parts
 
@@ -1030,7 +1053,7 @@ def _calc_still_present(calc: list, a: dict) -> list:
 def _calc_text(a: dict) -> str:
     """«Стало» ИИ, где ищутся расчётные числа: из тех, что проверяются (checked_shalls), — кроме написанных экспертом.
     Т9fix: верхнее «стало» ИИ, которое в тома не идёт, когда всё, что идёт, написал эксперт, — не в счёт (№70)."""
-    return "\n".join(s for _t, s, f in checked_shalls(a) if s.strip() and not _expert_field(a, f))
+    return "\n".join(s for _t, s, f in checked_shalls(a) if s.strip() and not reviewed_field(a, f))
 
 
 _PDK_CALC_RX = re.compile(r"\d+[.,]\d+\s*(?:доли|долей)?\s*ПДК", re.I)
@@ -1478,7 +1501,7 @@ def answer_wipes(a: dict, project: str | None = None) -> list[str]:
     top_was = (a.get("edit_was") or "").strip() if a.get("was_verified") or not a.get("edit_was_unverified") else ""
     vols: dict[str, list[str]] = {}
     for tok, s, f in checked_shalls(a):
-        if not s.strip() or _expert_field(a, f):
+        if not s.strip() or reviewed_field(a, f):
             continue
         ed = ve.get(tok) if tok else None
         was = top_was
@@ -2803,12 +2826,12 @@ def filled_unreviewed(a: dict) -> list[dict]:
     forced = _force_fn(a)
     out: list[dict] = []
     chk = {f for _t, _s, f in checked_shalls(a)}
-    if "edit_shall" in chk and not _expert_field(a, "edit_shall") and not forced(""):
+    if "edit_shall" in chk and not reviewed_field(a, "edit_shall") and not forced(""):
         out += [r for r in (a.get("filled_values") or []) if isinstance(r, dict)]
     fvv = a.get("filled_values_volume")
     if isinstance(fvv, dict):
         for t, recs in fvv.items():
-            if ve_field(t, "edit_shall") in chk and not _expert_field(a, ve_field(t, "edit_shall")) and not forced(t):
+            if ve_field(t, "edit_shall") in chk and not reviewed_field(a, ve_field(t, "edit_shall")) and not forced(t):
                 out += [r for r in (recs or []) if isinstance(r, dict)]
     return out
 
@@ -3116,7 +3139,7 @@ def _reflag_t13(project: str | None, a: dict, texts: dict[str, str], toks: list[
     basis_concl = "\n".join([a.get("remark") or "", top_was, str(a.get("calc_task") or "")] + [t for _l, t in src]
                             + [rec.get("text") or ""])
     for tok, s, f in checked_shalls(a):
-        if not s.strip() or _expert_field(a, f):
+        if not s.strip() or reviewed_field(a, f):
             continue
         ed = ve.get(tok) if tok else None
         was = (str(ed.get("edit_was") or ed.get("edit_was_unverified") or "").strip()
@@ -3599,7 +3622,7 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
         # эксперт, — его решение, а не выдумка ИИ: правку они не запрещают (в списке остаются)
         # Т9fix: «стало», написанное экспертом, — и правки по томам эксперта, когда верхнее поле ИИ в тома не идёт
         su = (bool(a.get("unsupported_numbers")) and bool(a.get("requires_docs"))
-              and not (_expert_field(a, "edit_shall") or top_stale)) or bool(calc_now)
+              and not (reviewed_field(a, "edit_shall") or top_stale)) or bool(calc_now)
         if su != bool(a.get("shall_unverified")):
             a["shall_unverified"] = su
             changed += 1
@@ -5435,7 +5458,7 @@ def foreign_volume_split(a: dict, oos_toks, project: str | None = None) -> tuple
     allowed = tv | _vol_tokens_of(a.get("remark") or "")
     found: set[str] = set()
     for f, t in _fvol_texts(a):
-        if _expert_field(a, f):
+        if reviewed_field(a, f):
             continue
         found |= (_vol_tokens_of(t) & oos) - allowed
     tpk = {pk_of(t, project) for t in tv}
@@ -6212,7 +6235,7 @@ def page_refs_unconfirmed(project: str | None, a: dict, trace: list | None = Non
             on_memo[mk] = ok
         return on_memo[mk]
     for field, text in _fvol_texts(a):
-        if _expert_field(a, field) or not re.search(r"стр|с\.", text, re.I):
+        if reviewed_field(a, field) or not re.search(r"стр|с\.", text, re.I):
             continue
         for line in text.split("\n"):
             if not _PREF_RX.search(line):

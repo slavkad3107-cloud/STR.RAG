@@ -1660,8 +1660,8 @@ def filled_reviewed(a: dict, tok: str = "") -> bool:
         own = str(ve.get("edit_shall") or "").strip() if isinstance(ve, dict) else ""
         field = f"volume_edits.{tok}.edit_shall" if own and own == str(a.get("edit_shall") or "").strip() else "edit_shall"
     try:
-        from ..pipeline.volumes import _expert_field
-        return bool(_expert_field(a, field))
+        from ..pipeline.volumes import reviewed_field
+        return bool(reviewed_field(a, field))
     except Exception:  # noqa: BLE001 — то же правило без импорта
         return field in (a.get("expert_fields") or [])
 

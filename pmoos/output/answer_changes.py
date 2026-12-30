@@ -123,15 +123,19 @@ def unsafe_replacement(a, volume, was, shall, *, defer_formula=False):
     from .mass_product import field_problem
     if reason := field_problem(shall, "Стало"):
         return reason
+    from .text_signs import replacement_reason
+    sign = replacement_reason(a, volume, shall)
     boundary = list_reason(was, shall)
     if boundary:
         return boundary
     text = _draft_answer(final_answer_text(a))
     road = next(iter(_road_claims(text, [(volume, was, shall)], a.get("remark") or "", only_volume=volume)), "")
     from .calculation_guard import numeric_loss
-    check = numeric_loss if defer_formula else calculation_loss
+    # Если знак требует остановки, проверка всего абзаца при выборе места
+    # уже не состоится. Сохраняем более важное объяснение о потере формулы.
+    check = numeric_loss if defer_formula and not sign else calculation_loss
     calculation = check(was, shall, excerpts(a, volume))
-    return ". Также нужно ".join(filter(None, (road, calculation)))
+    return ". Также нужно ".join(filter(None, (road, calculation, sign)))
 
 
 def issues(a, *, working=False):
@@ -159,6 +163,8 @@ def issues(a, *, working=False):
         for token, was, shall in edits:
             if shall and not a.get("no_change") and (reason := calculation_loss(was, shall, excerpts(a, token))):
                 results.append(reason + (f" (том {token})" if token else ""))
+        from .text_signs import findings
+        results.extend(item["reason"] for item in findings(a))
         if _PREFIX.match(_clean(text)) or a.get("answer_overclaims"):
             why = str(a.get("overclaim_reason") or "").strip()
             # В рабочем томе сохраняется прежний порядок проверки реквизитов.

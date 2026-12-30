@@ -655,11 +655,11 @@ def _was_of(a: dict, tok: str) -> str:
 def _changed_text(a: dict) -> str:
     """Изменённая часть «стало» ИИ: предложения проверяемых «стало», которых нет (буквы и цифры подряд) в их «было»;
     «было» нет — всё «стало». «Стало» эксперта не в счёт (его решение)."""
-    from .volumes import checked_shalls, _expert_field
+    from .volumes import checked_shalls, reviewed_field
     from ..output.docx_writer import _alnum_key
     out: list[str] = []
     for tok, s, f in checked_shalls(a):
-        if not s.strip() or _expert_field(a, f):
+        if not s.strip() or reviewed_field(a, f):
             continue
         wk = _alnum_key(_was_of(a, tok))
         for sent in re.split(r"(?<=[.;!?])\s+|\n", s):
@@ -680,11 +680,11 @@ _HEAD_LINE_RX = re.compile(r"^\s*(?:\d+(?:\.\d+)*\.?\s+[А-ЯЁA-Z«\"]|(?:Та�
 def _kept_heads(a: dict) -> set[str]:
     """Основы слов ЗАГОЛОВКОВ тома, которые «стало» ИИ оставило как в «было» (строка-заголовок «стало» до 250 знаков,
     её буквы и цифры подряд есть в «было»): то, что заявление «дополнен(а) …» называет местом добавления."""
-    from .volumes import checked_shalls, _expert_field
+    from .volumes import checked_shalls, reviewed_field
     from ..output.docx_writer import _alnum_key
     out: set[str] = set()
     for tok, s, f in checked_shalls(a):
-        if not s.strip() or _expert_field(a, f):
+        if not s.strip() or reviewed_field(a, f):
             continue
         wk = _alnum_key(_was_of(a, tok))
         if not wk:
@@ -754,10 +754,10 @@ def cosmetic_edit(a: dict) -> str:
     1–2 слова без чисел (№16: «ведомостей объемов работ, удельным нормам» → «проектных объемов работ, удельных
     норм») → «было» → «стало» изменённых слов; иначе «»."""
     import difflib
-    from .volumes import checked_shalls, _expert_field, _dehyphen
+    from .volumes import checked_shalls, reviewed_field, _dehyphen
     if not _ADD_DEMAND_RX.search(a.get("remark") or ""):
         return ""
-    parts = [(tok, s) for tok, s, f in checked_shalls(a) if s.strip() and not _expert_field(a, f)]
+    parts = [(tok, s) for tok, s, f in checked_shalls(a) if s.strip() and not reviewed_field(a, f)]
     if len(parts) != 1:
         return ""
     tok, s = parts[0]
@@ -787,10 +787,10 @@ def dropped_values(a: dict) -> list[str]:
     """Замена по подтверждённому «было» выбрасывает его значения без замены (№54: таблица уровней шума 46,6; 41,6; …
     → одни заголовки таблиц): в «было» ≥ 3 чисел-значений (≥ 2 цифр, не номера/даты/шифры), в «стало» ни одного из
     них и вообще нет значений → эти числа (до 6); иначе []."""
-    from .volumes import checked_shalls, _expert_field, _mask_not_values, _NUM_TOK_RX
+    from .volumes import checked_shalls, reviewed_field, _mask_not_values, _NUM_TOK_RX
     out: list[str] = []
     for tok, s, f in checked_shalls(a):
-        if not s.strip() or _expert_field(a, f):
+        if not s.strip() or reviewed_field(a, f):
             continue
         was = _was_of(a, tok)
         if not was.strip() or _PLACEHOLDER_RX.search(s) or _has_values(s):

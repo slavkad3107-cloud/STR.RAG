@@ -898,6 +898,7 @@ def api_answer_input(q, body):
 
 def api_answers(q, body):
     from pmoos.output.answer_topic import findings as topic_checks
+    from pmoos.output.text_signs import findings as text_checks
     from pmoos.pipeline.calc_text import display as calc_display
     from pmoos.pipeline.table_location import other_struct, reason as table_reason
     from pmoos.pipeline.input_recovery import overview
@@ -960,6 +961,7 @@ def api_answers(q, body):
                "error": failure_reason(a["error"]) if a.get("error") else "",
                "generation_notice": generation_notice(a),
                "topic_checks": topic_checks(a),
+               "text_checks": text_checks(a),
                "recovery_note": a.get("recovery_note") or "",
                "unsupported_refs": bool(a.get("unsupported_refs")),
                "low_support": bool(a.get("low_support")),

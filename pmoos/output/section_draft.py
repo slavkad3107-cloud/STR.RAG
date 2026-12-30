@@ -169,21 +169,35 @@ def build_section_draft(project: str, target: str = "OOS",
     by_chapter: dict[int, list[dict]] = {}
     unassigned: list[dict] = []
     from ..pipeline.legacy_destination import conflict, effective
+    from .answers_table import volume_parts
+    from .text_signs import findings, replacement_reason
     unresolved = []
+    signs = []
     for a in accepted:
-        if not (a.get("edit_shall") or a.get("correction") or a.get("destination_choice")):
+        if a.get("no_change") or not (a.get("edit_shall") or a.get("correction")
+                                      or a.get("volume_edits") or a.get("destination_choice")):
             continue
         if reason := conflict(a):
             unresolved.append((a.get("number"), reason))
             continue
-        if a.get("destination_choice"):
-            from .answers_table import volume_parts
+        if problems := findings(a):
+            signs.append((a.get("number"), problems[0]["reason"]))
+            continue
+        # У старых карточек нет destination_choice. В каркас идут те же
+        # собственные тексты по томам, что в ведомость и исправленную книгу.
+        if a.get("destination_choice") or a.get("volume_edits"):
             for part in volume_parts(a):
                 scoped = dict(a, edit_location=part["location"], edit_shall=part["shall"],
-                              target_volumes=part["volumes"])
+                              target_volumes=part["volumes"], _draft_volumes=part["volumes"])
                 ci = _chapter_for(scoped)
                 (by_chapter.setdefault(ci, []) if ci else unassigned).append(scoped)
             continue
+        if not a.get("edit_shall"):
+            if "edit_shall" in (a.get("expert_fields") or []):
+                continue
+            if reason := replacement_reason(a, "", str(a.get("correction") or "")):
+                signs.append((a.get("number"), reason))
+                continue
         ci = _chapter_for(a)
         (by_chapter.setdefault(ci, []) if ci else unassigned).append(a)
 
@@ -199,7 +213,7 @@ def build_section_draft(project: str, target: str = "OOS",
                         f"{rec.get('unit', '')} "
                         f"(источник: {(rec.get('provenance') or {}).get('file', '—')}).")
         for a in by_chapter.get(ci, []):
-            tokens = effective(a)
+            tokens = a["_draft_volumes"] if "_draft_volumes" in a else effective(a)
             address = ("[том " + ", ".join(tokens) + "] ") if tokens else ""
             pa = doc.add_paragraph(
                 f"[по замечанию №{a.get('number')}] "
@@ -210,12 +224,16 @@ def build_section_draft(project: str, target: str = "OOS",
     if unassigned:
         add_heading(doc, "Правки, не отнесённые к главам (разложить вручную)", level=1)
         for a in unassigned:
-            tokens = effective(a) if a.get("destination_choice") else []
+            tokens = a.get("_draft_volumes") or []
             address = ("[том " + ", ".join(tokens) + "] ") if tokens else ""
             pa = doc.add_paragraph(
                 f"[№{a.get('number')}] {address}{a.get('edit_shall') or a.get('correction')}")
             pa.runs[0].font.size = Pt(10)
 
+    if signs:
+        add_heading(doc, "Сверить знаки до переноса правки", level=1)
+        for number, reason in signs:
+            doc.add_paragraph(f"[по замечанию №{number}] Требуется {reason}. Правка осталась в карточке.")
     if unresolved:
         add_heading(doc, "Уточнить адрес до переноса правки", level=1)
         for number, reason in unresolved:

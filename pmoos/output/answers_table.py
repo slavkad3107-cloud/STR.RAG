@@ -1320,8 +1320,8 @@ def _ready_fallback(a: dict) -> tuple[bool, str]:
     if a.get("answer_overclaims"):
         return True, str(a.get("overclaim_reason") or "").strip() or why_b1()
     if calc_real(a):
-        from ..pipeline.volumes import _expert_field
-        if not _expert_field(a, "edit_shall"):
+        from ..pipeline.volumes import reviewed_field
+        if not reviewed_field(a, "edit_shall"):
             return True, ("выполнить расчёт по «Заданию расчётчику» — программа расчёт не выполняет, "
                           "«стало» составлено до расчёта")
     edit = (_all_shall(a) + " " + str(a.get("correction") or "")).strip()

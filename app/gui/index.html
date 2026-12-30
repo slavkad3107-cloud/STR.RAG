@@ -151,6 +151,11 @@ body:not(:has(#tab3.on)) #toast[data-answer-bound]{display:none}
   #missBox [data-miss-row] td:nth-child(5):empty{display:none}
   #missBox select,#missBox button{max-width:100%;white-space:normal}
 }
+#textSignReview{margin:10px 0;padding:10px 12px;border:1px solid #d5a35b;border-radius:8px;background:#fff9ed;white-space:normal}
+.signSpot,.signTools{overflow-wrap:anywhere;margin-top:6px}
+.signTools{font-size:13px;color:#754616}
+.signSpot button,.signTools button{max-width:100%;white-space:normal}
+.signSpot mark{font-weight:bold;background:#ffdd8a;color:#582700;padding:1px 3px}
 #topicReview{padding:10px 12px;border:1px solid #d5a35b;border-radius:8px;background:#fff9ed;margin:10px 0}
 #topicReview [data-topic-field]{border-top:1px solid #e8d8bc;margin-top:8px;padding-top:7px;overflow-wrap:anywhere}
 #topicReview button{margin-right:6px;max-width:100%;white-space:normal}
@@ -2334,7 +2339,7 @@ function recoveryPanel(d){
     items.map((i,n)=>`<button class="sec" onclick="viewInput(${n})">№${esc(i.number)} · ${esc(i.date.slice(0,10).split("-").reverse().join("."))} ${esc(i.date.slice(11,19))}</button>`).join(" ")+'</div>';
 }
 function inputPairs(fields) {
-  const names={answer:"Ответ",attachments:"Приложения",missing_data:"Недостающие данные",
+  const names={answer:"Ответ",correction:"Описание правки",attachments:"Приложения",missing_data:"Недостающие данные",
                edit_location:"Где изменить",edit_was:"Было",edit_shall:"Стало"};
   const pairs=[];
   for(const [k,v] of Object.entries(fields)){
@@ -2350,7 +2355,7 @@ function inputElement(a,p){
     const i=veList(a).findIndex(([t])=>t===p.t);
     return i<0?null:$(({edit_was:"veWas",edit_location:"veLoc",edit_shall:"veShall"})[p.field]+i);
   }
-  return $(({answer:"edAnswer",attachments:"edAtt",missing_data:"edMiss",edit_was:"edWas",
+  return $(({answer:"edAnswer",correction:"edCorrection",attachments:"edAtt",missing_data:"edMiss",edit_was:"edWas",
              edit_shall:"edShall",edit_location:"edLoc"})[p.field]);
 }
 async function viewInput(n) {
@@ -2418,7 +2423,7 @@ async function viewInput(n) {
       if(!answerCurrent(a))return;
       const fields=pairs.map(p=>inputElement(a,p));
       if(fields.some(f=>!f))throw Error("В этой карточке есть другие поля. Скопируйте нужный текст вручную.");
-      pairs.forEach((p,i)=>{fields[i].value=p.value;});
+      pairs.forEach((p,i)=>{fields[i].value=p.value;fields[i].refreshTextSigns?.();});
       // При конфликте двух окон проверка etag не даст второму затереть свежую копию.
       const s=window._inputSession;
       s.key=record.key;s.etag=record.etag;
@@ -2451,7 +2456,7 @@ function resetAnswerView({projectChanged=false}={}) {
   if ($("tab3")) $("tab3").innerHTML = "";
 }
 function readAnswerFields(a) {
-  return {answer: $("edAnswer").value, edit_was: $("edWas").value, edit_location: $("edLoc").value,
+  return {answer: $("edAnswer").value, ...(a.correction&&$("edCorrection")?{correction:$("edCorrection").value}:{}), edit_was: $("edWas").value, edit_location: $("edLoc").value,
           edit_shall: $("edShall").value, attachments: $("edAtt").value, missing_data: $("edMiss").value,
           volume_edits: veRead(a)};
 }
@@ -2551,7 +2556,7 @@ async function resetAnsEdit() {
   // становится видимой «сохранённой» версией и подменяет базу сравнения.
   for(const p of inputPairs(window._ansBase||{})){
     const el=inputElement(a,p);
-    if(el && p.value!=null)el.value=p.value;
+    if(el && p.value!=null){el.value=p.value;el.refreshTextSigns?.();}
   }
   const before=JSON.stringify(readAnswerFields(a));
   if(window._inputSession){
@@ -2749,6 +2754,7 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
       <option value="withoutBasis">Без выбранных источников (${withoutBasis.length})</option>
       <option value="sources">Сверить источники (${d.answers.filter(a=>a.source_issues?.length&&a.status!=="rejected").length})</option>
       <option value="changes">Сверить ответ с правкой (${d.answers.filter(a=>a.change_issues?.length&&a.status!=="rejected").length})</option>
+      <option value="signs">Сверить знаки в тексте (${d.answers.filter(a=>a.text_checks?.length&&a.status!=="rejected").length})</option>
       <option value="topic">Сверить тему ответа (${d.answers.filter(a=>a.topic_checks?.length&&a.status!=="rejected").length})</option>
       <option value="held">Согласованы с пометками</option><option value="new">Ожидают решения</option>
       <option value="empty">Без ответа или с заглушкой</option><option value="edits">Есть правка тома</option>
@@ -2807,12 +2813,14 @@ function filterAnswers(){
       pending:a.pending_reason&&a.status!=="rejected",
       preview:!!previewCheck(a),
       changes:a.change_issues?.length&&a.status!=="rejected",
+      signs:a.text_checks?.length&&a.status!=="rejected",
       topic:a.topic_checks?.length&&a.status!=="rejected",
       volumeProblem:!!a.volume_problem&&a.status!=="rejected",
       withoutBasis:a.basis_missing&&a.status!=="rejected",
       sources:a.source_issues?.length&&a.status!=="rejected",
       empty:a.needs_ai||!(a.answer||"").trim(),edits:a.edit_shall||Object.keys(a.volume_edits||{}).length};
     const show=!!cond[f] && matches(a,a.remark,a.answer,a.missing_data,a.pending_reason,
+      ...(a.text_checks||[]).map(h=>textSignField(a,h)||""),
       ...(a.source_issues||[]),...(a.change_issues||[]),...(a.topic_checks||[]).map(h=>h.quote+" "+h.message));
     $("ansRow"+i).hidden=!show;
     if(show)count++;
@@ -2830,7 +2838,7 @@ function filterAnswers(){
 }
 function flagged(a) { return (a.review_flags || []).length > 0 && a.status !== "rejected"; }
 function sourceReopenRows() {
-  const field={sources:"source_issues",withoutBasis:"basis_missing",changes:"change_issues"}[$("ansFilter").value];
+  const field={sources:"source_issues",withoutBasis:"basis_missing",changes:"change_issues",signs:"text_checks"}[$("ansFilter").value];
   if (!field) return [];
   return window._ans.filter((a,i)=>!$("ansRow"+i).hidden&&a[field]?.length&&["accepted","edited"].includes(a.status));
 }
@@ -2843,7 +2851,7 @@ async function reopenSources(){
   if(!confirm(`Вернуть в черновики для сверки?\nВыбрано ответов — ${numbers.length}\n№ ${numbers.join(", ")}\n\nСохранятся тексты ответов и источники. Согласование, выбор места, подтверждение реквизитов и отметку о внесении нужно будет повторить. Черновики не попадут в новый раздел. Ранее выгруженные файлы останутся на месте.`)) return;
   try {
     const r=await api("decide",{project,numbers,revisions,status:"proposed",
-      ...(filter==="changes"?{reopen_changes:true}:{reopen_sources:true})});
+      ...(filter==="changes"||filter==="signs"?{reopen_changes:true}:{reopen_sources:true})});
     if(P!==project) return;
     toast(r.message); await renderAnswers(null, null, filter==="sources");
   } catch(e) {err(e);}
@@ -6670,6 +6678,63 @@ async function returnPlacement(a,volume) {
   } catch(e) { if (P===project) err(e); }
   finally {unlock();}
 }
+function textSignField(a,hit){
+  return hit.volume?a.volume_edits?.[hit.volume]?.[hit.field]:a[hit.field];
+}
+function textSignPanel(a){
+  if(!a.text_checks?.length||a.status==="rejected")return "";
+  return `<section id="textSignReview" aria-label="Сверка знаков">
+    <b>Сверьте знаки с оригиналом</b>
+    <div class="msg">При чтении PDF тире, минус или буква могли исказиться. Проверьте строку на листе. Исправьте текст вручную и сохраните карточку.</div>
+    ${a.text_checks.map((h,i)=>`<div class="signSpot"><button type="button" class="sec" data-sign-go="${i}">${esc(h.label)} ↗</button> <span></span></div>`).join("")}
+  </section>`;
+}
+// Те же границы, что в text_signs.py. Позиции считаем по текущей строке
+// textarea после разбора разметки и нормализации переносов браузером.
+function textSignHits(text){
+  return [...text.matchAll(/[\uFFFD\uE000-\uF8FF\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}]|(?<=[0-9])[œŒ]|[œŒ](?=[0-9])|(?<![A-Za-zÀ-ÖØ-öø-őŔ-ɏḀ-ỿ])[œŒ](?![A-Za-zÀ-ÖØ-öø-őŔ-ɏḀ-ỿ])/gu)];
+}
+function bindTextSigns(a){
+  const panel=$("textSignReview");
+  if(!panel||a.status==="rejected")return;
+  panel.querySelectorAll("[data-sign-go]").forEach(b=>{
+    const hit=a.text_checks[+b.dataset.signGo],caption=b.nextElementSibling;
+    const field=inputElement(a,{field:hit.field,t:hit.volume});
+    if(!field){b.disabled=true;caption.textContent="Откройте сохранённую редакцию.";return;}
+    const tools=document.createElement("div");
+    tools.className="signTools";
+    tools.innerHTML='<button class="sec" type="button">К знаку</button> <span role="status"></span>';
+    (field.closest("label")||field).after(tools);
+    const next=tools.querySelector("button"),status=tools.querySelector("span");
+    let last=-1,previous=null;
+    const update=(jump=false)=>{
+      const value=field.value;
+      if(value!==previous){last=-1;previous=value;}
+      const hits=textSignHits(value);
+      next.disabled=b.disabled=!hits.length;
+      if(!hits.length){
+        status.textContent=caption.textContent="В поле таких знаков больше нет. Сохраните для повторной проверки.";
+        return;
+      }
+      if(jump)last=(last+1)%hits.length;
+      const i=Math.max(last,0),m=hits[i],start=m.index,end=start+m[0].length;
+      const code="U+"+m[0].codePointAt(0).toString(16).toUpperCase().padStart(4,"0");
+      const glyph="œŒ".includes(m[0])?m[0]:code;
+      next.textContent=last>=0&&hits.length>1?"Следующий знак":"К знаку";
+      status.textContent=`${i+1} из ${hits.length} · ${code}`;
+      caption.innerHTML=`${i+1}/${hits.length} · …${esc(value.slice(Math.max(start-26,0),start))}<mark>${glyph}</mark>${esc(value.slice(end,end+26))}…`;
+      if(!jump)return;
+      for(let node=field.parentElement;node;node=node.parentElement)if(node.tagName==="DETAILS")node.open=true;
+      field.focus({preventScroll:true});
+      field.scrollIntoView({block:"center"});
+      revealTopicField(field,start,end);
+    };
+    next.onclick=b.onclick=()=>{if(answerCurrent(a,true))update(true);};
+    field.refreshTextSigns=()=>update();
+    field.addEventListener("input",field.refreshTextSigns);
+    update();
+  });
+}
 function topicPanel(a){
   if(!a.topic_checks?.length||a.status==="rejected")return "";
   return `<section id="topicReview" aria-label="Сверка темы ответа">
@@ -6808,6 +6873,7 @@ function showAns(i) {
       a.edition_blocked || (a.manual_start && !(a.answer||"").trim()) ? "" :
       flagged(a) ? `<div class="nextAction"><b>${a.status==="accepted" ? "Текст принят. Остались вопросы к выпуску." : "Перед согласованием"}</b> Сверьте «${esc(a.review_flags[0])}» с источником. После исправления проверьте размещение правки.</div>` : ""}
     <div style="white-space:pre-wrap;background:#f6f8fb;padding:6px;border-radius:6px">${esc(a.remark)}</div>
+    ${a.text_checks?.length?textSignPanel(a):""}
     ${a.topic_checks?.length?topicPanel(a):""}
     ${a.wash_request?`<div class="staffSource"><button class="act" id="washOpen">Сверить осадок от мойки</button>
       Том ${esc(a.wash_request.volume)} · одна установка, число дней, масса и объём
@@ -6832,6 +6898,7 @@ function showAns(i) {
     <div id="inputState" class="msg" role="status"></div>
     ${a.manual_start && !(a.answer||"").trim()?'<div class="msg">Ответ не написан. Поиск не выполнялся. Можно сохранить место или текст правки отдельно.</div>':""}
     ${ta("edAnswer", a.answer, 6)}
+    ${a.correction?`<details><summary>Описание правки для ведомости</summary><div class="msg">Если описание не повторяет ответ, оно войдёт в ведомость отдельной строкой. Текст для самого тома правьте ниже в поле «Стало».</div>${ta("edCorrection",a.correction,3)}</details>`:""}
     <div class="mut">ИСТОЧНИКИ · сверьте фрагмент с индексом и страницей PDF</div>
     ${a.status!=="rejected"?lookupPanel():""}
     ${selectedSources(a)}
@@ -6926,6 +6993,7 @@ function showAns(i) {
   if(a.staff_request&&$("staffOpen"))$("staffOpen").onclick=()=>inspectStaff(a);
   // правят верхнее «стало» у ответа с правками по томам — заметное предупреждение сразу (Т9, п. 1)
   $("edShall").addEventListener("input", () => { $("veTopWarn").innerHTML = veTopWarn(a, $("edShall").value); });
+  if(a.text_checks?.length)bindTextSigns(a);
   if(a.topic_checks?.length)bindTopics(a);
   $("ansDetail").querySelectorAll("[data-wascand]").forEach(b => b.onclick = () => {
     $("edWas").value = (quotes[+b.dataset.wascand] || {}).quote || "";

@@ -60,6 +60,7 @@ def project():
     {"edit_was": "«Цитата»"}, {"edit_shall": ""}, {"attachments": "Письмо"},
     {"missing_data": NOTE}, {"volume_edits": {"6.2": {"edit_shall": "Фраза 2."}}},
     {"edit_was": "<script>", "edit_shall": "</textarea>"},
+    {"correction": "Описание правки — строка для ведомости."},
 ])
 def test_review_only(project, fields):
     old = project["answers"].read_bytes()
