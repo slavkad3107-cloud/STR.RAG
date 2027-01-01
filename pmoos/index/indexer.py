@@ -138,15 +138,9 @@ def log_tail(project: str, n: int = 40) -> str:
 
 
 def _hf_model_cached(model_name: str) -> bool:
-    """Есть ли модель в локальном кэше HuggingFace (без обращения к сети)."""
-    try:
-        base = os.environ.get("HF_HOME") or os.environ.get("HUGGINGFACE_HUB_CACHE")
-        hub = Path(base) if base else Path.home() / ".cache" / "huggingface"
-        if hub.name != "hub":
-            hub = hub / "hub"
-        return (hub / ("models--" + model_name.replace("/", "--"))).exists()
-    except Exception:  # noqa: BLE001
-        return False
+    """Проверка активной редакции, общая с интерфейсом и загрузчиками."""
+    from ..core.model_cache import is_model_cached
+    return is_model_cached(model_name)
 
 
 def reset_state(project: str) -> None:
@@ -800,28 +794,36 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
     #    «зависания»: не доустановлены зависимости или первый раз качается модель).
     model_name = str(cfg.get("embedding.model", cfg.get("embeddings.model", "BAAI/bge-m3")))
     reranker_name = str(cfg.get("reranker.model", "BAAI/bge-reranker-v2-m3"))
-    # Скачиваем заранее СРАЗУ ОБЕ модели (эмбеддер + reranker), чтобы Модуль 4
-    # потом не ждал первой загрузки. Ход скачивания виден в «Журнале индексации».
-    for _m in (model_name, reranker_name):
-        if _hf_model_cached(_m):
+    from ..core.model_cache import EMBEDDING, RERANKER, offline_required, prepare_model
+
+    models = [(model_name, "embedding")]
+    if cfg.get("reranker.enabled", True):
+        models.append((reranker_name, "reranker"))
+    for name, role in models:
+        # Если одну модель назначили на обе роли, каталоги могут различаться.
+        default_role = "reranker" if name == RERANKER else "embedding"
+        if role == default_role and _hf_model_cached(name):
             continue
-        state["message"] = f"Скачивание модели {_m} (ход — кнопка «Журнал» на вкладке БАЗА)…"
+        state["message"] = f"Подготовка модели {name} (ход — кнопка «Журнал» на вкладке БАЗА)…"
         write_state(project, state)
-        print(f"[indexer] скачиваю модель: {_m}", flush=True)
         try:
-            from huggingface_hub import snapshot_download
-            # без ONNX/OpenVINO (не используем; экономит ~2.3 ГБ на bge-m3)
-            snapshot_download(_m, ignore_patterns=["*.onnx", "*.onnx_data", "onnx/*",
-                                                   "openvino/*", "*.gguf", "*.tflite"])
-            print(f"[indexer] модель {_m}: скачана ✅", flush=True)
+            prepare_model(name, role=role)
+            print(f"[indexer] Файлы модели {name} найдены.", flush=True)
         except Exception as e:  # noqa: BLE001
-            print(f"[indexer] не удалось скачать {_m}: {e}", flush=True)
+            print(f"[indexer] не удалось подготовить {name}: {e}", flush=True)
+            if role == "embedding" and name == EMBEDDING:
+                # После явного отказа не повторяем скачивание через конструктор.
+                state.update(status="error", pid=0, current_file="",
+                             message=f"Не удалось подготовить модель поиска {name}. "
+                                     f"{e} Проверьте файлы и повторите индексацию.")
+                write_state(project, state)
+                return state
     if _hf_model_cached(model_name):
         state["message"] = f"Загрузка модели {model_name} с диска (кэш найден)…"
+    elif offline_required():
+        state["message"] = f"Проверяю местные файлы {model_name}. Загрузка из сети отключена."
     else:
-        state["message"] = (f"Скачивается модель {model_name} (~2.3 ГБ, только при первом "
-                            f"запуске). Ход загрузки — кнопка «Журнал» на вкладке БАЗА; пока "
-                            f"обновляется «пульс» — процесс жив.")
+        state["message"] = f"Загрузка модели {model_name}. Подробности в журнале на вкладке БАЗА."
     write_state(project, state)
     print(f"[indexer] {state['message']}", flush=True)
     try:
@@ -1381,31 +1383,29 @@ def prefetch_models(project: str, models: list[str] | None = None) -> dict:
     """Скачать в кэш HF сразу ВСЕ локальные модели (эмбеддер + reranker), без
     загрузки в память. Замечание пользователя: «надо скачивать сразу все модели»."""
     cfg = load_config()
+    from ..core.model_cache import prepare_model
+    embedding = str(cfg.get("embedding.model", cfg.get("embeddings.model", "BAAI/bge-m3")))
+    reranker = str(cfg.get("reranker.model", "BAAI/bge-reranker-v2-m3"))
     if not models:
-        models = [
-            str(cfg.get("embedding.model", cfg.get("embeddings.model", "BAAI/bge-m3"))),
-            str(cfg.get("reranker.model", "BAAI/bge-reranker-v2-m3")),
-        ]
+        models = [embedding]
+        if cfg.get("reranker.enabled", True):
+            models.append(reranker)
     results: dict[str, str] = {}
     state = read_state(project)
     state.update({"status": "running", "pid": os.getpid(),
-                  "message": f"Скачивание моделей: всего {len(models)}…"})
+                  "message": f"Подготовка моделей поиска, всего {len(models)}…"})
     write_state(project, state)
     for i, m in enumerate(models, 1):
-        state["message"] = f"Скачивание модели {i}/{len(models)}: {m}…"
+        state["message"] = f"Проверка файлов {i}/{len(models)}: {m}…"
         write_state(project, state)
         print(f"[prefetch] {i}/{len(models)}: {m}", flush=True)
-        if _hf_model_cached(m):
-            print(f"[prefetch] {m}: уже в кэше ✅", flush=True)
-            results[m] = "cached"
-            continue
+        role = "reranker" if m == reranker and (m != embedding or i > 1) else "embedding"
         try:
-            from huggingface_hub import snapshot_download
-            # без ONNX/OpenVINO (не используем; экономит ~2.3 ГБ на bge-m3)
-            snapshot_download(m, ignore_patterns=["*.onnx", "*.onnx_data", "onnx/*",
-                                                  "openvino/*", "*.gguf", "*.tflite"])
-            results[m] = "downloaded"
-            print(f"[prefetch] {m}: скачана ✅", flush=True)
+            status = prepare_model(m, role=role)
+            # Повтор того же имени не должен скрывать ошибку первой роли.
+            if m not in results or results[m] == "cached":
+                results[m] = status
+            print(f"[prefetch] {m}: файлы найдены", flush=True)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             results[m] = f"ошибка: {e}"
@@ -1413,8 +1413,8 @@ def prefetch_models(project: str, models: list[str] | None = None) -> dict:
     parts = "; ".join(f"{m.split('/')[-1]} — {'✅' if v in ('cached', 'downloaded') else v}"
                       for m, v in results.items())
     state["status"] = "done" if ok else "error"
-    state["message"] = (("Все модели скачаны: " if ok else
-                         "Не все модели скачались (подробности в журнале): ") + parts)
+    state["message"] = (("Файлы всех моделей найдены: " if ok else
+                         "Не все модели подготовлены (подробности в журнале): ") + parts)
     write_state(project, state)
     return results
 

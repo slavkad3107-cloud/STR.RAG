@@ -20,6 +20,7 @@ from typing import Any
 import yaml
 
 from .paths import APP_ROOT, data_root, models_dir
+from .core.model_cache import cache_dir
 
 # --- загрузка .env (ключевой фикс) -----------------------------------------
 try:
@@ -66,7 +67,8 @@ os.environ.setdefault("HF_HOME", str(models_dir()))
 # snapshot_download(cache_dir=...)) вёл ВТОРУЮ полную копию модели в
 # <данные>/models/models--..., игнорируя уже скачанное в <данные>/models/hub.
 # Из-за расхождения загрузка «с диска» уходила в сеть за 2.3 ГБ и висла на прокси.
-os.environ.setdefault("SENTENCE_TRANSFORMERS_HOME", str(models_dir() / "hub"))
+# Учитываем явно заданную общую папку. Отдельная папка эмбеддера имеет приоритет.
+os.environ.setdefault("SENTENCE_TRANSFORMERS_HOME", str(cache_dir("", role="reranker")))
 # Сетевые походы HF не должны висеть вечно (запрос через мёртвый локальный
 # прокси может не отвечать без таймаута): метаданные 15 с, скачивание 60 с
 # на чтение порции. При полном локальном кэше сеть вообще не нужна —

@@ -176,14 +176,33 @@ def _model_label(cfg):
     return f"{p} · {model}"
 
 
-def _readiness():
+def _readiness(cfg=None):
+    """Наличие локальных файлов, без открытия документов и вызовов провайдеров."""
     import shutil
+    from pmoos.core.model_cache import search_status
+    from pmoos.ingest.ocr_status import ocr_status
     from pmoos.paths import data_root
-    models = data_root() / "models"
-    def cached(slug):
-        folder = models / "hub" / ("models--BAAI--" + slug) / "snapshots"
-        return any(f.is_file() for name in ("model.safetensors", "pytorch_model.bin")
-                   for f in folder.glob("*/" + name))
+
+    get = cfg.get if cfg is not None else {}.get
+    enabled = bool(get("reranker.enabled", True))
+    search = search_status(
+        embedding=str(get("embedding.model", get("embeddings.model", "BAAI/bge-m3"))),
+        reranker=str(get("reranker.model", "BAAI/bge-reranker-v2-m3")),
+    )
+    # Локальные пути и сведения о файлах не отправляем в окно.
+    roles = ("embedding", "reranker") if enabled else ("embedding",)
+    states = {role: search[role]["state"] for role in roles}
+    present = all(search[role]["cached"] for role in roles)
+    if present:
+        message = "Файлы для поиска найдены"
+    elif "unreadable" in states.values():
+        message = "Не удалось прочитать файлы поиска"
+    elif all(state == "missing" for state in states.values()):
+        message = "Файлы для поиска не найдены"
+    elif states["embedding"] == "present":
+        message = "Не хватает файлов для сортировки результатов"
+    else:
+        message = "Неполный комплект файлов поиска"
     word = False
     if sys.platform == "win32":
         try:
@@ -192,9 +211,8 @@ def _readiness():
                 word = Path(winreg.QueryValue(k, None).strip('"')).is_file()
         except OSError:
             pass
-    return {"word":word, "search": all(cached(k) for k in ("bge-m3", "bge-reranker-v2-m3")),
-            "ocr": bool(shutil.which("tesseract")) or all((models / "tessdata" / (lang + ".traineddata")).is_file()
-                                                         for lang in ("rus", "eng")),
+    return {"word": word, "search": present, "search_message": message,
+            "search_states": states, **ocr_status(data_root(), cfg),
             "office": bool(shutil.which("soffice") or any(
                 (Path(p) / "LibreOffice/program/soffice.exe").is_file()
                 for p in ("C:/Program Files", "C:/Program Files (x86)")))}
@@ -315,7 +333,7 @@ def api_meta(q, body):
         "launch_pending": _WAITING_FOR_WINDOW and not _PAGE_RENDERED.is_set(),
         "review_project": _review_project(),
         "projects": [_review_project()] if _review_project() else list_projects(),
-        "mode": _ai_mode(cfg), "ready": _readiness(),
+        "mode": _ai_mode(cfg), "ready": _readiness(cfg),
         "keep_sources": bool(cfg.get("storage.keep_sources", False)),
         "targets": [{"code": t["code"], "label": f"{t['short']} — {t['name']}"}
                     for t in target_sections()],
@@ -3384,7 +3402,7 @@ def api_ai_options(q, body):
     with _JOBS_LOCK:
         job = dict(_JOBS.get("__probe__") or {})
     return {"mode": _ai_mode(cfg), "selection_revision": _selection_revision(cfg),
-            "providers": provs, "current": "" if blocked else cur,
+            "ready": _readiness(cfg), "providers": provs, "current": "" if blocked else cur,
             "current_model": "" if blocked else model, "blocked": blocked,
             "current_tier": "" if blocked else model_label(cur, model),
             "ranked": ranked, "single_model": bool(cfg.get("ai.single_model", True)),
@@ -4026,7 +4044,7 @@ def startup_pick(cfg, *, probe=None, select=None) -> dict:
     from pmoos.core.health import auto_select, probe_all
     probe = probe or probe_all
     select = select or auto_select
-    from pmoos.core.local_ai import auto_pick, provider_allowed, canonical_model
+    from pmoos.core.local_ai import auto_pick, provider_allowed, canonical_model, local_only
     auto = auto_pick(cfg)
     _STARTUP.update(running=True, note="проверка моделей при запуске…", auto=auto, chosen="")
     _log("проверка моделей при запуске…")
@@ -4036,12 +4054,12 @@ def startup_pick(cfg, *, probe=None, select=None) -> dict:
         if auto:
             p, m = select(cfg, h, force=True)
             chosen = f"{p} · {m}" if p else ""
-            note = ("лучшая рабочая модель применена во всех местах" if p
+            note = ("Выбрана модель для ответов" if p
+                    else "Проверьте, запущена ли Ollama и установлена ли модель для ответов." if local_only(cfg)
                     else "рабочих провайдеров не найдено — проверьте ключи и сеть")
         else:
             p = cfg.default_provider()
             chosen = f"{p} · {cfg.model_for(p, 'answer') or '—'}"
-            from pmoos.core.local_ai import local_only
             if local_only(cfg):
                 available = (h.get("ollama") or {}).get("models") or []
                 note = ("Модель есть на компьютере. Облачный резерв выключен."

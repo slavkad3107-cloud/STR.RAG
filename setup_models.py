@@ -103,24 +103,23 @@ def _models_from_config() -> list[str]:
         c = load_config()
         emb = str(c.get("embedding.model", c.get("embeddings.model", DEFAULT_MODELS[0])))
         rer = str(c.get("reranker.model", DEFAULT_MODELS[1]))
-        return [emb, rer]
+        return [emb, rer] if c.get('reranker.enabled', True) else [emb]
     except Exception:  # noqa: BLE001
         return list(DEFAULT_MODELS)
 
 
-# Форматы весов, которые приложение НЕ использует (грузим через sentence-transformers
-# = PyTorch/safetensors). Пропускаем их при скачивании: у bge-m3 это экономит ~2.3 ГБ
-# (model.onnx_data) — заметно на медленном интернете.
-SKIP_WEIGHT_PATTERNS = ["*.onnx", "*.onnx_data", "onnx/*", "openvino/*", "*.gguf", "*.tflite"]
-
-
 def download_all(models: list[str]) -> None:
-    """Скачивает все модели в кэш HF (повторный запуск докачивает недостающее)."""
-    from huggingface_hub import snapshot_download
+    """Не скачивать заново комплектные файлы и не принимать неполный снимок."""
+    from pmoos.core.model_cache import prepare_model
+    configured = _models_from_config()
+    embedding = configured[0]
+    reranker = configured[1] if len(configured) > 1 else DEFAULT_MODELS[1]
     for i, m in enumerate(models, 1):
-        print(f"[models] ({i}/{len(models)}) скачивание {m} (без ONNX/OpenVINO) ...", flush=True)
-        snapshot_download(m, ignore_patterns=SKIP_WEIGHT_PATTERNS)
-        print(f"[models] ({i}/{len(models)}) {m}: готово", flush=True)
+        role = "reranker" if m == reranker and (m != embedding or i > 1) else "embedding"
+        print(f"[models] ({i}/{len(models)}) подготовка {m} ...", flush=True)
+        status = prepare_model(m, role=role)
+        note = "уже на диске" if status == "cached" else "файлы загружены"
+        print(f"[models] ({i}/{len(models)}) {m}: {note}", flush=True)
 
 
 def verify_models() -> None:
@@ -136,9 +135,10 @@ def verify_models() -> None:
         ["Расчёт выбросов загрязняющих веществ в период строительства."],
         use_cache=False,
     )
-    assert vec.shape[0] == 1 and vec.shape[1] == emb.dim and emb.dim >= 256, \
-        f"неожиданная размерность эмбеддинга: {vec.shape} (dim={emb.dim})"
-    assert np.isfinite(vec).all(), "эмбеддинг содержит NaN/Inf"
+    if vec.shape != (1, emb.dim) or emb.dim < 256:
+        raise ValueError(f"Неожиданная размерность эмбеддинга {vec.shape}, ожидалось (1, {emb.dim}).")
+    if not np.isfinite(vec).all():
+        raise ValueError("Эмбеддинг содержит NaN/Inf.")
     print(f"[check] эмбеддер OK: модель={emb.model_name}, dim={emb.dim}, "
           f"устройство={emb.device}", flush=True)
 
@@ -158,6 +158,9 @@ def verify_models() -> None:
     except Exception:  # noqa: BLE001
         pass
 
+    if not cfg.get("reranker.enabled", True):
+        print("[check] Дополнительная сортировка отключена в настройках.", flush=True)
+        return
     print("[check] reranker: загрузка модели и тестовое ранжирование ...", flush=True)
     from pmoos.retrieval.reranker import Reranker
     rr = Reranker(cfg)
@@ -168,7 +171,11 @@ def verify_models() -> None:
     ]
     out = rr.rerank("строительная техника по проекту организации строительства",
                     cands, top=2)
-    assert out and all("rerank_score" in c for c in out), "reranker не вернул оценок"
+    if (not out or len(out) != 2 or {row.get("id") for row in out} != {"a", "b"}
+            or any(not isinstance(row.get("rerank_score"), (float, int, np.number))
+                   or isinstance(row.get("rerank_score"), bool)
+                   or not np.isfinite(row["rerank_score"]) for row in out)):
+        raise ValueError("Модель сортировки не вернула две корректные числовые оценки.")
     print(f"[check] reranker OK: модель={rr.model_name}; "
           f"лучший кандидат: «{out[0]['text'][:42]}…»", flush=True)
 

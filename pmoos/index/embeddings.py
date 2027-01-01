@@ -183,13 +183,16 @@ class Embedder:
         def _try(force_safetensors: bool, offline: bool):
             mk = {"use_safetensors": True} if force_safetensors else {}
             try:
-                return SentenceTransformer(self.model_name, model_kwargs=mk,
+                return SentenceTransformer(source, model_kwargs=mk,
                                            token=token, local_files_only=offline,
                                            **kwargs)
             except TypeError:
                 # старые версии sentence-transformers без model_kwargs/token/
                 # local_files_only
-                return SentenceTransformer(self.model_name, **kwargs)
+                # При автономном запуске не снимаем ограничение даже для старой библиотеки.
+                if offline:
+                    return SentenceTransformer(source, local_files_only=True, **kwargs)
+                return SentenceTransformer(source, **kwargs)
 
         def _load_pair(offline: bool):
             # Сначала строгий safetensors (фикс CVE-2025-32434). Но некоторые
@@ -211,20 +214,13 @@ class Embedder:
         # Полный кэш → грузим СТРОГО с диска (local_files_only): ни одного
         # сетевого запроса. Иначе проверка ревизии уходит на HuggingFace и через
         # неотвечающий прокси может висеть без таймаута («вечная загрузка модели»).
-        from ..core.model_cache import is_model_cached
-        offline = is_model_cached(self.model_name)
+        from ..core.model_cache import model_source
+        source, offline = model_source(self.model_name, role="embedding")
         if offline:
-            print(f"[embeddings] кэш модели полон — гружу строго с диска, без сети",
-                  flush=True)
-        try:
-            self._model = _load_pair(offline)
-        except Exception as e:  # noqa: BLE001
-            if not offline:
-                raise
-            # кэш оказался неполным/битым — одна попытка с сетью
-            print(f"[embeddings] офлайн-загрузка не удалась ({e}) — пробую с сетью",
-                  flush=True)
-            self._model = _load_pair(False)
+            print("[embeddings] загрузка только с диска, без сети", flush=True)
+        # После сбоя чтения локальных файлов не переходить к сетевой загрузке.
+        # Причиной может быть нехватка памяти или несовместимый движок.
+        self._model = _load_pair(offline)
         try:
             self._model.max_seq_length = self.max_length
         except Exception:

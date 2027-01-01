@@ -61,11 +61,10 @@ class Reranker:
             base["trust_remote_code"] = False
         # Полный кэш → строго с диска (без единого сетевого запроса): проверка
         # ревизии через неотвечающий прокси может висеть без таймаута.
-        from ..core.model_cache import is_model_cached
-        offline = is_model_cached(self.model_name)
+        from ..core.model_cache import model_source
+        source, offline = model_source(self.model_name, role="reranker")
         if offline:
-            print(f"[reranker] кэш модели полон — гружу строго с диска, без сети",
-                  flush=True)
+            print("[reranker] загрузка только с диска, без сети", flush=True)
 
         def _try(force_safetensors: bool, offline: bool):
             kw = dict(base)
@@ -79,10 +78,9 @@ class Reranker:
             # аргументы по одному (лесенка), а не один фиксированный.
             while True:
                 try:
-                    return CrossEncoder(self.model_name, **kw)
+                    return CrossEncoder(source, **kw)
                 except TypeError:
-                    for opt in ("automodel_args", "local_files_only",
-                                "trust_remote_code", "max_length"):
+                    for opt in ("automodel_args", "trust_remote_code", "max_length"):
                         if opt in kw:
                             kw.pop(opt)
                             break
@@ -102,15 +100,9 @@ class Reranker:
                     return _try(False, offline)
                 raise
 
-        try:
-            self._model = _load_pair(offline)
-        except Exception as e:  # noqa: BLE001
-            if not offline:
-                raise
-            # кэш оказался неполным/битым — одна попытка с сетью
-            print(f"[reranker] офлайн-загрузка не удалась ({e}) — пробую с сетью",
-                  flush=True)
-            self._model = _load_pair(False)
+        # После сбоя чтения локальных файлов не переходить к сетевой загрузке.
+        # Причиной может быть нехватка памяти или несовместимый движок.
+        self._model = _load_pair(offline)
         # FP16: половинная точность кросс-энкодера на GPU (вдвое меньше VRAM,
         # быстрее предсказание). Внутренняя transformers-модель — в .model.
         if self.fp16:

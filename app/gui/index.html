@@ -227,8 +227,8 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .steps div{border-top:2px solid #94b7c9;padding-top:12px;font-size:14px;color:#486172}
 .steps b{display:block;color:#19455f;font-size:16px;margin-bottom:5px}
 .ready{display:flex;flex-wrap:wrap;gap:6px 20px;margin-top:14px;font-size:14px}
-.ready span{display:inline-flex;align-items:center;gap:7px}
-.ready span:before{content:"";width:8px;height:8px;border-radius:50%;background:#c87623}
+.ready span{display:inline-flex;align-items:center;gap:7px;min-width:0;overflow-wrap:anywhere}
+.ready span:before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:#c87623}
 .ready .ok:before{background:#16826a}
 .filters{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}
 .filters input[type=text]{max-width:320px}
@@ -835,7 +835,7 @@ body.review #ansDetail .reviewWarnings li {margin:5px 0}
   <input type="file" id="impInp" hidden accept=".zip" onchange="importProject(this.files[0])">
   <button class="sec" onclick="delProject()" title="Удалить объект (папка уходит в _trash)">✖ Удалить</button>
   <label>Раздел: <select id="tgt" onchange="setTarget()"></select></label>
-  <button id="modeTag" type="button" onclick="showTab(6)" title="Выбрать режим ИИ">Настройки ИИ</button>
+  <button id="modeTag" type="button" onclick="showTab(6)" title="Открыть Сервис и проверить поиск, распознавание и режим ИИ">Сервис · ИИ</button>
   <span class="mut" id="hdrInfo">—</span>
 </header>
 <nav id="nav"></nav>
@@ -1016,10 +1016,12 @@ function modeName(mode) {
 }
 function readyLine() {
   const r=META.ready||{};
-  return '<div class="ready">' + [[r.search,"Модели поиска на диске","Нужно загрузить модели поиска"],
-    [r.ocr,"Распознавание сканов подключено","Проверьте распознавание сканов"],
-    [r.office||r.word,r.office?"LibreOffice найден":"Microsoft Word найден","Для старых DOC и XLS нужен конвертер"]].map(([ok,a,b])=>
-    '<span class="'+(ok?"ok":"")+'">'+(ok?a:b)+'</span>').join("")+'</div>';
+  if(r.unavailable)return '<div class="ready" role="status"><span>Не удалось проверить файлы. Откройте «Сервис» ещё раз.</span></div>';
+  const search=r.search_message || (r.search?"Файлы для поиска найдены":"Проверьте файлы поиска");
+  const ocr=r.ocr_message || (r.ocr?"Языковые файлы найдены":"Проверьте распознавание сканов");
+  const office=r.office?"LibreOffice найден":r.word?"Microsoft Word найден":"Для старых DOC и XLS нужен конвертер";
+  return '<div class="ready">' + [[r.search,search],[r.ocr,ocr],[r.office||r.word,office]]
+    .map(([ok,label])=>'<span class="'+(ok?"ok":"")+'">'+esc(label)+'</span>').join("")+'</div>';
 }
 function launchInfoLoaded(info) {
   return info && typeof info.header_revision==="string" && /^[0-9a-f]{64}$/.test(info.header_revision)
@@ -1076,6 +1078,13 @@ function showTab(i, findAnswer=false) {
     $("nb"+k).classList.toggle("on", k===i);
     $("tab"+k).classList.toggle("on", k===i);
   });
+  // Переход из шапки тоже должен показать выбранный пункт узкого меню.
+  const activeTab=$("nb"+i), nav=activeTab.parentElement;
+  if(nav && nav.scrollWidth>nav.clientWidth) {
+    const right=activeTab.offsetLeft+activeTab.offsetWidth;
+    if(activeTab.offsetLeft<nav.scrollLeft)nav.scrollLeft=activeTab.offsetLeft;
+    else if(right>nav.scrollLeft+nav.clientWidth)nav.scrollLeft=right-nav.clientWidth;
+  }
   if (!P && i!==6) {
     $("tab"+i).innerHTML=`${i===1?transferCard():""}<div class="card welcome">
       <div class="mut">${esc(META.version)}</div>
@@ -1087,7 +1096,8 @@ function showTab(i, findAnswer=false) {
       <div class="steps"><div><b>1. Загрузите тома</b>Добавьте документы и соберите базу поиска.</div>
       <div><b>2. Проверьте ответы</b>Загрузите замечания. Сопоставьте предложения ИИ с источниками.</div>
       <div><b>3. Выпустите комплект</b>Согласуйте правки, проверьте их внесение и откройте результат.</div></div>
-      ${readyLine()}<p class="msg">${esc(modeName(META.mode))} · <a href="#" onclick="showTab(6);return false">Настроить ИИ</a></p>
+      ${readyLine()}<p class="msg">Для поиска по томам нужны файлы на этом компьютере. Модель для ответов выбирается отдельно.</p>
+      <p class="msg">ИИ для ответов · ${esc(modeName(META.mode))} · <a href="#" onclick="showTab(6);return false">Настроить ИИ</a></p>
     </div>`;
     if(META.launch_pending)confirmFirstWindow(i);
     return;
@@ -1147,7 +1157,7 @@ async function refreshHeader() {
     if (typeof resetCover === "function" && window._cover?.project !== project) resetCover();
     if (typeof resetVolume === "function" && window._volume?.project !== project) resetVolume();
   }
-  $("modeTag").textContent = modeName(META.mode);
+  $("modeTag").textContent = "Сервис · "+modeName(META.mode);
   $("modeTag").classList.toggle("cloud", !META.mode?.local_only);
   $("prj").disabled=!P || !!META.review_project;
   $("tgt").disabled=!P || !!META.review_project;
@@ -11741,7 +11751,13 @@ async function renderService(reset=false) {
   const load=++serviceLoad, editAtLoad=serviceEdit;
   let d;
   try { d = await api("ai_options"); } catch (e) {
-    if(load===serviceLoad && !$("tab6").querySelector(".transferEntry")) $("tab6").insertAdjacentHTML("afterbegin",transferCard());
+    if(load!==serviceLoad || !$("tab6").classList.contains("on"))return;
+    const tab=$("tab6");
+    META.ready={unavailable:true};
+    if(!tab.querySelector(".transferEntry"))tab.insertAdjacentHTML("afterbegin",transferCard());
+    const previous=tab.querySelector(".ready");
+    if(previous)previous.outerHTML=readyLine();
+    else tab.insertAdjacentHTML("afterbegin",readyLine());
     err(e); return;
   }
   if(load!==serviceLoad || !$("tab6").classList.contains("on"))return;
@@ -11753,7 +11769,8 @@ async function renderService(reset=false) {
   const preserve=keepModelEditor(form,previous,d,takeModelReset(),editAtLoad);
   window._ai = d;
   META.mode=d.mode;
-  $("modeTag").textContent=modeName(d.mode);
+  META.ready=d.ready || {unavailable:true};
+  $("modeTag").textContent="Сервис · "+modeName(d.mode);
   $("modeTag").classList.toggle("cloud",!d.mode.local_only);
   const probing = d.probe && d.probe.running;
   const rows = d.providers.map(p => {
@@ -11779,10 +11796,12 @@ async function renderService(reset=false) {
       <option value="all" ${!d.mode.local_only&&d.mode.allow_paid?"selected":""}>Облачные и локальные с платным резервом</option>
     </select>
     <p>${d.mode.local_only?"Фрагменты для ИИ остаются на компьютере. Если Ollama недоступна, задание остановится.":"Для подготовки ответа фрагменты документов передаются провайдеру. Классификация сервисов в программе не проверяет тариф вашего аккаунта. Сверьте его и лимиты у провайдера."}</p>
+    <h3>Поиск по документам и распознавание сканов</h3>
     ${readyLine()}
+    <p class="msg">Поиск по томам использует местные файлы в любом режиме ИИ. ${META.ready?.ocr?"Проверяйте распознанные числа и слова по оригиналу.":"Документы с текстовым слоем можно загружать без распознавания."}</p>
     ${d.blocked?'<p class="warn">Сохранённая модель недоступна в этом режиме. Выберите разрешённую модель ниже или примените лучшую из проверенных.</p>':""}
   </div>
-  <div class="card"><h3>Модели ИИ</h3>
+  <div class="card"><h3>Модели ИИ для ответов</h3>
     <div class="msg">${d.mode.local_only?"Проверяются модели Ollama на этом компьютере.":"При автоматическом выборе первыми проверяются крупные бесплатные модели."}
       ${d.checked_at ? "Последняя проверка: " + esc(d.checked_at) : "Проверка ещё не выполнялась."}</div>
     <label style="display:block;margin:6px 0"><input type="checkbox" id="aiAutoPick" ${d.auto_pick ? "checked" : ""}

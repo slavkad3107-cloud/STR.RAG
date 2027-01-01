@@ -147,7 +147,8 @@ def _ocr_png_local(pix_bytes: bytes, lang: str, folder: Path) -> str:
         pix = fitz.Pixmap(pix, 0)
     if pix.n != 3:
         pix = fitz.Pixmap(fitz.csRGB, pix)
-    data = pix.pdfocr_tobytes(compress=False, language=lang, tessdata=str(folder))
+    from .ocr_status import embedded_path
+    data = pix.pdfocr_tobytes(compress=False, language=lang, tessdata=str(embedded_path(folder)))
     with fitz.open("pdf", data) as doc:
         return doc[0].get_text("text") or ""
 
