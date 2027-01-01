@@ -62,6 +62,26 @@ def _response(item):
     return "\n".join(lines) + "\n\n" + text
 
 
+def _form_quote(number, src, info, history_ok):
+    """Вернуть полную выдержку или подсказку для повторной сверки."""
+    if src.get("attribution") != "specialist" or info["verified"] is not True:
+        return "", ""
+    if info.get("file") != src.get("file") or info.get("loc") != src.get("loc"):
+        raise ValueError(f"№{number}. Адрес сверенной выдержки изменился. Повторите сверку.")
+    if not history_ok:
+        return "", "История выбора не подтверждена. Выберите фрагмент заново."
+    # Старая ссылка может совпадать по тексту и месту без привязки к редакции.
+    if not any(issue_sources._sha(src.get(k)) for k in ("doc_sha", "raw_sha", "sha256")):
+        return "", "Редакция выбранного фрагмента не закреплена. Сверьте его заново."
+    text = info.get("text")
+    if not isinstance(text, str) or not text.strip() or text != (src.get("snippet") or src.get("text")):
+        return "", "Повторите сверку текста в карточке."
+    quote = text.replace("\r\n", "\n").replace("\r", "\n")
+    if clean_ctrl(quote) != quote or re.search(r"[\ud800-\udfff\ufffe\uffff]", quote):
+        return "", "Выдержка содержит непечатаемые знаки. Сверьте её в карточке."
+    return quote, ""
+
+
 def _references(item, checked):
     from .source_labels import labels
 
@@ -74,7 +94,17 @@ def _references(item, checked):
         raise ValueError(f"№{item['number']}. Проверьте перечень источников ответа.")
     if not sources:
         return "Источники ответа не указаны."
-    lines = []
+    # Сверка по индексу сама по себе не означает, что фрагмент выбран
+    # специалистом. Историю учитываем только для действующих ссылок.
+    history_ok = True
+    if any(s.get("attribution") == "specialist" for s in sources):
+        from .source_ledger import read
+
+        try:
+            read(item)
+        except ValueError:
+            history_ok = False
+    lines, quotes = [], {}
     for label, src, info in zip(labels(sources), sources, checked, strict=True):
         # Каждая ссылка отдельная. У разных цитат могут совпасть имя и страница.
         section = str(src.get("section") or "Раздел не указан")
@@ -93,7 +123,27 @@ def _references(item, checked):
                 "Указанное место не найдено в этом документе локального индекса.": "Место в индексе не найдено.",
             }.get(reason, "Проверьте. " + reason)
         lines.append(f"{label.printed} {ref} · {note}")
-    return "\n".join(lines)
+        quote, note = _form_quote(item.get("number", ""), src, info, history_ok)
+        if quote or note:
+            quotes[len(lines) - 1] = (quote, note)
+
+    # Адреса имеют приоритет даже на границе длины ячейки Excel.
+    original = "\n".join(lines)
+    chars, breaks = 600, 12
+    for i, (quote, note) in quotes.items():
+        if note:
+            lines[i] += " " + note
+            continue
+        size = len(quote)
+        height = quote.count("\n") + 1
+        if size <= chars and height <= breaks:
+            lines[i] += f"\nВыбор специалиста · «{quote}»"
+            chars -= size
+            breaks -= height
+        else:
+            lines[i] += " Текст выбранной выдержки в карточке ответа."
+    result = "\n".join(lines)
+    return result if len(result.encode("utf-16-le")) <= 2 * 32767 else original
 
 
 def _lines(row):
