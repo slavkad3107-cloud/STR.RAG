@@ -102,6 +102,8 @@ def check_search(project):
     old = workbook.old_books(state)
     if old:
         raise ValueError(workbook.update_notice(old))
+    from ..data.indicator_sources import check_uploads
+    check_uploads(project, state)
     legacy_signatures(project, state)
     return state
 

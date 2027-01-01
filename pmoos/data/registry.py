@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ..paths import check_directory, is_link_like, project_paths, valid_component
-from . import duration
+from . import duration, indicator_sources
 
 # ── КАТАЛОГ ПОКАЗАТЕЛЕЙ ─────────────────────────────────────────────────────
 # key: (человеческое имя, единица, синонимы для поиска в тексте)
@@ -122,35 +122,13 @@ class RegistryUnreadable(RuntimeError):
     """registry.json есть, но не прочитан — записывать поверх него нельзя (пропали бы остальные показатели)."""
 
 
-def _review_excel(reg):
-    """Старые сведения остаются доступными для сверки, но не как новые варианты."""
-    from ..ingest.workbook import outdated
-
-    def stale(prov):
-        return isinstance(prov, dict) and outdated(prov.get("file"), prov)
-
-    for rec in (reg.get("indicators") or {}).values():
-        if not isinstance(rec, dict):
-            continue
-        variants = rec.get("variants") or []
-        prior = stale(rec.get("provenance"))
-        old_choices = any(stale(p) for v in variants for p in (v.get("sources") or []))
-        if not prior and not old_choices:
-            continue
-        rec["excel_review"] = "В старой книге могли быть скрытые значения. Обновите индекс Excel и соберите показатели заново."
-        if prior and not old_choices and variants and rec.get("source") in ("manual", "chosen"):
-            rec["excel_review"] = "Сохранено решение по старой книге Excel. Сверьте его с новыми вариантами и подтвердите выбор."
-        if prior and rec.get("source") == "chosen":
-            rec["excel_review"] += " До подтверждения выбранное значение не передаётся в новый документ."
-        if old_choices:
-            rec["prior_excel_variants"] = variants
-            rec["variants"] = []
-        if prior and rec.get("source") not in ("manual", "chosen"):
-            rec["prior_excel"] = {k: rec.pop(k) for k in ("value", "provenance", "scan", "source") if k in rec}
-            rec.update(value="", conflict=False)
-
-
 def load_registry(project: str, *, strict: bool = False) -> dict:
+    reg = _read_registry(project, strict=strict)
+    indicator_sources.review(project, reg)
+    return reg
+
+
+def _read_registry(project: str, *, strict: bool = False) -> dict:
     """Реестр показателей объекта. Круг 2 (v0.63): чтение с повторами — в миг замены файла Windows отвечает читателю
     отказом, и раньше страница на этот миг получала пустой реестр. strict=True — для путей «прочитать — изменить —
     записать»: файл есть, но не читается — RegistryUnreadable вместо пустого реестра (иначе одно вписанное значение
@@ -165,7 +143,6 @@ def load_registry(project: str, *, strict: bool = False) -> dict:
             reg = json.loads(p.read_text(encoding="utf-8"))
             if not isinstance(reg, dict):
                 raise ValueError("в файле не словарь")
-            _review_excel(reg)
             return reg
         except Exception as e:  # noqa: BLE001 — занят, обрезан или испорчен
             last = e
@@ -201,7 +178,7 @@ def _scan_text(text: str, ind: dict) -> list[str]:
     """Значения показателя в тексте чанка: синоним рядом с числом+единицей."""
     if ind.get("key") == "duration":
         return [_norm_num(v) for v, _ in duration.entries(text)]
-    low = (text or "").lower()
+    low = (text or "").lower().replace("\u00a0", " ").replace("\u202f", " ")
     rx_val = _value_rx(ind["unit"])
     out: list[str] = []
     for syn in ind["syn"]:
@@ -272,11 +249,12 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
     # В индексе хранятся все редакции. Для автосбора действует тот же
     # выбор специалиста, что и при поиске источников ответа.
     inactive = inactive_files(project)
+    reg = _read_registry(project, strict=True)
+    excel_points = []
     cfg = cfg or load_config()
     store = VectorStore(cfg, dim=1024)
     client = store.client()
     coll = collection_name(project)
-    reg = load_registry(project)
     inds = reg.setdefault("indicators", {})
     for i in INDICATORS:                       # кандидатов пересобираем заново
         rec = inds.setdefault(i["key"], {})
@@ -299,6 +277,8 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
                     from ..index.registry_sync import matching_points, pending
                     if pending(state) or state.get("edition_conflict") or not matching_points(state, [pl]):
                         raise ValueError(workbook.update_notice([name]))
+                    excel_points.append({k: pl.get(k) for k in ("project", "file", "loc", "chunk_index",
+                                                                 "raw_sha", "doc_sha", "excel_rule")})
                 if pl.get("file") in inactive:
                     continue
                 text = pl.get("text", "") or ""
@@ -314,7 +294,7 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
                             "value": val, "unit": ind["unit"],
                             "file": pl.get("file", ""), "section": pl.get("section", ""),
                             "loc": pl.get("loc", ""), "chunk_id": str(p.id),
-                            **({"excel_rule": workbook.RULE} if name.lower().endswith(workbook.EXTENSIONS) else {}),
+                            **(indicator_sources.point(pl, p.id) if name.lower().endswith(workbook.EXTENSIONS) else {}),
                             "quote": quote,
                         })
                 seen += 1
@@ -324,6 +304,14 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
                 break
     finally:
         store.close()
+
+    if not limit_chunks:
+        expected = {name for name, info in (state.get("files") or {}).items()
+                    if name.lower().endswith(workbook.EXTENSIONS) and info.get("status") == "done"}
+        absent = expected - {pl["file"] for pl in excel_points}
+        invalid = absent | workbook.unverified(project, excel_points)
+        if invalid:
+            raise ValueError(workbook.update_notice(sorted(invalid)))
 
     # схлопываем одинаковые значения, считаем встречаемость и расхождения
     for key, rec in inds.items():
@@ -336,12 +324,11 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
                                             "count": 0, "sources": []})
             a["count"] += 1
             evidence = {k: c[k] for k in ("file", "section", "loc")}
-            if "excel_rule" in c:
-                evidence["excel_rule"] = c["excel_rule"]
             if c["quote"]:
                 evidence["quote"] = c["quote"]
-                if evidence in a["sources"]:
-                    continue
+            indicator_sources.proof(key, c, evidence)
+            if (c["quote"] or "excel_rule" in c) and evidence in a["sources"]:
+                continue
             if len(a["sources"]) < 8:
                 a["sources"].append(evidence)
         if key == "duration":
@@ -401,7 +388,7 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
         prov = rec.get("provenance") or {}
         try:
             png = (render_source_page(project, prov["file"], prov.get("loc", ""))
-                   if prov.get("file") and rec.get("source") != "manual" else None)
+                   if prov.get("file") and rec.get("source") != "manual" and not indicator_sources.is_book(prov) else None)
             if png:
                 rec["scan"] = save_page(png, prov)
             elif rec.get("source") not in ("manual", "chosen"):
@@ -410,23 +397,40 @@ def extract_from_index(project: str, cfg=None, *, progress=None,
             pass
         # СНИМКИ ДЛЯ КАЖДОГО ВАРИАНТА (ТЗ 05.09: «нужно видеть, откуда эти
         # данные, чтобы подтвердить/выбрать значение — лист/скан/документ»)
-        for v in (rec.get("variants") or [])[:6]:
-            s0 = (v.get("sources") or [{}])[0]
-            if not s0.get("file"):
+        for i, v in enumerate(rec.get("variants") or []):
+            sources = v.get("sources") or []
+            mixed = any(map(indicator_sources.is_book, sources))
+            if not mixed and i >= 6:
                 continue
-            try:
-                png_v = render_source_page(project, s0.get("file", ""), s0.get("loc", ""))
-                if png_v:
-                    v["scan"] = save_page(png_v, s0)
-            except Exception:  # noqa: BLE001
-                continue
+            for j, src in enumerate(sources if mixed else sources[:1]):
+                if not src.get("file") or indicator_sources.is_book(src):
+                    continue
+                try:
+                    png_v = render_source_page(project, src["file"], src.get("loc", ""))
+                    if png_v:
+                        scan = save_page(png_v, src)
+                        if mixed:
+                            src["scan"] = scan
+                        if j == 0:
+                            v["scan"] = scan
+                except Exception:  # noqa: BLE001
+                    continue
 
     reg["scanned_chunks"] = seen
     with registry_lock(project):                # v0.62/v0.63, D-09: ввод эксперта за время сбора — поверх собранного;
+        if excel_points:
+            editions = indicator_sources.Editions(project)
+            for key, rec in inds.items():
+                for variant in rec["variants"]:
+                    for source in variant["sources"]:
+                        issue = editions.reason(source, key, variant["value"], variant["unit"])
+                        if issue:
+                            raise ValueError(issue)
         _keep_expert_values(project, inds)      # замок общий для всех процессов (сервер и фоновая индексация)
         if duration.review(inds["duration"]):
             inds["duration"]["conflict"] = True
         save_registry(project, reg)
+    indicator_sources.review(project, reg)
     return reg
 
 
@@ -512,25 +516,38 @@ def render_source_page(project: str, file: str, loc: str) -> bytes | None:
         return None
 
 
+def _edit_row(project, key, stamp, error):
+    # Фильтрация источников меняет только видимую строку. Записи по другим
+    # показателям, в том числе старые решения, при сохранении не трогаем.
+    from copy import deepcopy
+    reg = _read_registry(project, strict=True)
+    rec = reg.setdefault("indicators", {}).setdefault(key, {})
+    current = deepcopy(rec)
+    indicator_sources.review(project, {"indicators": {key: current}})
+    if stamp is not None and row_stamp(current) != stamp:
+        raise ValueError(error)
+    return reg, rec, current
+
+
 def set_value(project: str, key: str, value: str, *, unit: str = "",
               note: str = "", stamp: str | None = None) -> dict:
     """Ручной ввод/правка значения (ТЗ: «возможность внесения вручную»)."""
     with registry_lock(project):                # v0.62/v0.63, D-09: чтение-изменение-запись — под общим замком
-        reg = load_registry(project, strict=True)
-        rec = reg.setdefault("indicators", {}).setdefault(key, {})
-        if stamp is not None and row_stamp(rec) != stamp:
-            raise ValueError("Показатель изменился. Обновите данные перед ручным вводом.")
+        reg, rec, _ = _edit_row(project, key, stamp,
+            "Показатель изменился. Обновите данные перед ручным вводом.")
         meta = _BY_KEY.get(key, {})
         rec.setdefault("label", meta.get("label", key))
         rec["unit"] = unit or rec.get("unit") or meta.get("unit", "")
         rec["value"] = _norm_num(value)
         rec["source"] = "manual"
+        rec.pop("exact_source", None)
         rec.pop("excel_review", None)
         rec.pop("scan", None)
         rec["note"] = note
         rec["provenance"] = {"file": "введено вручную", "section": "", "loc": ""}
         rec["conflict"] = False
         save_registry(project, reg)
+    indicator_sources.review(project, reg)
     return reg
 
 
@@ -539,31 +556,43 @@ def row_stamp(rec: dict) -> str:
     return hashlib.sha256(json.dumps(rec, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def choose_variant(project: str, key: str, value: str, *, stamp: str | None = None) -> dict:
+def choose_variant(project: str, key: str, value: str, *, stamp: str | None = None,
+                   source_index: int | None = None) -> dict:
     """Выбрать, какое из расходящихся значений считать верным."""
     with registry_lock(project):                # v0.62/v0.63, D-09
-        reg = load_registry(project, strict=True)
-        rec = reg.setdefault("indicators", {}).setdefault(key, {})
-        if stamp is not None and row_stamp(rec) != stamp:
-            raise ValueError("Показатель изменился. Обновите данные и ещё раз проверьте лист.")
+        reg, rec, current = _edit_row(project, key, stamp,
+            "Показатель изменился. Обновите данные и ещё раз проверьте лист.")
         if key == "duration" and duration.needs_collection(rec):
             raise ValueError("Сначала соберите показатели из базы заново и проверьте лист со сроком.")
-        for v in rec.get("variants", []):
+        for v in current.get("variants", []):
             if v["value"] == value:
+                sources = v.get("sources") or [{}]
+                if source_index is None:
+                    if len(sources) > 1 and any(map(indicator_sources.is_book, sources)):
+                        raise ValueError("У значения несколько источников. Укажите нужный документ и строки.")
+                    source_index = 0
+                if type(source_index) is not int or not 0 <= source_index < len(sources):
+                    raise ValueError("Источник изменился. Обновите варианты и проверьте документ.")
                 rec["value"] = value
                 rec["source"] = "chosen"
                 rec.pop("excel_review", None)
                 rec["unit"] = v.get("unit") or rec.get("unit", "")
                 rec.pop("note", None)
                 rec.pop("scan", None)
-                if v.get("scan"):
-                    rec["scan"] = v["scan"]
-                rec["provenance"] = (v.get("sources") or [{}])[0]
+                scan = sources[source_index].get("scan") or (v.get("scan") if source_index == 0 else None)
+                if scan:
+                    rec["scan"] = scan
+                if any(map(indicator_sources.is_book, sources)):
+                    rec["exact_source"] = True
+                else:
+                    rec.pop("exact_source", None)
+                rec["provenance"] = sources[source_index]
                 rec["conflict"] = False
                 break
         else:
             raise ValueError("Такого варианта больше нет. Обновите показатели и проверьте источник.")
         save_registry(project, reg)
+    indicator_sources.review(project, reg)
     return reg
 
 
@@ -581,7 +610,7 @@ def conflicts(project: str) -> list[dict]:
 def summary(project: str) -> dict:
     reg = load_registry(project)
     inds = reg.get("indicators") or {}
-    filled = [k for k, r in inds.items() if str(r.get("value", "")).strip()]
+    filled = [k for k, r in inds.items() if str(r.get("value", "")).strip() and not r.get("excel_blocked")]
     return {"всего показателей": len(INDICATORS),
             "заполнено": len(filled),
             "не найдено": len(INDICATORS) - len(filled),
@@ -613,7 +642,7 @@ def _keep_expert_values(project: str, inds: dict) -> None:
     реестра — в том числе ЗА ВРЕМЯ сбора (десятки секунд), — переносятся поверх собранного. Раньше сбор писал свою
     копию, прочитанную в начале, и ручное значение молча пропадало. Вызывается под registry_lock — общим замком всех
     процессов (v0.63): между этим чтением и записью никто другой реестр не меняет."""
-    fresh = (load_registry(project, strict=True).get("indicators") or {})   # не прочитан — сбор не затирает ручное
+    fresh = (_read_registry(project, strict=True).get("indicators") or {})   # не прочитан — сбор не затирает ручное
     for key, frec in fresh.items():
         if not isinstance(frec, dict) or frec.get("source") not in ("manual", "chosen"):
             continue
@@ -622,7 +651,7 @@ def _keep_expert_values(project: str, inds: dict) -> None:
             rec.pop("scan", None)
             if frec.get("source") == "chosen" and frec.get("scan"):
                 rec["scan"] = frec["scan"]
-        for k in ("value", "source", "provenance", "note", "unit"):
+        for k in ("value", "source", "provenance", "note", "unit", "exact_source"):
             if k in frec:
                 rec[k] = frec[k]
             else:

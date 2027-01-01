@@ -81,6 +81,8 @@ def review(rec: dict) -> str:
     """Статус для чтения. Ранее сделанный выбор остаётся в файле и в карточке."""
     if rec.get("source") == "manual":
         return ""
+    if rec.get("excel_blocked"):
+        return rec["excel_review"]
     if needs_collection(rec):
         return ("Прежний сбор мог принять расчёт отдельного участка за срок объекта. "
                 "Соберите показатели из базы заново и проверьте лист.")
@@ -101,14 +103,8 @@ def review(rec: dict) -> str:
 
 def for_documents(indicators: dict) -> dict:
     """Единое представление для каркаса, запроса к модели и паспорта ПК."""
-    from ..ingest.workbook import outdated
-    indicators = indicators.copy()
-    for key, row in indicators.items():
-        if not isinstance(row, dict):
-            continue
-        prov = row.get("provenance") or {}
-        if row.get("source") != "manual" and outdated(prov.get("file"), prov):
-            indicators[key] = dict(row, value="", provenance={}, source=None)
+    from .indicator_sources import for_documents as checked
+    indicators = checked(indicators)
     rec = indicators.get("duration") or {}
     blocked = ambiguous_files(rec)
     reason = review(rec)

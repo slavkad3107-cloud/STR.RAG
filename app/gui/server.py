@@ -458,6 +458,16 @@ def api_index_state(q, body):
 
 def api_registry(q, body):
     from pmoos.data import registry as R
+    from pmoos.data.indicator_sources import is_book
+
+    def evidence(variant):
+        sources = variant.get("sources") or []
+        if not any(map(is_book, sources)):
+            return []
+        return [{"src": f"{s.get('file', '')} {s.get('loc', '')}".strip(),
+                 "excel_text": s.get("excel_text", ""), "quote": s.get("quote", "")}
+                for s in sources]
+
     p = q["project"]
     reg = R.load_registry(p)
     inds = reg.get("indicators") or {}
@@ -465,11 +475,14 @@ def api_registry(q, body):
     for m in R.INDICATORS:
         rec = inds.get(m["key"], {})
         prov = rec.get("provenance") or {}
-        reason = R.duration.review(rec) if m["key"] == "duration" else ""
+        blocked = bool(rec.get("excel_blocked"))
+        reason = R.duration.review(rec) if m["key"] == "duration" and not blocked else ""
         rows.append({
             "key": m["key"], "label": m["label"],
             "stamp": R.row_stamp(rec), "review": reason,
             "excel_review": rec.get("excel_review", ""),
+            "excel_blocked": blocked, "previous_value": rec.get("previous_value", ""),
+            "excel_text": prov.get("excel_text", "") if not blocked else "",
             "legacy": m["key"] == "duration" and R.duration.needs_collection(rec),
             "manual": rec.get("source") == "manual",
             "quote": prov.get("quote", ""),
@@ -477,9 +490,10 @@ def api_registry(q, body):
             "source": f"{prov.get('file', '')} {prov.get('loc', '')}".strip(),
             "how": {"manual": "вручную", "chosen": "выбрано",
                     "auto": "из документа"}.get(rec.get("source", ""), ""),
-            "conflict": bool(rec.get("conflict") or reason),
+            "conflict": bool(rec.get("conflict") or reason or rec.get("excel_review")),
             "has_scan": bool(rec.get("scan")),
             "variants": [{"value": v["value"], "unit": v.get("unit", ""),
+                          "evidence": evidence(v),
                           "count": v.get("count", 0),
                           "quote": ((v.get("sources") or [{}])[0]).get("quote", ""),
                           "src": "; ".join(f"{s.get('file','')} {s.get('loc','')}"
@@ -529,7 +543,8 @@ def api_reg_set(q, body):
 
 def api_reg_choose(q, body):
     from pmoos.data.registry import choose_variant
-    choose_variant(body["project"], body["key"], str(body["value"]), stamp=body.get("stamp"))
+    choose_variant(body["project"], body["key"], str(body["value"]), stamp=body.get("stamp"),
+                   source_index=body.get("source_index"))
     return {"ok": True}
 
 
@@ -546,8 +561,12 @@ def api_scan(q, body):
         if not 0 <= int(vi) < len(rec.get("variants") or []):
             raise ValueError("Вариант изменился. Обновите данные.")
         v = rec["variants"][int(vi)]
-        s0 = (v.get("sources") or [{}])[0]
-        png = R.source_page(p, v.get("scan"), s0)
+        sources = v.get("sources") or [{}]
+        si = int(q.get("si", "0"))
+        if not 0 <= si < len(sources) or R.indicator_sources.is_book(sources[si]):
+            raise ValueError("Для строк Excel используйте просмотр фрагмента в «Данных».")
+        scan = sources[si].get("scan") or (v.get("scan") if not si else None)
+        png = R.source_page(p, scan, sources[si])
         if not png:
             raise FileNotFoundError("скан варианта недоступен: исходник удалён после "
                                     "индексации — загрузите том и соберите показатели заново")
@@ -555,6 +574,8 @@ def api_scan(q, body):
     if rec.get("source") == "manual":
         raise FileNotFoundError("У введённого вручную значения нет листа-источника.")
     prov = rec.get("provenance") or {}
+    if rec.get("excel_blocked") or R.indicator_sources.is_book(prov):
+        raise ValueError("Проверьте редакцию и строки Excel в «Данных».")
     png = R.source_page(p, rec.get("scan"), prov)
     if not png:
         raise FileNotFoundError("скан недоступен: исходник удалён после индексации")
@@ -3759,6 +3780,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": str(err)}, 400)
         except Exception as e:  # noqa: BLE001 — ошибка уходит в интерфейс
             _log_api_error(name, q, body, e)        # v0.63, D-08: и в журнал программы (раньше — только на страницу)
+            if name in {"reg_choose", "reg_set", "scan"} and isinstance(e, ValueError):
+                return self._json({"error": _err_text(e)}, 409)
             if name == "remarks_review":
                 from pmoos.pipeline.remark_review import ReviewChanged
                 if isinstance(e, ReviewChanged):

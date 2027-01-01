@@ -816,6 +816,8 @@ def indicator_records(project: str, target: str = "OOS") -> list[dict]:
         unit = rec.get("unit") or m.get("unit", "")
         main_files = [s.get("file", "") for x in rec.get("variants") or [] if _same_num(x.get("value"), v)
                       for s in (x.get("sources") or [])] or [prov.get("file", "")]
+        if rec.get("source") == "chosen" and (prov.get("excel_proof") or rec.get("exact_source")):
+            main_files = [prov["file"]]
         pk, tok = _pk(main_files)
         file = str(prov.get("file") or "")
         own = str(prov.get("section") or "") == target or file in own_files
@@ -1283,6 +1285,8 @@ def pk_only_values(project: str) -> list[tuple[str, str, str, str]]:
         if str(rec.get("value") or "").strip() and prov.get("file"):
             same = [s.get("file", "") for v in rec.get("variants") or [] if _same_num(v.get("value"), rec.get("value"))
                     for s in (v.get("sources") or [])]
+            if rec.get("source") == "chosen" and (prov.get("excel_proof") or rec.get("exact_source")):
+                same = [prov["file"]]
             cands.append((str(rec["value"]), same or [prov.get("file", "")]))
         for v in rec.get("variants") or []:
             cands.append((str(v.get("value") or ""), [x.get("file", "") for x in (v.get("sources") or [])]))
@@ -8400,6 +8404,15 @@ def _source_signature(project: str) -> str:
                 h.update(block)
         digest.update(name.encode())
         digest.update(h.digest())
+        if name == "registry.json":
+            # Подмена книги до переиндексации не меняет ни один из этих
+            # файлов. Раздел, начатый по прежнему выбору, продолжать нельзя.
+            from ..data import registry as R
+            reviewed = R.load_registry(project, strict=True).get("indicators") or {}
+            for key, row in sorted(reviewed.items()):
+                if isinstance(row, dict) and row.get("excel_review"):
+                    digest.update(key.encode())
+                    digest.update(R.row_stamp(row).encode())
     return digest.hexdigest()
 
 
@@ -8465,6 +8478,7 @@ _PAUSE_LAYOUTS = {
     "0.197.0": "0.131.0",
     "0.198.0": "0.131.0",
     "0.199.0": "0.131.0",
+    "0.200.0": "0.131.0",
     "0.177.0": "0.131.0",
     "0.164.0": "0.131.0",
     "0.161.0": "0.131.0",
@@ -8698,6 +8712,9 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
                     chat: Callable[..., str] | None = None) -> Path:
     from ..config import load_config
     from ..ingest.sections import target_name
+    from ..data.indicator_sources import check_uploads
+    from ..index.reindex_guard import read_state_strict
+    check_uploads(project, read_state_strict(project))
     if cover_revision:
         from ..output.section_cover import confirmed
         confirmed(project, target, cover_revision)
@@ -8733,7 +8750,13 @@ def run_section_gen(project: str, target: str = "OOS", *, cfg=None,
             corpus = retrieve.corpus()  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001
             pass
-    source_sig = _source_signature(project)
+    try:
+        source_sig = _source_signature(project)
+        check_uploads(project, read_state_strict(project))
+    except Exception:
+        if own_retr:
+            retrieve.close()  # type: ignore[attr-defined]
+        raise
     if files != _base_files(project):
         if own_retr:
             retrieve.close()  # type: ignore[attr-defined]
@@ -9860,6 +9883,10 @@ def _write_docx(project: str, target: str, tname: str, results: list[dict],
     try:
         with open(tmp, "xb") as fh:
             fh.write(binary)
+        if source_sig is not None:
+            from ..data.indicator_sources import check_uploads
+            from ..index.reindex_guard import read_state_strict
+            check_uploads(project, read_state_strict(project))
         if source_sig is not None and source_sig != _source_signature(project):
             raise RuntimeError("За время генерации изменились документы, индекс или редакции. "
                                "Прежний документ сохранён. Проверьте состав и повторите генерацию.")

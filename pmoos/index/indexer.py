@@ -1161,6 +1161,9 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
                                  + (f", расхождений {s['расхождений']}" if s.get("расхождений") else "")
                                  + " (вкладка ДАННЫЕ).")
         except Exception as e:  # noqa: BLE001
+            search_ready = False
+            state["message"] += (" Не удалось собрать показатели. Исходники сохранены. "
+                                 "Проверьте журнал и повторите сбор в «Данных».")
             print(f"[indexer] сбор показателей: {e}", flush=True)
         # Если после проверки положили новую редакцию, не удалять её как уже обработанную.
         if not search_ready:

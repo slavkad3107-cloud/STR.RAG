@@ -5010,7 +5010,10 @@ def passport(project: str, *, indicators: dict | None = None) -> dict[str, dict]
                 if not pk or pk in excluded:
                     continue
                 pri = prefer.index(s.get("section")) if s.get("section") in prefer else 9
-                cands.setdefault(pk, []).append(((pri, -int(v.get("count", 0))),
+                # Подтверждение специалиста в его ПК важнее частоты упоминаний.
+                selected = (rec.get("source") == "chosen" and s == rec.get("provenance")
+                            and v.get("value") == rec.get("value"))
+                cands.setdefault(pk, []).append(((not selected, pri, -int(v.get("count", 0))),
                                                  {"value": v.get("value"), "unit": v.get("unit") or rec.get("unit", ""),
                                                   "file": s.get("file", ""), "loc": s.get("loc", ""),
                                                   "section": s.get("section", "")}))

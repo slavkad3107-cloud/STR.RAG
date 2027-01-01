@@ -783,6 +783,22 @@ body.review #prj:disabled, body.review #tgt:disabled {opacity:1;color:#10384d;-w
 body.review #ansDetail .reviewWarnings {margin:8px 0;padding:9px 12px;border:1px solid #e8cdac;background:#fffbf5;border-radius:6px}
 body.review #ansDetail .reviewWarnings summary {cursor:pointer;color:#84470e}
 body.review #ansDetail .reviewWarnings li {margin:5px 0}
+#tab2 td,.data-choice {overflow-wrap:anywhere}
+#tab2 td.msg,.excel-fragment {white-space:normal}
+.excel-fragment {margin:6px 0;color:var(--text);font-size:14px}
+.excel-fragment summary {cursor:pointer;color:#16604d;font-weight:600}
+.excel-fragment div {white-space:pre-wrap;background:#f2f7f6;color:#18323a;padding:10px;border-radius:6px;max-height:22em;overflow:auto}
+.data-choice {padding:10px 0;border-bottom:1px solid #cddcd9}
+#varsBox,#tab2 tr {scroll-margin-top:85px}
+@media (max-width:760px) {
+  #tab2 table,#tab2 tbody,#tab2 tr,#tab2 td {display:block;width:100%;min-width:0;box-sizing:border-box}
+  #tab2 thead {display:none}
+  #tab2 tr {padding:10px 0;border-bottom:1px solid #bdcecc}
+  #tab2 td {padding:3px 4px;white-space:normal;border:none}
+  #tab2 td:first-child {font-weight:600}
+  #tab2 td:nth-child(2),#tab2 td:nth-child(3) {display:inline;width:auto}
+  #tab2 button {max-width:100%;height:auto;white-space:normal}
+}
 </style>
 </head>
 <body>
@@ -2332,9 +2348,17 @@ function idxReindex() {
 }
 
 /* ── ДАННЫЕ ── */
+let dataRequest=0;
 async function renderData() {
+  const project=P, request=++dataRequest;
+  if (window._reg?.project !== project) {
+    window._reg=null;
+    $("tab2").textContent="Загружаю показатели…";
+  }
   let d;
   try { d = await api("registry"); } catch (e) { err(e); return; }
+  if (project!==P || request!==dataRequest) return;
+  d.project=project;
   const conf = d.rows.filter(r => r.conflict).length;
   $("tab2").innerHTML = `
   <div class="card"><h3>Показатели проекта (из документов, с источником)</h3>
@@ -2348,11 +2372,12 @@ async function renderData() {
     <table><thead><tr><th>Показатель</th><th>Значение</th><th>Ед.</th>
       <th>Откуда</th><th>Способ</th><th style="width:210px">Действия</th></tr></thead>
     <tbody>${d.rows.map(r => `
-      <tr${r.conflict ? ' style="background:#fff7f2"' : ""}>
-        <td>${esc(r.label)}${r.conflict ? ' <span class="badge w">⚠ расхождение</span>' : ""}</td>
-        <td><b>${esc(r.value) || "—"}</b></td><td>${esc(r.unit)}</td>
+      <tr id="data-${esc(r.key)}"${r.conflict ? ' style="background:#fff7f2"' : ""}>
+        <td>${esc(r.label)}${r.conflict ? ` <span class="badge w">⚠ ${r.excel_review?"проверить редакцию":"расхождение"}</span>` : ""}</td>
+        <td>${r.excel_blocked ? `Ранее <s>${esc(r.value || r.previous_value)}</s>` : `<b>${esc(r.value) || "—"}</b>`}</td><td>${esc(r.unit)}</td>
         <td class="msg">${esc(r.source) || "—"}
-          ${r.quote ? `<div>«${esc(r.quote)}»</div>` : ""}
+          ${r.quote ? `<div>${r.excel_blocked?"В прежней редакции ":""}«${esc(r.quote)}»</div>` : ""}
+          ${r.excel_text ? excelFragment(r.excel_text) : ""}
           ${r.excel_review ? `<div class="warn">${esc(r.excel_review)}</div>` : ""}
           ${r.review ? `<div class="warn">${esc(r.review)} Спорный срок не передаётся из реестра в новый документ.</div>` : ""}
           ${r.key==="duration" && r.manual ? `<div>Ручной срок виден в каркасе. Для ссылки на документ выберите вариант по листу.</div>` : ""}
@@ -2360,7 +2385,7 @@ async function renderData() {
         <td>
           <button class="sec" onclick="editVal('${r.key}')">✏️</button>
           ${r.variants.length ? `<button class="sec" onclick="showVars('${r.key}')">варианты (${r.variants.length})</button>` : ""}
-          ${!r.manual && (r.source || r.has_scan) ? `<button class="sec" onclick="showScan('${r.key}')">🖼 лист</button>` : ""}
+          ${!r.manual && !r.excel_text && !r.excel_blocked && (r.source || r.has_scan) ? `<button class="sec" onclick="showScan('${r.key}')">🖼 лист</button>` : ""}
         </td></tr>`).join("")}</tbody></table>
     <div id="varsBox"></div><div id="scanBox"></div>
   </div>`;
@@ -2376,39 +2401,70 @@ async function collect() {
 }
 async function editVal(key) {
   const project = P;
+  if (window._reg?.project !== project) return;
   const row = (window._reg.rows || []).find(r => r.key === key);
-  const v = await askEntry(`${row.label} (${row.unit})`, row.value ?? "");
+  const v = await askEntry(`${row.label} (${row.unit})`, row.excel_blocked ? "" : row.value ?? "");
   if (v === null) return;
   if (project !== P) { toast("Открыт другой объект. Ввод не сохранён."); return; }
   try { await api("reg_set", {project, key, value: v.trim(), stamp:row.stamp}); renderData(); }
   catch (e) { err(e); }
 }
-function showVars(key) {
-  const row = (window._reg.rows || []).find(r => r.key === key);
+function excelFragment(text, open=false) {
+  return `<details class="excel-fragment" ${open?"open":""}>
+    <summary>Строки Excel · фрагмент из индекса</summary>
+    <div>${esc(text)}</div></details>`;
+}
+async function showVars(key) {
+  const panel = window._reg;
+  if (!panel || panel.project !== P) return;
+  let row = panel.rows.find(r => r.key === key);
+  if (!row) return;
+  if (row.variants.some(v => v.evidence?.length)) {
+    try {
+      const current = await api("registry");
+      if (panel !== window._reg || panel.project !== P) return;
+      if (row.stamp !== current.rows.find(r => r.key === key)?.stamp) {
+        toast("Показатель изменился. Проверьте обновлённые варианты.");
+        await renderData();
+        return;
+      }
+    } catch (e) { err(e); return; }
+  }
+  $("scanBox").innerHTML = "";
   $("varsBox").innerHTML = `<h3>Варианты — ${esc(row.label)}</h3>` +
     (row.legacy ? `<div class="warn">Это прежние варианты. Чтобы проверить общий срок, нажмите «Собрать показатели из базы».</div>` :
-     `<div class="msg">Сначала откройте лист и проверьте, к чему относится значение. Затем нажмите кнопку с нужным значением.</div>`) +
-    row.variants.map((v,i) =>
-      `<button class="act" data-vkey="${esc(key)}" data-vi="${i}" ${row.legacy?"disabled":""}>✔ ${esc(v.value)} ${esc(v.unit)}</button>
-       <button class="sec" data-skey="${esc(key)}" data-svi="${i}">🖼 лист</button>
-       <span class="msg">${v.quote?`«${esc(v.quote)}» · `:""}${esc(v.src)} · найдено в тексте ${v.count} раз</span><br>`).join("");
+     `<div class="msg">Проверьте документ, строки и единицы измерения. Для выбора нажмите на значение у нужного источника.</div>`) +
+    row.variants.map((v,i) => (v.evidence?.length ? v.evidence : [v]).map((s,j) =>
+      `<div class="data-choice"><button class="act" data-vkey="${esc(key)}" data-vi="${i}" data-source="${j}" ${row.legacy?"disabled":""}>✔ ${esc(v.value)} ${esc(v.unit)}</button>
+       ${s.excel_text?"":`<button class="sec" data-skey="${esc(key)}" data-svi="${i}" data-source="${j}">🖼 лист</button>`}
+       <span class="msg">${s.quote?`«${esc(s.quote)}» · `:""}${esc(s.src)}${v.evidence?.length?"":` · найдено в тексте ${v.count} раз`}</span>
+       ${s.excel_text ? excelFragment(s.excel_text, true) : ""}</div>`).join("")).join("");
   $("varsBox").querySelectorAll("[data-vkey]").forEach(b =>
-    b.onclick = () => chooseVar(b.dataset.vkey,
-      (window._reg.rows.find(r => r.key === b.dataset.vkey).variants[+b.dataset.vi]||{}).value));
+    b.onclick = () => chooseVar(row, row.variants[+b.dataset.vi].value, +b.dataset.source, panel));
   $("varsBox").querySelectorAll("[data-skey]").forEach(b =>
-    b.onclick = () => showScan(b.dataset.skey, b.dataset.svi));
+    b.onclick = () => showScan(b.dataset.skey, b.dataset.svi, +b.dataset.source));
+  $("varsBox").scrollIntoView({block:"start"});
 }
-async function chooseVar(key, value) {
-  const row = window._reg.rows.find(r => r.key === key);
-  try { await api("reg_choose", {project: P, key, value, stamp:row.stamp}); renderData(); }
-  catch (e) { err(e); }
+async function chooseVar(row, value, source_index, panel) {
+  if (panel !== window._reg || panel.project !== P) return;
+  try {
+    await api("reg_choose", {project: P, key:row.key, value, source_index, stamp:row.stamp});
+    if (panel.project === P) {
+      await renderData();
+      document.getElementById("data-"+row.key)?.scrollIntoView({block:"center"});
+    }
+  } catch (e) {
+    err(e);
+    if (panel.project === P) renderData();
+  }
 }
-function showScan(key, vi) {
+function showScan(key, vi, si=0) {
+  if (window._reg?.project !== P) return;
   const row = (window._reg.rows || []).find(r => r.key === key) || {};
   const v = vi !== undefined && vi !== "" ? (row.variants || [])[+vi] : null;
-  const title = v ? `Лист-источник варианта «${esc(v.value)} ${esc(v.unit)}» — ${esc(v.src)}`
+  const title = v ? `Лист-источник варианта «${esc(v.value)} ${esc(v.unit)}» — ${esc(v.evidence?.[si]?.src || v.src)}`
                   : `Лист-источник — ${esc(row.source || "")}`;
-  const viq = v ? `&vi=${encodeURIComponent(vi)}` : "";
+  const viq = v ? `&vi=${encodeURIComponent(vi)}&si=${si}` : "";
   $("scanBox").innerHTML =
     `<h3>${title}</h3><img class="scan" src="/api/scan?project=${encodeURIComponent(P)}&key=${key}${viq}&stamp=${encodeURIComponent(row.stamp)}&t=${Date.now()}"
      onerror="this.outerHTML='<div class=warn>Лист недоступен. Обновите данные и проверьте, загружен ли нужный том.</div>'">`;

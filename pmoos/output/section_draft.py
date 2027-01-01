@@ -90,10 +90,32 @@ def build_section_draft(project: str, target: str = "OOS",
     from ..output.uprza_import import load_uprza_results
     from ..pipeline.block1_answers import load_answers
 
-    reg = R.load_registry(project)
-    inds = R.duration.for_documents(reg.get("indicators") or {})
-    uprza = load_uprza_results(project)
-    answers = (load_answers(project) or {}).get("answers", [])
+    from ..file_revision import file_revision
+    from ..paths import check_directory, is_link_like
+
+    out = Path(out_path) if out_path else (
+        project_paths(project)["out"]
+        / f"КАРКАС_{target}_{project}.docx".replace("/", "_"))
+
+    def destination():
+        check_directory(out.parent)
+        try:
+            info = out.lstat()
+        except FileNotFoundError:
+            return None
+        if is_link_like(info) or not out.is_file():
+            raise ValueError("Проверьте путь для сохранения каркаса.")
+        return file_revision(out)
+
+    def snapshot():
+        reg = R.load_registry(project, strict=True)
+        indicators = R.duration.for_documents(reg.get("indicators") or {})
+        results = load_uprza_results(project) if target == "OOS" else None
+        rows = (load_answers(project) or {}).get("answers", [])
+        return indicators, results, rows
+
+    original = destination()
+    inds, uprza, answers = snapshot()
     accepted = [a for a in answers if a.get("status") in ("accepted", "edited")]
     chapters = CHAPTERS.get(target) or CHAPTERS["OOS"]
 
@@ -242,9 +264,41 @@ def build_section_draft(project: str, target: str = "OOS",
         for number, reason in unresolved:
             doc.add_paragraph(f"[по замечанию №{number}] Требуется {reason}. "
                               "Текст сохранён в карточке и в раздел не перенесён.")
-    out = Path(out_path) if out_path else (
-        project_paths(project)["out"]
-        / f"КАРКАС_{target}_{project}.docx".replace("/", "_"))
+    # Не открывать прежний файл на запись. В Word мог остаться ручной
+    # текст, а пока собирались главы, специалист мог сменить выбор.
+    from tempfile import NamedTemporaryFile
+    from zipfile import ZipFile
+    from ..core.filelock import file_lock
     out.parent.mkdir(parents=True, exist_ok=True)
-    doc.save(str(out))
+    check_directory(out.parent)
+    with NamedTemporaryFile(dir=out.parent, suffix=".tmp.docx", delete=False) as handle:
+        temp = Path(handle.name)
+    try:
+        doc.save(str(temp))
+        with ZipFile(temp) as package:
+            names = package.namelist()
+            if "word/document.xml" not in names or len(set(names)) != len(names) or package.testzip():
+                raise ValueError("Не удалось проверить новый каркас. Повторите сохранение.")
+            # Контрольная сумма ZIP не гарантирует, что Word прочитает разметку.
+            from xml.etree import ElementTree
+            try:
+                for name in names:
+                    if name.endswith((".xml", ".rels")):
+                        with package.open(name) as part:
+                            ElementTree.parse(part)
+                reopened = Document(str(temp))
+                if len(reopened.tables) != len(doc.tables) or len(reopened.paragraphs) != len(doc.paragraphs):
+                    raise ValueError("Изменился состав каркаса.")
+            except Exception as exc:
+                raise ValueError("Новый каркас не читается. Прежний файл сохранён. Повторите выгрузку.") from exc
+        lock = project_paths(project)["root"] / "section_draft.lock"
+        with file_lock(lock, timeout=5, what="сохранение каркаса"):
+            if snapshot() != (inds, uprza, answers):
+                raise ValueError("За время подготовки каркаса изменились показатели, расчёты или ответы. "
+                                 "Проверьте данные и повторите выгрузку.")
+            if destination() != original:
+                raise ValueError("Файл каркаса изменился. Проверьте уже сохранённую версию.")
+            temp.replace(out)
+    finally:
+        temp.unlink(missing_ok=True)
     return out
