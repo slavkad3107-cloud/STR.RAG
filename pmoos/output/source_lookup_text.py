@@ -5,13 +5,16 @@ import re
 from typing import Iterable, Iterator
 
 from . import issue_sources as corpus
-from . import source_review, source_quantities, source_emissions, source_signs
+from . import source_lengths, source_review, source_quantities, source_emissions, source_signs
 
 
 _HEADER = re.compile(r"(?im)(?:^|(?<=[.!?]))[ \t]*таблица\s*№?\s*\d")
 _NUMBER_GROUP = re.compile(r"(?<!\w)(?:\d \d{2} \d{3} \d{2} \d{2} [0-5]|\d{1,3}(?: \d{3})+)(?!\w)")
 _PAUSE = re.compile(r"(?<=\.)\s+(?=[А-ЯЁ])|\n[ \t]*\n")
 _LIMIT = 12
+_MEASURE = re.compile(r"(?<!\S)[0-9]{1,12}(?:[.,][0-9]{1,9})?\s*к?м(?=[,;]?(?:\s|$))")
+_FIELD = re.compile(r"\b(?:ширина|высота|длина|глубина|расстояние|протяж[её]нность)\b")
+_VARIANT = re.compile(r"(?:\n|[.!?])\s*(?:вариант|участок|очередь)\s+№?\s*(?:\d+|[а-яё]|[ivxl]+)\b")
 
 
 def _query(query: str) -> tuple[str, tuple[str, ...]]:
@@ -23,9 +26,53 @@ def _query(query: str) -> tuple[str, tuple[str, ...]]:
     # Группы цифр, включая разряды и коды, нельзя разносить по фрагменту.
     if "…" in phrase or "..." in phrase or re.search(r"[+−-] \d|\d +/ +\d", phrase):
         return phrase, ()
-    grouped = _NUMBER_GROUP.sub(lambda m: m[0].replace(" ", "\n"), phrase)
-    words = tuple(dict.fromkeys(t.replace("\n", " ") for t in grouped.split(" ") if any(c.isalnum() for c in t)))
+    words = _words(phrase)
     return phrase, words if 1 < len(words) <= 24 else ()
+
+
+def _words(phrase):
+    grouped = _NUMBER_GROUP.sub(lambda m: m[0].replace(" ", "\n"), phrase)
+    return tuple(dict.fromkeys(t.replace("\n", " ") for t in grouped.split(" ") if any(c.isalnum() for c in t)))
+
+
+def _free_terms(phrase, words):
+    """Слова допускают перестановку. Каждая явно указанная длина остаётся целой."""
+    measurements = []
+
+    def collect(hit):
+        left = phrase[:hit.start()]
+        if source_lengths._BEFORE.search(left) and not source_lengths._NUMBERED.search(left):
+            return hit[0]
+        if source_lengths._AFTER.match(phrase, hit.end()) and not _MEASURE.match(phrase[hit.end():].lstrip()):
+            return hit[0]
+        value = source_lengths.parse(hit[0])
+        if not value:
+            return hit[0]
+        measurements.append(value)
+        return " "
+
+    remainder = _MEASURE.sub(collect, phrase)
+    if not measurements:
+        return words, False
+    return (*_words(remainder), *dict.fromkeys(measurements)), True
+
+
+def _same_entry(text, phrase, words, recent, measures, left, right):
+    """Запрошенная величина и обозначение остаются внутри одной записи."""
+    window = text[left:right]
+    if "|" in window and "\n" in window or _VARIANT.search(window):
+        return False
+    requested = {corpus._plain(m[0]) for m in source_lengths._NEXT_ENTRY.finditer(phrase)}
+    for boundary in source_lengths._NEXT_ENTRY.finditer(window):
+        if corpus._plain(boundary[0]) not in requested:
+            return False
+    if len(measures) == 1:
+        fields = [recent[i] for i, t in enumerate(words) if isinstance(t, str) and _FIELD.fullmatch(t)]
+        if len(fields) == 1:
+            first, last = sorted((fields[0], recent[next(iter(measures))]))
+            if _FIELD.search(text, first[1], last[0]):
+                return False
+    return True
 
 
 def _matches(text: str, phrase: str) -> Iterator[tuple[int, int]]:
@@ -41,26 +88,31 @@ def _matches(text: str, phrase: str) -> Iterator[tuple[int, int]]:
         yield a, b
 
 
-def _spans(text: str, phrase: str, words: tuple[str, ...]) -> Iterator[tuple[int, int, int]]:
+def _spans(text: str, phrase: str, words: tuple[str | source_lengths.Length, ...]) -> Iterator[tuple[int, int, int]]:
     """Фраза имеет приоритет. Для нескольких ключей ищем ближайшее окно со всеми ключами."""
-    exact = list(_matches(text, phrase))
+    measures = {i: list(term.spans(text)) for i, term in enumerate(words) if not isinstance(term, str)}
+    if any(not hits for hits in measures.values()):
+        return
+    exact = [(a, b) for a, b in _matches(text, phrase)
+             if all(any(a <= x and y <= b for x, y in hits) for hits in measures.values())]
     if exact:
         for a, b in exact:
             yield 0, a, b
     elif words:
         occurrences = []
-        for word in words:
-            hits = list(_matches(text, word))
+        for i, word in enumerate(words):
+            hits = measures[i] if i in measures else list(_matches(text, word))
             if not hits:
                 return
-            occurrences.extend((a, b, word) for a, b in hits)
+            occurrences.extend((a, b, i) for a, b in hits)
         recent = {}
         for a, b, word in sorted(occurrences):
             recent[word] = a, b
             if len(recent) == len(words):
                 left = min(x for x, _ in recent.values())
                 right = max(y for _, y in recent.values())
-                if right - left <= 450:
+                if right - left <= 450 and (not measures or _same_entry(
+                        text, phrase, words, recent, measures, left, right)):
                     yield 1, left, right
                 del recent[min(recent, key=recent.get)]
 
@@ -97,6 +149,32 @@ def _window(text: str, a: int, b: int) -> str:
     return text[start:end].strip()
 
 
+def _finish_length_rows(part, quote, full):
+    # При свёртке строк количество и номер следующей позиции могут выглядеть
+    # как одно число. Допускаем лишь расширение цитаты целыми соседними строками.
+    start = part.find(quote)
+    if start < 0 or part.find(quote, start + 1) >= 0:
+        return quote
+    while True:
+        normalized = corpus._plain(quote)
+        offset = full.find(normalized)
+        end = start + len(quote)
+        if offset < 0 or full.count(normalized) != 1:
+            return quote
+        if corpus._numeric_break(full, offset) and start > 0 and part[start-1] == "\n":
+            line = part[:start-1].rsplit("\n", 1)[-1]
+            candidate = line + "\n" + quote
+        elif corpus._numeric_break(full, offset + len(normalized)) and part.startswith("\n", end):
+            line = part[end+1:].split("\n", 1)[0]
+            candidate = quote + "\n" + line
+        else:
+            return quote
+        if "|" not in line or len(candidate) > 500:
+            return quote
+        quote = candidate
+        start = part.index(quote)
+
+
 def _broken_edge(text: str, quote: str, pl: dict, neighbors: dict) -> bool:
     """Перекрытие соседних кусков иногда доказывает обрыв слова именно на краю чанка."""
     i = pl.get("chunk_index")
@@ -119,8 +197,13 @@ def _broken_edge(text: str, quote: str, pl: dict, neighbors: dict) -> bool:
     return False
 
 
-def _search(rows, phrase: str, words: tuple[str, ...], pair=None, *, signed_context=False):
+def _search(rows, phrase: str, words: tuple[str, ...], pair=None, *, signed_context=False, length=None):
     tokens = phrase.split()
+    mixed = False
+    if words and not (signed_context or pair or length):
+        words, mixed = _free_terms(phrase, words)
+        if mixed:
+            tokens = " ".join(w if isinstance(w, str) else w.prefix for w in words).split()
     neighbors = {pl["chunk_index"]: (text, pl.get("loc")) for _, text, pl in rows
                  if type(pl.get("chunk_index")) is int and isinstance(text, str)}
     for cid, text, pl in rows:
@@ -129,6 +212,9 @@ def _search(rows, phrase: str, words: tuple[str, ...], pair=None, *, signed_cont
         folded = text.lower()
         if pair:
             if "/" not in text or pair.prefix not in text:
+                continue
+        elif length:
+            if length.prefix not in text:
                 continue
         elif not all(token in folded for token in tokens):
             continue
@@ -142,12 +228,21 @@ def _search(rows, phrase: str, words: tuple[str, ...], pair=None, *, signed_cont
                               for mode, a, b in source_signs.spans(part, phrase))
             elif pair:
                 candidates = pair.matches(part)
+            elif length:
+                spans = list(length.spans(part))
+                candidates = [(0, a, b, None) for a, b in spans]
+                if not length.explicit:
+                    # Для числа без единицы оставляем также прежние буквальные совпадения.
+                    candidates.extend((mode, a, b, None) for mode, a, b in _spans(part.lower(), phrase, words)
+                                      if not any(x <= a and b <= y for x, y in spans))
             else:
                 candidates = ((mode, a, b, None) for mode, a, b in _spans(part.lower(), phrase, words))
             for mode, a, b, row in candidates:
                 if mode and not pair and source_emissions.crosses_rows(phrase, part, a, b):
                     continue
                 quote = row or _window(part, a, b)
+                if (length or mixed) and "|" in part[a:b] and quote:
+                    quote = _finish_length_rows(part, quote, full)
                 if (not quote or len(quote) > 1000 or quote.startswith("…") or quote.endswith("…")
                         or full.count(corpus._plain(quote)) != 1 or _broken_edge(text, quote, pl, neighbors)):
                     continue
@@ -191,6 +286,7 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
     """
     phrase, words = _query(query)
     pair = None if signed_context else source_quantities.parse(query)
+    length = None if signed_context or pair else source_lengths.parse(query)
     _, files, groups, inactive, _ = context
     if isinstance(target_files, str):
         target_files = [target_files]
@@ -221,7 +317,7 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
                 if _broken_edge(text, quote, pl, by_position):
                     continue
                 ranked.append((score, name, cid, quote, pl))
-        for score, cid, quote, pl in _search(rows, phrase, words, pair, signed_context=signed_context):
+        for score, cid, quote, pl in _search(rows, phrase, words, pair, signed_context=signed_context, length=length):
             ranked.append((score, name, cid, quote, pl))
     verified = {}
     seen = {}

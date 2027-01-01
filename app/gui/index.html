@@ -4543,7 +4543,7 @@ function lookupPanel() {
       <button type="button" class="sec" onclick="lookupSources('target')">Показать в исправляемом томе</button>
       <button type="button" class="sec" onclick="lookupSources('letters')">Найти письма из ответа</button>
     </div>
-    <div class="msg">Для длины и массы в ведомости введите оба значения через косую черту. Допустимы точка и запятая, если рядом указаны единицы. В кавычках — только точное написание.</div>
+    <div class="msg">Для длины укажите м или км. Например, запрос <b>3,5 м</b> найдёт и <b>3.5м</b>. Для длины и массы в ведомости введите оба значения через косую черту. В кавычках — только точное написание.</div>
     <div class="msg" id="signedOffer" hidden>
       <button type="button" class="sec" onclick="lookupSources('target',false,'',null,true)">Показать число после знака в томе</button>
       Только просмотр. Ищет написание после знака с пробелом, например «− 35» или «итого — 35».
@@ -4681,6 +4681,7 @@ async function lookupSources(mode,originalOrder=false,selectedFile="",previous=n
         ${s.pk_note?`<div class="${["conflict","other"].includes(s.pk_status)?"warn":"pkInfo"}">${esc(s.pk_note)}</div>`:""}
         ${s.warning?`<div class="warn">${esc(s.warning)}</div>`:""}
         ${s.quantity_note?`<div class="msg">${esc(s.quantity_note)}</div>`:""}
+        ${s.length_note?`<div class="warn">${esc(s.length_note)}</div>`:""}
         ${s.emission_note?`<div class="msg">${esc(s.emission_note)}</div>`:""}
         ${s.signed_parts?`<div class="warn">${esc(signedNotice(s.signed_parts))}</div>`:""}
         <p class="reviewText">${lookupExcerpt(s,s.signed_parts)}</p>
@@ -6694,6 +6695,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     <div class="reviewContent" id="sourceNormal">
       <article id="sourceEvidence"><b>${esc(source.file)}</b><h3>${found?"Найдено в проекте":"В карточке"} · ${esc(source.loc||"Место не указано")}</h3>
         ${lookup?.pk_note?`<div class="${["conflict","other"].includes(lookup.pk_status)?"warn":"msg"}">${esc(lookup.pk_note)}</div>`:""}
+        ${lookup?.length_note?`<div class="warn">${esc(lookup.length_note)}</div>`:""}
         ${lookup?.emission_note?`<div class="msg">${esc(lookup.emission_note)}</div>`:""}
         ${lookup?.signed_parts?`<div class="warn">${esc(signedNotice(lookup.signed_parts))}</div>`:""}
         <p class="reviewText">${lookupExcerpt(source,lookup?.signed_parts)}</p>

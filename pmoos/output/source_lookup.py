@@ -160,6 +160,9 @@ def search(answer: dict, body: dict) -> dict:
             from .source_quantities import notice
             if hint := notice(query, source["snippet"]):
                 result[-1]["quantity_note"] = hint
+            from . import source_length_note
+            if hint := source_length_note.note(groups[source["file"]], source, query):
+                result[-1]["length_note"] = hint
             from .source_emissions import note
             if hint := note(groups[source["file"]], source, answer, query):
                 result[-1]["emission_note"] = hint
