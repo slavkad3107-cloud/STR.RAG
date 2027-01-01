@@ -140,15 +140,42 @@ def data_reason(answer: dict) -> str:
     return ""
 
 
+_PRELIMINARY = re.compile(
+    r"(?:^|[.!?;]\s+)предварительная сверка шума при (?:совместной|одновременной) работе техники"
+    r"(?=\s*(?:\(табл[^()]{1,300}\)\s*)?(?:$|[.:;]))")
+_OPEN_CHECK = re.compile(
+    r"\bнужно сверить значения по строкам,\s*состав и продолжительность совместной работы машин\b"
+    r"|\bсоответствие значений машинам нужно проверить по индивидуальным расчетам\b"
+    r"|\bтребуется проверить нумерацию таблиц\b")
+
+
+def _noise_draft(text: str) -> bool:
+    # Смотрим действующий ответ. Цитата прежней формулировки и само
+    # наличие расчёта не мешают записать окончательный результат проверки.
+    plain = re.sub(r'«[^»]*»|„[^“]*“|“[^”]*”|"[^"]*"', " ", _fold(text))
+    if not plain.strip(" .!?"):
+        plain = _fold(text).strip('«»„“”" .!?')
+    return bool(_PRELIMINARY.search(plain) or (_OPEN_CHECK.search(plain) and
+                ("энергетическая сумма по пронумерованным строкам" in plain or
+                 "исходным расчетом шума" in plain)))
+
+
 def response_reason(answer: dict) -> str:
     """Возвращает задачу для автора ответа, без изменения текста и статуса."""
     from ..answer_fields import unanswered
     from ..pipeline.volume_assignment import mismatch
     if issue := mismatch(answer):
         return issue
+    from .answer_topic import noise_conflicts
+    if conflicts := noise_conflicts(answer):
+        labels = ", ".join("«" + h["label"] + "»" for h in conflicts)
+        return f"сверить с ответом по шуму поля {labels}. В них остался расчёт по другой теме"
     reason = data_reason(answer)
     if reason:
         return reason
+    if _noise_draft(_draft_text(answer)):
+        return ("завершить сверку шума. Замените предварительное пояснение результатом "
+                "проверки техники и таблиц со ссылкой на основание")
     if unanswered(answer):
         if answer.get("sources") or answer.get("retrieved_sources"):
             return "сверить найденные фрагменты с оригиналом и подготовить ответ"

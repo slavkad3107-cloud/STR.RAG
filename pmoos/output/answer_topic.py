@@ -16,6 +16,9 @@ _EMISSION = re.compile(
     r"\b(?:(?:(?:пере)?расч[её]т\w*|пересч[её]т\w*|(?:пере)?счит\w*|рассчит\w*|"
     r"объ[её]м\w*|масс\w*|количеств\w*|уточн\w*|определ\w*)\s+(?:\w+\s+){0,3})?"
     r"выброс\w*(?:\s+загрязняющих\s+веществ)?\b", re.I)
+_AIR_ITEM = re.compile(
+    r"(?:(?:исходные\s+)?(?:данные|сведения)\s+(?:по|о|об)\s+)?"
+    r"выброс\w*(?:\s+загрязняющих\s+веществ)?[.! ]*", re.I)
 _AIR_CALC = re.compile(
     r"\b(?:перерасч[её]т|пересч[её]т|расч[её]т|рассчит|пересчит|рассч[её]т|определ|уточн|объ[её]м|масс|количеств)\w*"
     r"(?:\s+(?!шум|акуст|звук)\w+){0,3}\s+выброс\w*(?:\s+загрязняющих\s+веществ)?\b|"
@@ -37,6 +40,7 @@ _REFERENCE = re.compile(
 _QUOTED = re.compile(r'«[^»]*»|„[^“]*“|“[^”]*”|"[^"]*"')
 _CLAUSE = re.compile(r"(?<!\d)[.!?](?=\s|$)|[;,\n]|\s+(?:но|однако|а\s+также)\s+|\s+(?=без\s+измен)", re.I)
 _LABELS = {"answer": "Ответ", "missing_data": "Не хватает данных", "calc_task": "Задание расчётчику",
+           "correction": "Описание правки",
            "edit_shall": "Стало", "edit_was": "Было"}
 
 
@@ -52,7 +56,7 @@ def _phrase(text, pattern, *, request=False):
     return ""
 
 
-def _fields(a):
+def _fields(a, *, review_noise=False):
     text = answer_value(a)
     if re.match(r"правка не завершена\b", text, re.I):
         text = re.split(r"черновик ответа\s*:", text, maxsplit=1, flags=re.I)[-1]
@@ -60,6 +64,8 @@ def _fields(a):
     yield "missing_data", "", request_text(a.get("missing_data"))
     from ..pipeline.calc_text import display
     yield "calc_task", "", display(a.get("calc_task") or "")
+    if review_noise:
+        yield "correction", "", str(a.get("correction") or "")
     if a.get("no_change"):
         return
     from .answer_changes import _edits
@@ -82,6 +88,22 @@ def _joint(a, remark):
         return False
     # Формат адреса ещё не устанавливает тему. Нужны заголовки действующей книги.
     return bool(noise_request._address(remark, f"Том {token}.pdf"))
+
+
+def _noise_response(a):
+    """Явная сверка шума в ответе на вопрос о совместной работе техники."""
+    remark = a.get("remark")
+    if not isinstance(remark, str) or not noise_request._JOINT.search(remark) or _AIR.search(remark):
+        return False
+    text = _QUOTED.sub(" ", answer_value(a))
+    return bool(_NOISE.search(text) and (_NOISE.search(remark) or _joint(a, remark)))
+
+
+def noise_conflicts(a):
+    if not _noise_response(a):
+        return []
+    return [h for h in findings(a) if h["kind"] == "noise" and h["required"]
+            and h["field"] in ("missing_data", "correction", "calc_task", "edit_shall")]
 
 
 def findings(a, project=None):
@@ -115,19 +137,26 @@ def findings(a, project=None):
             rules.append(("wash", _LENGTH, "Проверьте, как длина дороги связана с количеством осадка от мойки колёс.", False))
     if not rules:
         return []
+    review_noise = _noise_response(a)
     hits, seen = [], set()
-    for field, volume, text in _fields(a):
+    for field, volume, text in _fields(a, review_noise=review_noise):
         if not text:
             continue
         for kind, pattern, message, required in rules:
+            if field == "correction" and kind != "noise":
+                continue
             key = field, volume, kind
             if key in seen or (field == "edit_was" and kind != "air"):
                 continue
             active = _phrase(text, _AIR_CALC, request=field == "missing_data") if kind == "noise" else ""
+            if review_noise and kind == "noise" and field != "answer" and _AIR_ITEM.fullmatch(text.strip()):
+                active = active or _phrase(text, _EMISSION)
             if not (quote := active or _phrase(text, pattern)):
                 continue
             seen.add(key)
             action = field not in ("edit_was", "calc_task") and (kind != "noise" or bool(active))
+            if review_noise and kind == "noise" and field != "answer" and active:
+                action = required = True
             hits.append(dict(field=field, volume=volume, kind=kind, quote=quote, action=action,
                              label=_LABELS[field] + (" · том " + volume if volume else ""),
                              message=message, required=required and action))

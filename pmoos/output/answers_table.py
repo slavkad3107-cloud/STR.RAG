@@ -1864,6 +1864,27 @@ def _number_mark(a: dict) -> str:
 
 def _answer_body(a: dict) -> str:
     """Колонка «ОТВЕТ»: текст ответа, описание правки, ГДЕ/БЫЛО/СТАЛО/ПРИЛОЖИТЬ — с пометками (Т8)."""
+    from .answer_topic import noise_conflicts
+    conflicts = noise_conflicts(a)
+    if not conflicts:
+        return _answer_column(a)
+    # Меняем только представление спорных предложений в колонке ответа.
+    # Исходный текст, цитаты «Было» и сведения о фактической выдаче остаются.
+    view = dict(a)
+    for hit in conflicts:
+        field, token = hit["field"], hit["volume"]
+        if token:
+            edits = dict(view["volume_edits"])
+            edits[token] = dict(edits[token], edit_shall="[Сверьте предложение в карточке]")
+            view["volume_edits"] = edits
+        else:
+            view[field] = ""
+    labels = ", ".join("«" + h["label"] + "»" for h in conflicts)
+    return ("Ответ не готов к выдаче. Проверьте в карточке поля " + labels
+            + ". Значения скрыты в этой колонке из-за расхождения с темой ответа.\n\n" + _answer_column(view))
+
+
+def _answer_column(a: dict) -> str:
     issue = _issue(a)
     if issue is not None:
         return _issue_body(a, issue)

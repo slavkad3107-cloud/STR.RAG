@@ -183,13 +183,16 @@ def guard(body, answer, name, sha):
             text = _draft(address, pk, remark, int(body["page"]), report, hints)
             if not text:
                 return report
+            from .noise_reply import propose
+            reply = propose(address, pk, remark, int(body["page"]), report, hints, raw)
             source_complex.check(root, initial, originals)
             if _busy(project) or books != source_books._snapshot(body, answer)[0]:
                 return report
             others = _outside_request(address[-1], report, hints)
             key = [book["book"], int(body["page"]), report["tables"], text, others]
             ticket = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
-            return dict(report, noise_request=text, noise_ticket=ticket, noise_outside=others)
+            return dict(report, noise_request=text, noise_ticket=ticket, noise_outside=others,
+                        **({"noise_reply": reply} if reply else {}))
         except Exception:
             # При неподтверждённом адресе сохраняем обычный отчёт и ручную сверку.
             return report

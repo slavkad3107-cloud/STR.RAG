@@ -2656,6 +2656,61 @@ function showRequestHistory(a){
   load();
 }
 
+// Сначала дождаться подтверждения прежнего ручного ввода. После переноса
+// новая аварийная копия должна получить другой ключ.
+async function protectReplyInput(editor){
+  const s=editor.session;
+  if(!s||s.closed||s!==window._inputSession||!window._ansBase)return false;
+  if(editor.previous===window._ansBase.answer)return true;
+  captureInput(s,true);
+  const version=s.v;
+  await s.tail;
+  return !!(s.key&&s.etag&&!s.unconfirmed&&!s.closed&&s.savedVersion===version&&s.v===version);
+}
+function useReviewedReply(a,editor,text,button,status){
+  const s=editor.session,input=editor.answer;
+  const manual=editor.previous!==window._ansBase.answer;
+  if(manual){
+    s.key="";
+    s.etag="";
+    s.savedVersion=0;
+  }
+  input.value=text;
+  input.dispatchEvent(new Event("input",{bubbles:true}));
+  const note=manual?" Прежний ручной ввод сохранён отдельно в незавершённых записях.":"";
+  status.textContent="Черновик перенесён в поле ответа. Вернитесь в карточку, проверьте текст и сохраните правку."+note;
+  const box=$("replyRestore");
+  const direct=$("replyRestoreButton");
+  const revision=a.revision;
+  const unchanged=()=>window._inputSession===s&&!s.closed&&s.a===a&&s.project===P&&
+    editor.epoch===window._ansEpoch&&revision===a.revision&&input===$("edAnswer")&&input.value===text;
+  const stop=()=>{
+    button.hidden=true;
+    if(box&&direct?.onclick===undo){box.hidden=true;direct.onclick=null;}
+    input.removeEventListener("input",stop);
+  };
+  function undo(){
+    if(!unchanged()){stop();return;}
+    if(window._answerPosting||a._uncertain||input.disabled||input.readOnly||!answerCurrent(a)){
+      toast("Возврат недоступен. Проверьте состояние записи карточки.",true);
+      return;
+    }
+    stop();
+    input.value=editor.previous;
+    input.dispatchEvent(new Event("input",{bubbles:true}));
+    status.textContent="Возвращён прежний текст. Остальные поля не изменились.";
+    if(!status.isConnected)input.focus();
+  }
+  button.hidden=false;
+  button.onclick=undo;
+  if(box&&direct){
+    box.hidden=false;
+    direct.onclick=undo;
+    $("replyRestoreInfo").textContent="Перенесён черновик по расчётам шума. До правки или сохранения можно вернуть прежний текст."+note;
+  }
+  input.addEventListener("input",stop);
+}
+
 function beginInput(a,revision=a.revision) {
   const meta=window._inputMeta;
   window._inputSession=null;
@@ -6803,6 +6858,61 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       };
     });
   }
+  function bindNoiseReply(data,request,valid,editor){
+    const text=data.noise_reply,input=editor.answer;
+    if(!input||typeof text!=="string"||!text.trim()||!/^[a-f0-9]{64}$/.test(data.noise_ticket))return;
+    const box=document.createElement("details");
+    box.className="nextAction noiseDraft";
+    box.innerHTML='<summary id="noiseReplySummary"><b>Сверить черновик ответа по всем таблицам замечания</b></summary>'+
+      '<label>Предварительный ответ по PDF<textarea id="noiseReply" rows="8" readonly></textarea></label>'+
+      '<p class="msg">Сравните со своим ответом. Ссылки нужно подтвердить отдельно. Короткий запрос расчётчику ниже относится только к перечисленным в нём таблицам.</p>'+
+      '<button type="button" class="act" id="noiseUseReply">Перенести в ответ…</button>'+
+      '<button type="button" class="sec" id="noiseUndoReply" hidden>Вернуть мой текст</button>'+
+      '<p id="noiseReplyStatus" role="status"></p>';
+    ownIds(box);
+    report.prepend(box);
+    const preview=el("noiseReply"),button=el("noiseUseReply"),status=el("noiseReplyStatus");
+    preview.value=text;
+    const stale="Черновик не перенесён. Сверьте карточку, введённый текст и редакцию PDF заново.";
+    const ready=()=>valid()&&!panel.hidden&&!pair.open()&&!saving&&!window._answerPosting&&!a._uncertain&&
+      editor.epoch===window._ansEpoch&&editor.session===window._inputSession&&answerCurrent(a)&&
+      file===editor.file&&Number(pages.value)===request.page&&shown.page===request.page&&
+      input===$("edAnswer")&&!input.disabled&&!input.readOnly&&input.value===editor.previous&&preview.value===text;
+    if(!editor.session||editor.session.closed||editor.session.a!==a||!window._ansBase){
+      button.disabled=true;
+      status.textContent="Недоступно восстановление ввода. Откройте карточку заново.";
+      return;
+    }
+    if(["accepted","edited","rejected"].includes(a.status)||editor.previous===text){
+      button.disabled=true;
+      status.textContent=editor.previous===text?"В поле ответа уже этот текст.":"По ответу уже принято решение. Доступен только просмотр.";
+      return;
+    }
+    button.onclick=async()=>{
+      if(button.disabled)return;
+      if(!ready()){status.textContent=stale;return;}
+      if(!confirm("Заменить только текст в поле «Ответ на замечание»? Сохранение и согласование отдельные.\n\nСейчас\n"+
+          (editor.previous||"(пусто)")+"\n\nПредлагается\n"+text))return;
+      button.disabled=true;
+      try{
+        status.textContent="Проверяю сохранность прежнего ввода…";
+        if(!await protectReplyInput(editor)){
+          status.textContent="Не подтверждена копия ввода. Текст ответа не заменён. Сохраните свой текст и повторите сверку.";
+          button.disabled=!ready();
+          return;
+        }
+        if(!ready()){status.textContent=stale;return;}
+        const version=editor.session.v;
+        status.textContent="Повторно сверяю карточку, редакцию PDF и все таблицы замечания…";
+        const check=await apiRaw("source_page",request,file||new Blob([]));
+        if(!ready()||editor.session.v!==version||editor.session.closed||check.missing||check.page!==data.page||check.pages!==data.pages||check.sha256!==data.sha256||
+           check.file!==data.file||check.noise_ticket!==data.noise_ticket||check.noise_reply!==text){
+          status.textContent=stale;return;
+        }
+        useReviewedReply(a,editor,text,el("noiseUndoReply"),status);
+      }catch(e){if(valid())status.textContent=stale+" "+e.message;}
+    };
+  }
   function bindRequest(data,request,valid,editor){
     const text=data.noise_request,ticket=data.noise_ticket;
     const input=editor.input;
@@ -6852,7 +6962,8 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     dlg.scrollTop=0;el("noiseBack").focus({preventScroll:true});
     try{
       const request={...args,page:at,check:kind,shown_sha:snapshot.sha256};
-      const editor={input:$("edMiss"),before:$("edMiss")?.value,epoch:window._ansEpoch,session:window._inputSession,file};
+      const editor={input:$("edMiss"),before:$("edMiss")?.value,epoch:window._ansEpoch,session:window._inputSession,file,
+        answer:$("edAnswer"),previous:$("edAnswer")?.value};
       if(reading&&isMass)request.table=reading.table;
       const data=await apiRaw("source_page",request,file||new Blob([]));
       if(!valid())return;
@@ -6870,6 +6981,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       bindRows(data,isWaste||isMass,isMass,isTkr);
       if(kind==="noise"&&data.noise_request){
         bindRequest(data,request,valid,editor);
+        if(data.noise_reply)bindNoiseReply(data,request,valid,editor);
         bindOtherTables(data);
       }
       const ledger=el("massLedger");
@@ -7602,7 +7714,7 @@ function bindTopics(a){
   box.querySelectorAll("[data-topic-go]").forEach(b=>b.onclick=()=>{
     if(!answerCurrent(a,true))return;
     const hit=a.topic_checks[+b.dataset.topicGo],status=$("topicStatus");
-    const id={answer:"edAnswer",missing_data:"edMiss",edit_was:"edWas",edit_shall:"edShall",calc_task:"calcReview"};
+    const id={answer:"edAnswer",correction:"edCorrection",missing_data:"edMiss",edit_was:"edWas",edit_shall:"edShall",calc_task:"calcReview"};
     let dest=$(id[hit.field]);
     if(hit.volume){
       const row=[...$("ansDetail").querySelectorAll("[data-vetok]")].find(el=>el.dataset.vetok===hit.volume);
@@ -7724,6 +7836,10 @@ function showAns(i) {
     <h3>ОТВЕТ</h3>
     <div id="inputState" class="msg" role="status"></div>
     ${a.manual_start && !(a.answer||"").trim()?'<div class="msg">Ответ не написан. Поиск не выполнялся. Можно сохранить место или текст правки отдельно.</div>':""}
+    <div id="replyRestore" class="nextAction" hidden>
+      <span id="replyRestoreInfo"></span>
+      <button type="button" class="sec" id="replyRestoreButton">Вернуть мой текст</button>
+    </div>
     ${ta("edAnswer", a.answer, 6)}
     ${a.correction?`<details><summary>Описание правки для ведомости</summary><div class="msg">Если описание не повторяет ответ, оно войдёт в ведомость отдельной строкой. Текст для самого тома правьте ниже в поле «Стало».</div>${ta("edCorrection",a.correction,3)}</details>`:""}
     <div class="mut">ИСТОЧНИКИ · сверьте фрагмент с индексом и страницей PDF</div>
