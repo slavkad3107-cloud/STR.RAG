@@ -6932,25 +6932,40 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   function resizeFormula(){if(marked&&returnTo===duration)requestAnimationFrame(()=>revealFormula());}
   window.addEventListener("resize",resizeFormula);
   function showDurations(data,valid){
-    const values=data.durations,size=data.page_size;
+    const roots=data.durations,totals=data.totals,size=data.page_size;
     const decimal=v=>typeof v==="string"&&/^\d{1,20}(?:[.,]\d{1,12})?$/.test(v)&&v.length<=33;
     const number=v=>Number(v.replace(",","."));
+    const validRect=b=>Array.isArray(b)&&b.length===4&&b.every(Number.isFinite)&&
+      b[0]>=0&&b[1]>=0&&b[2]<=size[0]&&b[3]<=size[1]&&b[0]<b[2]&&b[1]<b[3];
+    const validSum=f=>{
+      if(!f||!validRect(f.bbox)||!Array.isArray(f.line_boxes)||![1,2].includes(f.line_boxes.length)||
+        !f.line_boxes.every(validRect)||!["=","≈"].includes(f.operator)||
+        !Array.isArray(f.prefix)||!Array.isArray(f.terms)||f.terms.length<2||f.terms.length>32||
+        ![f.printed,f.computed,f.subtotal,f.rounded,...f.terms,...f.prefix].every(decimal)||
+        !f.terms.concat(f.prefix).every(v=>number(v)>0))return false;
+      if(f.kind==="sum"){
+        if(f.factor!==""||f.prefix.length||f.line_boxes.length!==1)return false;
+      }else if(f.kind!=="weighted"||f.prefix.length!==2||!decimal(f.factor)||number(f.factor)<=0)return false;
+      if(f.repeated_plus===true)return f.line_boxes.length===2&&f.matches===null;
+      return f.repeated_plus===false&&typeof f.matches==="boolean";
+    };
     const validFormula=f=>{
-      if(!f||![f.coefficient,f.numerator,f.denominator,f.printed,f.computed,f.rounded].every(decimal))return false;
+      if(!f||f.kind||![f.coefficient,f.numerator,f.denominator,f.printed,f.computed,f.rounded].every(decimal))return false;
       const terms=[f.coefficient,f.numerator,f.denominator].map(number);
-      const rect=f.bbox,precision=(f.printed.split(/[.,]/)[1]||"").length;
+      const precision=(f.printed.split(/[.,]/)[1]||"").length;
       return terms.every(n=>n>0)&&f.places===precision&&
         (f.rounded.split(/[.,]/)[1]||"").length===precision&&
         f.matches===(number(f.rounded)===number(f.printed))&&
-        Array.isArray(rect)&&rect.length===4&&rect.every(Number.isFinite)&&
-        rect[0]>=0&&rect[1]>=0&&rect[2]<=size[0]&&rect[3]<=size[1]&&rect[0]<rect[2]&&rect[1]<rect[3];
+        validRect(f.bbox);
     };
     if(!Array.isArray(size)||size.length!==2||!size.every(v=>Number.isFinite(v)&&v>0&&v<=7200)||
-       !Array.isArray(values)||values.length>12||!values.every(validFormula))
+       !Array.isArray(roots)||roots.length>12||!roots.every(validFormula)||
+       !Array.isArray(totals)||totals.length>12||!totals.every(validSum))
       throw new Error("Не удалось сверить все значения с листом. Проверьте формулу вручную.");
+    const values=[...roots,...totals].sort((a,b)=>a.bbox[1]-b.bbox[1]);
     const box=document.createElement("section");
     box.id=key("durationResult");
-    const help='<p class="msg">Проверяются только сроки в месяцах с кубическим корнем из дроби. Сверьте коэффициент, степень и дробь с листом. Единицы исходных величин и выбор метода требуют отдельной проверки.</p>';
+    const help='<p class="msg">Проверяются кубические корни из дробей и суммы в месяцах. Сверьте знаки, числа, единицы и переносы с оригиналом. Методика и состав работ требуют отдельной проверки.</p>';
     if(!values.length){
       box.innerHTML='<b>На этом листе не удалось однозначно прочитать формулы сроков.</b>'+help+
         '<p>Проверьте расчёт вручную, особенно на сканах и продолжениях формул.</p>';
@@ -6958,6 +6973,20 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       return;
     }
     const shown=values.map((f,i)=>{
+      if(f.kind){
+        const label=f.repeated_plus?"Проверьте два плюса на стыке строк":
+          f.matches?(f.operator==="="?"Точная сумма совпала":"Совпало при округлении"):
+          f.operator==="="?"Точного равенства нет":"Уточните округление";
+        const caution=f.repeated_plus?"Если считать их одним знаком, ":"Пересчёт ";
+        const expression=f.kind==="sum"?f.terms.join(" + "):
+          f.prefix.join(" + ")+" + "+f.factor+" × ("+f.terms.join(" + ")+")";
+        return '<tr><td><button class="sec" type="button" aria-label="Показать сумму '+(i+1)+' на листе">№ '+(i+1)+'</button></td>'+
+          '<td><b class="'+(f.matches?"":"warn")+'">'+label+'</b>'+
+          '<div>В документе '+esc(f.operator)+' '+esc(f.printed)+' мес.</div>'+
+          '<div>'+caution+esc(f.computed)+' мес.'+(f.operator==="≈"?' · с округлением '+esc(f.rounded)+' мес.':'')+'</div>'+
+          (f.kind==="weighted"?'<div>В скобках '+f.terms.length+' слагаемых, сумма '+esc(f.subtotal)+' мес.</div>':'')+
+          '<div><b>'+esc(expression)+'</b></div></td></tr>';
+      }
       const caption=f.matches?"Совпало при округлении":"Уточните округление";
       return '<tr><td><button class="sec" type="button" aria-label="Показать формулу '+(i+1)+' на листе">№ '+(i+1)+'</button></td>'+
         '<td><b>'+esc(f.coefficient)+' × ∛('+esc(f.numerator)+' / '+esc(f.denominator)+')</b>'+
@@ -6965,7 +6994,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
         '<div>Пересчёт '+esc(f.computed)+' мес. · до указанного разряда '+esc(f.rounded)+' мес.</div>'+
         '<b class="'+(f.matches?'':'warn')+'">'+caption+'</b></td></tr>';
     });
-    const count=values.length===12?"Показаны первые 12 формул. Остальные проверьте вручную.":"Распознано формул "+values.length;
+    const count=roots.length===12||totals.length===12?"Достигнут предел проверки. Сверьте оставшиеся записи вручную.":"Распознано формул "+values.length;
     box.innerHTML='<b>Страница PDF '+data.page+' · '+count+'</b>'+
       '<p class="msg">Нажмите номер, чтобы увидеть формулу на листе. Сравнение по напечатанным значениям, ровно половина округляется вверх. В проекте может применяться другой шаг.</p>'+
       '<div class="durationScroll"><table class="durationRows"><tbody>'+shown.join('')+'</tbody></table></div>'+help;
@@ -6977,8 +7006,10 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
         highlight({button,page:data.page,size,boxes:[values[i].bbox],columns:1,alignStart:true});
         if(!marked)return;
         const f=values[i];
-        message.textContent="№ "+(i+1)+" · PDF "+data.page+". В документе "+f.printed+
-          " мес. Пересчёт с округлением "+f.rounded+" мес."+(f.matches?"":" Уточните шаг округления.");
+        const result=f.repeated_plus?"Если два плюса на переносе означают один знак, получается "+f.computed+" мес. Проверьте перенос.":
+          f.operator==="="?"Пересчёт "+f.computed+" мес."+(f.matches?"":" Точного равенства нет."):
+          "Пересчёт с округлением "+f.rounded+" мес."+(f.matches?"":" Уточните шаг округления.");
+        message.textContent="№ "+(i+1)+" · PDF "+data.page+". В документе "+f.printed+" мес. "+result;
         const link=document.createElement("button");
         link.type="button";link.className="sec toDuration";link.textContent="К расчёту";
         link.onclick=()=>{

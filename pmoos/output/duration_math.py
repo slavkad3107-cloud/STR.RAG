@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 import re
+from string import ascii_letters
 
 import fitz
 
@@ -13,6 +14,9 @@ from .duration_review import _NUM, _check
 
 _LINE = re.compile(rf"[ТT]=({_NUM})×√≈({_NUM})мес\.?")
 _LIMIT = 12
+_RUSSIAN = "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
+_LETTERS = ascii_letters + _RUSSIAN + _RUSSIAN.upper()
+_SYMBOLS = "0123456789.,-−+×÷=≈√*/()[]{}<>:;!?|%⁄ ±∓∙·—–^" + _LETTERS
 
 
 @dataclass(frozen=True)
@@ -122,33 +126,46 @@ def _font_key(name):
     return re.sub(r"[\s,-]", "", name.rsplit("+", 1)[-1]).casefold()
 
 
+def _spaces(traces):
+    # В PDF могут обозначить пробелом напечатанный знак, цифру или букву.
+    return [
+        _Letter(" ", glyph, fitz.Rect(box), span)
+        for span in traces
+        for c, glyph, _, box in span["chars"]
+        if 0 <= c <= 0x10FFFF and chr(c).isspace() and glyph > 0
+    ]
+
+
 def _conflicting_glyph(page, chars, cache):
     # Таблица ToUnicode может назвать напечатанную девятку восьмёркой.
     # Проверяем только явный конфликт. У степени и растянутого корня
     # в математических шрифтах бывают отдельные варианты начертания.
-    symbols = "0123456789.,-−+×÷=≈√"
     for c in chars:
-        if c.char not in symbols:
+        if c.char not in _SYMBOLS:
             continue
         key = _font_key(c.span["font"])
         if key not in cache:
-            cache[key] = []
             refs = {f[0] for f in page.get_fonts() if f[0] and _font_key(f[3]) == key}
             if len(refs) > 8:
+                # Не считать конфликт разрешённым при второй проверке того же шрифта.
+                cache[key] = None
                 return True
+            cache[key] = []
             for ref in refs:
                 raw = page.parent.extract_font(ref)[-1]
                 if not raw:
                     continue
                 font = fitz.Font(fontbuffer=raw)
-                cache[key].append({s: font.has_glyph(ord(s)) for s in symbols})
+                cache[key].append({s: font.has_glyph(ord(s)) for s in _SYMBOLS})
+        if cache[key] is None:
+            return True
         for codes in cache[key]:
             if codes[c.char] != c.glyph and c.glyph in codes.values():
                 return True
     return False
 
 
-def _read(page, eq, letters, paths, log, notes, fonts):
+def _read(page, eq, letters, paths, log, notes, fonts, spaces):
     y, size = eq.y, eq.rect.height
     if not 7 <= size <= 24:
         return None
@@ -228,7 +245,7 @@ def _read(page, eq, letters, paths, log, notes, fonts):
     if (
         len(chars) != len(baseline) + 1 + sum(map(len, values))
         or not _visible(page, area, chars, bars, log, paths, notes)
-        or _conflicting_glyph(page, chars, fonts)
+        or _conflicting_glyph(page, chars + [s for s in spaces if s.rect.intersects(area)], fonts)
     ):
         return None
     original = page.get_text(clip=area).strip()
@@ -271,9 +288,9 @@ def _inspect(page):
     if len(paths) > 4000 or len(log) > 20000:
         return []
     notes = [a.rect for a in page.annots()] + [w.rect for w in page.widgets()]
-    out, fonts = [], {}
+    out, fonts, spaces = [], {}, _spaces(traces)
     for eq in signs:
-        if row := _read(page, eq, chars, paths, log, notes, fonts):
+        if row := _read(page, eq, chars, paths, log, notes, fonts, spaces):
             out.append(row)
             if len(out) == _LIMIT:
                 break

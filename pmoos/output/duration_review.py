@@ -55,6 +55,7 @@ def analyze(raw: bytes, page: int) -> dict:
 def _review(raw: bytes, page: int) -> dict:
     import fitz
     from .duration_math import inspect_page
+    from . import duration_total
 
     with fitz.open(stream=raw, filetype="pdf") as doc:
         if not 1 <= page <= doc.page_count or doc.needs_pass:
@@ -74,6 +75,7 @@ def _review(raw: bytes, page: int) -> dict:
             pages=doc.page_count,
             page_size=[area.width, area.height],
             durations=inspect_page(current),
+            totals=duration_total.inspect_page(current),
         )
 
 
@@ -81,7 +83,7 @@ def validate(result, raw, page):
     """Пересчитываем по числам ответа. Не передаём клиенту произвольный текст из PDF."""
     if (
         not isinstance(result, dict)
-        or set(result) != {"page", "digest", "pages", "page_size", "durations"}
+        or set(result) != {"page", "digest", "pages", "page_size", "durations", "totals"}
         or result["digest"] != hashlib.sha256(raw).hexdigest()
         or type(result["page"]) is not int
         or result["page"] != page
@@ -120,7 +122,12 @@ def validate(result, raw, page):
         if not expected or any(row.get(k) != value for k, value in expected.items()):
             raise ValueError(_UNREADABLE)
         clean.append(dict(expected, bbox=box))
-    return dict(pages=result["pages"], page_size=size, durations=clean)
+    from .duration_amounts import validate_sums
+
+    totals = validate_sums(result["totals"], size)
+    if any(row["bbox"] == total["bbox"] for row in clean for total in totals):
+        raise ValueError(_UNREADABLE)
+    return dict(pages=result["pages"], page_size=size, durations=clean, totals=totals)
 
 
 if __name__ == "__main__":
