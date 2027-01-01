@@ -10,7 +10,7 @@ from decimal import DecimalException, localcontext
 import re
 
 from ..ingest.loaders import decode_garbled_text
-from .noise_sum import _format, _level, _name, _sum_db
+from .noise_sum import _format, _level, _name, _points, _sum_db
 from .noise_tables import _obscured
 
 
@@ -193,7 +193,10 @@ def _totals(table, rows):
     if not rows or any("source" not in row for row in rows):
         return result
     points = {row["source"]["point"] for row in rows}
-    if len(points) != 1:
+    summary = _points(str(table.get("caption") or "")) | _points(str(table.get("heading") or ""))
+    for row in rows:
+        summary.update(_points(row["name"]))
+    if len(points) != 1 or (summary and summary != points):
         return result
     # Считаем один условный уровень на каждую именованную машину. Два
     # разных наименования могут иметь общую таблицу исходных данных.

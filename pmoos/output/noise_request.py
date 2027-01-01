@@ -86,6 +86,26 @@ def _draft(address, pk, remark, page, report, hints):
             + detail)
 
 
+def _outside_request(wanted: set[str], report: dict, hints: dict) -> list[dict]:
+    """Адреса из замечания, не вошедшие в короткий запрос с открытого листа."""
+    remaining = wanted.difference(t["number"] for t in report["tables"])
+    if not remaining or len(remaining) > 12:
+        return []
+    result = []
+    for number in sorted(remaining, key=lambda n: (tuple(map(int, n.split("."))), n)):
+        item = {"number": number}
+        matches = [h for h in hints.get("tables", []) if h["number"] == number]
+        if len(matches) == 1:
+            hit = matches[0]
+            page, title = hit.get("page"), hit.get("title", "")
+            if (not hit.get("repeated", True) and not hit.get("partial_title")
+                    and type(page) is int and 1 <= page <= report["pages"]
+                    and _JOINT.search(title) and "шум" in title.lower()):
+                item["page"] = page
+        result.append(item)
+    return result
+
+
 def _busy(project):
     from ..index.indexer import is_running
     from ..pipeline.block1_answers import answers_running
@@ -166,9 +186,10 @@ def guard(body, answer, name, sha):
             source_complex.check(root, initial, originals)
             if _busy(project) or books != source_books._snapshot(body, answer)[0]:
                 return report
-            key = [book["book"], int(body["page"]), report["tables"], text]
+            others = _outside_request(address[-1], report, hints)
+            key = [book["book"], int(body["page"]), report["tables"], text, others]
             ticket = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
-            return dict(report, noise_request=text, noise_ticket=ticket)
+            return dict(report, noise_request=text, noise_ticket=ticket, noise_outside=others)
         except Exception:
             # При неподтверждённом адресе сохраняем обычный отчёт и ручную сверку.
             return report
