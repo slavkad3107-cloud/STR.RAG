@@ -905,6 +905,10 @@ def _answer_card(raw, context):
     return a, revision
 
 
+class _CardChanged(ValueError):
+    """Пользователь открыл предыдущую редакцию ответа или источников."""
+
+
 def _verify_card(body, data, number):
     from pmoos.pipeline.block1_answers import answer_by_number
     raw = answer_by_number(data, number)
@@ -913,7 +917,7 @@ def _verify_card(body, data, number):
     if "revision" in body:
         context = _answer_context(body["project"], data.get("answers", []))
         if body["revision"] != _answer_card(raw, context)[1]:
-            raise ValueError(f"Ответ №{number}, его источники или размещение изменились. "
+            raise _CardChanged(f"Ответ №{number}, его источники или размещение изменились. "
                              "Скопируйте несохранённый текст и откройте вкладку ответов заново.")
     return raw
 
@@ -2093,7 +2097,7 @@ def api_answer_edit(q, body):
             def guard():
                 fresh = load_answers(body["project"])
                 if fresh != data:
-                    raise ValueError("При сохранении изменились ответы. Ввод оставлен в редакторе. "
+                    raise _CardChanged("При сохранении изменились ответы. Ввод оставлен в редакторе. "
                                      "Сверьте изменения и откройте список заново.")
                 verify_editor(body["project"], fresh, body)
                 _verify_card(body, fresh, str(body["number"]))
@@ -2312,7 +2316,7 @@ def api_decide(q, body):
             versions = body.get("revisions")
             expected = versions.get(n) if isinstance(versions, dict) else body.get("revision")
             if checked and expected != revision:
-                raise ValueError(f"Ответ №{n}, источники или размещение изменились. "
+                raise _CardChanged(f"Ответ №{n}, источники или размещение изменились. "
                                  "Решения не сохранены. Обновите список и проверьте новую редакцию.")
             if body.get("user_answer") and body["user_answer"] != a.get("answer"):
                 # Совместимость с ранней формой: новый текст проходит обычную
@@ -3844,7 +3848,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": str(err)}, 400)
         except Exception as e:  # noqa: BLE001 — ошибка уходит в интерфейс
             _log_api_error(name, q, body, e)        # v0.63, D-08: и в журнал программы (раньше — только на страницу)
-            if isinstance(e, _SelectionChanged):
+            if isinstance(e, (_SelectionChanged, _CardChanged)):
                 return self._json({"error": _err_text(e)}, 409)
             if name in {"corr_return", "corr_compare"} and isinstance(e, ValueError):
                 from pmoos.output.word_preview import UnreadableText

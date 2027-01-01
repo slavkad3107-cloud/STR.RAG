@@ -134,6 +134,8 @@ def test_runtime_rolls_back_without_touching_data(tmp_path, monkeypatch, code):
     assert install_runtime.update(tmp_path) == code
     if code == 0:
         assert cfg.read_bytes() == b"new"
+        # Здесь имитируются обе установки. Запуск резервного Python проверяется отдельно.
+        monkeypatch.setattr(install_runtime, "_check_previous", lambda previous: None)
         install_runtime.rollback(tmp_path)
     assert cfg.read_bytes() == b"old"
     assert data.read_bytes() == b"test data"

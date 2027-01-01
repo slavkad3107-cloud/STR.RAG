@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
 chcp 65001 >nul
 cd /d "%~dp0"
 set "PYTHONHOME="
@@ -12,16 +12,37 @@ set "PIP_DEFAULT_TIMEOUT=120"
 if "%~1"=="--worker" goto WORKER
 echo STR.RAG - установка и проверка
 echo Перед обновлением закройте запущенную программу.
-where python >nul 2>nul
-if errorlevel 1 goto NOPY
-python -B scripts\install_runtime.py %*
+for %%F in (scripts\install_runtime.py scripts\check_install.py pmoos\paths.py pmoos\core\filelock.py) do if not exist "%%F" goto INCOMPLETE
+rem Ищем установленный Python в PATH. Пропускаем пустые псевдонимы Microsoft Store.
+for /f "delims=" %%P in ('%SystemRoot%\System32\where.exe "$PATH:python.exe" 2^>nul') do (
+    if not "%%~zP"=="0" (
+        "%%~fP" -I -B scripts\check_install.py --python >nul 2>nul
+        if errorlevel 0 if not errorlevel 1 (
+            set "STRRAG_INSTALL_PYTHON=%%~fP"
+            goto FOUND
+        )
+    )
+)
+goto NOPY
+
+:FOUND
+echo Подходящий Python: "%STRRAG_INSTALL_PYTHON%"
+"%STRRAG_INSTALL_PYTHON%" -B scripts\install_runtime.py %*
 set "RESULT=%ERRORLEVEL%"
 if not "%RESULT%"=="0" echo Установка не завершена. Проверьте сообщения выше.
 pause
 exit /b %RESULT%
 
+:INCOMPLETE
+echo Файлы установки СтройРАГ не найдены. Полностью распакуйте ZIP в новую папку.
+echo Откройте install.bat из этой папки. Прежнюю папку и данные сохраните.
+pause
+exit /b 1
+
 :NOPY
+echo Не удалось запустить совместимый Python из PATH.
 echo Установите 64-разрядный Python 3.10-3.12 с python.org и отметьте Add Python to PATH.
+echo После установки заново откройте install.bat из папки СтройРАГ.
 pause
 exit /b 1
 
@@ -34,7 +55,8 @@ set "PIP_CACHE_DIR=%PMOOS_DATA%\pip-cache"
 set "VPY=%VENV%\Scripts\python.exe"
 echo [1/5] Окружение STR.RAG в "%VENV%"
 if "%STRRAG_REUSE%"=="1" goto MODELS
-python -m venv "%VENV%"
+if not defined STRRAG_INSTALL_PYTHON set "STRRAG_INSTALL_PYTHON=python"
+"%STRRAG_INSTALL_PYTHON%" -m venv "%VENV%"
 if errorlevel 1 goto VENVFAIL
 if not exist "%VPY%" goto VENVFAIL
 "%VPY%" -c "import sys" >nul
@@ -90,7 +112,7 @@ if not exist "%PMOOS_DATA%\.env" if exist .env copy .env "%PMOOS_DATA%\.env" >nu
 if not exist "%PMOOS_DATA%\.env" copy .env.example "%PMOOS_DATA%\.env" >nul
 if not exist "%PMOOS_DATA%\.env" goto PACKAGEFAIL
 set "REQHASH="
-for /f "tokens=1" %%h in ('python -B scripts\check_install.py --hash') do set "REQHASH=%%h"
+for /f "tokens=1" %%h in ('""%VPY%" -B scripts\check_install.py --hash"') do set "REQHASH=%%h"
 if not defined REQHASH goto PACKAGEFAIL
 if defined REQHASH >"%VENV%\requirements.sha256" echo %REQHASH%
 if errorlevel 1 goto PACKAGEFAIL

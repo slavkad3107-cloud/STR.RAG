@@ -22,11 +22,14 @@ def _saved_path(root: Path, label: str) -> Path:
     return directory / f"{label}_{datetime.now():%Y%m%d_%H%M%S_%f}"
 
 
+_IMPORTS = "import yaml, docx, fitz, openpyxl, torch, qdrant_client, sentence_transformers, rank_bm25"
+
+
 def _environment_ok(venv: Path) -> bool:
     python = venv / "Scripts" / "python.exe"
     try:
         for args in (["scripts/check_install.py"], ["-m", "pip", "check"],
-                     ["-c", "import torch, qdrant_client, fitz, docx, yaml, sentence_transformers, rank_bm25, openpyxl"]):
+                     ["-c", _IMPORTS]):
             if subprocess.run([str(python), "-B", *args], cwd=ROOT, timeout=180, capture_output=True).returncode:
                 return False
         return True
@@ -83,6 +86,29 @@ def update(root: Path, *, offline: bool = False, wheels: Path | None = None, pac
                 print("Установка прервана. Прежнее окружение восстановлено.", flush=True)
 
 
+def _check_previous(previous: Path) -> None:
+    """Старый выпуск может требовать другие версии. Проверяем запуск и основные модули."""
+    scripts = previous / "Scripts"
+    check_directory(scripts)
+    python = scripts / "python.exe"
+    failure = ("Откат отменён. В предыдущем окружении не запускается Python или не загружаются "
+               "основные библиотеки. Текущее окружение сохранено. "
+               "Для восстановления откройте install.bat в папке нужного выпуска.")
+    if not python.is_file() or python.is_symlink() or (previous / "pyvenv.cfg").is_symlink():
+        raise RuntimeError(failure)
+    try:
+        # Наличие файла не гарантирует импорт подмодулей и двоичных зависимостей.
+        # Не сравниваем версии со списком нового выпуска и не загружаем модели.
+        check = f"import sys; {_IMPORTS}; sys.exit(int(sys.prefix == sys.base_prefix))"
+        env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+        probe = subprocess.run([str(python), "-I", "-B", "-c", check], env=env, cwd=ROOT,
+                               timeout=180, capture_output=True)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(failure) from exc
+    if probe.returncode:
+        raise RuntimeError(failure)
+
+
 def rollback(root: Path) -> None:
     """Возвращает только библиотеки. Данные, модели и ключи остаются на месте."""
     history = root / "_runtime_history"
@@ -93,6 +119,7 @@ def rollback(root: Path) -> None:
     current = root / "venv"
     check_directory(previous)
     check_directory(current)
+    _check_previous(previous)
     saved = None
     if current.exists():
         if not (current / "pyvenv.cfg").is_file():
