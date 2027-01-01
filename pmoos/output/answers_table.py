@@ -360,6 +360,8 @@ def _mark_unconfirmed(body: str, a: dict) -> str:
     # начало текста (не копируется), t — рабочее окно от позиции cut (места в нём — относительно cut), tail — готовые
     # куски правее окна. Окну хватает _MARK_LEFT знаков левее записи (обычная сущность, накрывающая запись с меткой,
     # — _plain_end) и _MARK_LOOK знаков правее (пометка у того же места, уже стоящая пометка длиной до 600 знаков)
+    from .normative_links import disputed_labels
+    disputed = disputed_labels(t, a)
     full, cut, tail = t, len(t), []
     t = ""
     for _s, _e, p, _k in sorted(occ, key=lambda o: o[2], reverse=True):
@@ -406,7 +408,8 @@ def _mark_unconfirmed(body: str, a: dict) -> str:
                     note = "нет в источниках; " + note
             t = _put_mark(t, p, f"[⚠ {note}]")
             continue
-        t = _put_mark(t, p, MARK_ENT[:-1] + ok + "]" if ok else MARK_ENT)   # с конца: места пометок впереди не сдвигаются
+        mark = "[⚠ проверьте применимость по источнику]" if t[_s:_e] in disputed else MARK_ENT
+        t = _put_mark(t, p, mark[:-1] + ok + "]" if ok else mark)
     return full[:cut] + t + "".join(reversed(tail))
 
 
@@ -1499,6 +1502,9 @@ def _review_flags(a: dict, *, incomplete: bool, warning: bool) -> list[str]:
         out.append("пометки не перепроверены")
     # Найденные поиском выдержки сами по себе не доказывают, что на них
     # основан ответ. Старые ручные записи без полей поиска читаем как прежде.
+    from .normative_links import field_gaps
+    if gap := field_gaps(a):
+        out.append(gap)
     if warning:
         out.append("источники ответа не подтверждены")
     if a.get("unsupported_refs"):

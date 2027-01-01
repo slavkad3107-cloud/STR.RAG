@@ -531,6 +531,7 @@ def check_values(sources, answer, correction, shall, volume_edits, target_files=
     from .source_roles import diagnose
     from .source_routes import check_routes
     from .source_designations import check_designations
+    from ..output.normative_links import qualified_issues
     from ..versioning.selection import unusable
     sources = [s for s in sources if not unusable(s)]
     snippets = []
@@ -580,6 +581,10 @@ def check_values(sources, answer, correction, shall, volume_edits, target_files=
             issues.append(f"{label}. В одной из цитат противоположное утверждение. Проверьте отрицание.")
         issues.extend(f"{label}. {reason}" for reason in check_pairs(sources, text, target_files))
         issues.extend(f"{label}. {reason}" for reason in check_designations(snippets, text, remark))
+        # У «Стало» отдельная сверка при записи с учётом исходного абзаца
+        # и ручных решений. В ответе необходима опора именно в выбранных цитатах.
+        if label in ("Ответ", "Суть правки"):
+            issues.extend(f"{label}. {reason}" for reason in qualified_issues(text, snippets))
         issues.extend(f"{label}. {reason}" for reason in check_dates(snippets, text, remark=remark))
         value_text = _DASH_VALUE.sub(": ", read_quantity(text))
         value_text, route_issues = check_routes(route_sources, value_text, remark)

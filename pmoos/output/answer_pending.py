@@ -211,4 +211,5 @@ def response_reason(answer: dict) -> str:
 def pending_reason(answer: dict, *, working=False) -> str:
     """Проверяем и окончательный текст решения, и возможность выполнить обещанное изменение."""
     from .answer_changes import issues
-    return response_reason(answer) or next(iter(issues(answer, working=working)), "")
+    from .normative_links import field_gaps
+    return response_reason(answer) or field_gaps(answer) or next(iter(issues(answer, working=working)), "")

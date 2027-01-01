@@ -10133,6 +10133,7 @@ function renderIssue(ui) {
   const history=[...data.history].sort((a,b)=>Number(b.active)-Number(a.active));
   const active=()=>issueCurrent(ui) && ui.panel===panel && !ui.screen.pending;
   const locked=ui.stale || data.blocked;
+  const noRegister=data.blocked&&!answers.length;
   const done=answers.filter(a=>a.complete).length, available=answers.filter(a=>a.eligible&&!a.complete).length;
   const missing=volumes.filter(v=>v.source==="missing").length, returned=volumes.filter(v=>v.source==="returned").length;
   const original=volumes.filter(v=>v.source==="original").length;
@@ -10147,6 +10148,8 @@ function renderIssue(ui) {
     </div>
     ${(data.notices||[]).map(s=>`<div class="msg">${esc(s)}</div>`).join("")}
     ${(data.warnings||[]).map(s=>`<div class="warn">${esc(s)}</div>`).join("")}
+    ${noRegister?'<div class="nextAction">Список замечаний для выдачи пока недоступен. Проверьте ответы и источники, устраните причину остановки и повторите проверку комплекта. <button id="issueToAnswers" type="button" class="sec">К ответам</button></div>':""}
+    <div ${noRegister?"hidden":""}>
     ${issueAssignments(answers,data.listed_rows)}
     <details ${missing?"open":""}><summary><b>Томов · ${volumes.length}</b> · Из выпуска · ${original} · Возвращённый Word · ${returned} · Отсутствуют · ${missing}</summary>
       <div class="issueVolumes">${volumes.map(issueVolume).join("")||"Тома не найдены."}</div></details>
@@ -10167,6 +10170,7 @@ function renderIssue(ui) {
     </div>
     <div class="reviewRows issueQueue"><table><thead><tr><th>№</th><th>Требование и тома</th><th>Замечание целиком</th></tr></thead>
       <tbody id="issueList"></tbody></table></div>
+    </div>
     <h3>История комплектов</h3>
     <div class="issueHistory" id="issueHistory">${history.map((h,i)=>`<div class="issueHistoryItem ${h.active&&!h.warning?"current":""}">
       <div><b>${h.warning?"Архив · ":h.active?"Текущий · ":""}${esc(h.label||h.id)}</b>
@@ -10178,12 +10182,13 @@ function renderIssue(ui) {
       ${h.active?"":`<button class="sec" data-issue-restore="${i}" ${h.available?"":"disabled"}>Сделать текущим</button>`}
     </div>`).join("")||'<div class="msg">Сохранённых комплектов пока нет.</div>'}</div>`;
   const filter=$("issueFilter"), search=$("issueNumber"), list=$("issueList");
+  if(noRegister)$("issueToAnswers").onclick=()=>{if(active())showTab(3,true);};
   filter.value=ui.mode;search.value=ui.query;
   function draw() {
     if(ui.panel!==panel || !issueCurrent(ui)) return;
     ui.mode=filter.value;ui.query=search.value;
     const rows=issueRows(answers,ui.mode,ui.query);
-    $("issueCount").textContent=`Подтверждено ${done} из ${answers.length} · открыто ${answers.length-done} · показано ${rows.length}`;
+    $("issueCount").textContent=noRegister?"":`Подтверждено ${done} из ${answers.length} · открыто ${answers.length-done} · показано ${rows.length}`;
     list.innerHTML=rows.map((a,i)=>`<tr>
       <td><button class="sec" data-issue-row="${i}">№ ${esc(a.number)}</button><div class="reason">${esc(answerStatusName(a.status))}</div></td>
       <td>${reviewShort(a.remark,155)}<div class="reason">${esc((a.parts||[]).map(p=>p.token).filter(Boolean).join(" · "))}</div>${issueChecks(a)}</td>
@@ -10335,10 +10340,10 @@ function issuePart(part,volumes) {
 }
 function issueSources(sources) {
   if(!sources.length) return '<h3>Первоисточники</h3><div class="warn">Первоисточники ответа не указаны.</div>';
-  return `<h3>Первоисточники · проверено ${sources.filter(s=>s.verified).length} из ${sources.length}</h3>
-    <div class="msg">Сверьте цитаты и место в каждом документе. Сами файлы первоисточников в ZIP не входят.</div>
+  return `<h3>Первоисточники · совпало с индексом ${sources.filter(s=>s.verified).length} из ${sources.length}</h3>
+    <div class="msg">Совпадение цитаты с индексом подтверждает её текст и место. Проверьте вывод, пункт и редакцию по документу. Файлы первоисточников в ZIP не входят.</div>
     ${sources.map(s=>`<div class="issueSource">
-      <span class="reviewState ${s.verified?"verified":"blocked"}">${s.verified?"Проверено":"Не подтверждено"}</span>
+      <span class="reviewState ${s.verified?"verified":"blocked"}">${s.verified?"Цитата совпала с индексом":"Не подтверждено"}</span>
       <b>${esc(s.file||"Не указан файл")}</b> · ${esc(s.loc||"Не указано место")}
       ${s.reason?`<div class="${s.verified?"msg":"warn"}">${esc(s.reason)}</div>`:""}
       ${!s.verified && s.hint?`<p class="reviewText"><b>Что сверить вручную</b><br>${esc(s.hint)}</p>`:""}
