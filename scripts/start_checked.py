@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -61,7 +63,98 @@ def wheel_archive(kit: Path, wheels: str) -> Path:
     return shared
 
 
-def runtime(kit: Path, app: Path, wheels: str, cache: Path, env: dict) -> Path:
+@contextmanager
+def _preparing(pointer: Path):
+    # На Windows отдельный файл для каждого комплекта исчезнет при закрытии
+    # дескриптора, даже если процесс подготовки завершился аварийно.
+    path = pointer.with_suffix(".preparing")
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_TEMPORARY", 0)
+    try:
+        handle = os.open(path, flags, 0o600)
+    except FileExistsError as exc:
+        raise RuntimeError("Уже идёт подготовка этих библиотек. Дождитесь её окончания "
+                           "и повторите запуск.") from exc
+    try:
+        yield
+    finally:
+        os.close(handle)
+        if os.name != "nt":
+            path.unlink(missing_ok=True)
+
+
+_PENDING = ".strrag-unselected"
+
+
+def _select(venv: Path, pointer: Path) -> None:
+    # Само перемещение метки фиксирует выбор. Общий указатель после этого
+    # может успеть измениться снова, а средой уже пользуется другой процесс.
+    staged = venv / _PENDING
+    if staged.read_bytes() != venv.name.encode("ascii"):
+        raise ValueError("Метка новой среды изменилась. Повторите запуск.")
+    os.replace(staged, pointer)
+
+
+def _discard_new(venv: Path, pointer: Path, created: os.stat_result) -> None:
+    """Только свой каталог незавершённой попытки. Старые окружения не перебираем."""
+    try:
+        if (not created.st_ino or not os.path.samestat(created, venv.lstat())
+                or venv.resolve(strict=True) != pointer.parent.resolve(strict=True) / venv.name):
+            print(f"Путь к новой среде изменился. Оставлена на месте: {venv}", file=sys.stderr)
+            return
+        try:
+            if pointer.read_bytes() == venv.name.encode("ascii"):
+                return  # Прерывание сразу после успешной смены указателя.
+        except FileNotFoundError:
+            pass
+        shutil.rmtree(venv)
+    except OSError as exc:
+        print(f"Не удалось убрать незавершённую среду {venv}: {exc}", file=sys.stderr)
+
+
+@contextmanager
+def _selection():
+    with ExitStack() as locks, ExitStack() as failure:
+        pending = []
+
+        def discard(venv, pointer, created):
+            if allocate.in_use:
+                print(f"Среда может использоваться программой. Оставлена на месте: {venv}", file=sys.stderr)
+                return
+            if (venv, pointer) in pending:
+                try:
+                    (venv / _PENDING).lstat()
+                except FileNotFoundError:
+                    return  # Метка уже перемещена в указатель.
+                except OSError as exc:
+                    print(f"Не удалось проверить метку среды {venv}: {exc}", file=sys.stderr)
+                    return
+            _discard_new(venv, pointer, created)
+
+        def allocate(cache, pointer):
+            # venv запоминает полный путь. После успеха переносить его нельзя.
+            locks.enter_context(_preparing(pointer))
+            venv = Path(tempfile.mkdtemp(prefix="env-", dir=cache))
+            failure.callback(discard, venv, pointer, venv.lstat())
+            (venv / _PENDING).write_text(venv.name, "ascii")
+            pending.append((venv, pointer))
+            return venv
+
+        allocate.in_use = False
+        yield allocate
+        for venv, pointer in pending:
+            _select(venv, pointer)
+        failure.pop_all()
+
+
+def _chosen(pointer: Path) -> str:
+    try:
+        name = pointer.read_text("ascii")
+    except (OSError, UnicodeError):
+        return ""
+    return name if re.fullmatch(r"env-[a-zA-Z0-9_-]+", name) else ""
+
+
+def runtime(kit: Path, app: Path, wheels: str, cache: Path, env: dict, allocate=None) -> Path:
     from scripts.check_install import release_errors
     errors = release_errors(app)
     if errors:
@@ -70,21 +163,20 @@ def runtime(kit: Path, app: Path, wheels: str, cache: Path, env: dict) -> Path:
         raise ValueError("Неверная запись о библиотеках.")
     cache.mkdir(parents=True, exist_ok=True)
     pointer = cache / f"python311-{wheels}.txt"
-    if pointer.exists():
-        try:
-            name = pointer.read_text("ascii")
-        except (OSError, UnicodeError):
-            name = ""
-        if re.fullmatch(r"env-[a-zA-Z0-9_-]+", name):
-            previous = cache / name / "Scripts/python.exe"
-            if _check(previous, app, env):
-                return previous
-    print("Готовлю библиотеки на этом компьютере без сети. При первом запуске это займёт несколько минут.",
-          flush=True)
-    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+    name = _chosen(pointer)
+    if name:
+        previous = cache / name / "Scripts/python.exe"
+        if _check(previous, app, env):
+            return previous
+    selection = _selection() if allocate is None else nullcontext(allocate)
+    with selection as new, tempfile.TemporaryDirectory(dir=cache) as tmp:
         folder = Path(tmp)
+        venv = new(cache, pointer)
+        if name != _chosen(pointer):
+            raise RuntimeError("Другой запуск уже сменил комплект библиотек. Повторите запуск.")
+        print("Готовлю библиотеки на этом компьютере без сети. При первом запуске это займёт несколько минут.",
+              flush=True)
         checked_unpack(wheel_archive(kit, wheels), wheels, folder)
-        venv = Path(tempfile.mkdtemp(prefix="env-", dir=cache))
         exe = venv / "Scripts/python.exe"
         offline = {k: v for k, v in env.items() if not k.startswith("PIP_")}
         offline.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
@@ -96,14 +188,11 @@ def runtime(kit: Path, app: Path, wheels: str, cache: Path, env: dict) -> Path:
         subprocess.run([str(exe), "-I", "-m", "pip", "check"], cwd=app, env=offline, check=True)
         if not _check(exe, app, env):
             raise RuntimeError("Новая среда не прошла проверку. Старый набор оставлен на месте.")
-        tmp_pointer = folder / "chosen.txt"
-        tmp_pointer.write_text(venv.name, "ascii")
-        os.replace(tmp_pointer, pointer)
         return exe
 
 
 def prepare(kit: Path, work: Path, expected: str, *, review: bool = False,
-            interactive: bool = False) -> tuple[Path, Path, dict]:
+            interactive: bool = False, allocate=None) -> tuple[Path, Path, dict]:
     meta = json.loads((kit / "Поставка.json").read_bytes())
     version = meta["version"]
     if version != expected or not re.fullmatch(r"\d+\.\d+\.\d+", version):
@@ -132,14 +221,18 @@ def prepare(kit: Path, work: Path, expected: str, *, review: bool = False,
     cache = Path(os.environ["LOCALAPPDATA"]) / "STRRAG" / "runtime"
     if review:
         env["STRRAG_LOCAL_ONLY"] = "1"
-    exe = runtime(kit, app, meta["wheels"], cache, env)
-    profile_check(profile, spec["profile"])
-    env.pop("STRRAG_REVIEW_PROJECT", None)
-    env.pop("STRRAG_REVIEW_MANIFEST", None)
-    if review:
-        from pmoos.core.review_profile import review_check
-        env.update(STRRAG_REVIEW_PROJECT=review_check(profile, spec),
-                   STRRAG_REVIEW_MANIFEST=spec["manifest"])
+    # Указатель библиотек общий для запусков. Отложим его смену до
+    # повторной проверки профиля и полной сверки описи при её наличии.
+    selection = _selection() if allocate is None else nullcontext(allocate)
+    with selection as new:
+        exe = runtime(kit, app, meta["wheels"], cache, env, new)
+        profile_check(profile, spec["profile"])
+        env.pop("STRRAG_REVIEW_PROJECT", None)
+        env.pop("STRRAG_REVIEW_MANIFEST", None)
+        if review:
+            from pmoos.core.review_profile import review_check
+            env.update(STRRAG_REVIEW_PROJECT=review_check(profile, spec),
+                       STRRAG_REVIEW_MANIFEST=spec["manifest"])
     return app, exe, env
 
 
@@ -165,6 +258,84 @@ def profile_check(profile: Path, expected: str) -> None:
             path.read_bytes()
 
 
+class _NoSelection(Exception):
+    """Указатель меняется только при подтверждённом запуске новой среды."""
+
+
+def _wait_for_start(proc, folder: Path, timeout=180) -> bool:
+    import time
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None:
+        try:
+            # В Windows venv может запустить сервер через процесс-посредник.
+            # Метка создаётся в новой папке конкретной попытки и указывает оба PID.
+            stamp = (folder / "ready").read_bytes()
+            if re.fullmatch(rb"[1-9][0-9]{0,9} [1-9][0-9]{0,9}", stamp):
+                if str(proc.pid).encode("ascii") in stamp.split():
+                    return proc.poll() is None
+        except FileNotFoundError:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        try:
+            proc.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            continue
+    return False
+
+
+def _launch(kit, work, args):
+    proc = None
+    candidate = None
+    try:
+        with _selection() as allocate:
+            def create(cache, pointer):
+                nonlocal candidate
+                folder = allocate(cache, pointer)
+                candidate = (folder, pointer, folder.lstat())
+                return folder
+
+            app, exe, env = prepare(kit, work, args.expected, review=args.review,
+                                    interactive=not (args.check or args.no_browser), allocate=create)
+            env.pop("STRRAG_START_CONFIRM", None)
+            print(f"Проверен {app.name}. Профиль {env['PMOOS_DATA_DIR']}", flush=True)
+            if args.check:
+                return 0
+            command = [str(exe), "-I", "-B", "-X", "utf8", "app/gui/server.py", "--port", str(args.port)]
+            if args.no_browser:
+                command.append("--no-browser")
+            if candidate is None:
+                return subprocess.call(command, cwd=app, env=env)
+
+            signal = Path(tempfile.mkdtemp(prefix="start-", dir=work))
+            env["STRRAG_START_CONFIRM"] = signal.name
+            allocate.in_use = True
+            try:
+                proc = subprocess.Popen(command, cwd=app, env=env)
+            except OSError:
+                allocate.in_use = False
+                raise
+            if not _wait_for_start(proc, signal):
+                # Сюда же попадает повторный запуск с переходом в уже открытый экземпляр.
+                allocate.in_use = proc.poll() is None
+                raise _NoSelection()
+    except (_NoSelection, OSError, ValueError) as exc:
+        if proc is None:
+            raise
+        if proc.poll() is None:
+            print("Смена библиотек не подтверждена. Если окно открылось, сохраните работу. "
+                  "После закрытия программы повторите запуск.", file=sys.stderr)
+        if not isinstance(exc, _NoSelection):
+            print(f"Не удалось подтвердить смену библиотек: {exc}", file=sys.stderr)
+        code = proc.wait()
+        # Не убирать папку, если выбор уже успел состояться, даже при следующей смене.
+        if candidate and (candidate[0] / _PENDING).is_file():
+            _discard_new(*candidate)
+        return code
+    # Не удерживаем блокировку подготовки всё время работы сервера.
+    return proc.wait()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected", required=True, help="номер версии, указанный на ярлыке")
@@ -181,15 +352,7 @@ def main():
         raise ValueError("Укажите порт в диапазоне от 1 до 65526.")
     kit = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory(prefix="STRRAG-") as work:
-        app, exe, env = prepare(kit, Path(work), args.expected, review=args.review,
-                                interactive=not (args.check or args.no_browser))
-        print(f"Проверен {app.name}. Профиль {env['PMOOS_DATA_DIR']}", flush=True)
-        if args.check:
-            return 0
-        args_server = [str(exe), "-I", "-B", "-X", "utf8", "app/gui/server.py", "--port", str(args.port)]
-        if args.no_browser:
-            args_server.append("--no-browser")
-        return subprocess.call(args_server, cwd=app, env=env)
+        return _launch(kit, Path(work), args)
 
 
 if __name__ == "__main__":

@@ -247,6 +247,63 @@ def _review_request(name, params):
         raise ValueError("В проверочной копии согласуйте каждое замечание отдельно.")
 
 
+_WAITING_FOR_WINDOW = False
+_SERVER_VERIFIED = threading.Event()
+_PAGE_RENDERED = threading.Event()
+
+
+def _start_folder():
+    """Опись первого запуска существует только рядом с временной распаковкой комплекта."""
+    import os
+    name = os.environ.get("STRRAG_START_CONFIRM", "")
+    if not re.fullmatch(r"start-[a-zA-Z0-9_-]{6,64}", name):
+        return None
+    folder = APP_ROOT.parent / name
+    if not folder.is_dir() or folder.resolve() != folder:
+        return None
+    return folder
+
+
+def _confirm_start():
+    """Установщик ждёт свой процесс. В режиме с окном нужна и отрисовка первой вкладки."""
+    import os
+    if not _SERVER_VERIFIED.is_set() or (_WAITING_FOR_WINDOW and not _PAGE_RENDERED.is_set()):
+        return
+    folder = _start_folder()
+    if folder is not None:
+        try:
+            with (folder / "ready").open("x", encoding="ascii") as f:
+                f.write(f"{os.getpid()} {os.getppid()}")
+        except FileExistsError:
+            pass
+        except OSError:
+            _log("Не удалось подтвердить запуск для комплекта. Проверьте временную папку.")
+
+
+def api_window_ready(q, body):
+    from pmoos import VERSION
+    if (not _WAITING_FOR_WINDOW or not isinstance(body, dict)
+            or body.get("version") != VERSION or body.get("profile_id") != _profile_id()
+            or body.get("review_project") != _review_project()):
+        raise ValueError("Откройте окно текущего запуска СтройРАГ.")
+    _PAGE_RENDERED.set()
+    _confirm_start()
+    return {"ok": True}
+
+
+def _verify_start(port, attempts=40):
+    """Проверяем ответ своего порта, а не только возможность соединения."""
+    import time
+    for _ in range(attempts):
+        if not _instance_problem(port):
+            _SERVER_VERIFIED.set()
+            _confirm_start()
+            return True
+        time.sleep(0.4)
+    _log(f"Не удалось подтвердить запуск на порту {port}. Проверьте журнал запуска.")
+    return False
+
+
 def api_meta(q, body):
     from pmoos import VERSION
     from pmoos.projects import list_projects
@@ -255,6 +312,7 @@ def api_meta(q, body):
     return {
         "version": VERSION,
         "profile_id": _profile_id(),
+        "launch_pending": _WAITING_FOR_WINDOW and not _PAGE_RENDERED.is_set(),
         "review_project": _review_project(),
         "projects": [_review_project()] if _review_project() else list_projects(),
         "mode": _ai_mode(cfg), "ready": _readiness(),
@@ -3523,6 +3581,7 @@ _BAD_RX = re.compile(r'[<>:"|?*]')
 # роутинг: имя → (обработчик, «сырое тело»)
 ROUTES_JSON = {
     "meta": api_meta, "project_new": api_project_new, "info": api_info,
+    "window_ready": api_window_ready,
     "org": api_org, "target": api_target, "ai_task": api_ai_task,
     "fetch_url": api_fetch_url, "copy_folder": api_copy_folder,
     "index": api_index, "index_state": api_index_state, "index_inspect": api_index_inspect,
@@ -3788,6 +3847,9 @@ class Handler(BaseHTTPRequestHandler):
             origin = self.headers.get("Origin")
             if origin and origin != "http://" + self.headers.get("Host", ""):
                 return self._json({"error": "Откройте программу в её собственном окне."}, 403)
+        if name == "window_ready" and (method != "POST"
+                or self.headers.get("X-STRRAG-Session") != _TRANSFER.instance):
+            return self._json({"error": "Подтвердите запуск из текущего окна."}, 403)
         if name == "ai_select" and method != "POST":
             return self._json({"error": "Настройки меняются только из формы."}, 405)
         if name == "uprza_page" and method != "POST":
@@ -3891,7 +3953,7 @@ class Handler(BaseHTTPRequestHandler):
                 from pmoos.output.word_preview import UnreadableText
                 if isinstance(e, UnreadableText):
                     return self._json({"error": _err_text(e)}, 422)
-            if name in {"reg_choose", "reg_set", "scan"} and isinstance(e, ValueError):
+            if name in {"reg_choose", "reg_set", "scan", "window_ready"} and isinstance(e, ValueError):
                 return self._json({"error": _err_text(e)}, 409)
             if name == "remarks_review":
                 from pmoos.pipeline.remark_review import ReviewChanged
@@ -4442,7 +4504,7 @@ def main(open_browser: bool = True):
         PORT = port
         break
     else:
-        _log("нет свободного порта 8747-8756")
+        _log(f"нет свободного порта {PORT}-{PORT + 9}")
         _START_MSG = (f"СТРОЙ.RAG не запустился: порты {PORT}–{PORT + 9} заняты другими программами.\n\n"
                       "Закройте лишние программы (или перезагрузите компьютер) и запустите "
                       "СТРОЙРАГ.bat снова.", 0x10)
@@ -4473,18 +4535,21 @@ def _run_application(open_browser):
             startup_background()
     threading.Thread(target=prepare, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    global _WAITING_FOR_WINDOW
+    _PAGE_RENDERED.clear()
+    _SERVER_VERIFIED.clear()
+    checked = _start_folder() is not None
+    _WAITING_FOR_WINDOW = checked and open_browser
+    if checked and not open_browser:
+        threading.Thread(target=_verify_start, args=(PORT,), daemon=True).start()
     if open_browser:
         # открываем браузер ТОЛЬКО когда сервер реально отвечает (не по таймеру:
         # на медленной машине 0.6 с не хватало и открывалась пустая страница)
         def _open_when_ready():
-            import urllib.request
-            for _ in range(40):
-                try:
-                    with _no_proxy_opener().open(f"http://{HOST}:{PORT}/api/meta",   # D-10
-                                                 timeout=1):
-                        break
-                except Exception:  # noqa: BLE001
-                    time.sleep(0.4)
+            if not _verify_start(PORT):
+                _start_box(f"СтройРАГ не подтвердил готовность на порту {PORT}. "
+                           f"Проверьте журнал запуска.\n{_log_file()}")
+                return
             url = f"http://{HOST}:{PORT}/"
             opened = False
             # 1) os.startfile — тот же механизм, что `start URL`, надёжнее
@@ -4615,3 +4680,4 @@ if __name__ == "__main__":
         raise
     if _START_MSG:
         _start_box(*_START_MSG)
+        raise SystemExit(1)

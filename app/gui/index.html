@@ -1021,6 +1021,50 @@ function readyLine() {
     [r.office||r.word,r.office?"LibreOffice найден":"Microsoft Word найден","Для старых DOC и XLS нужен конвертер"]].map(([ok,a,b])=>
     '<span class="'+(ok?"ok":"")+'">'+(ok?a:b)+'</span>').join("")+'</div>';
 }
+function launchInfoLoaded(info) {
+  return info && typeof info.header_revision==="string" && /^[0-9a-f]{64}$/.test(info.header_revision)
+    && typeof info.organization==="string" && typeof info.object_type==="string"
+    && Array.isArray(info.uploads) && Array.isArray(info.remarks);
+}
+
+function confirmFirstWindow(i) {
+  if (!META.launch_pending || window._launchConfirmed || (i!==0 && i!==3)) return;
+  const project=P, state=window._tabChoice;
+  const current=()=>META.launch_pending && !window._launchConfirmed && project===P
+    && state===window._tabChoice && $("tab"+i)?.classList.contains("on");
+  const check=async(attempt=0)=>{
+    if (!current()) return;
+    if (window._launchSending) {
+      // Пользователь успел вернуться во вкладку до ответа на предыдущий запрос.
+      window._launchQueued=()=>check(attempt);
+      return;
+    }
+    if (P && (!launchInfoLoaded(window._info) || window._infoProject!==P)) return;
+    if (META.review_project && (P!==META.review_project || i!==3)) return;
+    const target=i===3 ? $("ansQuery") : P ? $("uploadRows") : $("tab0")?.querySelector(".welcome");
+    if (!target?.isConnected || !target.getClientRects().length) return;
+    if (i===3 && window._ansFor!==P) return;
+    window._launchSending=true;
+    try {
+      const result=await api("window_ready",{version:META.version,profile_id:META.profile_id,
+                                             review_project:META.review_project || ""});
+      if (!result?.ok) throw new Error("Не получено подтверждение.");
+      window._launchConfirmed=true;
+      META.launch_pending=false;
+    } catch(e) {
+      if (!current()) return;
+      if (attempt<2) setTimeout(()=>check(attempt+1),500*(attempt+1));
+      else toast("Не удалось подтвердить запуск. Обновите страницу для повторной проверки.",true);
+    } finally {
+      window._launchSending=false;
+      const queued=window._launchQueued;
+      window._launchQueued=null;
+      // В той же вкладке действует обычный ограниченный повтор с задержкой.
+      if (queued && !window._launchConfirmed && !current()) void queued();
+    }
+  };
+  requestAnimationFrame(()=>check());
+}
 function showTab(i, findAnswer=false) {
   if (!answerCanLeave()) return;
   if (META.review_project && [0,1,6].includes(i)) {
@@ -1045,10 +1089,14 @@ function showTab(i, findAnswer=false) {
       <div><b>3. Выпустите комплект</b>Согласуйте правки, проверьте их внесение и откройте результат.</div></div>
       ${readyLine()}<p class="msg">${esc(modeName(META.mode))} · <a href="#" onclick="showTab(6);return false">Настроить ИИ</a></p>
     </div>`;
+    if(META.launch_pending)confirmFirstWindow(i);
     return;
   }
   const state = window._tabChoice;
   const result = [renderUpload,renderIndex,renderData,renderAnswers,renderExport,renderUprza,renderService][i]();
+  if (META.launch_pending) Promise.resolve(result).then(()=>{
+    if (state===window._tabChoice) confirmFirstWindow(i);
+  },()=>{});
   if (i===3 && findAnswer===true) Promise.resolve(result).then(()=>{
     const input=$("ansQuery");
     if (state!==window._tabChoice || !input || !input.isConnected) return;
@@ -1108,12 +1156,17 @@ async function refreshHeader() {
   try {
     const i = await api("info");
     if (P !== project || window._headerRequest !== request) return;
+    if(META.launch_pending && !window._launchConfirmed && !launchInfoLoaded(i))
+      throw new Error("Сведения об объекте загрузились не полностью. Загрузите их заново.");
     $("hdrInfo").innerHTML =
       `<a href="#" onclick="editOrg();return false" title="изменить организацию">🏢 ${esc(i.organization || "организация не указана")}</a> · ` +
       `<a href="#" onclick="showTab(1);return false" title="тип меняется во вкладке БАЗА">📐 тип: <b>${esc(i.object_type)}</b></a> · ` +
       `🤖 единая модель: ${esc(i.model || META.model)} · ${esc(META.version)}`;
     window._info = i;
     window._infoProject = project;
+    if(META.launch_pending && !window._launchConfirmed){
+      for(const i of [0,3]) if($("tab"+i)?.classList.contains("on"))confirmFirstWindow(i);
+    }
   } catch (e) {
     if (P !== project || window._headerRequest !== request) return;
     window._info = null;
