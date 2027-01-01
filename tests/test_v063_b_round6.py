@@ -177,9 +177,9 @@ def test_k6_unquoted_real_org_is_not_named(DW):
 
 def test_k6_quoted_org_only_whole_name(DW):
     """«На потом» 2 — то же правило для названия в кавычках (сторож): начало чужого названия — не подтверждение."""
-    for org in ("ООО «Чистый»", "ООО “Чистый”", 'ООО "Чистый"', "ООО «Газпром»", "АО «Газпром»", "ООО «НПО Энергия»"):
+    for org in ("ООО «Чистый»", "ООО “Чистый”", 'ООО "Чистый"', "ООО «Газпром»", "АО «Газпром»", "АО «РЖД»", "ООО «НПО Энергия»"):
         assert _guard(DW, T.format(org)) == [org], org
-    for org in ("ООО «Чистый город»", "АО «Газпром нефть»", "ООО «Вектор»", "АО «РЖД»", "ООО «НПО Энергия Севера»", "АО «Мостострой»",
+    for org in ("ООО «Чистый город»", "АО «Газпром нефть»", "ООО «Вектор»", "ОАО «РЖД»", "ООО «НПО Энергия Севера»", "АО «Мостострой»",
                 "ООО „Чистый город“", "ООО «ДорСервис»"):
         assert _guard(DW, T.format(org)) == [], org
     # название названо в замечании или «было» самого ответа — подтверждено дословно
@@ -388,7 +388,8 @@ def test_k6_quote_glued_to_legal_form(DW, org):
     t = T.format(org)
     assert _guard(DW, t) == [org], _guard(DW, t)
     assert DW.prepare_force_shall(t, W, [org], [])["shall"] == T.format(PH)
-    assert _guard(DW, T.format(org.replace("ЭкоТранс-Сервис", "Чистый город"))) == []
+    same_name = org.replace("ЭкоТранс-Сервис", "Чистый город")
+    assert _guard(DW, T.format(same_name)) == ([same_name] if org.startswith("АО") else [])
 
 
 def test_k6_rare_pairs_no_false_marks(DW):

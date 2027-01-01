@@ -550,11 +550,43 @@ def _protected_form(doc, pars) -> set[int]:
     protected = set()
     field_depth = 0
     first_page = True
-    has_title = has_volume = False
+    has_title = has_volume = volume_label = False
+    centered = 0
+    contents = None
+    contents_titles = set()
     tag_field, attr_kind = qn("w:fldChar"), qn("w:fldCharType")
+    cell_tag = qn("w:tc")
     for i, par in enumerate(pars):
         el = par._p
         style = el.style
+        # В обычном DOCX заголовок содержания и титул могут быть набраны
+        # стилем Normal. Ищем явные разрывы и начало основного раздела.
+        if (i < 250 and re.fullmatch(r"\s*(содержание|оглавление)\s*", par.text, re.I)
+                and next(el.iterancestors(cell_tag), None) is None):
+            contents = i
+            contents_titles.clear()
+        if contents is not None:
+            heading = _norm(style or "")
+            # В конверсии из PDF разрыва и стиля Heading часто нет. Начало
+            # двухстрочного пункта повторяется в тексте после оглавления.
+            raw = par.text.strip()
+            label = re.split(r"\.{3,}|…{2,}|\t", raw, maxsplit=1)[0].strip()
+            numbered = re.match(r"^(\d+(?:\.\d+)*)\.?\s+[А-ЯЁA-Za-zа-яё]", label)
+            key = (numbered[1], _norm(label)) if numbered else None
+            repeated = (key in contents_titles and raw == label and style not in protected_styles
+                        and not field_depth and next(el.iterancestors(cell_tag), None) is None)
+            if i > contents and (
+                el.xpath('./w:pPr/w:pageBreakBefore[not(@w:val="0" or @w:val="false" or @w:val="off")]')
+                or re.fullmatch(r"(?:heading|заголовок)[1-9]", heading)
+                or repeated
+            ):
+                contents = None
+            else:
+                protected.add(i)
+                if key:
+                    contents_titles.add(key)
+                if el.xpath('./w:pPr/w:sectPr | ./w:r/w:br[@w:type="page"]'):
+                    contents = None
         if style in protected_styles or field_depth:
             protected.add(i)
         for field in el.iter(tag_field):
@@ -568,14 +600,19 @@ def _protected_form(doc, pars) -> set[int]:
             # Соседние строки защищаем только при распознанном титуле с явной границей.
             before = el.xpath('./w:pPr/w:pageBreakBefore[not(@w:val="0" or @w:val="false" or @w:val="off")]')
             if before and i:
-                if has_title and has_volume:
+                if volume_label or (has_title or centered >= 3) and has_volume:
                     protected.update(range(i))
                 first_page = False
                 continue
+            if el.xpath('./w:pPr/w:jc[@w:val="center"]') and par.text.strip():
+                centered += 1
             has_title |= style in titles
             has_volume |= bool(re.match(r"^\s*том\s*№?\s*\d", par.text, re.I))
+            # Отдельная строка «Том 6.2» и явный конец первой страницы
+            # достаточны и без центрирования, в том числе заданного стилем.
+            volume_label |= bool(re.fullmatch(r"\s*том\s*№?\s*\d+(?:[.-]\d+)*\.?\s*", par.text, re.I))
             if el.xpath('./w:pPr/w:sectPr | ./w:r/w:br[@w:type="page"]'):
-                if has_title and has_volume:
+                if volume_label or (has_title or centered >= 3) and has_volume:
                     protected.update(range(i + 1))
                 first_page = False
     # Word хранит встроенный титул и некоторые оглавления в отдельном блоке.
@@ -3085,7 +3122,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: 
             # в п. 2.1.4) — заменялось одно вхождение, второе оставалось старым (в томе противоречие), а PDF-выноска
             # стояла у другого. Теперь — все вхождения, каждое через те же защиты; не проходит хоть одно — вручную
             # Т9 (ревизия кода, критично): доп. вхождение — только ТА ЖЕ фраза (текст цитаты в окне совпадает с «было»
-            # или с первым местом: без знаков и регистра, либо сходство ≥ 0,97 при тех же числах и номерах — _same_text).
+            # или с первым местом после нормализации, с проверкой чисел и знаков — _same_text).
             # Раньше брался любой абзац со сходством ≥ 0,80: «…площадью 14,8 га…» (0,94) заменялся «стало» с «12,5 га»,
             # а финал-проверка писала «✓ заменено во всех местах». Похожий, но не тот же текст не заменяется — в перечне
             # и PDF «⚠ похожий текст есть ещё в п. …, сверьте»
@@ -3100,6 +3137,12 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: 
                 excl |= set(range(i8, i8 + k8)) | set(kept8)
                 core8 = _occ_core(ix, i8, k8, was)
                 if not (_same_text(core8, was) or (main_core and _same_text(core8, main_core))):
+                    # В почти дословном повторе есть дополнительная охраняемая
+                    # категория. Не потерять её даже при отказе от второй замены.
+                    if s8 >= 0.97 and (loss := _loses_terms(core8, shall)):
+                        bad_x = loss
+                        extra.append({"idx": i8, "k": k8})
+                        break
                     similar.append({"idx": i8, "k": k8, "score": round(s8, 2), "section": _section_of(ix, i8),
                                     "par_text": decode_garbled(" ".join(ix.text[i8:i8 + k8]))[:200]})
                     continue
@@ -3832,6 +3875,8 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
             ex2 |= set(range(i8, i8 + k8)) | set(kept8)
             core8 = _occ_core(ix, i8, k8, was)
             if not (_same_text(core8, was) or (main_core and _same_text(core8, main_core))):
+                if s8 >= 0.97 and (loss := _loses_terms(core8, shall)):
+                    return fail("замена небезопасна", loss)
                 similar.append({"idx": i8, "k": k8, "score": round(s8, 2), "section": _section_of(ix, i8),
                                 "par_text": decode_garbled(" ".join(ix.text[i8:i8 + k8]))[:200]})
                 continue
@@ -4359,27 +4404,39 @@ def _num_set(t: str) -> set[str]:
 
 
 def _same_text(a: str, b: str) -> bool:
-    """«стало» ≈ «было» (без переносов, тире, ё, регистра, пробелов). Разные числа/номера — НЕ совпадение
-    даже при сходстве 0,97 (Т8: «10 месяцев → 8 месяцев», «№ 913 → № 1043» в предложении ~100 знаков
-    считались совпадением, правка уходила в пропуск «менять нечего»)."""
-    import difflib
-    na, nb = _norm(a or ""), _norm(b or "")
-    if not na or not nb:
+    """Процент похожести не доказывает тождество слов или реквизитов."""
+    from ..quote_values import difference
+
+    def clean(t):
+        # Отдельная цифра может быть количеством («100\nлитров»). Оставляем
+        # только характерный случай из PDF с отступом перед новой фразой.
+        page = re.match(r"^[ \t]*(\d{1,4})[ \t]+\r?\n(?=([А-ЯЁ][а-яё]{3,})\s)", t or "")
+        if page and not difference(page[1], page[1] + " " + page[2]):
+            return t[page.end():]
+        return t or ""
+
+    left, right = clean(a), clean(b)
+    if left != a and right != b and _norm(a) != _norm(b):
+        return False
+    a, b = left, right
+    na, nb = _norm(a), _norm(b)
+    if not na or na != nb:
+        return False
+    # Без знаков совпадают, например, обозначения приборов АБ-В и А-БВ.
+    # Тире между словами и переносы строк не входят в обозначения.
+    def markers(text):
+        text = re.sub(r"(?<=\w)[‐‑‒–—−](?=\w)", "-", decode_garbled(text).lower().replace("ё", "е"))
+        return re.findall(r"\b\w+(?:-\w+)+|[<>≤≥=%‰]", text)
+
+    if markers(a) != markers(b):
         return False
     numbers = _num_set(a)
     if numbers != _num_set(b):
         return False                      # и «1,5 м» ≠ «15 м», хотя без знаков строки равны
     if numbers or any(ch in (a or "") + (b or "") for ch in "±∓+"):
-        from ..quote_values import difference
         if difference(decode_garbled(a), decode_garbled(b)):
             return False
-    if na == nb:
-        return True
-    if _meaning_words(a) != _meaning_words(b):
-        return False                      # «превышения выявлены» ≠ «превышения не выявлены» (Т9, проверка X)
-    if abs(len(na) - len(nb)) > 0.15 * max(len(na), len(nb)):
-        return False
-    return difflib.SequenceMatcher(None, na, nb, autojunk=False).ratio() >= 0.97
+    return _meaning_words(a) == _meaning_words(b)
 
 
 # Т9 (проверка доработки X): слова, которые меняют смысл фразы при тех же числах, — отрицание и сравнение. Абзац тома
@@ -4720,7 +4777,8 @@ _DONE_CLAIM_RX = re.compile(
     r"дополнен[аоы]?\s+(?:столбц|строк|граф|данн|сведени))",
     re.I)
 _ORG_RX = re.compile(
-    r"(?:ООО|ОАО|ЗАО|ПАО|АО|ФГБУ|ФГАУ|ФГБНУ|ФБУ|ФБУЗ|ФГУП|ГУП|МУП|ГБУ|ГКУ|ИП)\s*[«\"][^»\"\n]{2,80}[»\"]|"
+    r"(?<!\w)(?i:ООО|ОАО|ЗАО|ПАО|АО|ФГБУ|ФГАУ|ФГБНУ|ФБУ|ФБУЗ|ФГУП|ГУП|МУП|ГБУ|ГКУ|ИП)\s*"
+    r"(?:(?i:НТЦ|НПП|НИИ|НПО)\s*)?[«\"][^«»\"]{1,300}[»\"]|"
     r"(?:Департамент|Управлени[ея]|Комитет|Министерств[оа]|Служб[аы]|Инспекци[яи])\s+[а-яё][а-яё \-]{4,70}|"
     # Т8, Б-Т8-5: «отделом дорожного мониторинга», «отдела транспортного планирования» (6.1 №10, в корпусе 0)
     # Т9: стратиграфия — «отдел(а) девонской системы», «отдел … яруса/подъяруса/серии» — геология, не организация
@@ -5775,13 +5833,10 @@ def _org_confirmed(org: str, pools: tuple, raws: tuple = ()) -> bool:
     if q:
         t = _tok_norm(q.group(1)).strip()
         if not t:
-            return True
-        if not any(_tok_near(p, t) for p in pools):
             return False
-        if raws and not _b_in_pools(t, pools[:1]):
-            from ..pipeline.volumes import _org_name_state
-            return _org_name_state(t, pools, raws, q.group(1)) != "prefix"
-        return True
+        # Слово «мост» в описании сооружения не подтверждает АО «Мост».
+        from ..pipeline.volumes import _org_name_in_pools
+        return _org_name_in_pools(t, pools, raws, q.group(1), before=org[:q.start()])
     words = [w for w in _tok_norm(org).split() if len(w) >= 3]
     if not words:
         return True
@@ -5985,8 +6040,9 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
         _org_at[m.start(): m.end()] = b"\x01" * (m.end() - m.start())
         if "<" in org or "_" in org:
             continue
-        if len(_alnum_key(org)) >= 6 and budget.costly(("org", org), lambda: _org_confirmed(org, pools_req, raws_req)) is False:
+        if (len(_alnum_key(org)) >= 6 or "«" in org or '"' in org) and budget.costly(("org", org), lambda: _org_confirmed(org, pools_req, raws_req)) is False:
             out.append(org)
+    from ..pipeline.volumes import _org_name_in_pools
     _qnames = list(_QNAME_RX.finditer(s))
     if '"' in s:
         _qnames += list(_QNAME_STR_RX.finditer(s))             # R4-02: название в паре прямых кавычек
@@ -6000,6 +6056,12 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
         # v0.58 (Т11, №66): в томе-конверсии из PDF название бывает приклеено к слову перед ним («светильникВолна
         # LED-100») — это то же название, а не выдумка (_tok_glued_left; пул и его исходный текст — парами: pools_req и
         # raws_req собраны в одном порядке)
+        before = s[max(0, m.start() - 125):m.start()]
+        if named_organization(before):
+            if budget.costly(("named", name, before), lambda: _org_name_in_pools(
+                    t, pools_req, raws_req, name, before=before)) is False:
+                _add(out, m.group(0))
+            continue
         if t and budget.costly(("qname", t), lambda: any(_tok_near(p, t) or _tok_glued_left(p, t, r)
                                                          for p, r in zip(pools_req, raws_req))) is False:
             _add(out, m.group(0))                          # «Полигон‑IV», «ЭкоТех»
@@ -6621,6 +6683,46 @@ def _literal_span(par, was: str) -> _TextSpan | None:
     return None
 
 
+def _unsafe_print_style(ix, par) -> bool:
+    """Скрытый или зачёркнутый фрагмент не должен стать действующим текстом."""
+    from .docx_compare import _VISIBILITY, _W, _VAL, _obscures, _enabled
+    tags = _VISIBILITY | {_W + "strike", _W + "dstrike"}
+
+    def obscured(root):
+        return any(_obscures(el) if el.tag in _VISIBILITY else _enabled(el) for el in root.iter(*tags))
+
+    if obscured(par._p):
+        return True
+    doc = getattr(getattr(ix, "word_tables", None), "doc", None)
+    if doc is None:
+        return False
+    # Смотрим только на применённые стили, включая стили по умолчанию и basedOn.
+    # Значения свойств перечитываем непосредственно перед записью.
+    root = doc.styles.element
+    defaults = root.find(_W + "docDefaults")
+    if defaults is not None and obscured(defaults):
+        return True
+    styles = {el.get(_W + "styleId"): el for el in root.findall(_W + "style")}
+    names = {name for name, el in styles.items() if el.get(_W + "default") in ("on", "1", "true")}
+    names.update(el.get(_VAL) for el in par._p.iter(_W + "pStyle", _W + "rStyle"))
+    for table in par._p.iterancestors(_W + "tbl"):
+        style = table.find(_W + "tblPr/" + _W + "tblStyle")
+        if style is not None:
+            names.add(style.get(_VAL))
+    seen = set()
+    while names:
+        name = names.pop()
+        if not name or name in seen or name not in styles:
+            continue
+        seen.add(name)
+        if obscured(styles[name]):
+            return True
+        base = styles[name].find(_W + "basedOn")
+        if base is not None:
+            names.add(base.get(_VAL))
+    return False
+
+
 def _shape_reason(ix: "_Index", i: int, k: int, was: str) -> str:
     """Сложный абзац нельзя пересобирать целиком из плоского текста."""
     from docx.oxml.ns import qn
@@ -6644,8 +6746,12 @@ def _shape_reason(ix: "_Index", i: int, k: int, was: str) -> str:
             # Промежуточный абзац с формулой или символом Word не несёт
             # заменяемого текста и защищён от удаления в _drop_if_empty.
             continue
-        if par._p.xpath("./w:r/w:fldChar|./w:r/w:instrText|./w:ins|./w:del|./w:moveFrom|./w:moveTo"):
+        if par._p.xpath(".//w:fldChar|.//w:instrText|.//w:ins|.//w:del|.//w:moveFrom|.//w:moveTo"
+                        "|.//w:rPrChange|.//w:pPrChange|.//w:delText"):
             return "в месте замены есть поле или исправления Word — внесите правку вручную"
+        if _unsafe_print_style(ix, par):
+            return ("в абзаце есть скрытый, нечитаемый или зачёркнутый текст"
+                    " — проверьте его в Word и внесите правку вручную")
         # У абзацев с разными стилями сохраняем прежнее требование
         # дословного выделения, в том числе неразрывных пробелов.
         styled = par._p.xpath("./w:r[2]") and par._p.xpath("./w:r/w:rPr")
@@ -6667,6 +6773,70 @@ def _shape_reason(ix: "_Index", i: int, k: int, was: str) -> str:
             return ("границы цитаты пересекают объект Word или не совпадают с текстом сложного абзаца"
                     " — внесите правку вручную, чтобы сохранить оформление")
     return ""
+
+
+@dataclass(frozen=True)
+class _StyledPart:
+    """Положение w:t относительно начала цитаты. Первый узел может начаться раньше."""
+    node: Any
+    start: int
+    stop: int
+    style: bytes
+
+
+def _styled_change(par, change):
+    """В цитате с несколькими стилями меняем только однозначный участок одного стиля.
+
+    Все координаты считаем по исходным w:t. Соседние верхние и нижние индексы
+    нельзя переносить в первый фрагмент цитаты, даже если его текст неизменен.
+    """
+    from lxml import etree
+    span, body, result = change
+    if span is None or span.first.getparent() is span.last.getparent():
+        return change
+    pieces, pos = [], -span.start
+    nodes = par._p.xpath("./w:r/w:t")
+    for node in nodes[nodes.index(span.first):nodes.index(span.last)+1]:
+        if not node.text:
+            continue
+        props = node.getparent().rPr
+        style = etree.tostring(props, method="c14n", exclusive=True) if props is not None and len(props) else b""
+        pieces.append(_StyledPart(node, pos, pos + len(node.text), style))
+        pos += len(node.text)
+    if len({part.style for part in pieces}) == 1:
+        return change
+    paragraph = par.text
+    original = paragraph[len(span.before):len(paragraph)-len(span.after)]
+    if not pieces or len(original) != pieces[-1].start + span.stop:
+        return None
+    # Совпавшие края не трогаем. У повтора при вставке или удалении граница
+    # могла попасть в разные фрагменты. Такое место оставляем специалисту.
+    limit = min(len(original), len(body))
+    left = right = 0
+    while left < limit and original[left] == body[left]:
+        left += 1
+    while right < limit and original[-1-right] == body[-1-right]:
+        right += 1
+    if left + right > limit:
+        return None
+    # Для подсветки и примечания сохраняем целые изменённые слова.
+    while left and original[left-1].isalnum() and (
+            original[left:left+1].isalnum() or body[left:left+1].isalnum()):
+        left -= 1
+    while right and original[-right].isalnum() and (
+            original[-right-1:-right].isalnum() or body[-right-1:-right].isalnum()):
+        right -= 1
+    stop = len(original) - right
+    middle = body[left:len(body)-right]
+    if left >= stop or not middle.strip():
+        return None
+    touched = [part for part in pieces if part.start < stop and part.stop > left]
+    if len({part.style for part in touched}) != 1:
+        return None
+    first, last = touched[0], touched[-1]
+    local = _TextSpan(first.node, left - first.start, last.node, stop - last.start,
+                      span.before + original[:left], original[stop:] + span.after)
+    return local, middle, result
 
 
 def _splice_text(par, span: _TextSpan, text: str):
@@ -7077,7 +7247,32 @@ def _prepare_replacement(ix, entry):
     was = entry.get("was") or ""
     body = _edit_body(entry)
     prepared = []
-    for window in [entry, *(entry.get("extra") or [])]:
+    windows = [entry, *(entry.get("extra") or [])]
+    # Одинаковая фраза в тексте и таблице или в разных ячейках может
+    # относиться к разным этапам. Не утверждаем весь набор одной галочкой.
+    cells = {ix.cell[w["idx"]] for w in windows}
+    explicit = False
+    if len(cells) > 1 and "" not in cells:
+        from .word_tables import IncompleteRange, numbers
+        address = entry.get("location") or ""
+        token = str(entry.get("vol") or "")
+        local = loc_for_volume(address, token) if token else address
+        try:
+            required = numbers(local)
+            if len(required) == len(cells):
+                explicit = not ix.word_tables.check([w["idx"] for w in windows], local,
+                                                    entry.get("remark") or "", token)
+        except IncompleteRange:
+            pass
+    if len(cells) > 1 and not explicit:
+        why = ("Текст повторяется в разных ячейках или в таблице и основном тексте. "
+               "Сверьте строки и укажите место правки вручную.")
+        entry.update(mode="manual", idx=-1, k=0, extra=[], forced=False, place_accepted=False,
+                     force_failed=bool(entry.get("force") or entry.get("forced")), hint=why,
+                     address_problem=why, candidate_blocked=why)
+        entry.pop("candidate", None)
+        return []
+    for window in windows:
         idx, count = window["idx"], window["k"]
         conflict = _quantity_problem(ix, idx, count, was, window.get("kept_heading") or "")
         if conflict:
@@ -7094,6 +7289,11 @@ def _prepare_replacement(ix, entry):
         reason = _shape_reason(ix, idx, count, was)
         if not reason:
             change = _replacement_text(ix, idx, count, window.get("kept_heading") or "", was, body)
+            change = _styled_change(ix.pars[idx], change)
+            if change is None:
+                reason = ("изменение пересекает участки с разным оформлением или граница неоднозначна"
+                          " — уточните цитату или внесите правку вручную в Word")
+        if not reason:
             # Сверяем то, что будет удалено, а не только цитату в ответе.
             # Штампы в keep_lines не стираются. Окружение уже возвращено в change[2].
             keep = window.get("keep_lines") or []
@@ -8658,7 +8858,9 @@ def _placed_text(e: dict) -> str:
     via = f" [{e['via']}]" if e.get("via") else ""
     if e["mode"] == "replace":
         more = f" + ещё {len(e['extra'])} мест(а) с той же фразой" if e.get("extra") else ""
-        return (f"ЗАМЕНА {e['k']} стр. (сходство {int(e['score'] * 100)}%){via}{more}: "
+        first, last = e["idx"] + 1, e["idx"] + e["k"]
+        place = f"абзац {first}" if first == last else f"абзацы {first}–{last}"
+        return (f"ЗАМЕНА · {place} (сходство {int(e['score'] * 100)}%){via}{more}: "
                 f"«{e['par_text'][:120]}…»")
     if e["mode"] == "insert":
         return f"ВСТАВКА после «{e['par_text'][:80]}»{via}"
@@ -8666,6 +8868,8 @@ def _placed_text(e: dict) -> str:
         if e.get("filled_skip"):
             # v0.59b, Т14а, п.4: «стало» совпало с томом после подстановки значений программой
             return "пропуск: после подстановки значений программой «стало» совпало с томом — правка ИИ пустая"
+        if e.get("shall") and e.get("hint"):
+            return f"пропуск: {e['hint']}"
         return "пропуск: у ответа нет текста правки («стало»/«правка»)"
     return ("требуется ручная правка в отдельной копии Word. Задание будет в файле «РУЧНЫЕ_ПРАВКИ»"
             # v0.62: адрес не режется на полуслове («(«было»: том 6)» вместо «том 6.1, стр. 16») — целиком до 200 знаков
@@ -8746,6 +8950,14 @@ def _preview_plan(project, sources, checked_data):
                 "найдены по восстановленному тексту, вставки сделаны стандартным "
                 "шрифтом. Для чистого результата лучше исходный Word-том.")
         for e in plan:
+            # «Стало» в ответе — иногда одна фраза внутри абзаца. Для
+            # просмотра нужна граница фактической записи в каждом месте.
+            pairs = []
+            if e["mode"] == "replace":
+                for idx, count, keep, change in _prepare_replacement(ix, dict(e)):
+                    before = "\n".join(ix.text[i] for i in range(idx, idx + count) if i == idx or i not in keep)
+                    pairs.append(dict(paragraph=idx + 1, end=idx + count, section=_section_of(ix, idx),
+                                      before=decode_garbled(before), after=change[2]))
             vol["changes"].append({"number": e["number"], "placed": _placed_text(e),
                                    "correction": e["shall"][:300], "mode": e["mode"],
                                    # Т9: и предупреждения «та же тема» / «похожий текст» — уже в предпросмотре
@@ -8754,7 +8966,9 @@ def _preview_plan(project, sources, checked_data):
                                    # Т8, A14: интерфейсу для подсветки отличий нужен текст целиком (correction —
                                    # 300 знаков — оставлен для совместимости)
                                    "shall_full": e["shall"],
-                                   "was_full": (e.get("found_text") or e.get("was") or "")[:3000],
+                                   "was_full": (pairs[0]["before"] if pairs else
+                                                e.get("was") or e.get("found_text") or ""),
+                                   "replacements": pairs,
                                    "candidate": e.get("candidate"), "candidate_blocked": e.get("candidate_blocked", ""),
                                    **({"address_problem": e["address_problem"]} if e.get("address_problem") else {}),
                                    **({"placement_problem": e["placement_problem"], "review_place": e["review_place"]}

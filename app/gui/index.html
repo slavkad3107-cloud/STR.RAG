@@ -966,17 +966,18 @@ function askEntry(title, initial="", note="", ok="Сохранить", submit=nu
   field.value=initial ?? "";
   save.disabled=cancel.disabled=false;
   return new Promise(resolve => {
-    let result=null;
-    box.onclose=()=>resolve(result);
-    box.oncancel=e=>{if(save.disabled)e.preventDefault();};
-    cancel.onclick=()=>box.close();
+    // Событие close приходит позже. К этому времени тот же dialog может
+    // показывать следующий вопрос, у которого уже другой результат.
+    const finish=value=>{box.close();resolve(value);};
+    box.oncancel=e=>{e.preventDefault();if(!save.disabled)finish(null);};
+    cancel.onclick=()=>{if(!save.disabled)finish(null);};
     $("entryForm").onsubmit=async e=>{
       e.preventDefault();
       if(save.disabled)return;
       save.disabled=cancel.disabled=true;
       try {
-        result=submit ? await submit(field.value.trim()) : field.value.trim();
-        box.close();
+        const result=submit ? await submit(field.value.trim()) : field.value.trim();
+        finish(result);
       } catch(ex) {
         $("entryError").textContent=ex.message;
         field.focus();
@@ -3172,7 +3173,7 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
     ${META.review_project?"":taskEditor()}
   </div>
   <div class="card filters">
-    <input type="text" id="ansQuery" aria-label="Поиск по замечаниям и ответам" placeholder="Номер, замечание или ответ" oninput="filterAnswers()">
+    <input type="text" id="ansQuery" aria-label="Поиск по замечаниям и ответам" placeholder="Номер, замечание или ответ" oninput="filterAnswers()" onkeydown="openSingleAnswer(event)">
     <select id="ansFilter" aria-label="Показать ответы" onchange="filterAnswers()">
       <option value="all">Все замечания</option><option value="warn">Нужна проверка</option>
       ${Object.keys(window._previewChecks).length ? `<option value="preview">Отличия при проверке (${Object.keys(window._previewChecks).length})</option>` : ""}
@@ -3199,7 +3200,7 @@ async function renderAnswers(number, preview, citations=false, reopening=null) {
       <table><thead><tr><th>№</th><th>Замечание</th><th>Ответ</th><th style="width:104px">Статус</th><th style="width:110px">Правка</th></tr></thead>
       <tbody>${d.answers.map((a,i) => `
         <tr id="ansRow${i}" onclick="showAns(${i})" style="cursor:pointer">
-          <td>${esc(a.number)}${previewCheck(a) ? '<div class="msg">Есть отличия</div>' : ""}</td><td class="msg">${esc((a.remark||"").slice(0,110))}</td>
+          <td><button type="button" class="sec" aria-label="Открыть замечание №${esc(a.number)}" aria-controls="ansDetail" onclick="event.stopPropagation();openAnswerFromList(${i})">${esc(a.number)}</button>${previewCheck(a) ? '<div class="msg">Есть отличия</div>' : ""}</td><td class="msg">${esc((a.remark||"").slice(0,110))}</td>
           <td class="msg">${esc((a.answer||"").slice(0,110))}</td>
           <td>${listBadge(a, stRu)}</td>
           <td class="msg" id="ansPl${i}">${a.edit_shall ? (a.edit_location ? esc(ruSec(a.edit_location).slice(0,40)) : "есть") : "—"}</td>
@@ -3314,9 +3315,10 @@ function flagShort(a) {
    слова сравниваются без регистра, «ё/е» и знаков препинания по краям.
    Перенос строки — отдельное «слово» "\n" (перекрёстная проверка Т8: строки таблицы «| 1 | a |» и абзацы
    сливались в одну строку); при выводе пробел рядом с переносом не ставится (joinWords) */
-function diffTokens(t) {
+function diffTokens(t, exact = false) {
   // перенос слова по строкам из PDF («пред-\nставлены») — одно слово, иначе всё «изменено»
-  const s = String(t || "").replace(/\r\n?/g, "\n").replace(/([а-яёa-z])[-\u2011]\s*\n\s*([а-яёa-z])/g, "$1$2");
+  let s = String(t || "").replace(/\r\n?/g, "\n");
+  if (!exact) s = s.replace(/([а-яёa-z])[-\u2011]\s*\n\s*([а-яёa-z])/g, "$1$2");
   const out = [];
   s.split("\n").forEach((line, i) => {
     if (i) out.push("\n");
@@ -3325,9 +3327,9 @@ function diffTokens(t) {
   return out;
 }
 function joinWords(prev, next) { return prev && !prev.endsWith("\n") && !next.startsWith("\n") ? " " : ""; }
-function diffWords(was, shall) {
-  const A = diffTokens(was), B = diffTokens(shall);
-  const key = w => w.toLowerCase().replace(/ё/g, "е").replace(/^[«"'(\[]+|[»"')\],.;:!?]+$/g, "");
+function diffWords(was, shall, exact = false) {
+  const A = diffTokens(was, exact), B = diffTokens(shall, exact);
+  const key = w => (exact ? w : w.toLowerCase().replace(/ё/g, "е")).replace(/^[«"'(\[]+|[»"')\],.;:!?]+$/g, "");
   const KA = A.map(key), KB = B.map(key);
   let p = 0;
   while (p < A.length && p < B.length && KA[p] === KB[p]) p++;
@@ -3372,7 +3374,8 @@ function diffHtml(was, shall) {
     x.html += joinWords(x.last, txt) + (cls ? `<span class="${cls}">${esc(txt)}</span>` : esc(txt));
     x.last = txt;
   };
-  for (const o of diffWords(was, shall)) {
+  // Для сверки выводим реальное написание. Даже мг и Мг различаются.
+  for (const o of diffWords(was, shall, true)) {
     if (o.t === "=") { add(w, o.a); add(s, o.b); }
     else if (o.t === "-") add(w, o.a, "dd");
     else add(s, o.b, "di");
@@ -3557,7 +3560,18 @@ function previewBlock(ch, cands) {
     (ch.mode === "manual" && shall && (!ch.address_problem || ch.force_apply) ? `<div><label><input type="checkbox" data-force="${esc(ch.volume)}" ${ch.force_apply ? "checked" : ""}> Проверено — внести в ${ch.from_pdf?"рабочую копию Word":"том"} ${esc(ch.volume)}${ch.force_apply ? " (отмечено; внести не удалось — см. причину выше)" : ""}</label>` +
                                      // v0.59b, Т14а, п.1: то же предупреждение о заглушках у галочки предпросмотра
                                      `${placeholderWarn(shallPlaceholders(shall))}</div>` : "");
-  if (was && shall) {
+  if (/(?:^|[^а-яё])(?:ооо|[озп]?ао|[мг]уп|ф?г[бка]у|ип)\s+(?:[«"„“]|[а-яё])/i.test(shall||"")) {
+    h+='<div class="warn">Сверьте с документом название организации и её роль в работах. Упоминание в томе само по себе не подтверждает договор.</div>';
+  }
+  if (ch.mode==="replace" && ch.replacements?.length) {
+    for(const item of ch.replacements) {
+      const before=previewText(item.before), after=previewText(item.after), d=diffHtml(before,after);
+      const paragraph=item.end===item.paragraph?"Абзац "+item.paragraph:"Абзацы "+item.paragraph+"–"+item.end;
+      h+='<div class="nextAction"><b>'+esc(paragraph+(item.section?" · "+item.section:""))+'</b>'+
+         clipBox("Было в томе",d.was,before.length)+clipBox("После замены",d.shall,after.length)+'</div>';
+    }
+    h+='<div class="msg">Нумерация с начала документа, включая ячейки таблиц. Показан текст без оформления Word.</div>';
+  } else if (was && shall) {
     const d = diffHtml(was, shall);
     h += clipBox("Было / найдено в томе (удалённое зачёркнуто):", d.was, was.length) +
          clipBox("Станет (добавленное выделено):", d.shall, shall.length);
@@ -7506,6 +7520,18 @@ function bindTopics(a){
     else revealTaskQuote(dest,pos,pos+quote.length);
   });
 }
+function openSingleAnswer(event) {
+  if(event.key!=="Enter" || event.isComposing || event.repeat)return;
+  const rows=document.querySelectorAll("#answerList tbody tr[id^=ansRow]:not([hidden])");
+  if(rows.length!==1)return;
+  event.preventDefault();
+  openAnswerFromList(Number(rows[0].id.slice(6)));
+}
+function openAnswerFromList(i) {
+  if(!$("ansRow"+i) || $("ansRow"+i).hidden)return;
+  showAns(i);
+  if(window._ansSel===i)$("edAnswer")?.focus();
+}
 function showAns(i) {
   if (!answerCanLeave() || (window._ansFor && window._ansFor !== P) || !window._ans[i] || !$("ansRow"+i)) return;
   window._ansChoice=(window._ansChoice||0)+1;
@@ -7540,7 +7566,10 @@ function showAns(i) {
     a.oos_volume?(/^том\s/i.test(a.oos_volume)?a.oos_volume:"том "+a.oos_volume):"";
   const labels=multiline?documents.map(t=>t.replace(/\\/g,"\\\\").replace(/\r\n?|\n/g,"\\n")):documents;
   // Парсер HTML снимает первый перевод строки после <textarea>. Дадим ему служебный.
-  const ta = (id, v, rows) => `<textarea id="${id}" rows="${rows}"${id==="edMiss"?' aria-describedby="requestHelp"':""}>\n${esc(v||"")}</textarea>`;
+  const fields={edAnswer:"Ответ на замечание",edCorrection:"Описание правки для ведомости",
+    edWas:"Было в томе",edShall:"Как должно быть в томе",edMiss:"Недостающие данные",
+    calcReview:"Задание расчётчику"};
+  const ta = (id, v, rows) => `<textarea id="${id}" rows="${rows}"${fields[id]?' aria-label="'+fields[id]+'"':""}${id==="edMiss"?' aria-describedby="requestHelp"':""}>\n${esc(v||"")}</textarea>`;
   $("ansDetail").innerHTML = `
     ${previewNotes(check)}
     <h3>ЗАМЕЧАНИЕ ${esc(remarkLabel(a.number))}${address?' <span class="mut" title="'+esc(a.oos_volume||address)+'">· '+esc(address)+'</span>':""}
@@ -8020,6 +8049,7 @@ async function checkPlacement() {
       const shall = c.shall_full || c.correction || "", was = c.was_full || c.was || "";
       (chs[String(c.number)] = chs[String(c.number)] || []).push({volume: c.volume_token || v.volume, placed: placed + origin, from_pdf:!!v.from_pdf, hint: previewText(c.hint),
                                                                   blocked: c.candidate_blocked || "", mode: c.mode || "", was: previewText(was), shall: previewText(shall),
+                                                                  replacements: c.replacements || [],
                                                                   placement_problem:c.placement_problem, review_place:c.review_place, address_problem:c.address_problem,
                                                                   // v0.59, п.1–3: отметка «Проверено — внести», внесено ли по ней, подставленные значения
                                                                   force_apply: !!c.force_apply, forced: !!c.forced, force_failed: !!c.force_failed, filled: c.filled || []});
@@ -10627,6 +10657,11 @@ async function renderUprza() {
   try { d = await api("uprza"); } catch (e) { d = {rows: [], load_error: "Результаты УПРЗА не прочитаны: " + e.message}; }
   if(project!==P || tab!==window._tabChoice)return;
   const exc = (d.exceedances || []).length;
+  function showTime(value) {
+    if (!value) return "";
+    const time = new Date(value);
+    return esc(Number.isFinite(time.getTime()) ? time.toLocaleString("ru-RU") : value);
+  }
   $("tab5").innerHTML = `
   <div class="card"><h3>УПРЗА «Эколог» / ИНТЕГРАЛ</h3>
     <p>Подготовьте справочные таблицы с выбросами в г/с и т/год по томам и периодам. Параметры каждого источника расчётчик вносит в УПРЗА по приложению к тому.</p>
@@ -10638,16 +10673,23 @@ async function renderUprza() {
   <div class="card uprJump" id="uprExternal"><h3>Результаты внешнего расчёта</h3>
     <div class="msg">Подготовка исходных таблиц не обновляет результаты. Сверьте объект и период в файле расчёта.</div>
     ${uprFormatHelp(d.format_help)}
+    ${d.last_export?.revision ? `<label class="msg" style="display:block;margin:8px 0">
+      <input type="checkbox" id="uprBind" value="${esc(d.last_export.revision)}">
+      Сверил объект и период. Загружаю расчёт по заданию от ${showTime(d.last_export.at)}.
+      Без отметки данные будут справочными.</label>` : ""}
     <button class="sec" onclick="$('uprInp').click()">📥 Импортировать результаты…</button>
-    <input type="file" id="uprInp" hidden accept=".txt,.csv,.xlsx" onchange="upUprza(this.files[0])">
-    <div class="msg" id="uprImported">${d.file ? `загружено: ${esc(d.file)} · ${esc(d.imported_at||"")}` : ""}</div>
-    ${exc ? `<div class="warn">⚠ ПРЕВЫШЕНИЯ (&gt;1 ПДК): ${d.exceedances.map(r =>
-        `${esc(r.code)} ${esc(r.name||"")} — ${r.max_pdk.toFixed(2)}`).join(", ")}</div>` : ""}
+    <input type="file" id="uprInp" hidden accept=".txt,.csv,.xlsx" data-project="${esc(project)}"
+      data-revision="${esc(d.import_revision||'')}" onchange="upUprza(this.files[0], this)">
+    <div id="uprImportError" role="alert" hidden class="warn"></div>
+    ${d.return_notice ? `<div class="${d.return_status==="linked"?"msg":"warn"}" role="status">${esc(d.return_notice)}</div>` : ""}
+    <div class="msg" id="uprImported">${d.file ? `загружено: ${esc(d.file)} · ${showTime(d.imported_at)}` : ""}</div>
+    ${exc ? `<div class="warn">⚠ ${d.return_status==="stale"?"В прежнем расчёте · ":""}ПРЕВЫШЕНИЯ (&gt;1 ПДК): ${d.exceedances.map(r =>
+        `${esc(r.code)} ${esc(r.name||"")} — ${esc(String(r.max_pdk))}`).join(", ")}</div>` : ""}
     ${d.load_error ? `<div class="warn">⚠ ${esc(d.load_error)}</div>` : ""}
     ${(d.rows||[]).length ? `<div class="msg">Веществ в результатах: ${d.rows.length}</div>` : ""}
     <div id="uprResults" style="max-height:70vh;overflow:auto"><table><thead><tr><th>Код ЗВ</th><th>Вещество</th><th>Макс, доли ПДК</th><th>Источник</th></tr></thead>
     <tbody>${(d.rows||[]).map(r =>
-      `<tr><td>${esc(r.code)}</td><td>${esc(r.name)||"—"}</td><td>${r.max_pdk}</td><td>${esc(r.source||"нет адреса — проверьте исходный файл")}</td></tr>`).join("") ||
+      `<tr><td>${esc(r.code)}</td><td>${esc(r.name)||"—"}</td><td>${esc(String(r.max_pdk))}</td><td>${esc(r.source||"нет адреса — проверьте исходный файл")}</td></tr>`).join("") ||
       "<tr><td colspan=4>результаты не импортированы</td></tr>"}</tbody></table></div>
   </div>`;
   if(d.last_export)showUprFiles($("uprMsg"),d.last_export,project);
@@ -10986,6 +11028,7 @@ async function doExport2() {
     const open=showUprFiles(m,r,project);
     toast(r.report.title);
     if(open && r.report.rows && r.paths.zadanie)await open(r.paths.zadanie);
+    if(current())await renderUprza();
   } catch(e) {
     if(current()){
       const reason=e instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(e.message||"")?
@@ -10999,21 +11042,41 @@ async function doExport2() {
     if(current()){b.disabled=false;b.textContent="📤 Сформировать выгрузку для УПРЗА";}
   }
 }
-async function upUprza(f) {
+async function upUprza(f, input) {
   if (!f) return;
+  const project=P, tab=window._tabChoice, link=$("uprBind");
+  if(input && (input!==$("uprInp") || input.dataset.project!==project))return;
+  if(input)input.value="";
   try {
-    const r = await apiRaw("uprza_import", {name: encodeURIComponent(f.name)}, f);
+    const q={name:encodeURIComponent(f.name)};
+    if(input)q.previous_revision=input.dataset.revision||"empty";
+    if(link?.checked)q.export_revision=link.value;
+    const r = await apiRaw("uprza_import", q, f);
+    if(project!==P || tab!==window._tabChoice)return;
     toast(`Импортировано веществ: ${r.rows}` +
       ((r.exceedances_total ?? r.exceedances.length) ? ` · превышений: ${r.exceedances_total ?? r.exceedances.length}` : ""));
     renderUprza();
-  } catch (e) { err(e); }
+  } catch (e) {
+    if(project!==P || tab!==window._tabChoice || (input && input!==$("uprInp")))return;
+    const message = $("uprImportError");
+    if (message) {
+      message.hidden = false;
+      message.textContent = "Результаты не загружены. " + (e.message || String(e));
+    }
+    err(e);
+  }
 }
 
 /* ── СЕРВИС (как в ЭКО.DOC): модели ИИ ── */
 let serviceLoad=0, serviceTimer, serviceBusy=false;
-function serviceChanged() {
+function serviceChanged(event) {
   const form=$("aiManual");
   form.dataset.edited="1";
+  if(form.dataset.stale && ["aiProv","aiModel","aiModelTxt"].includes(event?.target?.id)){
+    delete form.dataset.stale;
+    $("aiResetChoice").hidden=true;
+    $("aiDraft").textContent="Есть изменения. Нажмите «Применить», чтобы сохранить выбор.";
+  }
   $("aiDraft").hidden=false;
 }
 async function renderService(reset=false) {
@@ -11029,7 +11092,7 @@ async function renderService(reset=false) {
     serviceTimer=setTimeout(()=>renderService(),500);
     return;
   }
-  const form=$("aiManual"), previous=window._ai?.mode;
+  const form=$("aiManual"), previous=window._ai?.mode, revision=window._ai?.selection_revision;
   const preserve=!reset && form?.dataset.edited==="1" &&
     previous?.local_only===d.mode.local_only && previous?.allow_paid===d.mode.allow_paid &&
     d.providers.some(p=>p.name===$("aiProv").value);
@@ -11082,7 +11145,7 @@ async function renderService(reset=false) {
   </div>
   <div class="card"><h3>✋ Выбор ИИ вручную (провайдер и модель)</h3>
     <div class="msg">${d.blocked?"Требуется выбор модели":`Текущий выбор — <b>${esc(d.current)}</b> · ${esc(d.current_model || "—")} · ${esc(d.current_tier || "")}`}</div>
-    <div id="aiManual" oninput="serviceChanged()" onchange="serviceChanged()">
+    <div id="aiManual" oninput="serviceChanged(event)" onchange="serviceChanged(event)">
     <label>Провайдер: <select id="aiProv" onchange="$('aiModelTxt').value='';aiFillModels()">${d.providers.map(p =>
       `<option value="${esc(p.name)}" ${p.name === d.current ? "selected" : ""}>${esc(p.name)}${p.has_key ? "" : " (нет ключа)"}</option>`).join("")}</select></label>
     <label>Модель: <select id="aiModel" onchange="$('aiModelTxt').value=''"></select></label>
@@ -11090,13 +11153,20 @@ async function renderService(reset=false) {
     <label><input type="checkbox" id="aiSingle" ${d.single_model ? "checked" : ""}> одна модель во всех местах</label>
     <label><input type="checkbox" id="aiPin" onchange="$('aiAutoPick').checked=!this.checked" ${d.auto_pick ? "" : "checked"}> закрепить этот выбор (не менять при запуске)</label>
     <button class="act" onclick="aiSet()">💾 Применить</button>
-    <span class="mut" id="aiDraft" hidden>Есть изменения. Нажмите «Применить», чтобы сохранить выбор.</span>
+    <span class="mut" id="aiDraft" role="status" hidden>Есть изменения. Нажмите «Применить», чтобы сохранить выбор.</span>
+    <button class="sec" type="button" id="aiResetChoice" hidden onclick="renderService(true)">Вернуть текущий выбор</button>
     </div>
     <div id="serviceNotice" role="status" hidden></div>
   </div>`;
   if(preserve)layout.querySelector("#aiManual").replaceWith(form);
   $("tab6").replaceChildren(...layout.children);
   if(preserve){
+    if(revision!==d.selection_revision){
+      form.dataset.stale="1";
+      $("aiDraft").textContent="Выбор модели изменился. Сверьте текущий выбор выше и выберите нужную модель снова.";
+      $("aiDraft").hidden=false;
+      $("aiResetChoice").hidden=false;
+    }
     $("aiAutoPick").checked=!$("aiPin").checked;
     focused?.focus({preventScroll:true});
   }else aiFillModels();
@@ -11105,12 +11175,13 @@ async function renderService(reset=false) {
 }
 async function changeMode(policy) {
   const expected_mode={...window._ai.mode};
+  const expected_selection=window._ai.selection_revision;
   const local=policy==="local", paid=policy==="all";
   const note=local ? "Все новые запросы ИИ останутся на этом компьютере." :
     "Фрагменты документов могут передаваться внешним сервисам ИИ."+(paid?" Проверка моделей, основные и резервные запросы могут быть платными.":" Платный резерв будет отключён.");
   const saved=await askEntry("Изменить режим обработки?",null,note,"Применить",async()=>{
     try{
-      return await api("ai_select",{mode:"privacy",policy,confirm_cloud:!local,confirm_paid:paid,expected_mode});
+      return await api("ai_select",{mode:"privacy",policy,confirm_cloud:!local,confirm_paid:paid,expected_mode,expected_selection});
     }catch(e){
       await renderService();
       throw e;
@@ -11120,7 +11191,7 @@ async function changeMode(policy) {
   try {
     META=await api("meta"); await refreshHeader();
     window._startupDone=false;
-    await api("ai_probe",{apply_profile:true,expected_mode:saved});
+    await api("ai_probe",{apply_profile:true,expected_mode:saved.mode||saved,expected_selection:saved.selection_revision});
     toast("Режим сохранён. Проверяю доступные модели.");
   } catch(e){err(e);}
   renderService();
@@ -11140,7 +11211,9 @@ async function aiAutoPickToggle(on) {
   $("aiPin").checked=!on;
   $("aiAutoPick").disabled=$("aiPin").disabled=true;
   try {
-    await api("ai_select", {mode: "auto_pick", auto_pick: on,expected_mode:window._ai.mode});
+    const saved=await api("ai_select", {mode: "auto_pick", auto_pick: on,expected_mode:window._ai.mode,
+                                        expected_selection:window._ai.selection_revision});
+    if(saved?.selection_revision)window._ai.selection_revision=saved.selection_revision;
     window._ai.auto_pick=on;
     toast(on ? "При запуске будет выбираться лучшая модель." : "Выбор модели закреплён — при запуске не меняется.");
   } catch (e) {
@@ -11154,19 +11227,20 @@ async function aiAutoPickToggle(on) {
   }
 }
 async function aiProbe() {
-  try { await api("ai_probe", {expected_mode:window._ai.mode}); toast("Проверка запущена…"); }
+  try { await api("ai_probe", {expected_mode:window._ai.mode,expected_selection:window._ai.selection_revision}); toast("Проверка запущена…"); }
   catch (e) { err(e); }
   renderService();
 }
 async function aiAuto() {
   try {
-    const r = await api("ai_select", {mode: "auto",expected_mode:window._ai.mode});
+    const r = await api("ai_select", {mode: "auto",expected_mode:window._ai.mode,expected_selection:window._ai.selection_revision});
     toast(`Выбрано: ${r.provider} · ${r.model}`);
     META = await api("meta"); await refreshHeader(); renderService(true);
   } catch (e) { err(e); renderService(); }
 }
 async function aiSet() {
   if(serviceBusy)return toast("Дождитесь сохранения настройки.",true);
+  if($("aiManual").dataset.stale)return toast($("aiDraft").textContent,true);
   serviceBusy=true;
   const controls=[...$("aiManual").querySelectorAll("button,input,select"),$("aiAutoPick"),$("privacy")];
   const enabled=controls.filter(el=>!el.disabled);
@@ -11175,7 +11249,8 @@ async function aiSet() {
   try {
     const r = await api("ai_select", {mode: "manual", provider: $("aiProv").value, model,
                                       single_model: $("aiSingle").checked,
-                                      auto_pick: !$("aiPin").checked,expected_mode:window._ai.mode});
+                                      auto_pick: !$("aiPin").checked,expected_mode:window._ai.mode,
+                                      expected_selection:window._ai.selection_revision});
     toast(`Применено: ${r.provider} · ${r.model}`);
     META = await api("meta"); await refreshHeader();
     $("aiManual").dataset.edited="";

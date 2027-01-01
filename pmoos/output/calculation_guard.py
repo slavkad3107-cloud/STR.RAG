@@ -19,6 +19,17 @@ _DAYS = re.compile(r"(?<!\w)(?<!\d[.,])(\d+)\s+(?:(?:рабочих|календ
                    r"(?:день|дня|дней|дн|сутки|суток|сут)\b", re.I)
 _MASS = re.compile(r"\s*т(?:онн(?:а|ы|у)?)?\b", re.I)
 _RATE = re.compile(r"\s*(т|кг|м[3³¹])\s*/\s*(\w+(?:\s*/\s*\w+)*)", re.I)
+_RESULT_UNIT = re.compile(
+    r"\s*((?:мкг|мг|кг|г|тонн(?:а|ы|у)?|т|мм|см|км|м(?:\^?[23]|[²³¹])?|га|л|руб\.?)"
+    r"(?:\s*/\s*(?:\w+(?:\^[23])?))*)(?!\w)", re.I)
+
+
+def _result_unit(text, end):
+    match = _RESULT_UNIT.match(text, end)
+    if not match:
+        return ""
+    unit = re.sub(r"\s+|\^|\.", "", match[1].casefold()).translate(str.maketrans("³¹²", "332"))
+    return re.sub(r"^тонн[аыу]?(?=/|$)", "т", unit)
 # В рабочих копиях из PDF верхняя тройка иногда извлекается как ¹.
 # Не исправляем её. Защищаем сохранность приведённого рядом объёма.
 _VOLUME = re.compile(r"\s*т(?:онн(?:а|ы|у)?)?\b\s*\(\s*\d+(?:[.,]\d+)?\s*[мm]\s*(?:³|¹|\^?3)\b", re.I)
@@ -162,6 +173,10 @@ def numeric_loss(before, after, sources=()):
                     "с теми же исходными числами и операциями. Верните ход расчёта и проверьте итог." + tip).rstrip(".")
     old_pos = new_pos = 0
     for a, b in zip(expressions, proposed):
+        previous, current = _result_unit(old, a.end()), _result_unit(new, b.end())
+        if previous and current and previous != current:
+            return (f"сохранить единицу и период после подстановки. Было «{previous}», стало «{current}». "
+                    "Сверьте пересчёт по исходным данным")
         if unit := _RATE.match(old, a.end()):
             other = _RATE.match(new, b.end())
             if not other or _rate(unit) != _rate(other):

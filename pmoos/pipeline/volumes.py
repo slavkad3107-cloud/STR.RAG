@@ -30,6 +30,7 @@ from .value_units import SCALED_UNITS
 from .calc_text import display as calc_display
 from ..organization_names import (
     _REQ_FORMS, _REQ_FORM_BEFORE_RX, _REQ_GAP, named_organization, quoted_organizations,
+    disputed_mention, legal_identity, same_spelling,
 )
 
 VOL_RX = re.compile(r"том[аеу]?\s*№?\s*(\d+(?:\.\d+)+)", re.I)
@@ -3809,7 +3810,7 @@ def _reflag(project: str, answers: list[dict], texts: dict[str, str]) -> dict:
 # ───────────── выдуманные реквизиты ─────────────
 _REQ_PATTERNS = [
     r"(?:лиценз\w*|договор\w*|письм\w*|справк\w*|заключен\w*|протокол\w*|акт\w*)\s*(?:№|N)\s*[\w\-/.‐-―]+",
-    r"(?:ООО|АО|ПАО|ЗАО|МУП|ГУП|ФГБУ|ИП)\s*[«\"][^»\"]{2,60}[»\"]",
+    r"(?<!\w)(?:ООО|АО|ПАО|ЗАО|МУП|ГУП|ФГБУ|ИП)\s*(?:(?:НТЦ|НПП|НИИ|НПО)\s*)?[«\"][^«»\"]{1,300}[»\"]",
     r"\b\d{2}\.\d{2}\.(?:19|20)\d{2}\b",
 ]
 _REQ_RX = [re.compile(p, re.I) for p in _REQ_PATTERNS]
@@ -3867,7 +3868,7 @@ _ORG_CONT_RX = re.compile(
     r"(?![А-ЯЁ]\.)[А-ЯЁA-Z][" + _ORG_AL + r"]")
 
 
-def _org_name_whole_in_raw(t: str, name: str, raw: str, after: str = "") -> "bool | None":
+def _org_name_whole_in_raw(t: str, name: str, raw: str, after: str = "", *, identity=None) -> "bool | None":
     """Название t (слова tok_norm; name — как оно написано в проверяемом тексте) стоит в исходном тексте источника после
     формы собственности ЦЕЛИКОМ → True; стоит только началом более длинного названия («Чистый» в «ООО «Чистый город»»)
     → False; после формы собственности не нашлось в написании, которое можно проверить, → None.
@@ -3876,18 +3877,18 @@ def _org_name_whole_in_raw(t: str, name: str, raw: str, after: str = "") -> "boo
     то же название целиком."""
     aft = tok_norm(after[:160]) if after else ""
     # итог — из памяти: одна и та же организация проверяется в каждом ответе проекта, а исходный текст базы один
-    mk = (id(raw), t, name, aft[:60])
+    mk = (id(raw), t, name, aft[:60], identity)
     hit = _ORG_WHOLE_MEMO.get(mk)
     if hit is not None and hit[0] is raw:
         return hit[1]
-    r = _org_name_whole_scan(t, name, raw, aft)
+    r = _org_name_whole_scan(t, name, raw, aft, identity)
     if len(_ORG_WHOLE_MEMO) >= 4000:
         _ORG_WHOLE_MEMO.clear()
     _ORG_WHOLE_MEMO[mk] = (raw, r)
     return r
 
 
-def _org_name_whole_scan(t: str, name: str, raw: str, aft: str) -> "bool | None":
+def _org_name_whole_scan(t: str, name: str, raw: str, aft: str, identity=None) -> "bool | None":
     words = t.split()
     if not words or not raw:
         return None
@@ -3908,6 +3909,17 @@ def _org_name_whole_scan(t: str, name: str, raw: str, aft: str) -> "bool | None"
                 mm = rx.match(raw, p)
                 if mm and named_organization(tok_norm(raw[max(0, p - 130): p]), normalized=True):
                     examined += 1
+                    if identity is not None:
+                        prefix = raw[max(0, p - 130):p]
+                        if ((identity and legal_identity(prefix) != identity)
+                                or not same_spelling(raw[p:mm.end()], name)
+                                or disputed_mention(prefix, raw[mm.end():mm.end() + 130])):
+                            p = raw.find(v, p + 1)
+                            continue
+                        if _ORG_QOPEN_RX.search(raw, max(0, p - 4), p) and not re.match(
+                                r'\s*[»"”“’‘›]', raw[mm.end():mm.end() + 8]):
+                            p = raw.find(v, p + 1)
+                            continue
                     rest = raw[mm.end(): mm.end() + 80]
                     if _ORG_QOPEN_RX.search(raw, max(0, p - 4), p):
                         mc = _ORG_QREST_RX.match(rest)
@@ -3924,7 +3936,7 @@ def _org_name_whole_scan(t: str, name: str, raw: str, aft: str) -> "bool | None"
     return False if examined else None
 
 
-def _org_name_state(t: str, pools: tuple, raws: tuple = (), name: str = "", after: str = "") -> str:
+def _org_name_state(t: str, pools: tuple, raws: tuple = (), name: str = "", after: str = "", *, identity=None) -> str:
     """Название организации t (слова по tok_norm) в пулах: «whole» — стоит после формы собственности целиком (или конец
     названия проверить нечем — как раньше); «prefix» — после формы собственности стоит только началом более длинного
     названия; «none» — после формы собственности не стоит. raws — исходные тексты пулов в том же порядке («» — нет)."""
@@ -3937,7 +3949,8 @@ def _org_name_state(t: str, pools: tuple, raws: tuple = (), name: str = "", afte
         n = 0
         hit = False
         while i >= 0 and n < _REQ_NAME_SCAN:
-            if named_organization(pl[max(0, i - 110): i + 1], normalized=True):
+            prefix = pl[max(0, i - 110): i + 1]
+            if named_organization(prefix, normalized=True) and (not identity or legal_identity(prefix) == identity):
                 hit = True
                 break
             i = pl.find(pat, i + 1)
@@ -3945,16 +3958,23 @@ def _org_name_state(t: str, pools: tuple, raws: tuple = (), name: str = "", afte
         if not hit:
             continue
         raw = (raws[k] if k < len(raws) else "") or _pool_raw(pl)
-        if not raw or _org_name_whole_in_raw(t, name, raw, after) is not False:
+        if not raw:
+            # Старые индексы без исходного текста не доказывают значимые знаки.
+            if identity is not None and re.search(r"[^\w\s‐‑-]", name):
+                continue
+            return "whole"
+        result = _org_name_whole_in_raw(t, name, raw, after, identity=identity)
+        if result is True or (identity is None and result is None):
             return "whole"
         state = "prefix"
     return state
 
 
-def _org_name_in_pools(t: str, pools: tuple, raws: tuple = (), name: str = "") -> bool:
+def _org_name_in_pools(t: str, pools: tuple, raws: tuple = (), name: str = "", *, before=None) -> bool:
     """Название организации t (слова по tok_norm) стоит в одном из пулов после формы собственности — и целиком, если
     передан исходный текст пулов (raws)."""
-    return _org_name_state(t, pools, raws, name) == "whole"
+    identity = legal_identity(before) if before is not None else None
+    return _org_name_state(t, pools, raws, name, identity=identity) == "whole"
 
 
 _ORG_POOL_RAWS: dict = {}       # id(пул слов) → [пул слов, исходный текст или его части] — тома-адресаты перепроверки
@@ -4042,7 +4062,7 @@ def unsupported_requisites(text: str, context: str, pools: tuple = ()) -> list[s
     ctx = normalize(_qfold(context))
     ctx_digits = re.sub(r"\D", " ", ctx)
     org_tokens = (tok_norm(context), *pools)
-    org_names: set[str] = set()
+    org_names: set[int] = set()
     out: list[str] = []
     for rx in _REQ_RX:
         for m in rx.finditer(scan):
@@ -4058,8 +4078,8 @@ def unsupported_requisites(text: str, context: str, pools: tuple = ()) -> list[s
             name = re.search(r'[«"]([^»"]+)[»"]', ftok)
             if name:
                 key = tok_norm(name.group(1)).strip()
-                org_names.add(key)
-                if (not _org_name_in_pools(key, org_tokens, (context,), name.group(1))
+                org_names.add(m.start() + name.start())
+                if (not _org_name_in_pools(key, org_tokens, (context,), name.group(1), before=ftok[:name.start()])
                         and tok not in out):
                     out.append(tok)
                 continue
@@ -4076,11 +4096,12 @@ def unsupported_requisites(text: str, context: str, pools: tuple = ()) -> list[s
     for start, end in quoted_organizations(scan):
         name = scan[start + 1:end - 1]
         key = tok_norm(name).strip()
-        if not key or key in org_names or "__" in name:
+        if start in org_names or "__" in name:
             continue
-        org_names.add(key)
-        if not _org_name_in_pools(key, org_tokens, (context,), name):
-            out.append(src[start:end])
+        org_names.add(start)
+        if not _org_name_in_pools(key, org_tokens, (context,), name, before=scan[max(0, start - 125):start]):
+            if src[start:end] not in out:
+                out.append(src[start:end])
     return out
 
 

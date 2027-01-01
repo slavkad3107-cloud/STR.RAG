@@ -164,7 +164,9 @@ def test_primary_detector_recognizes_extended_form_and_whole_name(form):
 
 def test_primary_detector_short_forms_and_real_alias():
     assert V.unsupported_requisites("ООО «Мост»", "отреконструировать мост") == ["ООО «Мост»"]
-    assert not V.unsupported_requisites("ООО ТК «Вектор»", "ООО «Вектор»")
+    # ТК может быть частью зарегистрированного названия. Без него тождество не доказано.
+    assert V.unsupported_requisites("ООО ТК «Вектор»", "ООО «Вектор»")
+    assert not V.unsupported_requisites("ООО ТК «Вектор»", "ООО ТК «Вектор»")
     assert not V.unsupported_requisites("УПРЗА «Эколог»", "")
 
 

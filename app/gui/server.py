@@ -146,9 +146,21 @@ def _ai_mode(cfg):
             "locked": os.getenv("STRRAG_LOCAL_ONLY") == "1" or bool(getattr(cfg, "unread", ""))}
 
 
+def _selection_revision(cfg):
+    """Выбор модели может измениться без переключения между локальным и облачным режимом."""
+    import hashlib
+    from pmoos.core.local_ai import auto_pick
+    provider = cfg.default_provider()
+    choices = [_ai_mode(cfg), provider, auto_pick(cfg), bool(cfg.get("ai.single_model", True)),
+               [cfg.model_for(provider, role) for role in ("answer", "review", "extract", "expand")]]
+    return hashlib.sha256(json.dumps(choices, sort_keys=True).encode()).hexdigest()
+
+
 def _expect_mode(cfg, body):
     if "expected_mode" in body and body["expected_mode"] != _ai_mode(cfg):
         raise ValueError("Режим обработки изменился в другом окне. Сверьте его в Сервисе.")
+    if "expected_selection" in body and body["expected_selection"] != _selection_revision(cfg):
+        raise ValueError("Выбор модели изменился в другом окне или после проверки. Сверьте его в Сервисе.")
 
 
 def _model_label(cfg):
@@ -2991,7 +3003,10 @@ def api_uprza_import(q, body_bytes):
     with tmp.open("xb") as dest:
         dest.write(body_bytes)
     try:
-        r = import_uprza_results(q["project"], tmp)
+        opts = {k: q[k] for k in ("export_revision", "previous_revision") if k in q}
+        if opts.get("previous_revision") == "empty":
+            opts["previous_revision"] = ""
+        r = import_uprza_results(q["project"], tmp, **opts)
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
@@ -3000,14 +3015,20 @@ def api_uprza_import(q, body_bytes):
 
 
 def api_uprza(q, body):
-    from pmoos.output.uprza_import import IMPORT_FORMAT, load_uprza_results
+    from pmoos.output.uprza_import import IMPORT_FORMAT, load_uprza_results, result_status, results_path
+    from pmoos.output.issue_sources import _hash
     # v0.58: и формат файла импорта — справка вкладки УПРЗА (приёмки Т9–Т11: столбцы нигде не были описаны)
+    revision = _hash(results_path(q["project"]))
     res = load_uprza_results(q["project"])
     out = dict(res or {"rows": []}, format_help=IMPORT_FORMAT)
     from pmoos.output.uprza_delivery import previous
     out["last_export"] = previous(q["project"])
+    out["import_revision"] = revision
+    if res and res.get("rows"):
+        out["return_status"], out["return_notice"] = result_status(q["project"], res, out["last_export"])
+    if revision != _hash(results_path(q["project"])):
+        raise ValueError("Результаты изменились. Откройте УПРЗА заново.")
     if res is None:                             # v0.63: файл результатов есть, но не читается — сказать, а не «не импортированы»
-        from pmoos.output.uprza_import import results_path
         if results_path(q["project"]).exists():
             out["load_error"] = ("файл результатов УПРЗА повреждён и не читается — импортируйте результаты заново "
                                  "(кнопка выше)")
@@ -3260,7 +3281,8 @@ def api_ai_options(q, body):
     ranked = [p for p, _ in rank_working(h)]
     with _JOBS_LOCK:
         job = dict(_JOBS.get("__probe__") or {})
-    return {"mode": _ai_mode(cfg), "providers": provs, "current": "" if blocked else cur,
+    return {"mode": _ai_mode(cfg), "selection_revision": _selection_revision(cfg),
+            "providers": provs, "current": "" if blocked else cur,
             "current_model": "" if blocked else model, "blocked": blocked,
             "current_tier": "" if blocked else model_label(cur, model),
             "ranked": ranked, "single_model": bool(cfg.get("ai.single_model", True)),
@@ -3343,6 +3365,8 @@ def api_ai_select(q, body):
                     cfg.set("ai.providers.ovh." + role, OVH_MODELS[0])
         cfg.save()
         _STARTUP.update(running=False, done_at="", chosen="", note="")
+        if "expected_selection" in body:
+            return {"mode": _ai_mode(cfg), "selection_revision": _selection_revision(cfg)}
         return _ai_mode(cfg)
     if local_only(cfg):
         # У старых профилей режим выводился из auto_pick. Установка галочки не
@@ -3353,7 +3377,7 @@ def api_ai_select(q, body):
         # снятая галочка закрепляет текущий выбор
         cfg.set("ai.auto_pick", bool(body.get("auto_pick", True)))
         cfg.save()
-        return {"auto_pick": auto_pick(cfg)}
+        return {"auto_pick": auto_pick(cfg), "selection_revision": _selection_revision(cfg)}
     if mode == "auto":
         p, m = auto_select(cfg, read_health() or None, force=True)
         if not p:

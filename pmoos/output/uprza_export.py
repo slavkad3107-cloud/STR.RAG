@@ -680,9 +680,10 @@ def build_uprza_export(project: str, out_dir: Path | str | None = None) -> dict[
     from . import uprza_delivery
     root = project_paths(project)["root"]
     with file_lock(root / "uprza_export.lock", timeout=1, what="выгрузка УПРЗА"):
-        result = _build(project, out_dir)
+        expected = uprza_delivery._input(root)
+        result = _build(project, out_dir, expected=expected)
         if out_dir is None:
-            result["revision"] = uprza_delivery.save(project, result)
+            result["revision"] = uprza_delivery.save(project, result, expected=expected)
         return result
 
 
@@ -727,7 +728,7 @@ def _export_catalog():
     return entries
 
 
-def _build(project: str, out_dir: Path | str | None) -> dict[str, Any]:
+def _build(project: str, out_dir: Path | str | None, *, expected=None) -> dict[str, Any]:
     """Сформировать выгрузку для УПРЗА. Возвращает словарь путей (первый ключ — 'istochniki', его
     открывает GUI) + 'backups' (бэкапы этой выгрузки: «_архив_выгрузок/…»), 'busy', 'stale' (устаревшие
     файлы прежних выгрузок, перенесены в архив), 'archived' (старые бэкапы из корня папки — в архив).
@@ -791,10 +792,12 @@ def _build(project: str, out_dir: Path | str | None) -> dict[str, Any]:
             r["status"] = ("формат кода верен" if cs == "ok" else cs) + (f"; строка тома — {rs}" if rs else "")
         else:
             r["status"] = ("формат кода верен" if cs == "ok" else cs) + "; значения не найдены — внесите по тому"
-    from .uprza_delivery import describe
+    from .uprza_delivery import describe, _input
     extra["report"] = describe(info, extra.get("groups", {}), len(rows))
     if catalog != _export_catalog():
         raise ExportSourceError("Справочник веществ изменился. Повторите выгрузку. Прежние файлы сохранены.")
+    if expected is not None and _input(project_paths(project)["root"]) != expected:
+        raise ExportSourceError("Исходные данные задания изменились. Повторите выгрузку. Прежние файлы сохранены.")
     out = Path(out_dir) if out_dir else project_paths(project)["out"]
     if not irows and any(out.glob("uprza_vybrosy_том-*.csv")):
         raise ExportSourceError("Не нашлись таблицы выбросов. Прежняя выгрузка по томам сохранена. "

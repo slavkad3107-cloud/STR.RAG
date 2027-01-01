@@ -96,7 +96,8 @@ def _check_traffic(record):
         raise ValueError(_CHANGED)
 
 
-def save(project, result):
+def save(project, result, *, expected=None):
+    from uuid import uuid4
     from .docx_writer import _atomic_save
     path, out = _paths(project)
     entries = []
@@ -105,8 +106,12 @@ def save(project, result):
             if p.parent != out or not _FILE.fullmatch(p.name):
                 raise ValueError(_CHANGED)
             entries.append(dict(key=key, name=p.name, sha=docs._hash(p)))
-    view = dict(project=project, at=datetime.now().astimezone().isoformat(timespec="seconds"),
-                report=result["report"], entries=entries, original=_input(path.parent),
+    # Повторный запуск в ту же секунду также создаёт отдельное задание.
+    current = _input(path.parent)
+    if expected is not None and current != expected:
+        raise ValueError("За время записи изменились исходные данные. Сформируйте задание заново.")
+    view = dict(project=project, issue_id=uuid4().hex, at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                report=result["report"], entries=entries, original=current,
                 messages={k:result[k] for k in ("left","busy","transfer","reconciliation","traffic")},
                 issues=result["reconciliation_issues"], traffic=result["traffic_rows"])
     view["traffic_digest"] = _traffic_digest(view["traffic"])

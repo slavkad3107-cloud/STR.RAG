@@ -744,14 +744,24 @@ def _unit_conflict(lines, start, end):
     for page, line in recent:
         if page != lines[end][0] and not continued:
             continue
-        line = re.sub(r"(?i)\b(?:граф[аы]|столбец|колонка)\s*№?\s*\d+(?:\.\d+)*", "", line)
+        line = re.sub(r"(?i)\b(?:граф[аы]|гр\.|столбец|колонка)\s*№?\s*\d+(?:\.\d+)*", "", line)
+        # Подпись графы иногда следует за размерностью. Обычные строки
+        # с десятичными результатами из соседних таблиц не принимаем за шапку.
+        if _MASS_RATE.match(line.strip()):
+            line = re.sub(r"\s+[1-9]\d?\.\d{1,2}\s*$", "", line)
         if "=" not in line and len(line) <= 160 and not re.search(r"\d[.,]\d", line):
             fields.append(line.strip())
     for line in re.split(r"\n(?!\s*/)", re.sub(r"/\s*\n\s*", "/", "\n".join(fields))):
+        if re.search(r"(?i)(?<!\w)(?:мкг|мг|кг|г|т)\s*(?:[·⋅*]\s*(?:с|сек|год)\s*(?:⁻¹|\^?[-−]1)"
+                     r"|в\s+(?:год|секунду|сутки|час)\b|/\s*с[²³])", line):
+            return True
         items = list(_MASS_RATE.finditer(line))
         if not items:
             continue
         for item in items:
+            if (re.search(r"(?i)\b(?:тыс|млн)\.?\s*$", line[:item.start()])
+                    or re.match(r"(?i)\s*(?:[×*·]\s*10|на\s+1\s*(?:км|м|га)\b)", line[item.end():])):
+                return True
             mass, time = (v.lower() for v in item.groups())
             if mass == "г" and time in ("с", "c", "сек"):
                 header.append("g")

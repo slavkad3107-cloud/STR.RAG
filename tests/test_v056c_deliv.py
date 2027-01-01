@@ -269,6 +269,8 @@ out.b = diffHtml("a b c d e f", "a x c d y f");
 out.c = diffHtml("", "новый текст");
 out.d = diffWords("пред-\nставлены в Приложении 3.2", "представлены в Приложении 3.2");
 out.e = diffHtml("<b>&", "<b>& x");
+out.units = diffHtml("5 мг и 3 мВ", "5 Мг и 3 МВ");
+out.hyphen = diffHtml("Обход северо-\nзападной части", "Обход северозападной части");
 const big = Array.from({length: 3000}, (_, i) => "w" + i).join(" ");
 out.f = diffWords(big, big.replace("w1500 ", "")).filter(o => o.t !== "=");
 console.log(JSON.stringify(out));
@@ -281,6 +283,9 @@ console.log(JSON.stringify(out));
     assert o["b"]["was"] == 'a <span class="dd">b</span> c d <span class="dd">e</span> f'
     assert o["b"]["shall"] == 'a <span class="di">x</span> c d <span class="di">y</span> f'
     assert o["c"] == {"was": "", "shall": '<span class="di">новый текст</span>'}
+    assert '<span class="dd">мг</span>' in o["units"]["was"]
+    assert '<span class="di">МВ</span>' in o["units"]["shall"]
+    assert "северо-\nзападной" in o["hyphen"]["was"]
     assert [x["t"] for x in o["d"]] == ["="]                      # перенос слова из PDF — не отличие
     assert o["e"]["shall"] == '&lt;b&gt;&amp; <span class="di">x</span>'   # текст экранируется
     assert o["f"] == [{"t": "-", "a": "w1500"}]

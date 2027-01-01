@@ -80,6 +80,11 @@ _IND_CHAPTER_OOS = {
 }
 
 
+def _pdk_text(value):
+    formatted = f"{value:.2f}"
+    return formatted if float(formatted) == value else str(value)
+
+
 def build_section_draft(project: str, target: str = "OOS",
                         *, out_path: str | Path | None = None) -> Path:
     from docx import Document
@@ -87,7 +92,8 @@ def build_section_draft(project: str, target: str = "OOS",
     from ..data import registry as R
     from ..ingest.sections import target_name
     from ..output.common import add_heading, add_title, set_default_font
-    from ..output.uprza_import import load_uprza_results
+    from ..output.uprza_import import load_uprza_results, result_status
+    from ..output.uprza_delivery import previous
     from ..pipeline.block1_answers import load_answers
 
     from ..file_revision import file_revision
@@ -111,6 +117,9 @@ def build_section_draft(project: str, target: str = "OOS",
         reg = R.load_registry(project, strict=True)
         indicators = R.duration.for_documents(reg.get("indicators") or {})
         results = load_uprza_results(project) if target == "OOS" else None
+        if results and results.get("rows"):
+            state, message = result_status(project, results, previous(project))
+            results = dict(results, status=state, notice=message)
         rows = (load_answers(project) or {}).get("answers", [])
         return indicators, results, rows
 
@@ -153,8 +162,11 @@ def build_section_draft(project: str, target: str = "OOS",
         pm.runs[0].font.color.rgb = RGBColor(0xB0, 0x30, 0x00)
 
     # ── результаты УПРЗА ──
-    if target == "OOS" and uprza and uprza.get("rows"):
+    if target == "OOS" and uprza and uprza.get("status") == "stale":
+        doc.add_paragraph("◈ ВНЕСТИ: актуальные результаты УПРЗА. " + uprza["notice"])
+    elif target == "OOS" and uprza and uprza.get("rows"):
         add_heading(doc, "Результаты расчёта рассеивания (импорт из УПРЗА)", level=1)
+        doc.add_paragraph(uprza["notice"])
         t2 = doc.add_table(rows=1, cols=3)
         t2.style = "Table Grid"
         for i, h in enumerate(("Код ЗВ", "Вещество", "Макс. концентрация, доли ПДК")):
@@ -163,11 +175,11 @@ def build_section_draft(project: str, target: str = "OOS",
             row = t2.add_row().cells
             row[0].text = r["code"]
             row[1].text = r["name"] or "—"
-            row[2].text = f"{r['max_pdk']:g}"
+            row[2].text = str(r["max_pdk"])
         if uprza.get("exceedances"):
             pe = doc.add_paragraph(
                 "◈ ВНЕСТИ: обоснование по превышениям (>1 ПДК): " + ", ".join(
-                    f"{r['code']} — {r['max_pdk']:.2f} ПДК"
+                    f"{r['code']} — {_pdk_text(r['max_pdk'])} ПДК"
                     for r in uprza["exceedances"]))   # v0.63: все превышения (раньше — первые 10 без пометки)
             pe.runs[0].font.color.rgb = RGBColor(0xB0, 0x30, 0x00)
 

@@ -275,15 +275,18 @@ def test_full_writer_replaces_only_the_requested_range(tmp_path, monkeypatch, ki
     d = Document(output)
     p = d.element.xpath(path)[0]
     assert "".join(p.xpath("./w:r/w:t/text()")) == "".join(target._p.xpath("./w:r/w:t/text()")).replace(OLD, NEW)
-    assert p.xpath("./w:r[w:rPr/w:highlight]/w:t/text()") == [NEW]
-    assert p.xpath("./w:commentRangeStart/following-sibling::*[1]/w:t/text()") == [NEW]
-    assert p.xpath("./w:commentRangeEnd/preceding-sibling::*[1]/w:t/text()") == [NEW]
+    changed = "три" if kind == "split" else NEW
+    assert p.xpath("./w:r[w:rPr/w:highlight]/w:t/text()") == [changed]
+    assert p.xpath("./w:commentRangeStart/following-sibling::*[1]/w:t/text()") == [changed]
+    assert p.xpath("./w:commentRangeEnd/preceding-sibling::*[1]/w:t/text()") == [changed]
     if kind == "short":
         assert p.xpath("./w:r/w:t/text()") == ["На участке. ", NEW, " 5."]
     elif kind == "split":
-        assert p.xpath("./w:r/w:t/text()") == ["Участок А", NEW, " 5."]
-        assert p.xpath("./w:r[w:rPr/w:i]/w:t/text()") == [" 5."]
-        assert p.xpath("./w:r[w:tab]/following-sibling::w:r[1]/w:t/text()") == [NEW]
+        # Курсив начинается внутри цитаты, а не только после неё.
+        assert _xml(p.xpath("./w:r[w:tab]")[0]) == _xml(target.runs[0]._r)
+        assert p.xpath("./w:r/w:t/text()") == ["Участок А", NEW[:30], " ", "три", NEW[34:] + " 5."]
+        assert p.xpath("./w:r[w:rPr/w:i]/w:t/text()") == [" ", "три", NEW[34:] + " 5."]
+        assert p.xpath("./w:r[w:rPr/w:i and w:rPr/w:highlight]/w:t/text()") == ["три"]
     else:
         # Заменяем только отмеченный прогон обратно на исходный. Никаких
         # отличий позиции, оформления и содержимого соседей не допускается.
