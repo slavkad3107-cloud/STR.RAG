@@ -154,7 +154,8 @@ def _read_rows(table, lines):
                 else:
                     if not _TOTAL.fullmatch(name):
                         issues.append(f"{where}. Не подтверждено обозначение суммы уровней в дБА.")
-                    table.update(total=value, total_boxes=boxes, total_page=p)
+                    table.update(total=value, total_boxes=boxes, total_page=p,
+                                 total_ordinal=serial, total_label=name)
                     after = "total"
                 continue
             if after:

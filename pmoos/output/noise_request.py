@@ -191,7 +191,12 @@ def guard(body, answer, name, sha):
             others = _outside_request(address[-1], report, hints)
             key = [book["book"], int(body["page"]), report["tables"], text, others]
             ticket = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+            from .table_bookmarks import lookup_terms, options
+            notes = options(answer, address, name, sha, report["tables"], report["pages"])
+            terms = lookup_terms(report["tables"], notes)
             return dict(report, noise_request=text, noise_ticket=ticket, noise_outside=others,
+                        **({"noise_lookup": terms} if terms else {}),
+                        **({"table_bookmarks": notes} if notes else {}),
                         **({"noise_reply": reply} if reply else {}))
         except Exception:
             # При неподтверждённом адресе сохраняем обычный отчёт и ручную сверку.

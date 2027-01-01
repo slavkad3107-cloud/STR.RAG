@@ -593,6 +593,11 @@ dialog.pdfSigns::backdrop{background:rgba(15,35,47,.65)}
 .noiseDraft .selectedLine{white-space:pre-wrap;overflow-wrap:anywhere;border-left:3px solid #5997af;padding:6px 10px;background:#edf4f6}
 .noiseDraft p{margin:6px 0}
 .reviewSheet #readSourceImage{max-height:clamp(195px,calc(92vh - 295px),72vh);line-height:0}
+@media(min-width:851px){
+  .tableReading #readNoisePanel,.tableReading #readSourceAside{
+    max-height:calc(92vh - 118px);overflow:auto;scrollbar-gutter:stable;
+  }
+}
 .wasteList{max-height:clamp(225px,92vh - 292px,58vh);overflow:auto;padding-right:6px;margin:10px 0}
 @media(min-width:851px){.reviewSheet #sourceImage{max-height:clamp(255px,92vh - 298px,72vh)}}
 .wasteList .noiseData{padding:0 2px}
@@ -4163,17 +4168,72 @@ function scrollToPdf(box,limit,keepVisible=false){
   const top=(signs||box).getBoundingClientRect().top;
   dlg.scrollTop+=top-padding;
 }
+function savedTableNote(a,number){
+  return (a.table_bookmarks||[]).find(n=>n.number===number);
+}
+function markedTotal(n){
+  return "PDF "+n.page+" · строка "+n.row+" · "+n.label+" · "+n.value;
+}
+async function inspectTableNote(a,button){
+  if(!answerCurrent(a)||button.disabled)return;
+  const n=savedTableNote(a,button.dataset.remarkTable);
+  if(!n)return openProjectBook(a,null,button.dataset.remarkTable);
+  const status=$("bookmarkStatus");
+  button.disabled=true;
+  status.textContent="Проверяю редакцию PDF и адрес строки…";
+  try{
+    const list=await api("source_review",{action:"books",project:P,number:String(a.number),revision:a.revision});
+    if(!answerCurrent(a)||!button.isConnected)return;
+    const targets=list.books.filter(b=>b.target);
+    if(targets.length!==1||targets[0].copy||targets[0].relation!=="same"||
+        targets[0].file!==n.file||targets[0].sha256!==n.sha256){
+      throw new Error("Прежний том или его редакция недоступны. Откройте действующий том и сохраните строку заново.");
+    }
+    status.textContent="";
+    await inspectSource(a,null,false,null,null,0,{...targets[0],copy:null,kind:"noise",
+      page:n.page,pages:n.pages,bookmark:n});
+  }catch(e){if(answerCurrent(a))status.textContent=e.message;}
+  finally{button.disabled=false;}
+}
+async function removeTableNote(a,button){
+  if(button.disabled||!answerCurrent(a)||!answerCanLeave())return;
+  const clean=button.hasAttribute("data-clean-marks");
+  const n=clean?null:savedTableNote(a,button.dataset.unmark);
+  if(!clean&&!n)return;
+  const question=clean?"Снять все повреждённые или неоднозначные закладки этой карточки?"
+    :"Снять закладку на таблицу "+n.number+" из карточки?";
+  if(!confirm(question+" Ответ и источники останутся без изменений."))return;
+  const status=$("bookmarkStatus");
+  button.disabled=true;
+  try{
+    const action=clean?{action:"clean_bookmarks"}:{action:"remove_bookmarks",keys:[n.key]};
+    await saveAnswerDecision(()=>api("source_review",{...action,project:P,number:String(a.number),revision:a.revision}));
+    if(answerCurrent(a)&&!answerDirty())await renderAnswers(a.number);
+  }catch(e){if(answerCurrent(a))status.textContent=e.message;}
+  finally{button.disabled=false;}
+}
 function tableReviewPanel(a) {
   if(a.status==="rejected")return "";
   const checks=(a.review_flags||[]).filter(s=>/^нет подтверждения в выдержках: .*таблиц|^таблиц[аы] .* — сверить /.test(s));
   const numbers=(!a.volume_problem&&!a.edition_blocked&&a.target_volumes?.length===1&&Array.isArray(a.remark_tables))
     ? a.remark_tables.filter(n=>typeof n==="string"&&/^\d{1,5}(?:\.\d{1,5}){0,4}$/.test(n)) : [];
-  if(!checks.length&&!numbers.length)return "";
-  const buttons=numbers.map(n=>`<button type="button" class="sec" data-remark-table="${esc(n)}"
-    aria-label="Сверить таблицу ${esc(n)} из замечания в PDF">${esc(n)}</button>`);
+  if(!checks.length&&!numbers.length&&!a.invalid_bookmarks)return "";
+  const buttons=numbers.map(n=>{
+    const note=savedTableNote(a,n);
+    if(!note)return `<button type="button" class="sec" data-remark-table="${esc(n)}"
+      aria-label="Сверить таблицу ${esc(n)} из замечания в PDF">${esc(n)}</button>`;
+    return `<span><button type="button" class="sec" data-remark-table="${esc(n)}"
+      title="${esc(note.file)} · ${esc(note.caption)}">${esc(n)} · ${esc(markedTotal(note))}</button>
+      ${["draft","proposed"].includes(a.status)?`<button type="button" class="sec" data-unmark="${esc(n)}"
+        aria-label="Снять закладку на таблицу ${esc(n)}" title="Снять закладку">×</button>`:""}</span>`;
+  });
+  const repair=a.invalid_bookmarks?`<p class="msg">Некоторые закладки повреждены или не соответствуют замечанию.
+    ${["draft","proposed"].includes(a.status)?'<button type="button" class="sec" data-clean-marks>Снять непроверенные закладки</button> Затем откройте том и выберите строки заново.':"Верните карточку в черновики для повторной сверки."}</p>`:"";
   return `<section class="nextAction" id="tableReview">
+    ${repair}<div role="status" id="bookmarkStatus"></div>
     ${META.review_project&&checks.length?`<div>${checks.map(v=>esc(v[0].toUpperCase()+v.slice(1))).join("<br>")}</div>`:""}
     ${numbers.length?`<b>Из замечания · том ${esc(a.target_volumes[0])} · PDF</b>
+      ${numbers.some(n=>savedTableNote(a,n))?`<p class="msg">Закладки показывают итоги из сохранённой редакции тома. При открытии программа сверит файл и строку. Для подтверждения ответа нужны независимые источники.</p>`:""}
       <div class="reviewBtns">${buttons.join(" ")}</div>`:
       `<div class="reviewBtns"><button type="button" class="sec" data-remark-table="">${checks.some(s=>s.includes("указанному изданию"))
         ?"Открыть том проекта для сверки ссылки":"Сверить таблицы в томах PDF"}</button></div>`}
@@ -4428,7 +4488,8 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null,ta
     if(Number(page.value)!==at){message.textContent="Откройте введённую страницу перед проверкой.";return;}
     const table=caption&&!caption.querySelector(".repeat")?caption.dataset.table:null;
     if(kind==="mass"&&(mass.disabled||!table||caption.dataset.mass!=="1"))return;
-    inspectSource(a,null,false,null,null,0,{...active,page:at,pages:total,copy:file,table,kind});
+    inspectSource(a,null,false,null,null,0,{...active,page:at,pages:total,copy:file,table,kind,
+      returnToCard:start?false:close});
   }
   noise.onclick=()=>reviewPage("noise");
   mass.onclick=()=>reviewPage("mass");
@@ -6609,6 +6670,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     "источник "+sourceCaption(source,ordinal);
   dlg.setAttribute("aria-label",reading?"Проверка таблиц тома":"Замечание № "+a.number+" · "+title);
   dlg.setAttribute("data-source-review","");
+  if(reading?.bookmark)dlg.classList.add("tableReading");
   dlg.innerHTML=`<div class="actions"><b>Замечание № ${esc(a.number)} · ${esc(title)}<span id="visiblePdfPage"></span></b>
     <div id="pairActions" class="reviewBtns">
       <button type="button" class="sec" id="sourcePin" disabled>Закрепить страницу</button>
@@ -6858,6 +6920,122 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       };
     });
   }
+  function bindNoiseLookup(data,request,valid,editor){
+    const choices=data.noise_lookup;
+    if(!Array.isArray(choices)||!choices.length||reading?.returnToCard===false||!$("sourceLookup"))return;
+    const box=document.createElement("details");
+    box.className="nextAction noiseDraft";
+    box.innerHTML='<summary id="noiseFind"><b>Найти технику в других документах</b></summary>'+
+      '<p class="msg">Выберите название из расчёта, чтобы открыть поиск основания по проекту. Перечень машин сам по себе не подтверждает их одновременную работу.</p>'+
+      '<div class="reviewBtns"></div><p role="status" id="noiseFindStatus"></p>';
+    ownIds(box);
+    report.prepend(box);
+    const status=el("noiseFindStatus"),buttons=box.querySelector(".reviewBtns");
+    for(const choice of choices){
+      const b=document.createElement("button");
+      b.type="button";b.className="sec";b.textContent=choice.term;
+      b.title="Таблица "+choice.table+" · строка "+choice.row;
+      buttons.appendChild(b);
+      b.onclick=()=>{
+        if(!valid()||panel.hidden||pair.open()||saving||Number(pages.value)!==request.page||
+           shown.page!==request.page||file!==editor.file||!answerCurrent(a)||editor.epoch!==window._ansEpoch||
+           editor.session!==window._inputSession||!b.isConnected){
+          status.textContent="Повторите сверку текущей страницы.";return;
+        }
+        if(dirty()||selected||answerDirty()||window._answerPosting||a._uncertain||
+           report.querySelector("input[data-mark]:checked:not(:disabled)")){
+          status.textContent="Есть незавершённый ввод. Сохраните изменения или снимите выбор перед переходом к поиску.";return;
+        }
+        const field=$("lookupText"),host=$("sourceLookup");
+        if(!field||field.disabled||host?.dataset.busy||!answerCanLeave()){
+          status.textContent="Поиск сейчас недоступен. Завершите текущую операцию.";return;
+        }
+        if(field.value.trim()&&field.value!==choice.term&&
+           !confirm("Заменить ваш запрос «"+field.value+"» и найти «"+choice.term+"»?"))return;
+        close();reading?.returnToCard?.();
+        field.value=choice.term;
+        field.focus({preventScroll:true});
+        host.scrollIntoView({block:"start"});
+        lookupSources("text");
+      };
+    }
+  }
+  function bindTableNotes(data,request,valid,editor){
+    const choices=data.table_bookmarks;
+    if(a.invalid_bookmarks||!Array.isArray(choices)||!choices.length||!["draft","proposed"].includes(a.status)||
+        reading?.returnToCard===false||file)return;
+    const box=document.createElement("details");
+    box.className="nextAction noiseDraft";
+    box.innerHTML='<summary id="bookmarkSummary"><b>Сохранить строки итогов из PDF в карточке</b></summary>'+
+      '<p class="msg">Выберите напечатанные строки. В карточке номера таблиц будут открывать эти строки в PDF. Закладки не подтверждают расчёт и не заменяют независимые источники.</p>'+
+      choices.map((n,i)=>{
+        const same=savedTableNote(a,n.number)?.key===n.key;
+        return '<label style="display:block;margin:8px 0"><input type="checkbox" data-mark="'+i+'" '+
+          (same?'disabled checked':'')+'> <b>Таблица '+esc(n.number)+'</b> · '+esc(markedTotal(n))+
+          (same?' · сохранено':savedTableNote(a,n.number)?' · заменить прежнюю закладку':'')+'</label>';
+      }).join("")+
+      '<button class="sec" type="button" id="bookmarkSave" disabled>Сохранить выбранные закладки</button>'+
+      '<p role="status" id="bookmarkMessage"></p>';
+    ownIds(box);
+    report.prepend(box);
+    const button=el("bookmarkSave"),status=el("bookmarkMessage");
+    const inputs=[...box.querySelectorAll("[data-mark]:not(:disabled)")];
+    const chosen=()=>inputs.filter(b=>b.checked).map(b=>choices[+b.dataset.mark]);
+    const update=()=>{button.disabled=saving||!chosen().length;};
+    inputs.forEach(b=>b.onchange=update);
+    button.onclick=async()=>{
+      if(saving||button.disabled||!valid())return;
+      if(dirty()||answerDirty()||window._answerPosting||a._uncertain){
+        status.textContent="Сначала сохраните или отмените незавершённый ввод в карточке и в окне источника.";
+        return;
+      }
+      if(panel.hidden||pair.open()||Number(pages.value)!==request.page||shown.page!==request.page||
+          editor.epoch!==window._ansEpoch||editor.session!==window._inputSession||!answerCurrent(a)){
+        status.textContent="Страница или карточка изменилась. Повторите сверку.";
+        return;
+      }
+      const notes=chosen();
+      if(!notes.length||!confirm("Сохранить в карточке № "+a.number+" строки из "+data.file+"?\n\n"+
+          notes.map(n=>n.caption+"\n"+markedTotal(n)).join("\n\n")+"\n\nТекст, основания ответа и решение не изменятся."))return;
+      saving=true;box.inert=true;button.disabled=true;
+      status.textContent="Повторно сверяю выбранные строки и редакцию PDF…";
+      try{
+        const saved=await api("source_review",{project:P,number:String(a.number),revision:a.revision,
+          action:"table_bookmarks",ticket:data.noise_ticket,page:request.page,keys:notes.map(n=>n.key)});
+        if(!current())return;
+        if(!notes.every(n=>saved.table_bookmarks.some(m=>m.key===n.key)))throw new Error("Обновите карточку и сверьте закладки.");
+        if(answerDirty()||dirty()){
+          status.textContent="Закладки записаны. Ввод изменился. Скопируйте текст перед обновлением карточки.";
+          return;
+        }
+        close();reading?.returnToCard?.();
+        await renderAnswers(a.number);
+        $("tableReview")?.scrollIntoView({block:"center"});
+        toast("Закладки сохранены. Нажмите номер таблицы, чтобы открыть итог в PDF.");
+      }catch(e){if(current())status.textContent=e.message;}
+      finally{saving=false;box.inert=false;update();}
+    };
+  }
+  function revealTableNote(data,entry){
+    const i=data.tables.findIndex(t=>t.number===entry.number);
+    const saved=data.table_bookmarks?.find(n=>n.key===entry.key);
+    if(!saved||saved.page!==data.page||i<0||data.file!==entry.file||data.sha256!==entry.sha256){
+      message.textContent="Сохранённая строка не подтверждена в этой редакции. Откройте таблицу и сверьте её заново.";
+      return;
+    }
+    const target=el("noiseTotal"+i),item=target?.closest("details");
+    if(!target||!item)return;
+    item.open=true;
+    target.click();
+    if(window.innerWidth>850)target.scrollIntoView({block:"center"});
+    target.focus({preventScroll:true});
+    // Строка в начале страницы может оставаться за заголовком диалога,
+    // даже если она видна внутри прокручиваемого листа PDF.
+    requestAnimationFrame(()=>{
+      if(current()&&marked===target.closest("tr")&&marker?.isConnected)
+        marker.scrollIntoView({block:"center",inline:"nearest"});
+    });
+  }
   function bindNoiseReply(data,request,valid,editor){
     const text=data.noise_reply,input=editor.answer;
     if(!input||typeof text!=="string"||!text.trim()||!/^[a-f0-9]{64}$/.test(data.noise_ticket))return;
@@ -6982,6 +7160,8 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       if(kind==="noise"&&data.noise_request){
         bindRequest(data,request,valid,editor);
         if(data.noise_reply)bindNoiseReply(data,request,valid,editor);
+        bindNoiseLookup(data,request,valid,editor);
+        bindTableNotes(data,request,valid,editor);
         bindOtherTables(data);
       }
       const ledger=el("massLedger");
@@ -7000,6 +7180,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
           list.scrollTop+=item.getBoundingClientRect().top-list.getBoundingClientRect().top;
         }
       }
+      if(kind==="noise"&&reading?.bookmark&&at===reading.page)revealTableNote(data,reading.bookmark);
       if(isTkr||(isMass&&data.tables.length===1&&data.tables[0].rows.length===1))el("noiseRow0_0").onclick();
     }catch(e){if(valid())report.textContent=e.message;}
     finally{if(valid())disableChecks(false);}
@@ -7074,7 +7255,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   if(reading){
     file=reading.copy;
     el("pairActions").remove();el("pairPanel").remove();
-    el("sourceClose").textContent="К тому";
+    el("sourceClose").textContent=reading.bookmark?"К ответу":"К тому";
     el("noiseBack").textContent="К просмотру";
     el("sourceBook").hidden=tkr.hidden=waste.hidden=true;
     mass.hidden=reading.kind!=="mass";
@@ -7940,8 +8121,9 @@ function showAns(i) {
   if(a.text_checks?.length)bindTextSigns(a);
   if(a.topic_checks?.length)bindTopics(a);
   $("tableReview")?.querySelectorAll("[data-remark-table]").forEach(b=>{
-    b.onclick=()=>openProjectBook(a,null,b.dataset.remarkTable);
+    b.onclick=()=>inspectTableNote(a,b);
   });
+  $("tableReview")?.querySelectorAll("[data-unmark],[data-clean-marks]").forEach(b=>b.onclick=()=>removeTableNote(a,b));
   bindCalcTask(a);
   $("ansDetail").querySelectorAll("[data-wascand]").forEach(b => b.onclick = () => {
     $("edWas").value = (quotes[+b.dataset.wascand] || {}).quote || "";

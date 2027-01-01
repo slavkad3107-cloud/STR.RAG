@@ -861,6 +861,8 @@ def _answer_card(raw, context):
     # общая для всех ссылок на него в рамках одного запроса списка.
     stamps = {}
     refs = [*(raw.get("sources") or []), *(raw.get("retrieved_sources") or [])]
+    if isinstance(raw.get("table_bookmarks"), list):
+        refs.extend(raw["table_bookmarks"])
     if "source_journal" in raw:
         from pmoos.output.source_review import choices_summary
         refs.extend(choices_summary(raw))
@@ -963,6 +965,7 @@ def api_answers(q, body):
     from pmoos.pipeline.block1_answers import generation_notice
     from pmoos.pipeline.block1_answers import _ANSWERS_LOCK, load_answers
     from pmoos.output.answers_table import card_review
+    from pmoos.output.table_bookmarks import entries as table_entries
     out = []
     with _ANSWERS_LOCK:
         stored = load_answers(q["project"]) or {}
@@ -1091,6 +1094,8 @@ def api_answers(q, body):
                # У отклонённого — тоже (any_status): бейдж их не показывает, но «✅ Принять» отклонённого ответа
                # с пометками спрашивает подтверждение (перекрёстная проверка Т8)
                "review_flags": review.flags,
+               "table_bookmarks": (notes := table_entries(a)),
+               "invalid_bookmarks": notes != (a.get("table_bookmarks") or []),
                "edition_blocked": bool(a.get("_edition_error") or a.get("inactive_sources")),
                "correction_warning": " ".join(filter(None, (a.get("_corr_scope"), a.get("_corr_unapplied")))),
                "pending_reason": task or next(iter(changes), ""),
@@ -1891,6 +1896,24 @@ def api_source_review(q, body):
             return _inspect_answer_source(body)
         except FileNotFoundError as exc:
             raise ValueError("Объект или источник больше недоступен. Откройте список объектов заново.") from exc
+    if action in ("table_bookmarks", "remove_bookmarks", "clean_bookmarks"):
+        from pmoos.output import table_bookmarks
+        from pmoos.pipeline.block1_answers import answer_write_lock
+        with _ANSWERS_LOCK:
+            _, answer = _citation_card(body)
+        project = body["project"]
+        with _single("source_lookup", project, "Дождитесь завершения сверки источника."):
+            if answers_running(project) or is_running(project):
+                raise ValueError(source_review.STALE)
+            notes, original = table_bookmarks.change(answer, body)
+            # Другой процесс может сохранить ответ между чтением редакции и записью.
+            with _ANSWERS_LOCK, answer_write_lock(project):
+                data, current = _citation_card(body)
+                if answers_running(project) or is_running(project):
+                    raise ValueError(source_review.STALE)
+                table_bookmarks.put(current, body, notes, original)
+                _save(project, data)
+                return dict(number=current["number"], status=current["status"], table_bookmarks=notes)
     if action not in ("inspect", "apply", "inspect_found", "add_found", "lookup", "books", "quote_location",
                       "check_set", "exclude", "restore"):
         raise ValueError("Неизвестное действие с источником.")
