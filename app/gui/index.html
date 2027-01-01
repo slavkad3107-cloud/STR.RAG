@@ -11540,7 +11540,7 @@ function chooseReturnTarget(view,x) {
   function busy(value) {
     locked=value;
     for(const id of ["targetGo","targetMore","targetClear","targetClose","targetQuery","targetTry"]) if(el(id)) el(id).disabled=value;
-    text.disabled=el("targetSave").disabled=value||!selected;
+    text.disabled=el("targetSave").disabled=value||!selected||!!selected.read_only;
   }
   function preview() {
     const box=el("targetPreview"), old=selected?.text||"", next=text.value;
@@ -11561,7 +11561,8 @@ function chooseReturnTarget(view,x) {
     if(existing) init=existing.after;
     el("targetSave").textContent=existing?"Обновить это место":saved.length?"Добавить место":"Сохранить задание";
     if(el("targetClear"))el("targetClear").hidden=!existing;
-    el("targetPlace").textContent=hit.place;
+    el("targetPlace").textContent=hit.place+(hit.read_only?" · только чтение":"");
+    if(hit.read_only||hit.context_note)showError(hit.read_only||hit.context_note);
     el("targetPrev").textContent=hit.prev||"";
     el("targetNext").textContent=hit.next||"";
     el("targetBefore").textContent=hit.text;
@@ -11631,16 +11632,31 @@ function chooseReturnTarget(view,x) {
       if(!start&&result.reference)showReference(result.reference);
       last=q;cursor=result.next;
       for(const hit of result.hits) {
+        if(hit.read_only) {
+          const note=document.createElement("article");
+          note.className="nextAction";
+          note.style.cssText="overflow-wrap:anywhere;margin-bottom:8px";
+          note.innerHTML=`<b>${esc(hit.place)} · только чтение</b>
+            <p class="msg">${esc(hit.read_only)}</p>
+            <p class="reviewText">${esc(hit.preview)}</p>
+            <details><summary>Соседние строки</summary>
+              <p class="msg">До · ${esc(hit.prev||"—")}</p>
+              <p class="msg">После · ${esc(hit.next||"—")}</p></details>
+            <details><summary>Как записано в Word</summary><p class="reviewText">${esc(hit.text)}</p></details>`;
+          list.appendChild(note);
+          continue;
+        }
         const b=document.createElement("button");
         b.className="sec";b.style.cssText="text-align:left;white-space:normal;width:100%;margin-bottom:8px;line-height:1.45;overflow-wrap:anywhere";
         b.innerHTML=`<b>${esc(hit.place)}</b><div class="msg">${esc(hit.prev)}</div><div style="white-space:pre-wrap">${esc(hit.text)}</div><div class="msg">${esc(hit.next)}</div>`;
+        if(hit.context_note)b.innerHTML+='<div class="warn">'+esc(hit.context_note)+'</div>';
         b.onclick=()=>choose(hit);
         list.appendChild(b);
       }
       el("targetMore").hidden=!cursor;
       label.textContent=list.children.length?"Показано абзацев · "+list.children.length+(cursor?" · есть ещё":""):
         !el("targetReference").hidden?"Предложение по нумерации показано выше. Для другого места измените запрос.":
-        "Точного совпадения нет. Попробуйте несколько слов из одной строки.";
+        result.search_note || "Точного совпадения нет. Попробуйте несколько слов из одной строки.";
     } catch(e) {label.textContent="";showError(returnError(e));}
     finally{if(!closed)busy(false);}
   }
@@ -11649,6 +11665,7 @@ function chooseReturnTarget(view,x) {
   async function submit(action) {
     if(!active()||locked||!selected||view.returning||view.screen?.pending) return;
     const removing=action==="clear";
+    if(!removing&&selected.read_only){showError(selected.read_only);return;}
     if(!removing && (!text.value.trim()||text.value.trim()===selected.text.trim()||/[\r\n]/.test(text.value))){
       showError("Введите исправленный текст одного абзаца без переноса строк.");text.focus();return;
     }

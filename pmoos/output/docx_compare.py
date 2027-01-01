@@ -395,7 +395,11 @@ def compare_docx(original: Path, returned: Path, rows: list[dict]) -> dict:
             raise ValueError("Изменился порядок абзацев DOCX. Проверьте структуру тома.")
     changes = {i for i, (a, b) in enumerate(zip(before, after)) if a.text != b.text}
     from .calculation_guard import window_loss
+    from .word_preview import editable
     for i in sorted(changes):
+        # Возвращённая вручную копия может содержать правки и вне назначенных
+        # мест. Сверяем обе стороны каждого изменения за один проход по Word.
+        editable(before[i].text, after[i].text, place=before[i].place)
         problem = window_loss(before[i].text, after[i].text,
                               "\n".join(b.text for b in before[max(0, i-2):i]),
                               "\n".join(b.text for b in before[i+1:i+3]))

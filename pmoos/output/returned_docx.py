@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from ..paths import check_directory, project_paths
-from . import word_targets
+from . import word_targets, word_preview
 from .docx_writer import _atomic_save, _file_key
 from .manual_review import STALE, _checked, _digest, _path, _read, _validate_note
 
@@ -199,6 +199,9 @@ def annotate(project, rep):
             data = _read_state(folder, rep["review_release"], vol)
             info["revision"] = data["revision"]
             for ri, target in data["targets"].items():
+                for site in word_targets.items(target):
+                    if word_preview.preview(site["before"]) is not None:
+                        site["read_only"] = word_preview.READ_ONLY
                 vol["rows"][int(ri)]["target"] = target
             result = data.get("result")
             if not result:
@@ -220,6 +223,9 @@ def annotate(project, rep):
                                    "Загрузите исправленную копию для повторной сверки.")
                 continue
             for row, item in zip(vol["rows"], result["rows"]):
+                if item["match"] and word_preview.damaged_change(item):
+                    # Отметка предыдущей версии остаётся в истории.
+                    item = dict(item, match=False, accepted=False, reason=word_preview.READ_ONLY)
                 row["comparison"] = item
                 info["matches"] += int(item["match"])
                 info["accepted"] += int(item["accepted"])
@@ -338,22 +344,7 @@ def _surroundings(blocks, i):
 
 
 def _search(blocks, body):
-    query = " ".join(str(body.get("query", "")).casefold().split())
-    start = body.get("start", 0)
-    if type(start) is not int or not 0 <= start <= len(blocks) or len(query) > 500:
-        raise ValueError("Проверьте запрос или начните поиск заново.")
-    hits = []
-    following = 0
-    for i in range(start, len(blocks)):
-        place, text = blocks[i]
-        if not text.strip() or query not in " ".join(text.casefold().split()):
-            continue
-        if len(hits) == 25:
-            following = i
-            break
-        # После разбора PDF каждая графа таблицы часто попадает в свой абзац.
-        hits.append(dict(index=i, place=place, text=text, **_surroundings(blocks, i)))
-    return {"hits": hits, "next": following, "blocks": len(blocks)}
+    return word_preview.search(blocks, body)
 
 
 def _choose(project, body, vol, state, folder, src):
@@ -388,6 +379,7 @@ def _choose(project, body, vol, state, folder, src):
         if (not isinstance(after, str) or not before.strip() or not after.strip()
                 or len(after) > 32000 or any(ord(c) < 32 and c != "\t" for c in after)):
             raise ValueError("Укажите текст одного абзаца до 32 000 знаков без переносов строк.")
+        word_preview.editable(before, after)
         if after.strip() == before.strip():
             raise ValueError("Текст не изменился. Введите исправленный вариант абзаца.")
         from .calculation_guard import require
@@ -462,6 +454,8 @@ def _edit_span(para, before, after):
 
 
 def _reference_editable(src, hint):
+    if word_preview.preview(hint["text"]) is not None or word_preview.preview(hint["after"]) is not None:
+        return False
     from .docx_compare import _xml
     from .word_numbering import Labels
     try:
@@ -496,6 +490,7 @@ def _draft(src, dst, plan, *, marked=False):
         for row in targets:
             para = paragraphs[row["_target_index"]]
             before, after = row["was"], row["shall"]
+            word_preview.editable(before, after)
             from .calculation_guard import require
             require(before, after)
             labels.check(para, before, after)
@@ -652,7 +647,8 @@ def _upload(project, body, raw, rep, vol, folder, state, src):
             raise ValueError("Текст не изменился. Проверьте, что выбрана исправленная копия.")
         for item in checked["rows"]:
             item.update(accepted=False, decision_revision=0, comment="", decided_at="")
-        state["result"] = dict(checked, id=uuid4().hex, name=name, at=_now(), sha256=digest, address_check=1,
+        state["result"] = dict(checked, id=uuid4().hex, name=name, at=_now(), sha256=digest,
+                               address_check=1, encoding_check=1,
                                targets_key=_digest(state["targets"]))
         event = dict(action="compare", name=name, file=state["result"]["id"], sha256=digest,
                      changes=checked["changes"], matches=sum(item["match"] for item in checked["rows"]))
@@ -737,12 +733,13 @@ def process(project, body, raw=None):
     if action == "accept":
         from .calculation_guard import require
         for fragment in item.get("fragments") or [item]:
+            word_preview.editable(fragment["before"], fragment["after"])
             require(fragment["before"], fragment["after"])
         from .word_numbering import check_sites
         check_sites(src, item.get("fragments") or [item])
         from .returned_address import needed
         plan = _plan(vol)
-        if needed(plan[ri]):
+        if needed(plan[ri]) or result.get("encoding_check") != 1:
             checked = word_targets.compare(src, _returned_file(folder, result), plan)["rows"][ri]
             if not checked["match"]:
                 raise ValueError(checked["reason"])

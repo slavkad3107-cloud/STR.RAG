@@ -156,11 +156,15 @@ def _selection_revision(cfg):
     return hashlib.sha256(json.dumps(choices, sort_keys=True).encode()).hexdigest()
 
 
+class _SelectionChanged(ValueError):
+    """В окне осталась предыдущая редакция настроек ИИ."""
+
+
 def _expect_mode(cfg, body):
     if "expected_mode" in body and body["expected_mode"] != _ai_mode(cfg):
-        raise ValueError("Режим обработки изменился в другом окне. Сверьте его в Сервисе.")
+        raise _SelectionChanged("Режим обработки изменился в другом окне. Сверьте его в Сервисе.")
     if "expected_selection" in body and body["expected_selection"] != _selection_revision(cfg):
-        raise ValueError("Выбор модели изменился в другом окне или после проверки. Сверьте его в Сервисе.")
+        raise _SelectionChanged("Выбор модели изменился в другом окне или после проверки. Сверьте его в Сервисе.")
 
 
 def _model_label(cfg):
@@ -3840,6 +3844,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": str(err)}, 400)
         except Exception as e:  # noqa: BLE001 — ошибка уходит в интерфейс
             _log_api_error(name, q, body, e)        # v0.63, D-08: и в журнал программы (раньше — только на страницу)
+            if isinstance(e, _SelectionChanged):
+                return self._json({"error": _err_text(e)}, 409)
+            if name in {"corr_return", "corr_compare"} and isinstance(e, ValueError):
+                from pmoos.output.word_preview import UnreadableText
+                if isinstance(e, UnreadableText):
+                    return self._json({"error": _err_text(e)}, 422)
             if name in {"reg_choose", "reg_set", "scan"} and isinstance(e, ValueError):
                 return self._json({"error": _err_text(e)}, 409)
             if name == "remarks_review":

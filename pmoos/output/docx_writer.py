@@ -2727,11 +2727,21 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: 
         except Exception:  # noqa: BLE001
             insert_on = False
     from .source_review import missing_basis
+    from . import word_preview
     unconfirmed = {}
     for raw_answer in answers:
         a = request_view(raw_answer)
         num = a.get("number", "?")
-        if why := missing_basis(a, project):
+        manual = set(a.get("expert_fields") or [])
+        fallback = "" if "edit_shall" in manual else a.get("correction")
+        raw_shall = (a.get("edit_shall") or fallback or "").strip()
+        raw_was = (a.get("edit_was") or "").strip()
+        inputs = (raw_was, raw_shall, a.get("edit_location"), a.get("_insert_after"))
+        damaged = any(word_preview.preview(str(x)) is not None for x in inputs if x)
+        why = missing_basis(a, project)
+        if damaged:
+            why = " ".join(filter(None, (why, word_preview.READ_ONLY)))
+        if why:
             unconfirmed[num] = why
         # Сохраняем подсказки для ручной проверки, но не бронируем абзацы
         # такой строкой. Порядок карточек не должен менять результат соседа.
@@ -2742,13 +2752,13 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: 
             a = dict(a, sources=[])
         # ДЕКОДИРУЕМ поля ответа: ИИ мог скопировать «ɢɧɬɟɧɫɢɜɧɨɫɬɶ» из индекса,
         # собранного до фикса кодировки, — иначе мусор уехал бы в том (05.08)
-        manual = set(a.get("expert_fields") or [])
-        fallback = "" if "edit_shall" in manual else a.get("correction")
-        shall = decode_garbled((a.get("edit_shall") or fallback or "").strip())
+        # Декодированный текст повреждённой записи используется только для подсказки.
+        # Обычный текст (в том числе фонетические знаки) оставляем без подмен.
+        shall = decode_garbled(raw_shall) if damaged else raw_shall
         # литеральные «\n» из JSON-ответа ИИ — это переводы строк (приёмка: 8 штук в 6.3 №55)
         shall = shall.replace("\\n", "\n").replace("\\t", " ")
         shall = _clean_shall(shall)
-        was = decode_garbled((a.get("edit_was") or "").strip())
+        was = decode_garbled(raw_was) if damaged else raw_was
         loc = decode_garbled((a.get("edit_location") or "").strip())
         remark = decode_garbled((a.get("remark") or "").strip())
         # v0.62 (аудит, C-07): управляющие символы (текстовый слой PDF, OCR) — иначе запись тома, «_РУЧНЫХ_ПРАВОК» и
@@ -3516,7 +3526,7 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: 
             _force_rows([e], ix, own_pk, set())
         _check_destination_section(e, ix)
         _check_manual_destination(e, ix)
-        _check_table_room(e, ix)
+        _check_word_site(e, ix)
         if e.get("_formula_problem") and e["mode"] != "manual":
             e.update(mode="manual", forced=False, hint="", extra=[], idx=-1, k=0)
         # Сначала собираем все прежние причины, включая неподтверждённые
@@ -7306,6 +7316,20 @@ def _edit_body(entry):
     return " ".join(line for line in text.splitlines() if line.strip() and line.count("|") < 2)
 
 
+def _check_word_site(entry, ix):
+    """Проверяем само место, включая контекст в изменяемом абзаце и повторы."""
+    from .word_preview import preview, READ_ONLY
+    for pos, count in _plan_windows(entry):
+        if (preview(entry.get("shall") or "") is not None
+                or any(preview(t) is not None for t in ix.text[pos:pos + count])):
+            entry.update(mode="manual", idx=-1, k=0, extra=[], place_accepted=False,
+                         force_failed=bool(entry.get("force") or entry.get("forced")), forced=False,
+                         hint=READ_ONLY, address_problem=READ_ONLY, candidate_blocked=READ_ONLY)
+            entry.pop("candidate", None)
+            return
+    _check_table_room(entry, ix)
+
+
 def _check_table_room(entry, ix):
     if not entry.get("is_table") or entry["mode"] not in ("replace", "insert"):
         return
@@ -7612,7 +7636,7 @@ def _apply_plan(doc, plan: list[dict], ix: "_Index", aux_doc=None) -> dict:
         tbl._tbl.addnext(spacer)
 
     for e in plan:
-        _check_table_room(e, ix)
+        _check_word_site(e, ix)
         mode = e["mode"]
         e.pop("_docx_checks", None)
         if mode == "skip":
