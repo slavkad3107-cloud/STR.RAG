@@ -24,6 +24,45 @@ class Columns:
     exported: bool = False
 
 
+def _check_addresses(ws) -> None:
+    """Потоковый читатель пропускает повторы строк и графы после последней по XML."""
+    from xml.etree import ElementTree
+    from openpyxl.utils.cell import coordinate_to_tuple
+
+    row_no = col_no = 0
+    data = None
+    try:
+        # По тем же частям книги, что и в ingest.workbook._layout.
+        with ws.parent._archive.open(ws._worksheet_path) as xml:
+            for event, elem in ElementTree.iterparse(xml, events=("start", "end")):
+                tag = elem.tag.rpartition("}")[2]
+                if event == "start":
+                    if tag == "sheetData":
+                        data = elem
+                    elif data is not None and tag == "row":
+                        current = int(elem.get("r", row_no + 1))
+                        if not row_no < current <= 1_048_576:
+                            raise ValueError
+                        row_no, col_no = current, 0
+                    elif data is not None and tag == "c":
+                        ref = elem.get("r")
+                        i, j = coordinate_to_tuple(ref) if ref else (row_no, col_no + 1)
+                        if i != row_no or not col_no < j <= 16_384:
+                            raise ValueError
+                        col_no = j
+                elif tag == "row" and data is not None:
+                    data.clear()
+                elif tag == "sheetData":
+                    data = None
+                if event == "end":
+                    elem.clear()
+    except (ValueError, KeyError, IndexError, ElementTree.ParseError) as exc:
+        raise ValueError(
+            f"Лист «{ws.title}». Проверьте адреса и порядок ячеек. "
+            "Откройте книгу в Excel, сверьте все строки и сохраните исправленную копию."
+        ) from exc
+
+
 def read_tables(path: Path) -> list[Table]:
     if path.suffix.lower() == ".docx":
         import docx
@@ -45,15 +84,32 @@ def read_tables(path: Path) -> list[Table]:
             if ws.sheet_state != "visible":
                 continue
             table = Table(f"Лист «{ws.title}»", [])
+            # В сторонней выгрузке dimension иногда описывает прежний диапазон.
+            # Иначе read_only пропускает строки внизу и ответы справа от него.
+            _check_addresses(ws)
+            ws.reset_dimensions()
+            width = 0
             for i, row in enumerate(ws.iter_rows()):
                 values = []
                 for j, cell in enumerate(row):
                     if cell.data_type in ("f", "e"):
                         table.formulas.add((i, j))
-                        values.append("…")
+                        value = "…"
                     else:
-                        values.append(cell_text(cell).strip())
-                table.rows.append(values)
+                        value = cell_text(cell).strip()
+                    if value:
+                        values.extend([""] * (j - len(values)))
+                        values.append(value)
+                if values:
+                    width = max(width, len(values))
+                    table.rows.extend([[]] * (i - len(table.rows)))
+                    table.rows.append(values)
+            # Физически пустые крайние ячейки Excel вправе не записать.
+            # В форме до шести исходных граф плюс ответ и источники.
+            # Одна далёкая запись не должна раздувать каждую строку листа.
+            for values in table.rows:
+                if values and len(values) < min(width, 8):
+                    values.extend([""] * (min(width, 8) - len(values)))
             tables.append(table)
         return _source_tables(tables)
     finally:

@@ -23,7 +23,12 @@ def ready(tmp_path, monkeypatch):
     fx["_put"](project, fx["NEW"], "Том 6.2.txt")
     assert fx["_run"](project)["status"] == "done"
     root = project_dir(project)
-    assert not (root/"bm25_corpus.pkl").exists()
+    # Новая индексация создаёт корпус сразу. Воспроизводим старый проект
+    # без него и по-прежнему проверяем режим чтения без записи на диск.
+    cache = root / "bm25_corpus.pkl"
+    assert cache.is_file()
+    cache.unlink()
+    assert not cache.exists()
     assert not (root/"versions.json").exists()
     return root
 

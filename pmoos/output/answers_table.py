@@ -1448,6 +1448,10 @@ def _review_flags(a: dict, *, incomplete: bool, warning: bool) -> list[str]:
         out.append("место правки не в томе-адресате")
     elif a.get("location_item_mismatch"):
         out.append("место правки не совпадает с адресом замечания")   # v0.58: пункт/таблица вне адреса
+    else:
+        from .book_tables import table_difference
+        if difference := table_difference(a):
+            out.append(difference)
     if isinstance(a.get("location_struct"), dict) and a["location_struct"]:
         out.append("адрес правки не сходится с томом")   # v0.62 (A-04): пункта/таблицы нет, таблица/«было» вне пункта
     if a.get("foreign_volume_refs"):
@@ -1561,12 +1565,29 @@ def _delivery_statuses(project: str, answers: list[dict] | None) -> tuple[dict, 
     return vst, _fresh_statuses(vst, meta), meta
 
 
-def _delivery_rows(project: str, *, rows=None) -> tuple[list[dict], str]:
+@dataclass(frozen=True)
+class _Delivery:
+    rows: list[dict]
+    states: dict
+    meta: dict
+
+    @property
+    def warning(self) -> str:
+        return str(self.meta.get("note") or "") if self.meta.get("broken") else ""
+
+
+def _working_rows(project: str, rows=None) -> _Delivery:
+    """Общие тексты, пометки адресов и состояние записи томов для всех рабочих документов."""
     if rows is None:
         rows = _answers(project).get("answers", [])
-    _, fresh, meta = _delivery_statuses(project, rows)
-    warning = str(meta.get("note") or "") if meta.get("broken") else ""
-    return [table_location.report_copy(project, _with_corr(a, fresh, meta=meta)) for a in rows], warning
+    states, fresh, meta = _delivery_statuses(project, rows)
+    prepared = [table_location.report_copy(project, _with_corr(a, fresh, meta=meta)) for a in rows]
+    return _Delivery(prepared, states, meta)
+
+
+def _delivery_rows(project: str, *, rows=None) -> tuple[list[dict], str]:
+    view = _working_rows(project, rows)
+    return view.rows, view.warning
 
 
 def _fresh_statuses(vst: dict, meta: dict) -> dict:
@@ -2566,26 +2587,27 @@ def build_deliverables(project: str, out_dir: str | Path | None = None, *,
     без неё (v0.62, D-02: flags_stale).
     v0.62, D-04: каждый файл — отдельно: открытый в Excel/Word файл не мешает остальным; не обновлённые — строками в
     errors (если список передан), иначе — исключение со сводкой «не обновлены: …» после попытки записать все."""
-    from .changes_table import build_changes_xlsx
-    from .gaps import build_gaps_xlsx
-    d = Path(out_dir) if out_dir else None
+    from .docx_writer import _atomic_save
+    from .working_set import filenames, writers, write_checked
+    from ..paths import check_directory
+    d = Path(out_dir) if out_dir else project_paths(project)["out"]
+    check_directory(d)
+    d.mkdir(parents=True, exist_ok=True)
     try:                                       # v0.62, D-02: пометки ответов, правленых без перепроверки, — заново
         from ..pipeline.block1_answers import recheck_stale_flags
         recheck_stale_flags(project)
     except Exception as e:  # noqa: BLE001 — не перепроверенные останутся с пометкой «пометки не перепроверены»
         print(f"[deliverables] перепроверка пометок не выполнена: {e}", flush=True)
 
-    def _p(name: str) -> Path | None:
-        return d / name if d else None
-    jobs = (("answers_docx", f"Ответы_на_замечания_{project}.docx", build_answers_table_docx),
-            ("answers_xlsx", f"Ответы_на_замечания_{project}.xlsx", build_answers_table_xlsx),
-            ("changes", "ТАБЛИЦА_изменений.xlsx", build_changes_xlsx),
-            ("gaps", "ВЕДОМОСТЬ_недостающих_данных.xlsx", build_gaps_xlsx))
+    # Старые клиенты ожидают четыре постоянных имени и допускают частичное обновление.
+    # Файл с ошибкой записи не должен заменять ранее подготовленный документ.
+    jobs = writers(project, _working_rows(project))
     out: dict[str, Path] = {}
     bad: list[str] = []
-    for key, name, fn in jobs:
+    for key, name in filenames(project).items():
         try:
-            out[key] = fn(project, out_path=_p(name))
+            _atomic_save(d / name, lambda tmp, write=jobs[key]: write_checked(tmp, write))
+            out[key] = d / name
         except PermissionError:
             from .docx_writer import busy_text
             bad.append(busy_text([name], again="повторите"))

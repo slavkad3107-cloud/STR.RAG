@@ -19,6 +19,25 @@ _BOOK = re.compile(rf"\bтом\s*№?\s*({_NUM})\s*$", re.I)
 _FOREIGN = re.compile(r"\b(?:внешн\w*|справочник\w*|рекомендац\w*|СП|ГОСТ|СНиП|СанПиН|стандарт\w*)\b", re.I)
 
 
+_EXCLUDE = re.compile(
+    r"\b(?:не|кроме|исключая|за\s+исключением|(?<!не\s)исключ(?:ить|ите)(?:\s+из\s+рассмотрения)?|"
+    r"не\s+(?:учитывать|рассматривать|применять|использовать|ссылаться\s+на))\s*[\u00ab\"]?\s*$", re.I)
+_OTHER = re.compile(
+    r"\b(?:(?:(?:внешн|сторонн|чуж|друг)\w*\s+)?(?:справочник\w*|стандарт\w*)"
+    r"(?:\s+«[^»]{1,90}»)?|(?:сторонн|чуж|друг|внешн)\w*\s+(?:проект|объект|документ)\w*|"
+    r"(?:ГОСТ|СП|СНиП|СанПиН)\b(?:\s+[РP])?(?:\s+[\d.‑–-]+)?)\s*[,:\u00ab\"]?\s*$", re.I)
+_DISMISS = re.compile(
+    r"^[\s»\"—–-]*(?:не\s+относится\s+к\s+(?:(?:данному|этому)\s+)?(?:проекту|объекту)\b|"
+    r"не\s+(?:применять|использовать|учитывать|рассматривать|принимать\s+во\s+внимание)\b|"
+    r"исключ[её]н\b|исключить(?=\s*(?:$|[.;,!?]|из\s+рассмотрения))|"
+    r"(?:из\s+)?(?:друг|чуж|сторонн|внешн)\w*\s+(?:проект|объект|документ)\w*\b)", re.I)
+
+
+def _excluded_context(before):
+    before = " ".join(before.split())
+    return _EXCLUDE.search(before) or _OTHER.search(before)
+
+
 def _numbers(fields):
     # Сначала ограничиваем лексику адресом, затем раскрываем только однозначные диапазоны.
     fields = re.sub(rf"^лист[ае]?\s*№?\s*{_NUM}\s*[,;]\s*", "", fields.strip(), flags=re.I)
@@ -52,7 +71,7 @@ def requested(remark, name):
         return set()
     wanted = set()
     for volume in _VOLUME.finditer(remark):
-        if volume[1] != token or re.search(r"\b(?:не|кроме|исключая)\s*$", remark[:volume.start()], re.I):
+        if volume[1] != token or _excluded_context(remark[max(0, volume.start()-240):volume.start()]):
             continue
         tail = remark[volume.end():volume.end()+2000].lstrip()
         if not tail.startswith((",", ":", ";", "(")):
@@ -67,19 +86,46 @@ def requested(remark, name):
                 fields, close, rest = tail[1:].partition(")")
                 if not close or not _LIST.fullmatch(fields.strip()):
                     break
-                if _FOREIGN.search(rest.split(".", 1)[0].split(";", 1)[0]):
+                clause = re.split(r"[.;!?]|\s*,\s*(?:а|но)\s+", rest, maxsplit=1, flags=re.I)[0]
+                if _DISMISS.match(rest) or _FOREIGN.search(clause):
                     break
                 wanted.update(_numbers(fields))
                 tail = rest.lstrip()
             elif point is None or tail.startswith(","):
-                direct = tail.removeprefix(",").strip().rstrip(".")
-                if _LIST.fullmatch(direct):
-                    wanted.update(_numbers(direct))
+                direct = tail.removeprefix(",").strip()
+                address = _LIST.match(direct)
+                if address:
+                    suffix = direct[address.end():].lstrip()
+                    if not suffix or re.match(r"[.;](?:\s|$)", suffix):
+                        wanted.update(_numbers(address[0]))
                 break
             if not tail.startswith(";"):
                 break
             tail = tail[1:].lstrip()
     return wanted if len(wanted) <= 24 else set()
+
+
+def table_difference(answer, location=None):
+    """Адрес из подлинного замечания не равнозначен предложенному месту правки."""
+    from ..pipeline.legacy_destination import effective
+
+    loc = answer.get("edit_location") if location is None else location
+    if not isinstance(loc, str) or not loc.strip() or len(loc) > 4000 or answer.get("no_change"):
+        return ""
+    volumes = effective(answer)
+    original = card_tables(answer.get("remark"), volumes)
+    if not original:
+        return ""
+    if any(v != volumes[0] for v in _VOLUME.findall(loc)):
+        return ""
+    suggested = {n for n in table_labels(loc, in_location=True) if re.fullmatch(_NUM, n)}
+    if not suggested or suggested.intersection(original) or len(suggested) > 12:
+        return ""
+    numbers = sorted(suggested, key=lambda n: (tuple(map(int, n.split("."))), n))
+    source = "указана таблица" if len(original) == 1 else "указаны таблицы"
+    target = "предложена таблица" if len(numbers) == 1 else "предложены таблицы"
+    return (f"Том {volumes[0]}. В замечании {source} {', '.join(original)}. "
+            f"Для правки {target} {', '.join(numbers)}.")
 
 
 def _pages(rows, count, wanted):

@@ -410,11 +410,15 @@ def _inspect(project, rep, current, vi):
 
 def inspect_volumes(project: str, rep: dict) -> list[dict]:
     """Результаты в порядке перечня. При копировании сверить SHA-256 и актуальность решений заново."""
+    return _inspect_volumes(project, rep)
+
+
+def _inspect_volumes(project, rep, *, meta=None):
     volumes = rep.get("volumes") if isinstance(rep, dict) else None
     if not isinstance(volumes, list):
         return []
     try:
-        current = review.report_view(project)
+        current = review.report_view(project, meta=meta)
         if (any(report.get(key) for report in (rep, current)
                 for key in ("broken", "report_error", "review_error", "stale", "changed"))
                 or current["project"] != project or len(current["volumes"]) != len(volumes)
@@ -426,19 +430,21 @@ def inspect_volumes(project: str, rep: dict) -> list[dict]:
     return [_inspect(project, rep, current, i) for i in range(len(volumes))]
 
 
-def manual_receipts(project, report):
+def manual_receipts(project, report, *, meta=None):
     """Места, которые можно назвать принятыми именно в отдельном возвращённом файле."""
     if not any(row.get("mode") == "manual" for v in report.get("volumes") or [] for row in v.get("rows") or []):
         return {}
     if not (project_paths(project)["root"] / "manual_returns").is_dir():
         return {}
-    current = review.report_view(project)
+    # Для рабочих таблиц ответы и перечень уже сверены вместе. Файлы возврата
+    # и журнал ручной проверки по-прежнему проверяем на диске.
+    current = review.report_view(project, meta=meta)
     if current.get("review_release") != review.release_key(project, report):
         return {}
     if not any((v.get("returned") or {}).get("accepted") for v in current["volumes"]):
         return {}
     result = {}
-    for volume in inspect_volumes(project, current):
+    for volume in _inspect_volumes(project, current, meta=meta):
         if volume.get("source") != "returned":
             continue
         for item in volume["rows"]:

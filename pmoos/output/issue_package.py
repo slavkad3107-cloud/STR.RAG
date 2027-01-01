@@ -81,7 +81,7 @@ def _check_requirements(paths, data, *, for_decision=False):
         raise ValueError("Номера или текст замечаний изменились. " + next_step)
 
 
-def _inputs(project, paths):
+def _inputs(project, paths, *, data=None):
     """Содержимое, а не только размер и дата. Учитываем и вновь добавленные тома."""
     root, out = paths["root"], paths["out"]
     source = root / "corr_sources"
@@ -91,7 +91,8 @@ def _inputs(project, paths):
         "versions.json", "inventory.json", "pk_scheme.json", "registry.json", "index_state.json")]
     context = {f.name: _hash(f) for f in files if f.exists()}
     context["remarks"] = [(f.name, _hash(f)) for f in _remark_files(paths)]
-    data = load_answers(project)
+    if data is None:
+        data = load_answers(project)
     if not isinstance(data, dict):
         raise ValueError("Проверьте список ответов на замечания.")
     context["source_files"] = issue_sources.input_stamp(project, data.get("answers") or [])

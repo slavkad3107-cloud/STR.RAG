@@ -82,28 +82,27 @@ def _file_status(st: dict | None) -> str:
     return "в томе: " + clip_phrases(dedup_reasons(s), 1000) + stale
 
 
-def changes_rows(project: str) -> list[dict]:
+def changes_rows(project: str, *, view=None) -> list[dict]:
     """Строки таблицы изменений из ответов Блока 1 (только где есть правка)."""
-    from ..pipeline.block1_answers import load_answers
-    from .answers_table import (_delivery_statuses, _mark_unconfirmed, _reason, _status_ru, _with_corr,
+    from .answers_table import (_working_rows, _mark_unconfirmed, _reason, _status_ru,
                                 edit_incomplete, fkko_not_number, mark_text,
                                 plain_md, review_flags, ru_sections, volume_parts)
     from .docx_writer import NO_PLACE_TEXT as _NO_PLACE         # v0.62 (A-13)
     from ..pipeline.legacy_destination import effective, display_location, conflict
     # Текст строки и её статус сверяем по одной редакции, даже если в другой вкладке сейчас правят ответ.
-    answers = (load_answers(project) or {}).get("answers", [])
-    vst, fresh, meta = _delivery_statuses(project, answers)
+    if view is None:
+        view = _working_rows(project)
+    vst = view.states
     try:                                       # v0.62 (проверка R_D, R-D-03): тома, не записанные / не загруженные
         from .docx_writer import unwritten_volumes
-        unwr = unwritten_volumes(project)
+        unwr = unwritten_volumes(project, meta=view.meta)
     except Exception as e:  # noqa: BLE001
         unwr = {}
         print(f"[таблица изменений] незаписанные тома не определены: {str(e)[:200]}", flush=True)
     rows: list[dict] = []
-    for a in answers:
+    for a in view.rows:
         if a.get("status") == "rejected":
             continue                      # отклонённое пользователем — не правка (ревью)
-        a = _with_corr(a, fresh, meta=meta)
         was, shall = (a.get("edit_was") or "").strip(), (a.get("edit_shall") or "").strip()
         corr = (a.get("correction") or "").strip()
         num = str(a.get("number", ""))
@@ -160,7 +159,7 @@ def changes_rows(project: str) -> list[dict]:
             if inc and shall_txt != "—":
                 shall_txt = "[ПРАВКА НЕ ЗАВЕРШЕНА] " + shall_txt
             loc = display_location(a, ru_sections(loc0))
-            note = table_location.reason(project, a, vol_tok)
+            note = table_location.report_note(a, [vol_tok] if vol_tok else ())
             if loc and vol_lab and not re.search(r"(?i)том\w*\s*" + re.escape(vol_lab.split()[-1]), loc):
                 loc = f"{vol_lab}: {loc}"                            # том правки виден и при «где» без тома
             # статус строки перечня ЭТОГО тома (ответ в одном томе — статус единственной строки перечня)
@@ -194,15 +193,16 @@ def changes_rows(project: str) -> list[dict]:
     return rows
 
 
-def statuses_warning(project: str) -> str:
+def statuses_warning(project: str, *, meta=None) -> str:
     """v0.59b, Т14а, п.6: общая строка-предупреждение для ТАБЛИЦЫ, когда перечень корректировки старше ответов, а КАКИЕ
     ответы менялись, по decisions.jsonl определить нельзя (тогда пометка стоит у всех строк) — «статусы «в томе» — по
     записи томов от ДД.ММ ЧЧ:ММ; ответы менялись позже — перезапишите тома»; «» — перечень свежий или пометки у строк."""
-    try:
-        from .docx_writer import volume_statuses_meta
-        meta = volume_statuses_meta(project)
-    except Exception:  # noqa: BLE001
-        return ""
+    if meta is None:
+        try:
+            from .docx_writer import volume_statuses_meta
+            meta = volume_statuses_meta(project)
+        except Exception:  # noqa: BLE001
+            return ""
     if meta.get("broken"):                     # v0.62, D-03: перечень повреждён — не молчать
         return "⚠ " + str(meta.get("note") or "перечень корректировки томов повреждён — сформируйте тома заново")
     # v0.62, D-01/D-04: незагруженный том и том, не записанный при последней корректировке (файл был открыт), — статусов
@@ -262,9 +262,12 @@ def _write_issue_changes(answers: list[dict], out_path: Path, warning: str) -> P
     return _write_changes_xlsx(rows, out_path, warning, issue=True)
 
 
-def build_changes_xlsx(project: str, *, out_path: str | Path | None = None) -> Path:
+def build_changes_xlsx(project: str, *, out_path: str | Path | None = None, view=None) -> Path:
+    from .answers_table import _working_rows
+    if view is None:
+        view = _working_rows(project)
     path = Path(out_path) if out_path else project_paths(project)["out"] / "ТАБЛИЦА_изменений.xlsx"
-    return _write_changes_xlsx(changes_rows(project), path, statuses_warning(project))
+    return _write_changes_xlsx(changes_rows(project, view=view), path, statuses_warning(project, meta=view.meta))
 
 
 def _write_changes_xlsx(rows: list[dict], out: Path, sw: str, *, issue: bool = False) -> Path:

@@ -106,6 +106,15 @@ def search(answer: dict, body: dict) -> dict:
         # После выбора полностью проверяем только нужную книгу.
         groups = {selected: groups[selected]}
     matched = set()
+    unconfirmed = set()
+    if mode != "letters" and not selected:
+        # При возврате целого старого корпуса новые документы в нём
+        # могут отсутствовать полностью. Учитываем только область поиска.
+        for name, info in context[1].items():
+            if (info.get("status") == "done" and name not in context[2]
+                    and (name in targets) == (mode == "target") and name not in copies
+                    and name.casefold() not in context[3] and name.rsplit("/", 1)[-1].casefold() not in context[3]):
+                unconfirmed.add(name)
     selection = (*context[:2], groups, *context[3:])
     missing = []
     if mode == "letters":
@@ -120,7 +129,8 @@ def search(answer: dict, body: dict) -> dict:
             if not targets:
                 raise ValueError("Исправляемый том не найден в индексе. Проверьте назначение тома и его загрузку.")
         options = text_lookup(project, selection, query.strip(), priority=scope.rank if prioritized else None,
-                              matched_files=matched if mode == "text" else None, signed_context=signed)
+                              matched_files=matched if mode == "text" else None, signed_context=signed,
+                              unconfirmed=unconfirmed)
         if selected and selected not in matched:
             raise ValueError("В выбранном документе нет проверяемой выдержки. Повторите поиск по всем документам.")
     if initial is not None:
@@ -154,6 +164,11 @@ def search(answer: dict, body: dict) -> dict:
             if hint := note(groups[source["file"]], source, answer, query):
                 result[-1]["emission_note"] = hint
     data = dict(items=result, missing=missing, excluded=len(targets), preview_only=mode == "target")
+    if unconfirmed:
+        data["search_warning"] = (
+            f"Часть документов пропущена при поиске. Не удалось подтвердить редакцию или состав "
+            f"фрагментов в индексе. Файлов — {len(unconfirmed)}. "
+            "Проверьте загрузки, затем в разделе «База» нажмите «Индексировать» и повторите поиск.")
     if signed:
         data["signed_context"] = True
     if mode == "text":

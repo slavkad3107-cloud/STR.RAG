@@ -933,7 +933,7 @@ def api_answers(q, body):
     from pmoos.output.diesel_review import requested as diesel_request
     from pmoos.output.fee_review import requested as fee_request
     from pmoos.output.wash_review import requested as wash_request
-    from pmoos.output.book_tables import card_tables
+    from pmoos.output.book_tables import card_tables, table_difference
     from pmoos.pipeline.legacy_destination import effective, label, inferred
     from pmoos.pipeline.volume_assignment import mismatch
     from pmoos.pipeline.destination_review import summary as destination_summary
@@ -985,6 +985,7 @@ def api_answers(q, body):
         # block1_answers.ready_state); карточка показывает причину вместо устаревшего «ИИ написал «внесено»…»
         not_ready, why = review.incomplete, review.reason
         changes = change_issues(a)
+        address_difference = table_difference(a)
         quote_problem = quote_location.reason(a, review=check_page)
         if quote_problem and quote_problem not in changes:
             changes.append(quote_problem)
@@ -1034,8 +1035,8 @@ def api_answers(q, body):
                "unsupported_requisites": a.get("unsupported_requisites") or [],
                "location_mismatch": bool(a.get("location_mismatch")),
                # v0.58: пункт/таблица/приложение «где править» вне адреса замечания — с причиной
-               "location_item_mismatch": bool(a.get("location_item_mismatch")),
-               "location_mismatch_reason": a.get("location_mismatch_reason") or "",
+               "location_item_mismatch": bool(a.get("location_item_mismatch") or address_difference),
+               "location_mismatch_reason": a.get("location_mismatch_reason") or address_difference,
                # v0.62 (A-04): «где править» не сходится с самим томом — {том: причина}
                "location_struct": a.get("location_struct") or {},
                "location_struct_text": _location_struct_text(a),      # R-A-12: одна причина на ответ
@@ -2396,6 +2397,18 @@ def api_export(q, body):
 
 def _export_do(q, body):
     p, kind = body["project"], body.get("kind")
+    if kind in ("working_set", "working_set_open"):
+        from pmoos.output import working_set
+        from pmoos.paths import existing_project_only
+        from pmoos.pipeline.volumes import temporary_pk_scheme
+        if not isinstance(p, str) or not p.strip() or "path" in body:
+            raise ValueError("Откройте нужный объект и соберите рабочие документы заново.")
+        with (_single("corr_write", p, "Дождитесь окончания обработки томов."),
+              _corr_file_lock(p), existing_project_only(), temporary_pk_scheme()):
+            if kind == "working_set":
+                return working_set.build(p, expected=body.get("expected"))
+            path = working_set.open_file(p, body.get("revision"), body.get("format"))
+            return api_open(q, {"path": str(path)})
     if kind in ("answer_form", "answer_form_open"):
         from pmoos.output import answer_form
         from pmoos.paths import existing_project_only
@@ -2439,7 +2452,20 @@ def _export_do(q, body):
                 "report": report, "revision": revision}
     else:
         raise ValueError(f"неизвестная выгрузка: {kind}")
-    return {"path": str(f(p))}
+    # Одиночная выгрузка сохраняет привычное имя. Не открываем прежний
+    # документ на запись, пока новая копия не прошла проверку.
+    from pmoos.output.docx_writer import _atomic_save
+    from pmoos.output.working_set import filenames, write_checked
+    from pmoos.paths import check_directory, project_paths
+    folder = project_paths(p)["out"]
+    check_directory(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / filenames(p)[kind]
+    try:
+        _atomic_save(dest, lambda tmp: write_checked(tmp, lambda path: f(p, out_path=path)))
+    except PermissionError as exc:
+        raise PermissionError(exc.errno, exc.strerror, str(dest)) from exc
+    return {"path": str(dest)}
 
 
 def _corr_dir(project: str, *, create=True) -> Path:
@@ -4002,7 +4028,8 @@ def _log_api_ok(name: str, q, body, res) -> None:
             kind = str((body or {}).get("kind") or "")
             nu = res.get("not_updated") or []
             _log(f"{head} ({kind}): " + ("готово частично" if nu else "готово") + " — "
-                 + (_names(res.get("path") or res.get("paths")) or "—")
+                 + (_names(res.get("path") or res.get("paths") or res.get("files") or res.get("folder"))
+                    or str((body or {}).get("format") or "—"))
                  + (" · НЕ ОБНОВЛЕНЫ: " + "; ".join(map(str, nu)) if nu else ""))
         elif name == "corr_write":
             bad = [str(x) for x in (res.get("failed") or [])]

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 from uuid import uuid4
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
 from ..ingest.remark_form import Form, read_form
 from ..paths import check_directory, project_paths
@@ -93,6 +96,12 @@ def _references(item, checked):
     return "\n".join(lines)
 
 
+def _lines(row):
+    # Word превращает \r и \n в отдельные переносы. Один переход на новую
+    # строку из буфера Windows должен остаться одним и в Word, и в Excel.
+    return tuple(value.replace("\r\n", "\n").replace("\r", "\n") for value in row)
+
+
 def _values(project, paths, data, form):
     rows, warning = answers._delivery_rows(project, rows=data["answers"])
     index_file = paths["index_state"]
@@ -106,7 +115,7 @@ def _values(project, paths, data, form):
         text = _response(a)
         if warning:
             text = warning + "\n" + text
-        values.append((*original, text, _references(a, refs)))
+        values.append(_lines((*original, text, _references(a, refs))))
     for row in [form.headers, *values]:
         for value in row:
             if len(value.encode("utf-16-le")) > 2 * 32767 or clean_ctrl(value) != value:
@@ -261,7 +270,64 @@ def _excel(path, project, form: Form, values, stats):
     )
     for ws in book.worksheets:
         ws.oddFooter.center.text = _TITLE
+    # Печать содержит разбитые строки и раскрытые коды частных знаков.
+    # Снимок нужен до записи, иначе подмена в книге станет «эталоном».
+    printed = tuple(book[print_layout.PRINT_TITLE].values)
     book.save(path)
+    return printed
+
+
+def _check_xml(path):
+    with ZipFile(path) as package:
+        names = package.namelist()
+        if len(set(names)) != len(names) or package.testzip():
+            raise ValueError("Повреждён пакет документа.")
+        for name in names:
+            if name.endswith((".xml", ".rels")):
+                with package.open(name) as part:
+                    ElementTree.parse(part)
+
+
+def _check_pair(folder, headers, values, printed):
+    """Перечитать оба файла перед выдачей, сверив каждую ячейку с планом."""
+    from docx import Document
+    from openpyxl import load_workbook
+    from ..ingest.remark_tables import _check_addresses
+
+    doc, xls = (_file(folder, ext) for ext in ("docx", "xlsx"))
+    try:
+        if set(folder.iterdir()) != {doc, xls}:
+            raise ValueError("Изменился состав пары.")
+        _check_xml(doc)
+        _check_xml(xls)
+        expected = [headers, *values]
+        table, = Document(doc).tables
+        for row, wanted in zip(table.rows, expected, strict=True):
+            if tuple(c.text for c in row.cells) != wanted:
+                raise ValueError("Изменились данные таблицы Word.")
+        book = load_workbook(xls, read_only=True, data_only=False)
+        try:
+            if book.sheetnames != ["Ответы на замечания", print_layout.PRINT_TITLE]:
+                raise ValueError("Изменился список листов Excel.")
+            for sheet, plan in zip(book.worksheets, (expected, printed), strict=True):
+                if sheet.sheet_state != "visible" or (sheet.max_row, sheet.max_column) != (
+                    len(plan), len(plan[0])
+                ):
+                    raise ValueError("Изменились границы таблицы Excel.")
+                _check_addresses(sheet)
+                sheet.reset_dimensions()
+                for row, wanted in zip(sheet.iter_rows(), plan, strict=True):
+                    if any(c.data_type in ("f", "e") for c in row) or tuple(
+                        "" if c.value is None else c.value for c in row
+                    ) != tuple("" if v is None else v for v in wanted):
+                        raise ValueError("Изменились данные таблицы Excel.")
+        finally:
+            book.close()
+    except Exception as exc:
+        raise ValueError(
+            "Не удалось сверить записанные файлы Word и Excel с ведомостью и ответами. "
+            "Новая форма не выдана. Повторите выгрузку."
+        ) from exc
 
 
 def _folder(paths, key):
@@ -298,6 +364,7 @@ def build(project: str, *, expected=None) -> dict:
             raise ValueError("Сначала загрузите исходный файл замечаний.")
         basis = _inputs(project, paths)[0]
     form = read_form(paths, data)
+    form = replace(form, headers=_lines(form.headers))
     values, stats = _values(project, paths, data, form)
     key = datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid4().hex[:12]
     dest = _folder(paths, key)
@@ -306,8 +373,9 @@ def build(project: str, *, expected=None) -> dict:
         stage = Path(tmp) / dest.name
         stage.mkdir()
         _word(_file(stage, "docx"), project, form, values, stats)
-        _excel(_file(stage, "xlsx"), project, form, values, stats)
+        printed = _excel(_file(stage, "xlsx"), project, form, values, stats)
         sig = _key(project, stage, basis)
+        _check_pair(stage, form.headers, values, printed)
         with _ANSWERS_LOCK, answer_write_lock(project):
             current = _remark_files(paths)
             if (
@@ -316,6 +384,7 @@ def build(project: str, *, expected=None) -> dict:
                 or form.digest != _hash(current[0])
                 or basis != _inputs(project, paths)[0]
                 or data != load_answers(project)
+                or sig != _key(project, stage, basis)
             ):
                 raise ValueError(CHANGED)
             stage.rename(dest)

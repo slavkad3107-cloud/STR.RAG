@@ -23,6 +23,9 @@ def table_labels(text, *, in_location=False):
         plural = re.match(r"таблиц(?:ы|ах|ам|ами)?\b|табл(?!иц)", m.group(), re.I)
         end = m.end()
         while more := _MORE.match(text, end):
+            # «Таблица 5.11; п. 5.5, Таблица 5.13» — номер пункта не продолжает перечень.
+            if more.group(1) == ";" and re.match(r"п\.\s*\d", more.group(2)):
+                break
             nxt = re.sub(r"\s+", "", more.group(2)).upper()
             # В «Где править» перечень бывает и после «Таблица». Это не
             # даёт права считать второе число в подписи ещё одним заголовком.

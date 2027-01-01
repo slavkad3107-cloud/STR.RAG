@@ -43,7 +43,26 @@ def test_add_then_empty(local, monkeypatch):
 
     for background in (True, False):
         if background:
-            assert indexer.start_background(project) == 0
+            # Пустые загрузки и целая база теперь запускают восстановление
+            # поиска. Ждём свой дочерний процесс и сверяем итоговые счётчики.
+            import subprocess
+            from unittest.mock import patch
+            launched = []
+            popen = subprocess.Popen
+
+            def start(*args, **kwargs):
+                proc = popen(*args, **kwargs)
+                launched.append(proc)
+                return proc
+
+            cache = local.parent / "bm25_corpus.pkl"
+            cache.unlink()
+            with patch.object(subprocess, "Popen", start):
+                pid = indexer.start_background(project)
+            worker, = [proc for proc in launched if proc.pid == pid]
+            assert worker.wait(timeout=60) == 0
+            assert cache.is_file()
+            assert indexer.read_state(project)["status"] == "done"
         else:
             run(project)
         status = server.api_index_state(dict(project=project), None)

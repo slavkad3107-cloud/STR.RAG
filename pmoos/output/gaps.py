@@ -119,7 +119,7 @@ def work_for_answer(a: dict) -> dict[str, Any]:
                 check_calculation="template" if template else ("task" if calc else ""))
 
 
-def collect_gaps(project: str, *, answers: list[dict] | None = None) -> dict[str, Any]:
+def collect_gaps(project: str, *, answers: list[dict] | None = None, prepared=False) -> dict[str, Any]:
     """Собрать реестр пробелов из ответов Блока 1."""
     from ..pipeline.block1_answers import load_answers
     from .answers_table import _issue, mark_text, review_flags, ru_sections
@@ -155,7 +155,7 @@ def collect_gaps(project: str, *, answers: list[dict] | None = None) -> dict[str
                         "требуется первичный документ/расчёт")
         if not need and not work["action"]:
             continue
-        note = table_location.reason(project, a)
+        note = table_location.report_note(a) if prepared else table_location.reason(project, a)
         loc = mark_text(ru_sections(a.get("edit_location", "") or ""), a, numbers=False)
         info = {
             "number": str(a.get("number", "")),
@@ -211,12 +211,12 @@ def summary_text(project: str, gaps: dict | None = None) -> str:
 
 
 def build_gaps_xlsx(project: str, *, out_path: str | Path | None = None,
-                    answers: list[dict] | None = None) -> Path:
+                    answers: list[dict] | None = None, prepared=False) -> Path:
     """Ведомость недостающих данных в xlsx (по одной строке на пробел)."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from .answers_table import _issue, save_xlsx, xl_text
-    g = collect_gaps(project) if answers is None else collect_gaps(project, answers=answers)
+    g = collect_gaps(project) if answers is None else collect_gaps(project, answers=answers, prepared=prepared)
     wb = Workbook()
     ws = wb.active
     ws.title = "Недостающие данные"

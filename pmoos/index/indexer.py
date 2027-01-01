@@ -341,10 +341,11 @@ def _changed_upload(files, upload_dir, state) -> str:
     return ""
 
 
-def _prepare_excel_search(project, root, store, state):
+def _prepare_text_search(project, root, store, state):
     """Ручной поиск читает корпус без запуска ИИ. Сверяем до замены файла."""
     import tempfile
     from .registry_sync import matching_points
+    from ..ingest.chunking import deterministic_id
     from ..retrieval.hybrid import HybridRetriever
 
     corpus = HybridRetriever._corpus_from_store(store, project)
@@ -354,10 +355,57 @@ def _prepare_excel_search(project, root, store, state):
             or not matching_points(state, corpus.payloads, complete=True)
             or workbook.unverified(project, corpus.payloads)):
         raise ValueError("Состав текстового поиска не совпал с реестром документов.")
-    with tempfile.TemporaryDirectory(dir=root, prefix=".excel-search-") as tmp:
+    seen = set()
+    for pid, payload, text in zip(corpus.ids, corpus.payloads, corpus.texts):
+        name, loc = payload.get("file"), payload.get("loc")
+        n = payload.get("chunk_index")
+        if (payload.get("project") != project or type(n) is not int
+                or not 0 <= n < state["files"][name]["chunks"] or (name, n) in seen
+                or not isinstance(text, str) or not text.strip() or not isinstance(loc, str) or not loc
+                or deterministic_id(name, loc, str(n), text) != pid):
+            raise ValueError("Не совпали адреса или текст фрагментов поиска.")
+        seen.add((name, n))
+    with tempfile.TemporaryDirectory(dir=root, prefix=".text-search-") as tmp:
         staged = Path(tmp) / "corpus"
         HybridRetriever._write_corpus(staged, corpus)
         staged.replace(root / "bm25_corpus.pkl")
+
+
+def _can_restore_search(state):
+    """Есть полный реестр, с которым можно сверить локальный текстовый поиск."""
+    counts = _registry_counts(state)
+    if not counts or state.get("edition_conflict") or state.get("current_file"):
+        return False
+    files = state["files"]
+    return (counts["documents"] > 0 and counts["total_files"] == counts["done_files"]
+            and counts["chunks"] == state.get("total_chunks")
+            and all(info.get("status") != "done" or info.get("doc_sha") or info.get("raw_sha")
+                    for info in files.values()))
+
+
+def _restore_text_search(project, cfg, state, root):
+    from .vectorstore import VectorStore
+    from .registry_sync import check_search
+    store = None
+    try:
+        check_search(project)
+        store = VectorStore(cfg, dim=1024)
+        _prepare_text_search(project, root, store, state)
+    except Exception as exc:
+        print(f"[indexer] восстановление текстового поиска: {exc}", flush=True)
+        state.update(status="error", pid=0, message=(
+            "Не удалось восстановить поиск по базе. Прежние данные сохранены. "
+            "Проверьте доступность базы, её состав и свободное место. "
+            "Повторите «Индексировать» без удаления проекта."))
+    else:
+        state.update(status="done", pid=0, message=(
+            f"Нет файлов для индексации. Текстовый поиск восстановлен по базе. "
+            f"Фрагментов — {state['total_chunks']}. Откройте «Найти основание» в карточке замечания."))
+    finally:
+        if store is not None:
+            store.close()
+    write_state(project, state)
+    return state
 
 
 def _cleanup_sources(files: list, state: dict, cfg) -> str:
@@ -636,6 +684,8 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
     # Нет файлов — не грузим модель (2 ГБ), сразу понятное сообщение.
     if not files:
         _finish_counts(state, 0)
+        if not reindex and _can_restore_search(state):
+            return _restore_text_search(project, cfg, state, paths["root"])
         state["status"] = "done"
         state["message"] = ("Нет файлов для индексации. Загрузите файлы проекта "
                             "в Модуле 1 (поддерживаются pdf/docx/xlsx/txt).")
@@ -1136,14 +1186,14 @@ def _run_indexing(project: str, cfg, object_type, confirm_lost: str, stage) -> d
             register_supplements(project, state, files)
         except Exception as exc:  # noqa: BLE001
             state["message"] += f" Не удалось обновить редакции догрузок: {exc}"
-        # После обычной загрузки книги поиск в карточке должен быть доступен
+        # После обычной загрузки документов поиск в карточке должен быть доступен
         # до первого нейросетевого запроса. При полной локальной замене корпус уже готов.
         search_ready = True
-        if (not local_replace and any(n.lower().endswith(workbook.EXTENSIONS) and i.get("status") == "done"
-                                      for n, i in state["files"].items())
-                and (index_changed or not (paths["root"] / "bm25_corpus.pkl").is_file())):
+        # Наличие файла ещё не гарантирует, что это целый корпус этого объекта.
+        # Возвращённый для повтора исходник сохраняем до успешной замены.
+        if not local_replace and any(i.get("status") == "done" for i in state["files"].values()):
             try:
-                _prepare_excel_search(project, paths["root"], store, state)
+                _prepare_text_search(project, paths["root"], store, state)
             except Exception as exc:
                 search_ready = False
                 print(f"[indexer] текстовый поиск: {exc}", flush=True)
@@ -1248,7 +1298,7 @@ def start_background(project: str, *, object_type: str | None = None,
         pause_editions(st0, st0["edition_conflict"])
         write_state(project, st0)
         return 0
-    if not files:
+    if not files and (reindex or not _can_restore_search(st0)):
         if st0.get("current_file") and st0.get("status") in ("running", "error", "paused"):
             return 0  # сохранить имя документа для очистки частично записанных фрагментов
         from .reindex_guard import EMPTY_UPLOADS
@@ -1268,7 +1318,8 @@ def start_background(project: str, *, object_type: str | None = None,
         # имя недописанного файла — дочерний run_indexing прочитает его и пометит
         # error (краш-маркер). Обнуление тут делало краш-маркер мёртвым на
         # GUI-пути: файл оставался «дубликатом» по sha и не переиндексировался.
-        "message": f"Запуск фонового процесса ({len(files)} файлов)…",
+        "message": (f"Запуск фонового процесса ({len(files)} файлов)…" if files else
+                    "Восстанавливаю текстовый поиск по сохранённой базе…"),
     })
     if reindex and load_config().get("qdrant.mode", "embedded") == "server":
         st["message"] += " " + _SERVER_REINDEX_WARNING

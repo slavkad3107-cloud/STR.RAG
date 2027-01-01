@@ -181,7 +181,8 @@ def _proposal(document, name, cid, quote, pl) -> dict | None:
 
 
 def text_lookup(project: str, context: tuple, query: str, target_files: Iterable[str] = (), *,
-                priority=None, matched_files: set[str] | None = None, signed_context=False) -> list[dict]:
+                priority=None, matched_files: set[str] | None = None, signed_context=False,
+                unconfirmed: set[str] | None = None) -> list[dict]:
     """До 12 проверенных выдержек по всему набору или по одному документу.
 
     В matched_files попадают только книги хотя бы с одной пригодной
@@ -199,6 +200,17 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
         base = name.rsplit("/", 1)[-1].casefold()
         if name not in files or base in targets or base in inactive or name.casefold() in inactive:
             continue
+        # Устаревший текст не даст совпадения даже при правильном запросе
+        # из новой редакции. Проверяем заголовок и объём до ранжирования.
+        info = files[name]
+        if unconfirmed is not None and rows and info.get("status") == "done":
+            first = rows[0][2]
+            if (info.get("chunks") != len(rows)
+                    or any(info.get(k) and first.get(k)
+                           and str(info[k]).lower() != str(first[k]).lower()
+                           for k in ("doc_sha", "raw_sha"))):
+                unconfirmed.add(name)
+                continue
         if not signed_context and not pair and base.endswith(".pdf"):
             by_position = None
             for score, cid, quote, pl in source_emissions.find(rows, query):
@@ -250,6 +262,8 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
                 continue
             candidate = _proposal(verified[name], name, cid, quote, pl)
         except corpus._Unconfirmed:
+            if unconfirmed is not None and verified.get(name) is None:
+                unconfirmed.add(name)
             continue
         if candidate:
             matched.add(name)

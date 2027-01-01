@@ -90,9 +90,10 @@ def _manual(row):
     return row.get("mode") not in ("replace", "insert") or row.get("verified") is not True
 
 
-def _view(project, events):
+def _view(project, events, *, meta=None):
     from .docx_writer import _file_key, _REPORT_NAME, last_report, volume_statuses_meta
-    meta = volume_statuses_meta(project)
+    if meta is None:
+        meta = volume_statuses_meta(project)
     if meta.get("broken"):
         return {"broken": True, "error": meta.get("note", "")}
     report = meta.get("report") or {}
@@ -171,12 +172,12 @@ def _view(project, events):
     return out
 
 
-def report_view(project):
+def report_view(project, *, meta=None):
     path = _path(project)
     try:
-        return _view(project, _read(path))
+        return _view(project, _read(path), meta=meta)
     except (OSError, ValueError):
-        return dict(_view(project, []), review_error=BROKEN)
+        return dict(_view(project, [], meta=meta), review_error=BROKEN)
 
 
 def _checked(project, body, events):

@@ -1838,6 +1838,12 @@ async function reviewVersions(){
         <p>Резервная копия и протокол в папке объекта · ${esc(out.backup)}</p>
         ${out.affected.length?`<p class="nextAction">Проверьте ссылки в замечаниях №${esc(out.affected.join(", №"))}.</p>`:""}`;
         status.textContent="Ответы и подлинники сохранены без изменений.";
+        // Пока загружается новый список, старая карточка с прежней
+        // редакцией уже не должна отправлять запрос на сверку.
+        if (window._ansFor===project) {
+          for (const a of window._ans||[]) a._awaitingDisplay=true;
+          if (!answerDirty() && !window._answerPosting && $("tab3")) $("tab3").innerHTML="";
+        }
         invalidateIssue();clearAnswerPreview();await loadVersions();
       }catch(e){if(current()){busy=cancel.disabled=false;status.textContent="Повторите проверку перед записью.";error.textContent=e.message;}}
       finally{if(dlg.open&&!current())exit();}
@@ -4434,6 +4440,12 @@ async function lookupSources(mode,originalOrder=false,selectedFile="",previous=n
       status.textContent=(data.items.length?"После знака с пробелом найдено выдержек — "+data.items.length+" (до 12).":
         "В индексе не найдено точное написание после знака с пробелом. Проверьте разделитель дроби, полную фразу или скан.")+
         " Только просмотр исправляемого тома. Для обоснования нужен независимый источник.";
+    }
+    if(data.search_warning){
+      if(!data.items.length)status.textContent="Поиск выполнен не по всем документам.";
+      const notice=document.createElement("div");
+      notice.className="warn";notice.textContent=data.search_warning;
+      status.appendChild(notice);
     }
     if(data.excluded_copies){
       const copies=document.createElement("div");
@@ -8637,16 +8649,21 @@ async function renderExport() {
       <button type="button" class="sec" onclick="makeAnswerForm('export')">Собрать форму · Word и Excel</button>
       <div id="exportForm" role="status" aria-live="polite"></div>
     </div>
-    <p class="msg">В таблицу ответов входят все замечания, включая черновики и отклонённые ответы. Файлы сохраняются в папке out. Перед передачей используйте «Проверить комплект».</p>
+    <div class="nextAction">
+      <b>Ответы, изменения и недостающие данные</b>
+      <p class="msg">Все четыре документа сохранятся вместе в новой папке. В таблицу ответов входят и черновики, и отклонённые ответы. Для передачи используйте «Проверить комплект».</p>
+      <button type="button" class="act" onclick="doExport('deliverables')">Собрать 4 рабочих документа</button>
+      <div id="workingFiles" role="status" aria-live="polite"></div>
+    </div>
+    <p class="msg">По одному файлу · прежний документ в папке out будет обновлён.</p>
     <button class="act" onclick="doExport('answers_docx')">📋 Таблица ответов (docx)</button>
     <button class="act" onclick="doExport('answers_xlsx')">📋 Таблица ответов (xlsx)</button>
     <button class="act" onclick="doExport('changes')">📋 Таблица изменений «что на что» (xlsx)</button>
     <p class="msg">Для чтения длинных ответов и правок на A4 откройте лист «Для печати» в Excel. Нажмите номер замечания в таблице, чтобы перейти к записи. Обратно ведёт ссылка с адресом ячейки. Печатный лист показывает данные на момент выгрузки.</p>
     <button class="act" onclick="doExport('gaps')">📋 Ведомость недостающих данных и действий (xlsx)</button>
     <p class="msg">Откройте лист «Что проверить», если есть незавершённые действия и задания расчётчику. Один номер может быть на нескольких листах. Статус относится к ответу, результат расчёта сверяется отдельно.</p>
-    <button class="act" onclick="doExport('deliverables')" title="Таблица ответов (docx и xlsx), таблица изменений и ведомость по текущим ответам и пометкам">📋 Обновить все таблицы и ведомость</button>
     <button class="act" onclick="doExport('draft')">🏗 Каркас раздела из базы (docx)</button>
-    <div class="msg" id="expMsg"></div>
+    <div class="msg" id="expMsg" role="status"></div>
     <button class="sec" onclick="showLog('server', 'expLog')" title="журнал программы: выгрузка документов и причина сбоя">📄 Журнал</button>
     <div id="expLog"></div>
   </div>
@@ -10030,23 +10047,55 @@ async function makeAnswerForm(place) {
   }catch(e){if(current())target.textContent="Форма не создана. "+e.message}
   finally{unlock()}
 }
+function showWorkingSet(target, project, current, data) {
+  const labels = {answers_docx:"Ответы · Word", answers_xlsx:"Ответы · Excel",
+    changes:"Изменения · Excel", gaps:"Чего не хватает · Excel"};
+  if(data.project!==project || !data.revision || !data.folder || !Number.isInteger(data.count) || data.count<1 ||
+      !Object.keys(labels).every(key=>typeof data.files?.[key]==="string" && data.files[key]))
+    throw new Error("Не удалось подтвердить состав четырёх документов. Повторите выгрузку.");
+  const version=String(data.folder).match(/(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)_/);
+  const date=version?` · ${version[3]}.${version[2]}.${version[1]} в ${version[4]}:${version[5]}:${version[6]}`:"";
+  target.innerHTML=`<div class="nextAction" style="overflow-wrap:anywhere">
+    <strong>Рабочие документы · ${esc(project)}${esc(date)}</strong>
+    <p>Одна редакция для всех четырёх документов. Замечаний — ${data.count}. Включены и черновики.</p>
+    <div class="reviewBtns">${Object.entries(labels).map(([key,title])=>
+       `<button type="button" class="sec" data-working="${key}" title="${esc(data.files[key])}">${title}</button>`).join("")}</div>
+    <p>Папка в результатах · ${esc(data.folder)}</p>
+    <button type="button" class="sec" data-working="folder">Открыть папку</button>
+    <span role="status"></span></div>`;
+  const buttons=target.querySelectorAll("button[data-working]"), status=target.querySelector("span");
+  for(const button of buttons)button.onclick=async()=>{
+    const active=()=>current() && target.contains(button);
+    if(!active() || button.disabled || !answerCanLeave())return;
+    buttons.forEach(b=>b.disabled=true);
+    status.className="";status.textContent="Сверяю состав и редакцию…";
+    try{
+      await api("export",{project,kind:"working_set_open",revision:data.revision,format:button.dataset.working});
+      if(active())status.textContent="";
+    }catch(e){if(active()){status.className="warn";status.textContent=e.message;}}
+    finally{if(active())buttons.forEach(b=>b.disabled=false);}
+  };
+}
 async function doExport(kind) {
-  const unlock = busyStart("doExport", "doExport(");   // все сдаточные пишутся в одну папку out
+  const project=P, view=corrView, tab=window._tabChoice, working=kind==="deliverables";
+  const id=working?"workingFiles":"expMsg", target=$(id);
+  const current=()=>corrCurrent(view,project) && tab===window._tabChoice && target===$(id);
+  if(!project || !target || !current() || !answerCanLeave())return;
+  const unlock = busyStart("doExport", "doExport(");
   if (!unlock) return;
+  target.textContent=working?"Сверяю ответы и готовлю четыре документа одной редакции…":"Формирование…";
   try {
-  $("expMsg").textContent = "Формирование…";
-  try {
-    const r = await api("export", {project: P, kind});
-    const p1 = r.path || Object.values(r.paths || {})[0] || "";
-    // v0.62, D-04: часть сдаточных не обновлена (файл открыт в Excel/Word) — «Готово частично» и какие именно
-    const nu = r.not_updated || [];
-    $("expMsg").innerHTML = (nu.length ? `<span class="warn">⚠ Готово частично.</span> ` : `<span class="ok">Готово:</span> `) +
-      `${esc(r.path || Object.values(r.paths || {}).map(p => String(p).split(/[\\/]/).pop()).join(", "))}` +
-      (nu.length ? `<div class="warn">⚠ Не обновлены: ${nu.map(esc).join("; ")}</div>` : "") +
-      (r.recheck && r.recheck.error ? `<div class="warn">⚠ ${esc(r.recheck.error)}</div>` : "") +
-      ` <button class="sec" id="expOpen">Открыть</button>`;
-    $("expOpen").onclick = () => openPath(p1);
-  } catch (e) { $("expMsg").textContent = "⚠ Не выполнено: " + e.message; err(e); }
+    const r=await api("export",{project,kind:working?"working_set":kind});
+    if(!current())return;
+    if(working)return showWorkingSet(target,project,current,r);
+    if(!r.path)throw new Error("Не удалось определить сохранённый документ.");
+    target.innerHTML=`<span class="ok">Готово · </span>${esc(r.path)}
+      ${r.recheck?.error?`<div class="warn">${esc(r.recheck.error)}</div>`:""}
+      <button class="sec" id="expOpen">Открыть</button>`;
+    const open=target.querySelector("#expOpen");
+    open.onclick=()=>{if(current() && target.contains(open))openPath(r.path)};
+  } catch (e) {
+    if(current()){target.textContent="Не выполнено. "+e.message;err(e)}
   } finally { unlock(); }
 }
 /* R-F-07 (итоговая проверка v0.62): что написать в карточке, когда места правки нет */

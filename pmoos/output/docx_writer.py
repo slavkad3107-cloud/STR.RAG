@@ -1549,6 +1549,9 @@ def _loc_reason(a: dict, loc: str) -> str:
     """Т13, п.3: место правки в ответе не совпадает с адресом замечания (location_item_mismatch — другой пункт того же
     тома, location_mismatch — другой том) → причина ручной строки («» — совпадает)."""
     if not (a.get("location_item_mismatch") or a.get("location_mismatch")):
+        from .book_tables import table_difference
+        if difference := table_difference(a, loc):
+            return f"{difference} Сверьте адрес правки перед внесением в том вручную."
         return ""
     why = str(a.get("location_mismatch_reason") or "").strip()
     if not why:
@@ -8081,7 +8084,7 @@ def volume_statuses(project: str, *, answers: list[dict] | None = None,
     note = str(meta.get("note") or "")
     out: dict[str, dict[str, dict]] = {}
     from .issue_volumes import manual_receipts
-    receipts = {} if stale_all or changed else manual_receipts(project, rep)
+    receipts = {} if stale_all or changed else manual_receipts(project, rep, meta=meta)
     for v in rep.get("volumes") or []:
         tok = _src_volume_token(Path(str(v.get("volume") or "")))
         from .returned_docx import report_origin
@@ -11065,11 +11068,12 @@ def _was_runs_past_window(ix: "_Index", i: int, k: int, was: str) -> str:
 
 
 # ───────────── v0.62 (проверка R_D, R-D-03): тома, не записанные при последней корректировке ─────────────
-def unwritten_volumes(project: str) -> dict[str, str]:
+def unwritten_volumes(project: str, *, meta: dict | None = None) -> dict[str, str]:
     """{номер тома: статус для ТАБЛИЦЫ изменений} — тома последней записи, которые не записаны (файл был открыт в
     другой программе, том не читается) или не загружены (missing_volumes): у их правок нет статуса из перечня, и
     строка не должна ни пропадать, ни получать статус другого тома."""
-    meta = volume_statuses_meta(project)
+    if meta is None:
+        meta = volume_statuses_meta(project)
     rep = meta.get("report") or {}
     out: dict[str, str] = {}
     for v in rep.get("volumes") or []:

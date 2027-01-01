@@ -243,9 +243,10 @@ def test_indexing_adds_only_supplement_groups_after_other_volumes_cleaned(paths,
     client = SimpleNamespace(get_collections=lambda: SimpleNamespace(collections=[coll]),
                              scroll=lambda **kw: (points, None))
     store = SimpleNamespace(ensure_collection=lambda p: None, existing_doc_shas=lambda p: set(),
-                            client=lambda: client, close=lambda: None,
+                            client=lambda: client, count=lambda p: len(points), close=lambda: None,
                             upsert_chunks=lambda p, chunks, vectors: points.extend(
-                                SimpleNamespace(payload=dict(c["payload"])) for c in chunks))
+                                SimpleNamespace(id=c["id"], payload=dict(c["payload"], text=c["text"]))
+                                for c in chunks))
     monkeypatch.setattr(embeddings, "Embedder", lambda cfg: model)
     monkeypatch.setattr(vectorstore, "VectorStore", lambda cfg, dim: store)
     monkeypatch.setattr(indexer, "_hf_model_cached", lambda _: True)
@@ -255,6 +256,7 @@ def test_indexing_adds_only_supplement_groups_after_other_volumes_cleaned(paths,
     def run():
         outcome = indexer.run_indexing(PROJECT, Config({"storage": {"keep_sources": False}}))
         assert outcome["status"] == "done", outcome["message"]
+        assert (paths["root"] / "bm25_corpus.pkl").is_file()
         assert "Не удалось обновить редакции" not in outcome["message"]
 
     up = paths["uploads"]
