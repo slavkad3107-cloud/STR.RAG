@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -13,6 +14,9 @@ class Table:
     name: str
     rows: list[list[str]]
     formulas: set[tuple[int, int]] = field(default_factory=set)
+    # Начальная и конечная строки, первая и последняя графы, с нуля.
+    # Храним границы, не разворачивая большие диапазоны Excel.
+    merged: list[tuple[int, int, int, int]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -24,11 +28,12 @@ class Columns:
     exported: bool = False
 
 
-def _check_addresses(ws) -> None:
+def _check_addresses(ws) -> list[tuple[int, int, int, int]]:
     """Потоковый читатель пропускает повторы строк и графы после последней по XML."""
     from xml.etree import ElementTree
-    from openpyxl.utils.cell import coordinate_to_tuple
+    from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
 
+    merged = []
     row_no = col_no = 0
     data = None
     try:
@@ -39,6 +44,13 @@ def _check_addresses(ws) -> None:
                 if event == "start":
                     if tag == "sheetData":
                         data = elem
+                    elif tag == "mergeCell":
+                        left, top, right, bottom = range_boundaries(elem.get("ref", ""))
+                        if (not all((left, top, right, bottom)) or not 1 <= left <= right <= 16_384
+                                or not 1 <= top <= bottom <= 1_048_576):
+                            raise ValueError
+                        if top != bottom or left != right:
+                            merged.append((top - 1, bottom - 1, left - 1, right - 1))
                     elif data is not None and tag == "row":
                         current = int(elem.get("r", row_no + 1))
                         if not row_no < current <= 1_048_576:
@@ -61,20 +73,31 @@ def _check_addresses(ws) -> None:
             f"Лист «{ws.title}». Проверьте адреса и порядок ячеек. "
             "Откройте книгу в Excel, сверьте все строки и сохраните исправленную копию."
         ) from exc
+    return merged
 
 
 def read_tables(path: Path) -> list[Table]:
     if path.suffix.lower() == ".docx":
         import docx
+        from docx.oxml.ns import qn
+        h_merge = qn("w:hMerge")
         tables = []
         for i, t in enumerate(docx.Document(str(path)).tables, 1):
-            rows = []
-            for row in t.rows:
-                # В Word часть ячеек по краям строки может отсутствовать.
-                cells = [""] * getattr(row, "grid_cols_before", 0)
+            table = Table(f"Таблица {i}", [])
+            for pos, row in enumerate(t.rows):
+                # В Word одна физическая ячейка может повториться в row.cells.
+                # Прочитаем границы до подстановки этого текста в соседние графы.
+                offset = getattr(row, "grid_cols_before", 0)
+                cells = [""] * offset
+                for cell in row._tr.tc_lst:
+                    span = cell.grid_span
+                    if (span > 1 or cell.vMerge is not None
+                            or (cell.tcPr is not None and cell.tcPr.find(h_merge) is not None)):
+                        table.merged.append((pos, pos, offset, offset + span - 1))
+                    offset += span
                 cells.extend((c.text or "").strip() for c in row.cells)
-                rows.append(cells)
-            tables.append(Table(f"Таблица {i}", rows))
+                table.rows.append(cells)
+            tables.append(table)
         return tables
     import openpyxl
     wb = openpyxl.load_workbook(str(path), read_only=True, data_only=False)
@@ -86,7 +109,7 @@ def read_tables(path: Path) -> list[Table]:
             table = Table(f"Лист «{ws.title}»", [])
             # В сторонней выгрузке dimension иногда описывает прежний диапазон.
             # Иначе read_only пропускает строки внизу и ответы справа от него.
-            _check_addresses(ws)
+            table.merged = _check_addresses(ws)
             ws.reset_dimensions()
             width = 0
             for i, row in enumerate(ws.iter_rows()):
@@ -149,10 +172,17 @@ def _key(value: str) -> str:
     return " ".join((value or "").casefold().replace("ё", "е").split()).strip(" .:;,«»")
 
 
+def _compact(key: str) -> str:
+    return re.sub(r"[\s./()-]+", "", key)
+
+
+_POINT_NUMBER = {"№пункта", "номерпункта"}
+
+
 def _number(key: str) -> int:
-    k = re.sub(r"[\s./()-]+", "", key)
-    if k in {"№замечания", "номерзамечания", "№замечаний", "номерзамечаний",
-             "№пункта", "номерпункта", "№зам", "№замечанияэкспертизы"}:
+    k = _compact(key)
+    if k in _POINT_NUMBER or k in {"№замечания", "номерзамечания", "№замечаний", "номерзамечаний",
+                                   "№зам", "№замечанияэкспертизы"}:
         return 2
     return int(k in {"№", "номер", "пп", "№пп", "nпп", "n", "no", "порядковыйномер"})
 
@@ -169,8 +199,27 @@ _ADDRESS = {"том": "Том", "номер тома": "Том", "№ тома":
             "том пд": "Том", "раздел": "Раздел", "раздел пд": "Раздел ПД",
             "раздел проекта": "Раздел", "адрес замечания": "Адрес замечания",
             "пункт": "Пункт", "лист": "Лист", "страница": "Страница"}
+# Только целые заголовки. «Стр. PDF» не равна номеру в штампе листа.
+_ADDRESS_ALIAS = {
+    "том№": "Том", "№тома": "Том", "№разделапд": "Раздел ПД",
+    "п": "Пункт", "пункт№": "Пункт",
+    "л": "Лист", "№л": "Лист", "№листа": "Лист", "лист№": "Лист", "номерлиста": "Лист",
+    "стр": "Страница", "№стр": "Страница", "№страницы": "Страница",
+    "страница№": "Страница", "номерстраницы": "Страница",
+    "стрpdf": "Страница PDF", "страницаpdf": "Страница PDF",
+    "№стрpdf": "Страница PDF", "№страницыpdf": "Страница PDF", "номерстраницыpdf": "Страница PDF",
+    "стрpdf№": "Страница PDF", "страницаpdf№": "Страница PDF", "номерстрpdf": "Страница PDF",
+    "№п": "Пункт", "стр№": "Страница", "номерстр": "Страница",
+}
+
+
+_PDF_PREFIX = re.compile(r"^(?:стр(?:аница)?\.?\s*)?(?:pdf|пдф)?\s*№?\s*(?=\d)", re.I)
 _FLAGS = re.compile(r"(?:\s+(?:⚠НЕ ПРОВЕРЕН|⚠ПРОВЕРИТЬ|✗ОТКЛОНЁН|⚠БЕЗ ОПОРЫ))+$")
 _NUMBERED = re.compile(r"(?:№\s*)?\d+(?:[.-]\d+)*[.)]?")
+
+
+def _address(key: str) -> str | None:
+    return _ADDRESS.get(key) or _ADDRESS_ALIAS.get(_compact(key).replace("пдф", "pdf"))
 
 
 def _problem(table: Table, msg: str) -> ValueError:
@@ -191,6 +240,20 @@ def _heading(table: Table, pos: int) -> Columns | None:
     if len(main) != 1:
         raise _problem(table, f"Строка {pos+1}. Найдено несколько граф с замечаниями.")
     best = max(ids)
+    # Сам по себе «№ пункта» по-прежнему может обозначать номер замечания.
+    # В прежней форме явно обозначенный № п/п служил только счётчиком строк.
+    # Другой номер или адрес в отдельных графах не дают такого основания.
+    numbered = [_compact(k) for k, weight in zip(keys, ids) if weight]
+    legacy = (
+        len(numbered) == 2
+        and any(k in {"№пп", "nпп", "порядковыйномер"} for k in numbered)
+        and not any(_address(k) or _REF.fullmatch(k) for k in keys)
+    )
+    if not legacy and len(numbered) > 1 and any(k in _POINT_NUMBER for k in numbered):
+        raise ValueError(f"{table.name}. Строка {pos+1}. Неясно, где номер замечания. "
+                         "В копии назовите графу с номером замечания «№ замечания», "
+                         "пункт документа «Пункт», служебную нумерацию «Порядок». "
+                         "Сохраните графы с томом, листом и страницей PDF.")
     if best and ids.count(best) > 1:
         raise _problem(table, f"Строка {pos+1}. Неясно, где номер замечания.")
     details = []
@@ -200,8 +263,22 @@ def _heading(table: Table, pos: int) -> Columns | None:
             raise _problem(table, f"Строка {pos+1}. Неясно, какие сведения дополняют замечание.")
         details.extend(cols)
     exported = {"тип", "том оос", "замечание", "ответ", "источник", "статус"} <= set(keys)
-    if not exported:
-        details.extend(i for i, key in enumerate(keys) if key in _ADDRESS)
+    addresses = {}
+    for i, key in enumerate(keys):
+        # В штатной выгрузке том — результат выбора программы. Остальные
+        # адресные поля могут быть добавлены вручную после выгрузки.
+        if exported and key == "том оос":
+            continue
+        label = _address(key)
+        if not label:
+            continue
+        if label in addresses:
+            old = table.rows[pos][addresses[label]]
+            new = table.rows[pos][i]
+            raise ValueError(f"{table.name}. Строка {pos+1}. Две графы одного адреса «{old}» и «{new}». "
+                             "Сверьте значения и оставьте в копии одну графу для этого реквизита.")
+        addresses[label] = i
+        details.append(i)
     return Columns(pos, ids.index(best) if best else None, main[0], tuple(details), exported)
 
 
@@ -260,13 +337,44 @@ def _fallback(table: Table) -> Columns | None:
     return None
 
 
+def _repeated_address(table, pos, label, value, text):
+    """В форме ответов исходный адрес мог уже войти в текст замечания."""
+    stem = label.split()[0]
+    shown = " ".join(text.split())
+    token = rf"(?<!\w){re.escape(stem)}\b"
+    if not re.search(token, shown, re.I):
+        return False
+    # Не приравниваем «Страница» к «Страница PDF», «Лист 5» к «Лист 51»,
+    # «Пункт 7» к «Пункт 7.1» или началу диапазона.
+    same = (rf"(?<!\w){re.escape(' '.join(value.split()))}"
+            r"(?!\s*[-–—/]|\s*(?:[,.;]|и|или|по)\s*\d)(?=$|\s|[.;,:)](?:\s|$))")
+    if (re.fullmatch(rf"{re.escape(label)} [0-9]+(?:\.[0-9]+)*", value, re.I)
+            and len(re.findall(token, shown, re.I)) == 1 and re.search(same, shown, re.I)):
+        return True
+    raise ValueError(f"{table.name}. Строка {pos+1}. Сверьте графу «{label}» с текстом замечания. "
+                     "В копии укажите проверенный адрес в тексте и оставьте дополнительную графу пустой.")
+
+
 def _extract(table: Table, spec: Columns) -> list[tuple[str, str]]:
+    used = (spec.number, spec.text, *spec.details)
+    # В бланках бывают пустые строки с разметкой между записями и ниже списка.
+    occupied = ([i for i, row in enumerate(table.rows) if i > spec.header and any(row)]
+                if table.merged else [])
+    for first, last, left, right in table.merged:
+        if not any(c is not None and left <= c <= right for c in used):
+            continue
+        pos = bisect_left(occupied, first)
+        if pos < len(occupied) and occupied[pos] <= last:
+            raise ValueError(
+                f"{table.name}. Строка {occupied[pos]+1}. В исходных графах есть объединённые ячейки. "
+                "В копии разделите их и сверьте номер, текст и адрес каждого замечания."
+            )
     result = []
     header = ([_key(v) for v in table.rows[spec.header]] if spec.header >= 0 else [])
     for i, row in enumerate(table.rows):
         if i <= spec.header or not any(row):
             continue
-        if any((i, col) in table.formulas for col in (spec.number, spec.text, *spec.details)):
+        if any((i, col) in table.formulas for col in used):
             raise _problem(table, f"Строка {i+1}. В данных замечания формула или ошибка Excel. "
                            "Сохраните проверенное значение как текст.")
         if header and [_key(v) for v in row] == header:
@@ -292,9 +400,13 @@ def _extract(table: Table, spec: Columns) -> list[tuple[str, str]]:
             value = _get(row, col)
             if not value:
                 continue
-            label = _ADDRESS.get(header[col])
-            if label and not re.match(rf"^{re.escape(label.split()[0])}\b", value, re.I):
+            label = _address(header[col])
+            if label == "Страница PDF":
+                value = f"{label} {_PDF_PREFIX.sub('', value)}"
+            elif label and not re.match(rf"^{re.escape(label.split()[0])}\b", value, re.I):
                 value = f"{label} {value}"
+            if spec.exported and label and _repeated_address(table, i, label, value, text):
+                continue
             parts.append(value)
         text = " ".join(parts)
         result.append((num or str(len(result) + 1), text))

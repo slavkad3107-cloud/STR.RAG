@@ -3870,8 +3870,16 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self._json({"error": str(err)}, 400)
         except Exception as e:  # noqa: BLE001 — ошибка уходит в интерфейс
+            changed = isinstance(e, (_SelectionChanged, _CardChanged))
+            if name == "ai_select":
+                # Ошибка уже известна. Открытие журнала на занятом диске может
+                # задержать ответ. Записываем в том же потоке даже при разрыве связи.
+                try:
+                    return self._json({"error": _err_text(e)}, 409 if changed else 500)
+                finally:
+                    _log_api_error(name, q, body, e)
             _log_api_error(name, q, body, e)        # v0.63, D-08: и в журнал программы (раньше — только на страницу)
-            if isinstance(e, (_SelectionChanged, _CardChanged)):
+            if changed:
                 return self._json({"error": _err_text(e)}, 409)
             if name in {"corr_return", "corr_compare"} and isinstance(e, ValueError):
                 from pmoos.output.word_preview import UnreadableText
