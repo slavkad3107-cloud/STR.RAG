@@ -133,6 +133,16 @@ def requested_text(answer: dict) -> str:
 def data_reason(answer: dict) -> str:
     missing = missing_text(answer)
     if missing:
+        # Сохранённое поле остаётся открытым. При сомнении в предмете
+        # расчёта не превращаем спорный запрос в прямое поручение.
+        if "выброс" in _fold(missing):
+            from .answer_topic import findings
+            for hit in findings(answer):
+                if hit["kind"] == "noise" and hit["field"] == "missing_data" and hit["action"]:
+                    basis = ("расчётом шума" if hit["required"] else
+                             "подписями таблиц о совместной работе техники")
+                    return (f"сверить поле «Не хватает данных» с {basis}. "
+                            "Уточните, какие исходные данные нужны для расчёта")
         label = missing if len(missing) <= 160 else missing[:157].rsplit(" ", 1)[0] + "…"
         return "получить недостающие данные: " + label
     if requested_text(answer):

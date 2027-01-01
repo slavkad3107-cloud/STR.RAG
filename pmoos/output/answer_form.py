@@ -19,6 +19,7 @@ from ..pipeline.block1_answers import _ANSWERS_LOCK, answer_write_lock, load_ans
 from ..versioning.versions import inactive_files
 from . import answers_table as answers
 from . import issue_sources
+from .form_task import task_text
 from . import print_layout
 from .common import cell_text, clean_ctrl, final_answer_text, set_default_font, set_repeat_header, shade_cell
 from .issue_package import _hash, _inputs
@@ -44,11 +45,15 @@ def _status(item):
     return status[:1].upper() + status[1:] if status else "Проверьте статус ответа"
 
 
-def _response(item):
+def _response(item, *, task=None):
     # Здесь остаётся только ответ с пометками. В обычной таблице есть также
     # место, «было/стало», приложения и исходный план правки.
+    if task is None:
+        task = task_text(item)
     text = final_answer_text(item)
-    if not text or answers.unanswered(item):
+    if task:
+        text = task
+    elif not text or answers.unanswered(item):
         text = "Ответ не подготовлен. Требуется проверка специалистом."
     else:
         text = answers._mark_answer(text, item)
@@ -60,6 +65,17 @@ def _response(item):
     if item.get("status") == "rejected":
         lines.append("Отклонённый текст приводится только для сверки.")
     return "\n".join(lines) + "\n\n" + text
+
+
+def _print_label(item):
+    # Берём статус карточки независимо от слов «принято» в самом ответе.
+    # Согласование текста не даёт разрешения на выдачу рабочей формы.
+    status = item.get("status")
+    if status == "rejected":
+        return "Отклонено"
+    if status in ("draft", "proposed"):
+        return "Черновик"
+    return "Для сверки"
 
 
 def _form_quote(number, src, info, history_ok):
@@ -160,12 +176,16 @@ def _values(project, paths, data, form):
         raise ValueError("Проверьте список файлов на вкладке «База».")
     checked = issue_sources.inspect_sources(project, data["answers"], index, inactive_files(project))
     values = []
+    tasks = []
     for original, a in zip(form.rows, rows, strict=True):
         number = original[form.number_column]
         if number != str(a.get("number") or "") or number not in checked:
             raise ValueError(f"№{number}. Не совпадают номер строки и карточка ответа. Сверьте ведомость.")
         refs = checked[number]
-        text = _response(a)
+        task = task_text(a)
+        if task:
+            tasks.append(number)
+        text = _response(a, task=task)
         if warning:
             text = warning + "\n" + text
         values.append(_lines((*original, text, _references(a, refs))))
@@ -179,6 +199,7 @@ def _values(project, paths, data, form):
     sources = [src for group in checked.values() for src in group]
     return values, dict(
         total=len(rows),
+        task_numbers=tasks,
         missing=sum(not group for group in checked.values()),
         sources=len(sources),
         confirmed=sum(bool(s["verified"]) for s in sources),
@@ -348,7 +369,9 @@ def _excel(path, project, form: Form, values, stats):
                 fgColor="164858" if not n else "EAF3F4" if is_number else "F3F7F9" if n % 2 == 0 else "FFFFFF",
             )
     sheet.auto_filter.ref = sheet.dimensions
-    print_layout.prepare_book(book, answer_form=True, number_column=form.number_column)
+    print_layout.prepare_book(
+        book, answer_form=True, number_column=form.number_column, answer_labels=stats.get("print_labels", ())
+    )
     sheet.oddHeader.center.text = "Обзор. Длинные ячейки могут быть видны частично. Полный текст на листе «Для печати»."
     sheet.cell(1, form.number_column + 1).comment = Comment(
         _TITLE + "\nНажмите номер замечания, чтобы открыть всю запись на листе «Для печати». "
@@ -460,7 +483,8 @@ def build(project: str, *, expected=None) -> dict:
         stage = Path(tmp) / dest.name
         stage.mkdir()
         _word(_file(stage, "docx"), project, form, values, stats)
-        printed = _excel(_file(stage, "xlsx"), project, form, values, stats)
+        labels = tuple(_print_label(item) for item in data["answers"])
+        printed = _excel(_file(stage, "xlsx"), project, form, values, dict(stats, print_labels=labels))
         sig = _key(project, stage, basis)
         _check_pair(stage, form.headers, values, printed)
         with _ANSWERS_LOCK, answer_write_lock(project):

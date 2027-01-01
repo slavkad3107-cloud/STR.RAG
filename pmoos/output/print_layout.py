@@ -139,7 +139,7 @@ def _link(src, dest, hint):
                                   tooltip=hint)
 
 
-def _print_copy(source, header, number_column=None):
+def _print_copy(source, header, number_column=None, answer_labels=()):
     """Снимок при выгрузке. К источнику можно перейти по адресу слева."""
     explicit_number = number_column is not None
     if number_column is None:
@@ -206,6 +206,10 @@ def _print_copy(source, header, number_column=None):
             parts = list(_parts(visible))
             for i, part in enumerate(parts, 1):
                 name = field if len(parts) == 1 else f"{field}\n{i} из {len(parts)}"
+                # В форме последние две графы всегда ответ и источники.
+                # Не изменяем сам текст, в том числе пробелы на границах частей.
+                if answer_labels and i > 1 and src.column == len(fields) - 1:
+                    name += "\n" + answer_labels[n - 1]
                 if uncertain and "[U+" in part:
                     name += "\nЗнак в скобках сверьте по оригиналу"
                 ref = (repeated + "\n" if repeated else "") + src.coordinate
@@ -228,10 +232,15 @@ def _print_copy(source, header, number_column=None):
     sheet.oddFooter.left.text = source.title
 
 
-def prepare_book(book, *, answer_form=False, number_column=0):
+def prepare_book(book, *, answer_form=False, number_column=0, answer_labels=()):
     """Основная таблица остаётся активной, с теми же значениями и адресами."""
     for sheet in list(book.worksheets):
         header = 2 if sheet.title in {"Контроль", "Ручной разбор"} else 0 if sheet.title == "Пометки" else 1
         long = _fit_rows(sheet, header, answer_form=answer_form and sheet is book.active)
         if header and sheet.max_row > header and (sheet.title in _TABLES or long):
-            _print_copy(sheet, header, number_column if answer_form and sheet is book.active else None)
+            if answer_form and sheet is book.active:
+                if answer_labels and len(answer_labels) != sheet.max_row - header:
+                    raise ValueError("Число пометок для печати не совпадает с числом замечаний.")
+                _print_copy(sheet, header, number_column, answer_labels)
+            else:
+                _print_copy(sheet, header)
