@@ -232,7 +232,9 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .nextAction{border-left:3px solid #d48731;background:#fff5e7;padding:9px 12px;margin:8px 0}
 #toast{pointer-events:none}
 #remName,#cardsForm,#exportForm{overflow-wrap:anywhere;min-width:0}
-#cardsForm .msg,#exportForm .msg{white-space:normal}
+#cardsForm .msg,#exportForm .msg,#answerFormColumns{white-space:normal}
+#answerFormColumns{margin:6px 0}
+#answerFormColumns p{margin:6px 0;max-width:90ch}
 @media(max-width:580px){
   body:has(#tab4.on) #toast[data-startup]{display:none}
 }
@@ -9081,6 +9083,11 @@ async function renderExport() {
     <div class="nextAction">
       <b>Ответы по форме замечаний</b>
       <div class="msg">В двух новых файлах сохранятся исходные графы и порядок всех номеров. К ним добавятся сохранённые ответы и все использованные ссылки. Нужна одна таблица в PDF, DOCX или XLSX. Исходник останется без изменений.</div>
+      <details class="msg" id="answerFormColumns">
+        <summary style="cursor:pointer">Как расположить графы в ведомости</summary>
+        <p>В Word и Excel номер, замечание и реквизиты можно поставить в любом порядке. Например, «Лист», «Замечание», «№ замечания», «№ таблицы». Для счётчика строк используйте «Порядок». В PDF оставьте номер первым, а замечание вторым.</p>
+        <p>Поддерживается до 11 исходных граф. Номер листа и страницу файла укажите отдельно в графах «Лист» и «Стр. PDF». Справа можно оставить пустые «Ответ» и «Источник» или поручить программе добавить их. Сохраните исходные номера и проверьте, что ячейки с данными не объединены.</p>
+      </details>
       <button type="button" class="sec" onclick="makeAnswerForm('export')">Собрать форму · Word и Excel</button>
       <div id="exportForm" role="status" aria-live="polite"></div>
     </div>

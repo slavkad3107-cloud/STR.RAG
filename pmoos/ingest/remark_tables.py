@@ -17,6 +17,7 @@ class Table:
     # Начальная и конечная строки, первая и последняя графы, с нуля.
     # Храним границы, не разворачивая большие диапазоны Excel.
     merged: list[tuple[int, int, int, int]] = field(default_factory=list)
+    sparse_rows: bool = False  # Excel не хранит последние пустые ячейки.
 
 
 @dataclass(frozen=True)
@@ -106,7 +107,7 @@ def read_tables(path: Path) -> list[Table]:
         for ws in wb.worksheets:
             if ws.sheet_state != "visible":
                 continue
-            table = Table(f"Лист «{ws.title}»", [])
+            table = Table(f"Лист «{ws.title}»", [], sparse_rows=True)
             # В сторонней выгрузке dimension иногда описывает прежний диапазон.
             # Иначе read_only пропускает строки внизу и ответы справа от него.
             table.merged = _check_addresses(ws)
@@ -128,7 +129,7 @@ def read_tables(path: Path) -> list[Table]:
                     table.rows.extend([[]] * (i - len(table.rows)))
                     table.rows.append(values)
             # Физически пустые крайние ячейки Excel вправе не записать.
-            # В форме до шести исходных граф плюс ответ и источники.
+            # Более широкие ведомости дополняем только при создании их копии.
             # Одна далёкая запись не должна раздувать каждую строку листа.
             for values in table.rows:
                 if values and len(values) < min(width, 8):
@@ -176,6 +177,9 @@ def _compact(key: str) -> str:
     return re.sub(r"[\s./()-]+", "", key)
 
 
+# У ведомости бывают отдельные порядковый номер и номер замечания.
+_ORDER = {"№пп", "nпп", "порядковыйномер"}
+MAX_FORM_INPUTS = 11
 _POINT_NUMBER = {"№пункта", "номерпункта"}
 
 
@@ -209,6 +213,8 @@ _ADDRESS_ALIAS = {
     "стрpdf": "Страница PDF", "страницаpdf": "Страница PDF",
     "№стрpdf": "Страница PDF", "№страницыpdf": "Страница PDF", "номерстраницыpdf": "Страница PDF",
     "стрpdf№": "Страница PDF", "страницаpdf№": "Страница PDF", "номерстрpdf": "Страница PDF",
+    "таблица": "Таблица", "табл": "Таблица", "№таблицы": "Таблица",
+    "таблица№": "Таблица", "номертаблицы": "Таблица", "№табл": "Таблица", "табл№": "Таблица",
     "№п": "Пункт", "стр№": "Страница", "номерстр": "Страница",
 }
 
@@ -246,7 +252,7 @@ def _heading(table: Table, pos: int) -> Columns | None:
     numbered = [_compact(k) for k, weight in zip(keys, ids) if weight]
     legacy = (
         len(numbered) == 2
-        and any(k in {"№пп", "nпп", "порядковыйномер"} for k in numbered)
+        and any(k in _ORDER for k in numbered)
         and not any(_address(k) or _REF.fullmatch(k) for k in keys)
     )
     if not legacy and len(numbered) > 1 and any(k in _POINT_NUMBER for k in numbered):
@@ -355,8 +361,8 @@ def _repeated_address(table, pos, label, value, text):
                      "В копии укажите проверенный адрес в тексте и оставьте дополнительную графу пустой.")
 
 
-def _extract(table: Table, spec: Columns) -> list[tuple[str, str]]:
-    used = (spec.number, spec.text, *spec.details)
+def _extract(table: Table, spec: Columns, *, extra_columns=()) -> list[tuple[str, str]]:
+    used = (spec.number, spec.text, *spec.details, *extra_columns)
     # В бланках бывают пустые строки с разметкой между записями и ниже списка.
     occupied = ([i for i, row in enumerate(table.rows) if i > spec.header and any(row)]
                 if table.merged else [])
@@ -403,8 +409,11 @@ def _extract(table: Table, spec: Columns) -> list[tuple[str, str]]:
             label = _address(header[col])
             if label == "Страница PDF":
                 value = f"{label} {_PDF_PREFIX.sub('', value)}"
-            elif label and not re.match(rf"^{re.escape(label.split()[0])}\b", value, re.I):
-                value = f"{label} {value}"
+            elif label:
+                prefix = (r"^табл(?:иц[аы])?\.?(?:\s|№|\d)" if label == "Таблица"
+                          else rf"^{re.escape(label.split()[0])}\b")
+                if not re.match(prefix, value, re.I):
+                    value = f"{label} {value}"
             if spec.exported and label and _repeated_address(table, i, label, value, text):
                 continue
             parts.append(value)

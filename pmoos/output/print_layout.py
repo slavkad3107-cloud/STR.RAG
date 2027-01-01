@@ -139,8 +139,11 @@ def _link(src, dest, hint):
                                   tooltip=hint)
 
 
-def _print_copy(source, header):
+def _print_copy(source, header, number_column=None):
     """Снимок при выгрузке. К источнику можно перейти по адресу слева."""
+    explicit_number = number_column is not None
+    if number_column is None:
+        number_column = 0
     wb = source.parent
     title_tab = PRINT_TITLE if source is wb.active else ("Печать · " + source.title)[:31]
     sheet = wb.create_sheet(title_tab)
@@ -166,8 +169,9 @@ def _print_copy(source, header):
     for row in sheet.iter_rows(max_row=2):
         for cell in row:
             cell.font, cell.fill, cell.alignment = light, band, top
-    _link(sheet["A1"], source.cell(header, 1), "Вернуться к таблице")
-    _link(source.cell(header, 1), sheet["A1"], "Открыть текст по строкам для печати")
+    heading = source.cell(header, number_column + 1)
+    _link(sheet["A1"], heading, "Вернуться к таблице")
+    _link(heading, sheet["A1"], "Открыть текст по строкам для печати")
     body = Font(name="Calibri", color="162F43", size=11)
     label = Font(name="Calibri", color="153E55", size=11, bold=True)
     anchor = Font(name="Calibri", color="065D76", size=11, underline="single")
@@ -175,20 +179,21 @@ def _print_copy(source, header):
     align = Alignment(vertical="top", wrap_text=True)
     idx = 2
     for n, row in enumerate(source.iter_rows(min_row=header+1), 1):
-        number = _text(row[0]).strip()
+        anchor_cell = row[number_column]
+        number = _text(anchor_cell).strip()
         first = None
-        simple = (number and number == _text(row[0]) and not _BREAKS.search(number)
-                  and not _PRIVATE.search(number) and any(_text(c) for c in row[1:]))
+        simple = (number and number == _text(anchor_cell) and not _BREAKS.search(number)
+                  and not _PRIVATE.search(number) and any(_text(c) for c in row if c is not anchor_cell))
         key = number if simple and len(number) <= 18 else ""
         # Номер может включать буквы, несколько уровней и предупреждения.
-        # На продолжениях повторяем его целиком. В самой графе А длинное
+        # На продолжениях повторяем его целиком. В самой графе номера длинное
         # значение остаётся отдельным полем, в том числе для возврата к нему.
         repeated = key
-        if (not key and simple and fields[0].strip().startswith("№")
+        if (not key and simple and (explicit_number or fields[number_column].strip().startswith("№"))
                 and len(number) <= 80 and _lines(number, widths[0], printing=True) <= 12):
             repeated = number
         for src, field in zip(row, fields):
-            if src.column == 1 and key:
+            if src is anchor_cell and key:
                 continue
             text = _text(src)
             if not text:
@@ -218,15 +223,15 @@ def _print_copy(source, header):
                 lines = max(_lines(value, width, printing=True) for value, width in zip((ref, name, part), widths))
                 sheet.row_dimensions[idx].height = max(20, min(405, 15*lines+4))
         if first is not None:
-            _link(row[0], first, "Открыть эту запись для печати")
+            _link(anchor_cell, first, "Открыть эту запись для печати")
     _page(sheet, 2, sum(widths))
     sheet.oddFooter.left.text = source.title
 
 
-def prepare_book(book, *, answer_form=False):
+def prepare_book(book, *, answer_form=False, number_column=0):
     """Основная таблица остаётся активной, с теми же значениями и адресами."""
     for sheet in list(book.worksheets):
         header = 2 if sheet.title in {"Контроль", "Ручной разбор"} else 0 if sheet.title == "Пометки" else 1
         long = _fit_rows(sheet, header, answer_form=answer_form and sheet is book.active)
         if header and sheet.max_row > header and (sheet.title in _TABLES or long):
-            _print_copy(sheet, header)
+            _print_copy(sheet, header, number_column if answer_form and sheet is book.active else None)

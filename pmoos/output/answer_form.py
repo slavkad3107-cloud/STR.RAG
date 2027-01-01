@@ -161,7 +161,10 @@ def _values(project, paths, data, form):
     checked = issue_sources.inspect_sources(project, data["answers"], index, inactive_files(project))
     values = []
     for original, a in zip(form.rows, rows, strict=True):
-        refs = checked[original[0]]
+        number = original[form.number_column]
+        if number != str(a.get("number") or "") or number not in checked:
+            raise ValueError(f"№{number}. Не совпадают номер строки и карточка ответа. Сверьте ведомость.")
+        refs = checked[number]
         text = _response(a)
         if warning:
             text = warning + "\n" + text
@@ -170,7 +173,7 @@ def _values(project, paths, data, form):
         for value in row:
             if len(value.encode("utf-16-le")) > 2 * 32767 or clean_ctrl(value) != value:
                 raise ValueError(
-                    f"Строка «{row[0][:48]}» содержит недопустимые знаки или превышает размер ячейки Excel. "
+                    f"Строка «{row[form.number_column][:48]}» содержит недопустимые знаки или превышает размер ячейки Excel. "
                     "Форма не создана, исходные данные сохранены."
                 )
     sources = [src for group in checked.values() for src in group]
@@ -204,6 +207,35 @@ def _widths(n):
     return [13, 273 - 13 - 77 - 64 - sum(details), *details, 77, 64]
 
 
+def _word_widths(form):
+    """На A3 оставляем место словам в заголовках и самим значениям реквизитов."""
+    n = len(form.headers)
+    if n <= 8:
+        return _column_widths(form, _widths(n))
+    # Ширина A3 после полей по 12 мм. Коротким «Лист» и «Том» нужно
+    # меньше места, чем «Основание» или «Ссылка на материалы».
+    fields = {}
+    for i, heading in enumerate(form.headers[:-2]):
+        if i not in (form.number_column, form.text_column):
+            longest = max(map(len, heading.split()), default=0)
+            fields[i] = max(15, min(29, 6 + 2 * longest))
+    total = sum(fields.values())
+    if total > 180:
+        fields = {i: w * 180 // total for i, w in fields.items()}
+    fields[form.number_column] = 24
+    spare = 396 - sum(fields.values())
+    fields[form.text_column] = spare // 4
+    answer = spare * 2 // 5
+    return [fields[i] for i in range(n - 2)] + [answer, spare - answer - spare // 4]
+
+
+def _column_widths(form, widths):
+    """Переносим ширину номера и текста вслед за заголовками, не меняя порядка ячеек."""
+    special = {form.number_column: widths[0], form.text_column: widths[1]}
+    other = iter(widths[2:])
+    return [special[i] if i in special else next(other) for i in range(len(widths))]
+
+
 def _word(path, project, form: Form, values, stats):
     from docx import Document
     from docx.oxml import OxmlElement
@@ -215,7 +247,7 @@ def _word(path, project, form: Form, values, stats):
     doc.styles["Normal"].paragraph_format.space_after = Pt(2)
     sec = doc.sections[0]
     sec.orientation = WD_ORIENT.LANDSCAPE
-    sec.page_width, sec.page_height = Mm(297), Mm(210)
+    sec.page_width, sec.page_height = (Mm(420), Mm(297)) if len(form.headers) > 8 else (Mm(297), Mm(210))
     sec.left_margin = sec.right_margin = sec.top_margin = sec.bottom_margin = Mm(12)
     sec.header_distance = sec.footer_distance = Mm(5)
     footer = sec.footer.paragraphs[0].add_run(_TITLE)
@@ -223,7 +255,7 @@ def _word(path, project, form: Form, values, stats):
     footer.font.color.rgb = RGBColor(0x84, 0x3B, 0x13)
     doc.add_paragraph().add_run("Ответы по исходной ведомости").bold = True
     doc.add_paragraph(_note(project, form, stats))
-    widths = _widths(len(form.headers))
+    widths = _word_widths(form)
     tab = doc.add_table(rows=0, cols=len(widths))
     tab.style = "Table Grid"
     tab.autofit = False
@@ -243,9 +275,10 @@ def _word(path, project, form: Form, values, stats):
                 shade_cell(cell, "164858")
                 cell_text(cell, text, bold=True, size=9, color=(255, 255, 255))
             else:
-                if not j or n % 2 == 0:
-                    shade_cell(cell, "EAF3F4" if not j else "F3F7F9")
-                cell_text(cell, text, bold=j == 0, size=9 if j != len(row) - 1 else 8)
+                is_number = j == form.number_column
+                if is_number or n % 2 == 0:
+                    shade_cell(cell, "EAF3F4" if is_number else "F3F7F9")
+                cell_text(cell, text, bold=is_number, size=9 if j != len(row) - 1 else 8)
                 if j == len(row) - 1:
                     for paragraph in cell.paragraphs:
                         paragraph.paragraph_format.keep_together = len(paragraph.text) < 460
@@ -260,7 +293,7 @@ def _word(path, project, form: Form, values, stats):
 
 
 def _overview_widths(columns):
-    """Место на альбомном A3. Слева номер и замечание, справа ответ и все его источники."""
+    """Место на альбомном A3. Слева исходные графы, справа ответ и все его источники."""
     # Ширины Excel задаются в символах. Пропорции миллиметров из Word
     # здесь обрезали последние строки при достижении предела высоты.
     # При сумме свыше 201 Excel при выводе в PDF уже увеличивал сам лист.
@@ -270,7 +303,7 @@ def _overview_widths(columns):
         6: (32, 17, 17),
         7: (30, 13, 13, 12),
         8: (28, 12, 12, 8, 8),
-    }[columns]
+    }.get(columns, (27,) + (9,) * (columns - 4))
     space = 201 - 8 - sum(middle)
     return (8, *middle, (space + 1) // 2, space // 2)
 
@@ -284,13 +317,16 @@ def _excel(path, project, form: Form, values, stats):
     book = Workbook()
     sheet = book.active
     sheet.title = "Ответы на замечания"
-    sheet.freeze_panes = "B2"
+    # Если номер далеко справа, заморозка всех предыдущих граф закроет ответ.
     sheet.sheet_view.showGridLines = False
     sheet.sheet_view.zoomScale = 85
     # При плотной печати окончание строки ответа не должно читаться
     # как начало соседней ссылки на документ.
     divider = Border(left=Side(style="thin", color="A9C3CC"))
-    for j, width in enumerate(_overview_widths(len(form.headers)), 1):
+    widths = _column_widths(form, _overview_widths(len(form.headers)))
+    fixed = form.number_column + 1
+    sheet.freeze_panes = f"{get_column_letter(fixed + 1)}2" if sum(widths[:fixed]) <= 72 else "A2"
+    for j, width in enumerate(widths, 1):
         sheet.column_dimensions[get_column_letter(j)].width = width
     for n, row in enumerate([form.headers, *values]):
         for j, text in enumerate(row):
@@ -301,19 +337,20 @@ def _excel(path, project, form: Form, values, stats):
             cell.alignment = Alignment(wrap_text=True, vertical="top")
             if j:
                 cell.border = divider
+            is_number = j == form.number_column
             cell.font = Font(
-                name="Calibri", size=11, bold=not n or not j,
-                color="FFFFFF" if not n else "065D76" if not j else "173647",
-                underline="single" if n and not j else None,
+                name="Calibri", size=11, bold=not n or is_number,
+                color="FFFFFF" if not n else "065D76" if is_number else "173647",
+                underline="single" if n and is_number else None,
             )
             cell.fill = PatternFill(
                 "solid",
-                fgColor="164858" if not n else "EAF3F4" if not j else "F3F7F9" if n % 2 == 0 else "FFFFFF",
+                fgColor="164858" if not n else "EAF3F4" if is_number else "F3F7F9" if n % 2 == 0 else "FFFFFF",
             )
     sheet.auto_filter.ref = sheet.dimensions
-    print_layout.prepare_book(book, answer_form=True)
+    print_layout.prepare_book(book, answer_form=True, number_column=form.number_column)
     sheet.oddHeader.center.text = "Обзор. Длинные ячейки могут быть видны частично. Полный текст на листе «Для печати»."
-    sheet["A1"].comment = Comment(
+    sheet.cell(1, form.number_column + 1).comment = Comment(
         _TITLE + "\nНажмите номер замечания, чтобы открыть всю запись на листе «Для печати». "
         "Там сохранён текст на момент выгрузки.\n" + _note(project, form, stats),
         "СтройРАГ", height=210, width=380

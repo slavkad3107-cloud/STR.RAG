@@ -19,6 +19,8 @@ class Form:
     headers: tuple[str, ...]
     rows: tuple[tuple[str, ...], ...]
     legacy: bool
+    number_column: int = 0
+    text_column: int = 1
 
 
 _NO_TABLE = (
@@ -27,7 +29,11 @@ _NO_TABLE = (
     "Проверьте исходную ведомость или используйте обычную таблицу ответов."
 )
 _REPLY = re.compile(r"ответ(?:ы)?(?: на замечани[ея])?(?: эксперт[ау])?")
-_REFERENCE = re.compile(r"источники?(?: ответа)?(?:[,]? (?:раздел|файл|страница|лист|стр\.?))*")
+_REFERENCE = re.compile(
+    r"источники?(?: ответа)?(?:(?:,? (?:раздел|файл|страница|лист|стр\.?))*"
+    r"| \((?:том|раздел),\s*файл,\s*(?:страница|лист|стр\.?)\))"
+)
+_ENTRY = re.compile(r"(?:№\s*)?(?:[a-zа-яё][.-]?)?\d+(?:[.-]\d+)*(?:-?[a-zа-яё])?[.)]?", re.I)
 
 
 def _spaces(text: str) -> str:
@@ -115,11 +121,22 @@ def _columns(grid: table.Table, spec: table.Columns) -> tuple[tuple[str, ...], i
     while headers and not headers[-1].strip():
         headers.pop()
     keys = [table._key(v) for v in headers]
-    if spec.number != 0 or spec.text != 1 or spec.exported or len(keys) != len(set(keys)):
+    if spec.number is None or spec.exported or len(keys) != len(set(keys)):
         raise ValueError(_NO_TABLE)
-    original = 2 + len(spec.details)
-    if original > 6 or sorted(spec.details) != list(range(2, original)):
-        raise ValueError(_NO_TABLE)
+    # Исходные поля образуют непрерывный блок. Ни один столбец не переносим
+    # через ответ, не пропускаем неизвестную графу и не переупорядочиваем данные.
+    counters = [i for i, key in enumerate(keys) if i != spec.number
+                and table._compact(key) in table._ORDER | {"порядок"}]
+    if len(counters) > 1:
+        raise ValueError("В ведомости несколько граф порядка. Уточните нумерацию строк в копии.")
+    fields = sorted((spec.number, spec.text, *spec.details, *counters))
+    original = len(fields)
+    if original > table.MAX_FORM_INPUTS:
+        raise ValueError(f"В форме больше {table.MAX_FORM_INPUTS} исходных граф. "
+                         "Используйте обычную таблицу ответов.")
+    if fields != list(range(original)):
+        raise ValueError("Не удалось однозначно определить порядок граф. Сначала укажите исходные "
+                         "данные замечания, после них оставьте пустыми «Ответ» и «Источник».")
     tail = keys[original:]
     if (
         len(tail) > 2
@@ -138,9 +155,18 @@ def _columns(grid: table.Table, spec: table.Columns) -> tuple[tuple[str, ...], i
 
 
 def match(grid: table.Table, answers: list[dict]):
+    headers, rows, _ = _match(grid, answers)
+    return headers, rows
+
+
+def _match(grid: table.Table, answers: list[dict], *, pdf=False):
     spec = table.explicit(grid)
-    if spec is None:
+    if spec is None or spec.number is None:
         raise ValueError(_NO_TABLE)
+    # При разборе PDF границы заголовка и первой строки проверяются по первой графе.
+    if pdf and (spec.number, spec.text) != (0, 1):
+        raise ValueError("Для PDF нужны номер в первой графе и замечание во второй. "
+                         "Для другого порядка используйте проверенный исходник Word или Excel.")
     if grid.formulas:
         raise ValueError(
             "В ведомости есть формула или ошибка Excel. Для сверки нужны проверенные текстовые значения."
@@ -153,12 +179,15 @@ def match(grid: table.Table, answers: list[dict]):
         if not any(row) or pos == spec.header:
             continue
         if pos < spec.header:
-            if len(set(filter(None, row))) > 1 or table._get(row, 0).strip().isdigit():
+            title = table._get(row, 0)
+            candidate = table._get(row, spec.number)
+            if (len(set(filter(None, row))) > 1 or _ENTRY.fullmatch(title)
+                    or (candidate and candidate != title)):
                 raise ValueError("Перед заголовком найдены другие записи. Проверьте начало таблицы.")
             continue
         if [table._key(t) for t in row] == [table._key(t) for t in first]:
             continue
-        number = table._get(row, 0)
+        number = table._get(row, spec.number)
         if not number or "\n" in number or "\r" in number:
             raise ValueError(f"Проверьте номер в строке {pos + 1} исходной таблицы.")
         key = _spaces(number).casefold()
@@ -170,11 +199,12 @@ def match(grid: table.Table, answers: list[dict]):
                 f"№{number}. В исходнике уже заполнены дополнительные графы. "
                 "Чтобы сохранить их, используйте обычную таблицу ответов."
             )
-        if len(row) < original:
+        if len(row) < original and not grid.sparse_rows:
             raise ValueError(f"№{number}. В строке отсутствуют исходные графы.")
-        rows.append(tuple(row[:original]))
+        rows.append(tuple(row[:original]) + ("",) * max(0, original - len(row)))
     # Используем правила импорта, но без подстановки номеров и переименования дублей.
-    required = table._extract(grid, spec)
+    counters = set(range(original)).difference((spec.number, spec.text, *spec.details))
+    required = table._extract(grid, spec, extra_columns=counters)
     if not rows or len(required) != len(rows) or len(answers) != len(rows):
         raise ValueError(
             f"В ведомости строк — {len(rows)}, в ответах — {len(answers)}. "
@@ -191,7 +221,7 @@ def match(grid: table.Table, answers: list[dict]):
                 f"№{number}. Номер, порядок или текст с реквизитами не совпадает. "
                 "Сверьте ведомость с карточками в разделе «Ответы»."
             )
-    return headers, tuple(rows)
+    return headers, tuple(rows), spec
 
 
 def read_form(paths, data: dict) -> Form:
@@ -217,7 +247,7 @@ def read_form(paths, data: dict) -> Form:
             raise ValueError("Исходная ведомость не совпадает с описью проверочной копии.")
     if "remarks_file" in data and expected != {"name": path.name, "sha256": digest}:
         raise ValueError("Файл замечаний изменился. Сверьте его с текущей редакцией ответов.")
-    headers, rows = match(_read(path), data["answers"])
+    headers, rows, spec = _match(_read(path), data["answers"], pdf=path.suffix.casefold() == ".pdf")
     if versions(paths["remarks_dir"]) != files or _hash(path) != digest:
         raise ValueError("Во время чтения изменилась ведомость. Повторите сверку.")
-    return Form(path.name, digest, headers, rows, not expected)
+    return Form(path.name, digest, headers, rows, not expected, spec.number, spec.text)
