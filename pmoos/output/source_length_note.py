@@ -54,7 +54,7 @@ def note(rows, source, query):
     for phrase in (_STATED, _DESIGN):
         for hit, value, line in _records(phrase, text):
             if requested:
-                if requested.value != value.value or requested.unit and requested.unit != value.unit:
+                if not requested.accepts(value.value, value.unit):
                     continue
                 if requested.reference and not any(b == hit.end("measure") for _, b in requested.spans(text)):
                     continue

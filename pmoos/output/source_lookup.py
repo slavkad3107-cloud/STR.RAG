@@ -136,6 +136,10 @@ def search(answer: dict, body: dict) -> dict:
     if initial is not None:
         source_complex.check(root, initial, files)
     result = []
+    labels = {}
+    if mode == "target" and not signed:
+        from . import source_length_labels
+        labels = source_length_labels.notes(groups, options[:12])
     for source in options[:12]:
         if (source["file"] in targets) != (mode == "target"):
             continue
@@ -163,6 +167,8 @@ def search(answer: dict, body: dict) -> dict:
             from . import source_length_note
             if hint := source_length_note.note(groups[source["file"]], source, query):
                 result[-1]["length_note"] = hint
+            if labels and (label := labels.get((source["file"], source.get("chunk_id"), source["snippet"]))):
+                result[-1]["length_note"] = " ".join(filter(None, (result[-1].get("length_note"), label)))
             from .source_emissions import note
             if hint := note(groups[source["file"]], source, answer, query):
                 result[-1]["emission_note"] = hint

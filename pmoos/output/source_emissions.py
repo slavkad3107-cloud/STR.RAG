@@ -147,6 +147,11 @@ def note(rows, source, answer, query):
         # относиться к предыдущим работам в перечислении.
         folded = _plain(query).lower()
         if _ID_NAME.fullmatch(folded) and folded not in _plain(phrase).lower():
+            # Четыре цифры и единица длины тоже похожи на номер и название.
+            from .source_lengths import parse
+            measure = parse(folded)
+            if measure and measure.explicit and any(measure.spans(phrase)):
+                return ""
             return "Слова и номер найдены раздельно. Проверьте, относятся ли они к одной записи."
         return ""
     page = _page(source)

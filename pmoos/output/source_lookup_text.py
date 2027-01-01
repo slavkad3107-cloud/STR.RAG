@@ -13,7 +13,9 @@ _NUMBER_GROUP = re.compile(r"(?<!\w)(?:\d \d{2} \d{3} \d{2} \d{2} [0-5]|\d{1,3}(
 _PAUSE = re.compile(r"(?<=\.)\s+(?=[А-ЯЁ])|\n[ \t]*\n")
 _LIMIT = 12
 _MEASURE = re.compile(r"(?<!\S)[0-9]{1,12}(?:[.,][0-9]{1,9})?\s*к?м(?=[,;]?(?:\s|$))")
-_FIELD = re.compile(r"\b(?:ширина|высота|длина|глубина|расстояние|протяж[её]нность)\b")
+_FIELD = re.compile(
+    r"\b(?:ширина|высота|длина|глубина|расстояние|протяж[её]нность|радиус|диаметр|отметка|уровень)\b"
+)
 _VARIANT = re.compile(r"(?:\n|[.!?])\s*(?:вариант|участок|очередь)\s+№?\s*(?:\d+|[а-яё]|[ivxl]+)\b")
 
 
@@ -88,6 +90,16 @@ def _matches(text: str, phrase: str) -> Iterator[tuple[int, int]]:
         yield a, b
 
 
+def _section_label(words):
+    """Только открытый запрос заголовка с допустимым значением длины."""
+    return (
+        len(words) in (2, 3)
+        and words[0] in ("длина", "протяженность", "протяжённость")
+        and words[1] == "участка"
+        and (len(words) == 2 or isinstance(words[2], source_lengths.Length))
+    )
+
+
 def _spans(text: str, phrase: str, words: tuple[str | source_lengths.Length, ...]) -> Iterator[tuple[int, int, int]]:
     """Фраза имеет приоритет. Для нескольких ключей ищем ближайшее окно со всеми ключами."""
     measures = {i: list(term.spans(text)) for i, term in enumerate(words) if not isinstance(term, str)}
@@ -99,6 +111,14 @@ def _spans(text: str, phrase: str, words: tuple[str | source_lengths.Length, ...
         for a, b in exact:
             yield 0, a, b
     elif words:
+        if _section_label(words):
+            # В PDF «участ- / ка, м». Проверяем всю подписанную строку,
+            # не склеивая ни числа, ни соседние записи, ни буквальный запрос.
+            for row in source_lengths._CAPTION.finditer(text):
+                caption = text[row.start():row.start(1)]
+                if (words[0] in caption and re.search(r"участ[-\u00ad\u2010\u2011]", caption)
+                        and all((row.start(1), row.end(2)) in hits for hits in measures.values())):
+                    yield 1, row.start(), row.end(2)
         occurrences = []
         for i, word in enumerate(words):
             hits = measures[i] if i in measures else list(_matches(text, word))
@@ -200,10 +220,14 @@ def _broken_edge(text: str, quote: str, pl: dict, neighbors: dict) -> bool:
 def _search(rows, phrase: str, words: tuple[str, ...], pair=None, *, signed_context=False, length=None):
     tokens = phrase.split()
     mixed = False
+    measures = ()
     if words and not (signed_context or pair or length):
         words, mixed = _free_terms(phrase, words)
         if mixed:
-            tokens = " ".join(w if isinstance(w, str) else w.prefix for w in words).split()
+            tokens = " ".join(w for w in words if isinstance(w, str)).split()
+            measures = tuple(w for w in words if not isinstance(w, str))
+    if _section_label(words):
+        tokens = [token for token in tokens if token != "участка"]
     neighbors = {pl["chunk_index"]: (text, pl.get("loc")) for _, text, pl in rows
                  if type(pl.get("chunk_index")) is int and isinstance(text, str)}
     for cid, text, pl in rows:
@@ -214,9 +238,9 @@ def _search(rows, phrase: str, words: tuple[str, ...], pair=None, *, signed_cont
             if "/" not in text or pair.prefix not in text:
                 continue
         elif length:
-            if length.prefix not in text:
+            if not length.possible(text):
                 continue
-        elif not all(token in folded for token in tokens):
+        elif not all(token in folded for token in tokens) or any(not m.possible(text) for m in measures):
             continue
         # Отдельные заголовки таблиц разделяют области поиска даже внутри одного чанка.
         cuts = [0, *(m.start() for m in _HEADER.finditer(text) if m.start()), len(text)]
@@ -229,7 +253,7 @@ def _search(rows, phrase: str, words: tuple[str, ...], pair=None, *, signed_cont
             elif pair:
                 candidates = pair.matches(part)
             elif length:
-                spans = list(length.spans(part))
+                spans = {(a, b): rank for a, b, rank in length.ranked(part)}
                 candidates = [(0, a, b, None) for a, b in spans]
                 if not length.explicit:
                     # Для числа без единицы оставляем также прежние буквальные совпадения.
@@ -251,7 +275,8 @@ def _search(rows, phrase: str, words: tuple[str, ...], pair=None, *, signed_cont
                     if (not match or part.index(quote) + match[1] != a
                             or source_signs.cut_at_edge(text, left+a, left+b, pl, neighbors)):
                         continue
-                score = (mode, "|" not in part[a:b], (b-a)//30, abs(len(quote)-200), b-a)
+                converted = spans.get((a, b), 0) if length else 0
+                score = (mode, converted, "|" not in part[a:b], (b-a)//30, abs(len(quote)-200), b-a)
                 yield score, cid, quote, pl
                 if quote == part.strip():
                     break
@@ -307,7 +332,7 @@ def text_lookup(project: str, context: tuple, query: str, target_files: Iterable
                            for k in ("doc_sha", "raw_sha"))):
                 unconfirmed.add(name)
                 continue
-        if not signed_context and not pair and base.endswith(".pdf"):
+        if not signed_context and not pair and not length and base.endswith(".pdf"):
             by_position = None
             for score, cid, quote, pl in source_emissions.find(rows, query):
                 if by_position is None:

@@ -215,6 +215,10 @@ button.sec:hover:not(:disabled){background:#dce7ed}
 .sourceGroup .reviewBtns button{font-size:13px}
 #entryError{color:var(--warn);padding-top:7px}
 .actions{display:flex;justify-content:flex-end;gap:6px;margin-top:16px}
+#sourceLookup>.actions{align-items:center;justify-content:flex-start;flex-wrap:wrap}
+#sourceLookup>.actions button{max-width:100%;flex:0 0 auto;overflow-wrap:normal}
+#sourceLookup>.actions input{min-height:36px}
+@media(max-width:580px){#sourceLookup>.actions{display:grid;grid-template-columns:minmax(0,1fr)}}
 .welcome{max-width:920px;margin:5vh auto;padding:clamp(20px,4vw,48px)}
 .welcome h1{font-size:clamp(24px,3vw,34px);line-height:1.16;margin:9px 0 16px;letter-spacing:-.7px}
 .welcome p{max-width:650px;font-size:16px;color:#425f71}
