@@ -642,9 +642,8 @@ def test_r_reverify_locked_keeps_marks_and_edits(tmp_path, monkeypatch):
 
 
 def test_r_remaining_norm_in_forced_warn_and_report(tmp_path, monkeypatch):
-    """R5 (a_unsupported_norm_early_exit): норматив без источника (заглушкой не обезвреживается) в строке раннего выхода с
-    отметкой — вносится по решению эксперта, но forced_warn/статус/перечень называют «ссылки без источника: …», как у строки,
-    дошедшей до сторожа обычным путём; карточке это даёт review_flags (confirm)."""
+    """R5. Предупреждение о нормативе обязательно и при раннем выходе.
+    С 0.203 для записи нужна сверка именно этой ссылки специалистом."""
     from pmoos.output import docx_writer as DW
     monkeypatch.setattr(DW, "_PLAN_PROJECT", {"name": ""})
     NORM = "СП 51.13330.2011"
@@ -652,20 +651,28 @@ def test_r_remaining_norm_in_forced_warn_and_report(tmp_path, monkeypatch):
              force_apply={"6.1": True})
     plan, _ = DW.plan_corrections(_doc(), [a], "6.1")
     e = plan[0]
-    assert e["mode"] == "replace" and e["forced"] and not e.get("force_failed")
-    assert "заявление о сделанном" in e["forced_warn"] and f"ссылки без источника: {NORM}" in e["forced_warn"]
+    assert e["mode"] == "manual" and e["force_failed"] and not e.get("forced")
+    assert "заявление о сделанном" in e["hint"] and NORM in e["hint"] and "реквизит верен" in e["hint"]
     # контроль — без заявления тот же текст идёт обычным путём: та же причина, один раз
     a2 = _ans("N2", W, S + f" Расчёт выполнен по {NORM}.", unsupported_entities_shall=[NORM], force_apply={"6.1": True})
     plan2, _ = DW.plan_corrections(_doc(), [a2], "6.1")
-    assert plan2[0]["forced"] and f"ссылки без источника: {NORM}" in plan2[0]["forced_warn"]
-    assert plan2[0]["forced_warn"].count("ссылки без источника") == 1
+    assert plan2[0]["force_failed"] and plan2[0]["hint"].count(NORM) == 1
+    for row in (a, a2):
+        row["confirmed_requisites"] = DW.req_keys(row["edit_shall"], NORM)
+        checked, _ = DW.plan_corrections(_doc(), [row], "6.1")
+        e = checked[0]
+        assert e["mode"] == "replace" and e["forced"] and not e.get("force_failed")
+        assert e["forced_warn"].count(NORM) == 1 and "подтверждённые экспертом" in e["forced_warn"]
+        if row is a:
+            assert "заявление о сделанном" in e["forced_warn"]
     pp, srcs = _project(tmp_path, monkeypatch, [a])
     outs, failed = DW.write_corrected_volumes("Т", srcs)
     row = DW.last_report("Т")["volumes"][0]["rows"][0]
-    assert row["forced"] and NORM in row["status"] + row["note"] and "ссылки без источника" in row["note"]
+    assert not failed and row["forced"] and NORM in row["status"] + row["note"]
+    assert "подтверждённые экспертом" in row["note"]
     # prepare_force_shall отдаёт remaining отдельно от обезвреженных
     p = DW.prepare_force_shall(S + f" Расчёт выполнен по {NORM}." + TAIL, W, [NORM, REQ, ORG], [])
-    assert p["remaining"] == [NORM] and p["defused"] == [REQ, ORG]
+    assert p["remaining"] == p["blocked"] == [NORM] and p["defused"] == [REQ, ORG]
 
 
 def test_r_meta_anchor_section_number_with_dot(tmp_path, monkeypatch):

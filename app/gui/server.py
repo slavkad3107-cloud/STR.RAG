@@ -1121,7 +1121,7 @@ def api_answers(q, body):
                "force_placeholders": _force_placeholders(a, q["project"], texts),
                # v0.63, круг 3 (решение по R63-05): реквизиты «стало», которых программа не подтвердила, — у каждого в
                # карточке действие «реквизит верен» (set_requisite_confirmed); состояние: ai / expert / confirmed
-               "requisite_checks": _requisite_checks(a),
+               "requisite_checks": _requisite_checks(a, project=q["project"]),
                # записи без подтверждения, которые программа заглушкой не заменяет (письмо «у другого органа», акт с чужим
                # названием): по отметке «Проверено — внести» правка с ними не внесётся — карточка говорит это у галочки
                "force_blocked": _force_blocked(a, q["project"], texts),
@@ -1577,15 +1577,22 @@ def _force_blocked(a: dict, project: str, texts: dict | None = None) -> dict:
         return _view_check_failed(a, e)
 
 
-def _requisite_checks(a: dict) -> list:
+def _requisite_checks(a: dict, project: str = "") -> list:
     """v0.63, круг 3: реквизиты «стало», которых программа не подтвердила, с состоянием (ИИ / вписал эксперт / подтвердил
-    эксперт) — для строк карточки с действием «реквизит верен»; сбой — [] (строки карточки вторичны)."""
+    эксперт) — для строк карточки с действием «реквизит верен»; при сбое явно показываем, что проверка не завершена."""
     try:
         from pmoos.output.docx_writer import requisite_checks
-        return [{"ent": str(c.get("ent") or ""), "state": str(c.get("state") or "ai")} for c in requisite_checks(a)]
+        checks = requisite_checks(a, project=project) if project else requisite_checks(a)
+        rows = []
+        for c in checks:
+            row = {"ent": str(c.get("ent") or ""), "state": str(c.get("state") or "ai")}
+            if c.get("kind") == "norm":
+                row["kind"] = "norm"
+            rows.append(row)
+        return rows
     except Exception as e:  # noqa: BLE001
         _log(f"[answers] №{a.get('number')}: реквизиты для подтверждения: {e}")
-        return []
+        return [{"state": "unavailable", "ent": "Проверка реквизитов и нормативных ссылок не завершена."}]
 
 
 def set_requisite_confirmed(project: str, number: str, entity: str, on: bool, recheck: bool = True,
@@ -3402,7 +3409,10 @@ def api_ai_select(q, body):
     if "auto_pick" in body:
         cfg.set("ai.auto_pick", bool(body["auto_pick"]))
     cfg.save()
-    return {"provider": provider, "model": model or cfg.model_for(provider, "answer")}
+    result = {"provider": provider, "model": model or cfg.model_for(provider, "answer")}
+    if "expected_selection" in body:
+        result["selection_revision"] = _selection_revision(cfg)
+    return result
 
 
 # ───────────── ГЕНЕРАЦИЯ РАЗДЕЛА ИИ (фоном) ─────────────

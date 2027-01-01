@@ -39,6 +39,7 @@ from ..pipeline.calc_text import display as calc_display
 from ..pipeline.calc_tasks import for_work as task_for_work
 from ..pipeline import table_location
 from ..organization_names import _QNAME_RX, _QNAME_STR_RX, named_organization
+from . import normative_links
 from .common import clean_ctrl  # v0.62 (аудит, C-07)
 from .common import (
     checked_answers, final_answer_text, source_ref, set_default_font,
@@ -1896,6 +1897,13 @@ def req_keys(text: str, ent: str) -> list[str]:
     документа из текста. Изменился номер, дата, орган или название — ключ другой, прежнее подтверждение не действует.
     Записи в тексте нет — []."""
     ent = str(ent or "").strip()
+    citation = normative_links.single(ent)
+    if citation:
+        # Подтверждение относится к редакции и указанному пункту вместе.
+        return ["норматив:" + citation.key] if normative_links.contains(text, citation) else []
+    article = normative_links.article_key(text, ent)
+    if article is not None:
+        return article
     bl = b_label_split(ent)
     rec, note = (bl[0], bl[1]) if bl else (ent, "")
     base = _tok_norm(rec).strip()
@@ -1965,7 +1973,13 @@ def req_by_expert(a: dict, field: str, ent: str) -> bool:
     # ЛЮБОМ тексте ИИ этого ответа; «вписана экспертом» — только то, чего ИИ в этом ответе не писал нигде. Раньше запись
     # сверялась дословной подстрокой и только с текстом ИИ того же поля: лапки вместо ёлочек, «№77-О» слитно, прописные
     # буквы или перенос реквизита из текста ответа ИИ в «стало» делали выдумку ИИ «вписанной экспертом»
-    return not _req_in_ai(str(ent), _req_ai_texts(a, field))
+    texts = _req_ai_texts(a, field)
+    citation = normative_links.single(ent)
+    if citation and any(normative_links.contains(t, citation, code_only=True) for t in texts if isinstance(t, str)):
+        # Правка соседних слов или перестановка пункта и обозначения не
+        # превращает предложенную ИИ ссылку в собственную запись эксперта.
+        return False
+    return not _req_in_ai(str(ent), texts)
 
 
 # латинские буквы-двойники кириллицы: «77-O» (латинская O) и «77-О», «ЭкоTранс» и «ЭкоТранс» — одна запись
@@ -2169,13 +2183,14 @@ def req_state(a: dict, field: str, text: str, ent: str) -> str:
 def req_split(text: str, ents: list, state=None) -> dict:
     """Сущности «стало» по тому, что с ними делает запись: defuse — реквизит ИИ без подтверждения (заглушка), blocked —
     запись ИИ без подтверждения, которую заглушкой не заменяют (письмо «у другого органа», акт с чужим названием),
-    expert / confirmed — вписаны или подтверждены экспертом (не трогаются), norm — нормативы, статьи, названия документов
-    без источника (как раньше: вручную, по отметке — с предупреждением). state(x) → «ai» | «expert» | «confirmed»."""
+    expert / confirmed — вписаны или подтверждены экспертом (не трогаются), norm — прочие предупреждения.
+    Неподтверждённая нормативная ссылка остаётся в задании для сверки. Общая отметка её не подтверждает."""
     out: dict = {"defuse": [], "blocked": [], "expert": [], "confirmed": [], "norm": []}
     _t, defused, remaining = _defuse_requisites(text, list(ents or []))
     for x in remaining:
         bl = b_label_split(x)
-        (out["blocked"] if bl and bl[1].startswith(_B_KEEP_NOTES) else out["norm"]).append(x)
+        guarded = (bl and bl[1].startswith(_B_KEEP_NOTES)) or _guarded_norm(x, text)
+        (out["blocked"] if guarded else out["norm"]).append(x)
     cand, out["blocked"] = defused + out["blocked"], []
     for x in cand:
         st = state(x) if state is not None else "ai"
@@ -2188,7 +2203,69 @@ def req_split(text: str, ents: list, state=None) -> dict:
     return out
 
 
-def requisite_checks(a: dict) -> list[dict]:
+def _guarded_norm(label: str, text: str) -> bool:
+    """Реквизиты нормативов отделены от километража и иных данных проекта."""
+    if normative_links.single(label) or re.match(
+            r"(?:ст\.|стать|название документа|дата закона|(?:№\s*)?\d+[-‑–]ФЗ)", label, re.I):
+        return True
+    if _METH_CODE_RX.fullmatch(label) or _conflict_label(label):
+        return True
+    if "№" not in label:
+        return False
+    pos = text.find(label)
+    return pos >= 0 and _norm_type_before(text[max(0, pos - 90):pos + label.index("№")])
+
+
+_ACT_MENTION = re.compile(r"(?:\bст\.|стать[яеию])\s*\d|\d[-‑–]ФЗ\b", re.I)
+
+
+def _mentions_act(text: str) -> bool:
+    return bool(_ACT_MENTION.search(text) or ("№" in text and _NORM_STEM_RX.search(text)))
+
+
+def _review_links(text: str, was: str, basis: str, entries: list, project: str = "", remark: str = "",
+                  swaps=()) -> list:
+    """Список перепроверки старой версии мог не учитывать пункт или отрицание."""
+    acts = _mentions_act(text)
+    if not acts and not normative_links.has_reference(text):
+        return entries
+    raw = tokens = ""
+    if project:
+        from ..pipeline.volumes import project_text_tokens
+        tokens = project_text_tokens(project)
+        raw = _raw_of_tokens(tokens)
+    evidence = was + "\n" + basis.removeprefix(remark)
+    current = [x for x in entries if not normative_links.single(x)]
+    current += normative_links.unresolved(text, evidence, raw, _known_actual, entries, remark)
+    if acts:
+        # Прежняя перепроверка могла оставить пустой список. При смене
+        # статьи или номера повторяем проверку по самому тексту записи.
+        for ref, pos in _new_refs_pos(text, evidence):
+            if ref in current or normative_links.single(ref) or not _guarded_norm(ref, text):
+                continue
+            # Уже отмеченная замена даты и номера проверяется
+            # отдельно с заглушкой, не дублируем её как ссылку на весь акт.
+            if any(_bounded_rx(swap).search(ref) for swap in swaps if swap):
+                continue
+            if tokens and _ref_confirmed(ref, text, pos, (tokens,), raws=(raw,)):
+                continue
+            current.append(ref)
+    if acts:
+        current = list(dict.fromkeys(label for ref in current
+                                     for label in normative_links.article_labels(text, str(ref))))
+    return current
+
+
+def _at_edit(ent: str, text: str, was: str) -> bool:
+    citation = normative_links.single(ent)
+    if citation:
+        # «ГОСТ 123» не является «ГОСТ 1234», а отменённый стандарт
+        # в исходном абзаце не подтверждает ссылку.
+        return normative_links.contains(text, citation)
+    return _entity_in(ent, text) and not _entity_in(ent, was)
+
+
+def requisite_checks(a: dict, project: str = "") -> list[dict]:
     """Для карточки ответа и сдаточных: реквизиты «стало» (всех правок, идущих в тома), которых программа не подтвердила,
     — [{ent, state, fields}] (state худший по правкам: «ai», если хоть в одной правке запись не подтверждена)."""
     if not isinstance(a, dict):
@@ -2200,19 +2277,24 @@ def requisite_checks(a: dict) -> list[dict]:
         parts = [("", str(a.get("edit_shall") or ""), "edit_shall")] if (a.get("edit_shall") or "").strip() else []
     ents = [str(x) for x in (a.get("unsupported_entities_shall") or []) if str(x).strip() and str(x) != B_LONG_LABEL]
     ents += [str(x) for x in (a.get("unsupported_requisites") or []) if str(x).strip() and str(x) not in ents]
-    if not ents or not parts:
+    if not parts:
         return []
+    basis = str(a.get("remark") or "") + "\n" + "\n".join(
+        str(s.get("snippet") or "") for s in (a.get("sources") or [])[:8] if isinstance(s, dict))
     ve = a.get("volume_edits") if isinstance(a.get("volume_edits"), dict) else {}
     res: dict[str, dict] = {}
     for tok, raw, field in parts:
         text = req_text(raw)
         was = decode_garbled(str(((ve.get(tok) or {}).get("edit_was") if tok and isinstance(ve.get(tok), dict) else None)
                                  or a.get("edit_was") or "").strip())
-        here = [x for x in ents if _entity_in(x, text) and not _entity_in(x, was)]
+        current = _review_links(text, was, basis, ents, project, str(a.get("remark") or ""), swap_requisites(a, text))
+        here = [x for x in current if _at_edit(x, text, was)]
         sp = req_split(text, here, lambda x, f=field, t=text: req_state(a, f, t, x))
         for st, key in (("ai", "defuse"), ("ai", "blocked"), ("expert", "expert"), ("confirmed", "confirmed")):
             for x in sp[key]:
                 r = res.setdefault(x, {"ent": x, "state": st, "fields": []})
+                if _guarded_norm(x, text):
+                    r["kind"] = "norm"
                 r["fields"].append(field)
                 if st == "ai" or (st == "expert" and r["state"] == "confirmed"):
                     r["state"] = st
@@ -2246,9 +2328,8 @@ def prepare_force_shall(shall: str, was: str, novel: list, requisites: list, sta
     → {shall: подготовленный текст, svc: служебная пометка вместо текста, defused: обезвреженные реквизиты,
        instr: убранные указания, instr_only: кроме указаний текста нет, placeholders: заглушки (с служебным текстом),
        real_placeholders: заглушки без служебного текста, meta: первое совпадение _META_RX или «»,
-       remaining: неподтверждённые ссылки, которые заглушкой не обезвреживаются (нормативы, статьи, коды методик,
-       километраж) — в том по отметке идут, но запись называет их в forced_warn/статусе «ссылки без источника», как
-       обычный путь (ревизия R, apply: a_unsupported_norm_early_exit — раньше терялись молча),
+       remaining: записи без источника, не заменяемые заглушкой. Для нормативов без подтверждения
+       заполняется также blocked — запись в том по одной отметке запрещена,
        круг 3 (решение по R63-05) — state(x) → «ai» | «expert» | «confirmed» (req_state; None — всё «ai», как в main):
        kept — реквизиты, которые эксперт вписал сам, confirmed — которые он подтвердил («реквизит верен»): заглушкой не
        заменяются, по отметке идут в том, называются в предупреждении; blocked — записи ИИ без подтверждения, которые
@@ -2265,7 +2346,7 @@ def prepare_force_shall(shall: str, was: str, novel: list, requisites: list, sta
         out["svc"] = True
         return out
     was = decode_garbled((was or "").strip())
-    ents = [str(x) for x in (novel or []) if str(x).strip() and _entity_in(str(x), t) and not _entity_in(str(x), was)]
+    ents = [str(x) for x in (novel or []) if str(x).strip() and _at_edit(str(x), t, was)]
     t0 = t                                    # состояние записи считается по тексту ДО заглушек
     for group in (ents, None):
         if group is None:
@@ -2278,6 +2359,7 @@ def prepare_force_shall(shall: str, was: str, novel: list, requisites: list, sta
             out["defused"] += [x for x in defused if x not in out["defused"]]
         for k_out, k_sp in (("kept", "expert"), ("confirmed", "confirmed"), ("blocked", "blocked"), ("remaining", "norm")):
             out[k_out] += [x for x in sp[k_sp] if x not in out[k_out]]
+        out["remaining"] += [x for x in sp["blocked"] if _guarded_norm(x, t) and x not in out["remaining"]]
     sw, instr = _strip_instructions(t)
     if instr:
         out["instr"] = instr
@@ -2338,7 +2420,11 @@ def force_shall_blocked(a: dict, texts: "dict[str, str] | None" = None, project:
         # ответ перепроверен: такие записи — только метки сторожа из его списка; меток нет — считать нечего (список
         # ответов не должен готовить «стало» каждого ответа дважды)
         labs = [b_label_split(str(x)) for x in (a.get("unsupported_entities_shall") or [])]
-        if not any(bl and bl[1].startswith(_B_KEEP_NOTES) for bl in labs):
+        values = [str(a.get("edit_shall") or a.get("correction") or "")]
+        values += [str(v.get("edit_shall") or "") for v in (a.get("volume_edits") or {}).values() if isinstance(v, dict)]
+        if (not any(bl and bl[1].startswith(_B_KEEP_NOTES) for bl in labs)
+                and not any(normative_links.has_reference(t) or _mentions_act(t) for t in values)
+                and not any(_guarded_norm(str(x), "\n".join(values)) for x in (a.get("unsupported_entities_shall") or []))):
             return {}
     return _force_shall_view(a, texts, project, "blocked")
 
@@ -2366,12 +2452,14 @@ def _force_shall_view(a: dict, texts: "dict[str, str] | None", project: str, key
         # v0.59c, Т14в, п.1: тот же путь, что у записи (_force_one) — prepare_force_shall
         if rechecked:
             ents = [str(x) for x in (a.get("unsupported_entities_shall") or [])]
+            ents = _review_links(req_text(shall_raw), was, basis, ents, project, str(a.get("remark") or ""),
+                                 swap_requisites(a, req_text(shall_raw)))
         else:
             vt = (texts or {}).get(tok, "") if tok else ""
             if not vt and texts and len(texts) == 1:
                 vt = next(iter(texts.values()))
             ents = _novel_index(_clean_shall(decode_garbled((shall_raw or "").strip())), was, basis, None,
-                                project=project or "", volume_text=vt)
+                                project=project or "", volume_text=vt, remark=str(a.get("remark") or ""))
         # круг 3 (решение по R63-05): реквизит, вписанный или подтверждённый экспертом, заглушкой не заменяется (как
         # при записи, _force_one) — предупреждение у галочки о нём молчит
         prep = prepare_force_shall(shall_raw, was, ents, list(a.get("unsupported_requisites") or [])
@@ -2505,6 +2593,9 @@ def _kept_hint(e: dict, advice: bool = False) -> str:
 
 def _unconf_hint(blocked: list) -> str:
     """Причина строки с записью ИИ без подтверждения, которую программа заглушкой не заменяет."""
+    if any(_guarded_norm(x, x) for x in blocked):
+        return (f"{B_UNCONF_REASON}: {_ents_text(blocked)}. Можно проверить и внести вручную. "
+                f"Для записи программой {B_DEFUSED_ADVICE}")
     return f"{B_UNCONF_REASON}: {_ents_text(blocked)} — {B_DEFUSED_ADVICE}" if blocked else ""
 
 
@@ -2909,11 +3000,17 @@ def plan_corrections(doc, answers: list[dict], vol_token: str = "", *, project: 
             # список общий на ответ (с правками по томам) — берём только то, что есть в ЭТОМ «стало» и чего нет
             # в заменяемом «было» (проверка 06.11, 6.2 №43: реальные реквизиты из самого «было» тома — «№ 13-3005/178»,
             # «№ 3209-85» — заменялись заглушками, потому что сверялись с «было» ответа, а не правки по тому)
-            novel = [x for x in (a.get("unsupported_entities_shall") or [])
-                     if _entity_in(str(x), shall) and not _entity_in(str(x), was)]
+            try:
+                current = _review_links(shall, was, e["basis"], list(a.get("unsupported_entities_shall") or []),
+                                        _PLAN_PROJECT.get("name", ""), e["remark"], swap_requisites(a, shall))
+            except Exception as ex:  # noqa: BLE001
+                e["hint"] = _write_check_failed(e, ex, "сверка нормативной ссылки")
+                plan.append(e)
+                continue
+            novel = [x for x in current if _at_edit(str(x), shall, was)]
         else:
             try:
-                novel = _novel_index(shall, was, e["basis"], ix)   # v0.59c: общий с force-путём (_force_one)
+                novel = _novel_index(shall, was, e["basis"], ix, remark=e["remark"])
             except Exception as ex:  # noqa: BLE001 — защитная (круг 7): сторож упал — не «чисто», а вручную с причиной
                 e["hint"] = _write_check_failed(e, ex, "план правок")
                 plan.append(e)
@@ -3606,7 +3703,7 @@ def _force_struct(ix: "_Index", i: int, k: int, was: str, shall: str, kept_h: st
 
 
 def _novel_index(shall: str, was: str, basis: str, ix: "_Index | None", *, project: str | None = None,
-                 volume_text: str | None = None) -> list[str]:
+                 volume_text: str | None = None, remark: str = "") -> list[str]:
     """Сторож новизны по индексу тома (ответ без списка перепроверки unsupported_entities_shall): сущности «стало»,
     которых нет ни в «было», ни в замечании и источниках (basis), ни в остальной базе проекта, ни в томе. v0.59c, Т14в,
     п.1: вынесен из plan_corrections, чтобы force-путь (_force_one) искал сущности тем же способом, что обычный.
@@ -3624,8 +3721,12 @@ def _novel_index(shall: str, was: str, basis: str, ix: "_Index | None", *, proje
         raw, toks = _volume_text_ctx(volume_text)
     else:
         raw, toks = _ix_raw(ix), _ix_tokens(ix)
-    return _novel_entities(shall, (was or "") + " " + (basis or ""), None, extra_key=_pkey, extra_tokens=_ptok,
-                           known_volumes=_pvols, volume_tokens=toks, volume_text=raw)
+    entries = _novel_entities(shall, (was or "") + " " + (basis or ""), None, extra_key=_pkey, extra_tokens=_ptok,
+                              known_volumes=_pvols, volume_tokens=toks, volume_text=raw,
+                              norm_basis=(was or "") + "\n" + (basis or "").removeprefix(remark), request=remark)
+    if _mentions_act(shall):
+        return _review_links(shall, was or "", basis or "", entries, _pname, remark)
+    return entries
 
 
 _VT_CTX: dict[int, tuple[str, str]] = {}
@@ -3758,7 +3859,10 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
     # плана: перепроверки (e["_ents"]) или свой поиск по индексу (_novel_index); записывается только подготовленный текст
     ents = e.get("_ents")
     if ents is None:
-        ents = _novel_index(shall, was, e.get("basis") or "", ix)
+        ents = _novel_index(shall, was, e.get("basis") or "", ix, remark=e.get("remark") or "")
+    else:
+        ents = _review_links(shall, was, e.get("basis") or "", ents, _PLAN_PROJECT.get("name", ""),
+                             e.get("remark") or "", swap_requisites((e.get("_rq") or {}).get("a") or {}, shall))
     if B_LONG_LABEL in ents:
         # v0.62, R_B (R-07): реквизиты проверены не полностью — выдумка за пределом сторожа не названа и не обезврежена,
         # поэтому и по отметке эксперта в том не вносится
@@ -3812,6 +3916,10 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
         # из неё только перечень записей, и её начало приклеивалось к следующей причине: «…не сходится с источниками:
         # «стало» намного длиннее «было»…»
         hint0 = _drop_unconf_reason(hint0)
+        if any(_guarded_norm(x, shall) for x in prep["blocked"]):
+            return fail("не подтверждена нормативная ссылка",
+                        _ents_text(prep["blocked"]) + ". Сверьте обозначение, редакцию и пункт с источником. "
+                        "Исправьте «Стало» или нажмите «реквизит верен» у сверенной записи в карточке ответа.")
         return fail(FORCE_UNCONF_KIND, _ents_text(prep["blocked"]) + " — " + B_DEFUSED_ADVICE_FORCE)
     _req_keep(e, {"expert": prep["kept"], "confirmed": prep["confirmed"]})
     if e.get("kept_reqs") or e.get("confirmed_reqs"):
@@ -3819,9 +3927,7 @@ def _force_one(e: dict, ix: "_Index", own_pk: str, used: set[int]) -> None:
         # из причины обычного пути снят выше — отметка уже стоит)
         warn = _forced_warn_text((warn.rstrip("; ") + "; " if warn else "") + "; ".join(f"{x} — проверить" for x in _kept_parts(e)))
     if prep["remaining"] and "ссылки без источника" not in warn:
-        # ревизия R (apply, a_unsupported_norm_early_exit): норматив/статья/код методики без источника заглушкой не
-        # обезвреживается — по отметке в том идёт, но причина «ссылки без источника: …» должна быть в forced_warn,
-        # статусе и перечне, как у строки, дошедшей до сторожа обычным путём (у раннего выхода она терялась молча)
+        # Прочие предупреждения (например, километраж). Нормативы без источника остановлены выше.
         warn = _forced_warn_text((warn.rstrip("; ") + "; " if warn else "") + "в «стало» ссылки без источника: "
                                  + "; ".join(_ent_note(x) for x in prep["remaining"][:5]) + " — проверить")
     # место, которое строка занимала до проверки противоречий, — снова её
@@ -5974,7 +6080,8 @@ def _raw_of_tokens(tokens: str) -> str:
 
 def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_key: str = "",
                     extra_tokens: str = "", known_volumes: "set | None" = None, volume_tokens: str = "",
-                    extra_text: str = "", volume_text: str = "", budget: "_BBudget | None" = None) -> list[str]:
+                    extra_text: str = "", volume_text: str = "", budget: "_BBudget | None" = None,
+                    norm_basis: str | None = None, request: str = "") -> list[str]:
     """Сущности «стало», которых нет ни в «было»/замечании/источниках ответа, ни в остальной базе
     проекта (extra_key/extra_tokens — текст проекта без томов ООС): нормативы и статьи, НАЗВАНИЕ
     документа после номера, даты законов, организации и фирменные названия в кавычках, номера
@@ -6019,6 +6126,11 @@ def _novel_entities(shall: str, basis: str, ix: "_Index | None" = None, extra_ke
                                     raws=raws_req if req else raws)
         if (budget.costly(_k, _f) if _B_SHORTNUM_RX.match(ref) else budget.cached(_k, _f)) is False:
             out.append(ref)
+    if normative_links.has_reference(s):
+        # Код из справочника без текста самого пункта не подтверждает пункт.
+        out = [x for x in out if not normative_links.single(x)]
+        out += normative_links.unresolved(s, raws[0] if norm_basis is None else norm_basis,
+                                          raws[1], _known_actual, request=request)
     for m in _TITLE_AFTER_REF_RX.finditer(s):
         title = m.group(1).strip()
         if budget.costly(("title", m.group(0)), lambda: _alnum_key(title)[:60] in base
@@ -6199,6 +6311,10 @@ def _registry_conflict(shall: str, start: int, end: int, head: str) -> "tuple[st
     lo = max(0, start - 110)
     pre = shall[lo:start]
     cut = max(pre.rfind(c) for c in "(;\n)№")
+    # Орган из предыдущего законченного предложения не относится к акту.
+    # Точки в дате и сокращениях «г.», «ред.» не отделяют реквизиты.
+    for boundary in re.finditer(r"(?:[а-яё]{4,}\.|\bгод\.|[!?])(?=\s+[А-ЯЁ])", pre):
+        cut = max(cut, boundary.end() - 1)
     c0 = lo + cut + 1
     clause = shall[c0:start]
     tms = list(_DOC_TYPE_RX.finditer(clause))
@@ -6391,7 +6507,8 @@ def _defuse_requisites(shall: str, novel: list[str]) -> tuple[str, list[str], li
         # Т8, Б-Т8-5: код методики («МРОПР-2006»), норматив с реквизитами не из справочника («Минприроды России
         # 17.08.2003 № 87», «приказом … № 87») и километраж («км 35+200») заглушкой не заменяются — остаются причиной
         # ручного внесения (в сдаточных и ручном файле — с пометкой «[⚠ нет в источниках]»)
-        is_norm = is_norm or bool(_METH_CODE_RX.fullmatch(e) or _KM_RANGE_RX.fullmatch(e) or _conflict_label(e)
+        is_norm = is_norm or bool(normative_links.single(e) or _METH_CODE_RX.fullmatch(e)
+                                  or _KM_RANGE_RX.fullmatch(e) or _conflict_label(e)
                                   or ("№" in e and _norm_type_before(e[:e.find("№")])))
         rx_e = _bounded_rx(e) if e else None
         if not is_norm and e.startswith(("№", "N")):
@@ -7664,7 +7781,7 @@ _REF_RX = re.compile(
     r"(?<![А-Яа-яЁёA-Za-z])(?:ISO|ИСО)(?:\s*/\s*(?:IEC|МЭК))?\s*\d{3,5}(?:[-:–]\d{2,4})*|"
     r"(?:ст\.|стать[яеию])\s*\d+(?:\.\d+)?|"
     r"№\s*[\w/\-–‑]*\d[\w/\-–‑]*(?:\s*от\s*\d{1,2}[.\s][\w.]+\s*\d{2,4})?|"
-    r"(?<!\d)\d+-ФЗ", re.I)               # v0.62, B-10: с начала ряда цифр — на «1» × 30000 без квадратичного перебора
+    r"(?<!\d)\d+[-‑–]ФЗ", re.I)           # с начала ряда цифр — на «1» × 30000 без квадратичного перебора
 
 
 def _new_refs_pos(shall: str, basis: str) -> list[tuple[str, int]]:
@@ -7677,7 +7794,7 @@ def _new_refs_pos(shall: str, basis: str) -> list[tuple[str, int]]:
     for m in _REF_RX.finditer(shall or ""):
         ref = m.group(0).strip()
         digits = re.sub(r"[^0-9]", "", ref)
-        if len(digits) < 2 or "_" in ref or ref in seen:
+        if (len(digits) < 2 and not _ACT_MENTION.search(ref)) or "_" in ref or ref in seen:
             continue
         # R_B (R-07): та же ссылка с тем же окружением (110 знаков до, 60 после — всё, на что смотрят проверки ниже) уже
         # разобрана — повтор ничего не добавляет (сбойный ответ ИИ: одна и та же ссылка тысячи раз)

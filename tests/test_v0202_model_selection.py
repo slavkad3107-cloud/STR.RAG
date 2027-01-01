@@ -34,7 +34,10 @@ def view():
 def test_other_window_changed_model(profile, action):
     provider, first, second = profile
     old = view()
-    server.api_ai_select({}, dict(**old, mode="manual", provider=provider, model=second, auto_pick=False))
+    result = server.api_ai_select(
+        {}, dict(**old, mode="manual", provider=provider, model=second, auto_pick=False)
+    )
+    assert result["selection_revision"] == view()["expected_selection"]
     assert old["expected_mode"] == view()["expected_mode"]
     assert old["expected_selection"] != view()["expected_selection"]
     with pytest.raises(ValueError, match="Выбор модели"):

@@ -3062,6 +3062,18 @@ function restoreAnswerView(view,target,reopening) {
     q.focus({preventScroll:true});q.setSelectionRange?.(...view.cursor);
   } else if(view?.focusFilter)f.focus({preventScroll:true});
 }
+async function saveAnswerDecision(write) {
+  // Чтение после предпросмотра могло начаться до клика. Такой ответ
+  // уже не должен заменить карточку ни до квитанции, ни после неё.
+  if(window._answerPosting)throw new Error("Дождитесь сохранения карточки.");
+  window._ansEpoch=(window._ansEpoch||0)+1;
+  window._answerPosting=true;
+  try {
+    return await write();
+  } finally {
+    window._answerPosting=false;
+  }
+}
 async function renderAnswers(number, preview, citations=false, reopening=null) {
   if (!answerCanLeave()) return;
   const currentRow=window._ans?.[window._ansSel];
@@ -3649,6 +3661,16 @@ function reqChecksHtml(a) {
   const list = (a.requisite_checks || []).filter(c => c && c.ent);
   return list.map((c, i) => {
     const ent = esc(String(c.ent)), lab = / \((?:номер есть в источниках|(?:нет в источниках; |дата акта не подтверждена; )?название акта не совпадает|дата не подтверждена|дата акта не подтверждена|шифр документа не подтверждён)/.test(String(c.ent)) && String(c.ent).endsWith(")");
+    if(c.state==="unavailable")
+      return '<div class="warn" role="alert">Проверка реквизитов и нормативных ссылок не завершена. Обновите карточку. Если сообщение осталось, проверьте журнал программы.</div>';
+    if(c.kind==="norm") {
+      const note="Одной отметки «Проверено — внести» недостаточно. Сверьте обозначение, редакцию и пункт с подлинником.";
+      if(c.state==="confirmed")
+        return `<div class="mut">Нормативную ссылку «${ent}» подтвердили вы. В документе останется пометка. <button class="sec" type="button" data-requn="${i}">снять подтверждение</button></div>`;
+      if(c.state==="expert")
+        return `<div class="warn">Нормативная ссылка «${ent}» введена вручную. Сверьте редакцию и пункт с подлинником до внесения в том.</div>`;
+      return `<div class="warn">Не подтверждена нормативная ссылка «${ent}». ${note} <button type="button" class="sec" data-reqok="${i}">Подтвердить ссылку</button></div>`;
+    }
     const why = lab ? "с источниками он не сходится" : "в источниках его нет";
     if (c.state === "confirmed")
       return `<div class="mut" style="margin-top:3px">✓ Реквизит подтверждён вами (${why}): «${ent}». В документах он остаётся с пометкой; правка с ним вносится по отметке «Проверено — внести». <button class="sec" style="padding:1px 8px;font-size:12px" data-requn="${i}">снять подтверждение</button></div>`;
@@ -7751,8 +7773,10 @@ function showAns(i) {
     if (why.length && !confirm(`Ответ №${a.number}:\n— ${why.join("\n— ")}\n\n` +
         "Принять место и ответ? Пометки останутся в сдаточных документах, пока их причина не исправлена в ответе.")) return;
     try {
-      await api("corr_accept", {project: P, number: a.number, preview_id:window._previewId, volume: c.volume, text: c.text, mode: c.mode || "replace", heading: c.heading || ""});
+      await saveAnswerDecision(async () =>
+        await api("corr_accept", {project: P, number: a.number, preview_id:window._previewId, volume: c.volume, text: c.text, mode: c.mode || "replace", heading: c.heading || ""}));
       if (!answerCurrent(a)) return;
+      a._awaitingDisplay=true;
       toast(c.mode === "insert" ? `Вставка после п. ${c.heading} разрешена — правка внесётся при записи. Нажмите «🔎 Проверить размещение» ещё раз.`
                                 : "Место принято: абзац тома стал «было». Нажмите «🔎 Проверить размещение» ещё раз.");
       delete window._placeCands[String(a.number)];
@@ -7782,8 +7806,10 @@ function showAns(i) {
       // ревью v0.59b (F14): сервер после отметки перепроверяет флаги ответа по текстам томов (первый раз — загрузка томов,
       // до полминуты) — сказать об этом сразу, а не молчать
       toast(`Сохраняю отметку (${where}) и перепроверяю флаги ответа №${a.number} — первый раз это может занять до полуминуты…`);
-      const fr = await api("corr_force", {project: P, number: a.number, volume: tok, on});
+      const fr = await saveAnswerDecision(async () =>
+        await api("corr_force", {project: P, number: a.number, volume: tok, on}));
       if (!answerCurrent(a)) return;
+      a._awaitingDisplay=true;
       toast(forceToast(on, where, fr), !!(fr && fr.flags_stale));     // v0.62, D-05
       if (window._previewCh) delete window._previewCh[String(a.number)];   // предпросмотр устарел
       await renderAnswers(a.number);
@@ -7796,13 +7822,16 @@ function showAns(i) {
     const on = b.dataset.reqok !== undefined;
     const c = (a.requisite_checks || []).filter(x => x && x.ent)[Number(on ? b.dataset.reqok : b.dataset.requn)];
     if (!c) return;
-    if (on && !confirm(`Ответ №${a.number} — подтвердить реквизит «${c.ent}»?\n\nПрограмма не нашла его в источниках. Подтверждайте, ` +
+    if (on && c.kind==="norm" && !confirm(`Ответ №${a.number}. Подтвердить ссылку «${c.ent}»?\n\nПроверьте редакцию, пункт и применимость к объекту. Решение будет сохранено как ваше подтверждение. Программа не устанавливает актуальность нормы. Для записи в том отдельно отметьте «Проверено — внести».`)) return;
+    if (on && c.kind!=="norm" && !confirm(`Ответ №${a.number} — подтвердить реквизит «${c.ent}»?\n\nПрограмма не нашла его в источниках. Подтверждайте, ` +
         "только сверив с документом: правка с этим реквизитом будет вноситься в том по отметке «Проверено — внести», в документах " +
         "он останется с пометкой «реквизит подтверждён экспертом».")) return;
     b.disabled = true;
     try {
-      const r = await api("corr_requisite", {project: P, number: a.number, entity: c.ent, on});
+      const r = await saveAnswerDecision(async () =>
+        await api("corr_requisite", {project: P, number: a.number, entity: c.ent, on}));
       if (!answerCurrent(a)) return;
+      a._awaitingDisplay=true;
       toast(reqToast(on, c.ent, r), !!(r && r.flags_stale));
       if (window._previewCh) delete window._previewCh[String(a.number)];   // предпросмотр устарел
       await renderAnswers(a.number);
@@ -11068,20 +11097,56 @@ async function upUprza(f, input) {
 }
 
 /* ── СЕРВИС (как в ЭКО.DOC): модели ИИ ── */
-let serviceLoad=0, serviceTimer, serviceBusy=false;
+let serviceLoad=0, serviceTimer, serviceBusy=false, serviceEdit=0, resetRequestedAt=null;
+function takeModelReset() {
+  const reset=resetRequestedAt===serviceEdit;
+  resetRequestedAt=null;
+  return reset;
+}
 function serviceChanged(event) {
+  serviceEdit++;
   const form=$("aiManual");
   form.dataset.edited="1";
-  if(form.dataset.stale && ["aiProv","aiModel","aiModelTxt"].includes(event?.target?.id)){
+  if(form.dataset.stale && event?.type==="input" && ["aiProv","aiModel","aiModelTxt"].includes(event.target.id)){
     delete form.dataset.stale;
     $("aiResetChoice").hidden=true;
     $("aiDraft").textContent="Есть изменения. Нажмите «Применить», чтобы сохранить выбор.";
   }
   $("aiDraft").hidden=false;
 }
+function keepModelEditor(form, previous, d, reset, editAtLoad) {
+  if(!form || (reset && editAtLoad===serviceEdit))return false;
+  if(previous?.local_only!==d.mode.local_only || previous?.allow_paid!==d.mode.allow_paid)return false;
+  if(!d.providers.some(p=>p.name===$("aiProv").value))return false;
+  // Между фокусом и первой буквой input ещё не приходил.
+  return form.dataset.edited==="1" || form.dataset.stale==="1" ||
+    form.contains(document.activeElement) || editAtLoad!==serviceEdit;
+}
+function updateServicePanel(layout, preserve) {
+  const tab=$("tab6"), card=$("aiManualCard");
+  if(!preserve || !card || card.parentElement!==tab){
+    tab.replaceChildren(...layout.children);
+    return;
+  }
+  // Нельзя вынимать форму даже на время. При этом теряется фокус,
+  // прерывается ввод и у поля может сработать отложенный change.
+  const next=layout.querySelector("#aiManualCard");
+  card.querySelector(".msg").replaceWith(next.querySelector(".msg"));
+  next.remove();
+  for(const node of [...tab.children])if(node!==card)node.remove();
+  tab.prepend(...layout.children);
+}
+function serviceControlToRestore(previous, mode) {
+  if(previous?.local_only!==mode.local_only || previous?.allow_paid!==mode.allow_paid)return null;
+  const id=document.activeElement?.id;
+  return ["privacy","aiAutoPick","aiProbeBtn","aiAutoBtn"].includes(id)?id:null;
+}
 async function renderService(reset=false) {
+  // Уход с вкладки и более свежий опрос не отменяют явный возврат.
+  // Новая правка пользователя, наоборот, имеет приоритет.
+  if(reset)resetRequestedAt=serviceEdit;
   clearTimeout(serviceTimer);
-  const load=++serviceLoad;
+  const load=++serviceLoad, editAtLoad=serviceEdit;
   let d;
   try { d = await api("ai_options"); } catch (e) {
     if(load===serviceLoad && !$("tab6").querySelector(".transferEntry")) $("tab6").insertAdjacentHTML("afterbegin",transferCard());
@@ -11093,10 +11158,7 @@ async function renderService(reset=false) {
     return;
   }
   const form=$("aiManual"), previous=window._ai?.mode, revision=window._ai?.selection_revision;
-  const preserve=!reset && form?.dataset.edited==="1" &&
-    previous?.local_only===d.mode.local_only && previous?.allow_paid===d.mode.allow_paid &&
-    d.providers.some(p=>p.name===$("aiProv").value);
-  const focused=preserve && form.contains(document.activeElement)?document.activeElement:null;
+  const preserve=keepModelEditor(form,previous,d,takeModelReset(),editAtLoad);
   window._ai = d;
   META.mode=d.mode;
   $("modeTag").textContent=modeName(d.mode);
@@ -11137,15 +11199,15 @@ async function renderService(reset=false) {
     <div class="msg">${d.startup && d.startup.done_at
       ? `Проверка при запуске (${esc(d.startup.done_at.replace("T"," "))}): ${esc(d.startup.chosen || "—")} — ${esc(d.startup.note || "")}`
       : (d.startup && d.startup.running ? "⏳ идёт проверка при запуске…" : "")}</div>
-    <button class="act" onclick="aiProbe()" ${probing ? "disabled" : ""}>🔍 Проверить все модели</button>
-    <button class="act" onclick="aiAuto()">⭐ Выбрать лучшую автоматически</button>
+    <button class="act" id="aiProbeBtn" onclick="aiProbe()" ${probing ? "disabled" : ""}>🔍 Проверить все модели</button>
+    <button class="act" id="aiAutoBtn" onclick="aiAuto()">⭐ Выбрать лучшую автоматически</button>
     <span class="msg" id="aiMsg">${probing ? "⏳ идёт проверка провайдеров…" : (d.probe && d.probe.error ? "⚠ " + esc(d.probe.error) : "")}</span>
     <table><thead><tr><th>#</th><th>Провайдер</th><th>Уровень</th><th>Состояние</th><th>Лучшая модель</th><th>Отклик</th></tr></thead>
     <tbody>${rows}</tbody></table>
   </div>
-  <div class="card"><h3>✋ Выбор ИИ вручную (провайдер и модель)</h3>
+  <div class="card" id="aiManualCard"><h3>✋ Выбор ИИ вручную (провайдер и модель)</h3>
     <div class="msg">${d.blocked?"Требуется выбор модели":`Текущий выбор — <b>${esc(d.current)}</b> · ${esc(d.current_model || "—")} · ${esc(d.current_tier || "")}`}</div>
-    <div id="aiManual" oninput="serviceChanged(event)" onchange="serviceChanged(event)">
+    <div id="aiManual" onfocusin="serviceEdit++" oninput="serviceChanged(event)" onchange="serviceChanged(event)">
     <label>Провайдер: <select id="aiProv" onchange="$('aiModelTxt').value='';aiFillModels()">${d.providers.map(p =>
       `<option value="${esc(p.name)}" ${p.name === d.current ? "selected" : ""}>${esc(p.name)}${p.has_key ? "" : " (нет ключа)"}</option>`).join("")}</select></label>
     <label>Модель: <select id="aiModel" onchange="$('aiModelTxt').value=''"></select></label>
@@ -11158,8 +11220,8 @@ async function renderService(reset=false) {
     </div>
     <div id="serviceNotice" role="status" hidden></div>
   </div>`;
-  if(preserve)layout.querySelector("#aiManual").replaceWith(form);
-  $("tab6").replaceChildren(...layout.children);
+  const refocus=serviceControlToRestore(previous,d.mode);
+  updateServicePanel(layout,preserve);
   if(preserve){
     if(revision!==d.selection_revision){
       form.dataset.stale="1";
@@ -11168,8 +11230,11 @@ async function renderService(reset=false) {
       $("aiResetChoice").hidden=false;
     }
     $("aiAutoPick").checked=!$("aiPin").checked;
-    focused?.focus({preventScroll:true});
   }else aiFillModels();
+  if(refocus && document.activeElement===document.body){
+    const target=$(refocus);
+    if(target && !target.disabled && target.getClientRects().length)target.focus({preventScroll:true});
+  }
   answerNotice();
   if (probing) serviceTimer=setTimeout(() => { if ($("tab6").classList.contains("on")) renderService(); }, 4000);
 }
@@ -11232,10 +11297,12 @@ async function aiProbe() {
   renderService();
 }
 async function aiAuto() {
+  if(serviceBusy)return toast("Дождитесь сохранения настройки.",true);
+  const editAtStart=serviceEdit;
   try {
     const r = await api("ai_select", {mode: "auto",expected_mode:window._ai.mode,expected_selection:window._ai.selection_revision});
     toast(`Выбрано: ${r.provider} · ${r.model}`);
-    META = await api("meta"); await refreshHeader(); renderService(true);
+    META = await api("meta"); await refreshHeader(); renderService(editAtStart===serviceEdit);
   } catch (e) { err(e); renderService(); }
 }
 async function aiSet() {
@@ -11246,11 +11313,16 @@ async function aiSet() {
   const enabled=controls.filter(el=>!el.disabled);
   enabled.forEach(el=>el.disabled=true);
   const model = ($("aiModelTxt").value || "").trim() || $("aiModel").value;
+  const submitted=window._ai, revision=submitted.selection_revision;
   try {
     const r = await api("ai_select", {mode: "manual", provider: $("aiProv").value, model,
                                       single_model: $("aiSingle").checked,
                                       auto_pick: !$("aiPin").checked,expected_mode:window._ai.mode,
-                                      expected_selection:window._ai.selection_revision});
+                                      expected_selection:revision});
+    // Следующий ввод может начаться до обновления формы. Принимаем квитанцию
+    // только для своего запроса, пока не пришло другое состояние сервера.
+    if(r.selection_revision && submitted===window._ai && submitted.selection_revision===revision)
+      submitted.selection_revision=r.selection_revision;
     toast(`Применено: ${r.provider} · ${r.model}`);
     META = await api("meta"); await refreshHeader();
     $("aiManual").dataset.edited="";

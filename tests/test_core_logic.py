@@ -494,6 +494,8 @@ def test_apply_safety_rules(tmp_path, monkeypatch):
          "edit_was": was1, "edit_shall": "ВТОРАЯ ПРАВКА: уточнён норматив образования."},
         {"number": "3", "status": "accepted", "answer": "о", "remark": "классы опасности по ФККО, приказ № 1027",
          "edit_was": "Классы опасности отходов приняты по ФККО, см. таблицу 5.4 приложения",
+         # Номер в замечании сам по себе правку не подтверждает.
+         "sources": [{"file": "Учебный том", "snippet": "Основание по ФККО — приказ № 1027."}],
          "edit_shall": "Классы опасности приняты по ФККО (приказ № 1027)."},
     ]}, ensure_ascii=False), encoding="utf-8")
     outs, failed = DW.write_corrected_volumes("БЕЗ", [str(src)])

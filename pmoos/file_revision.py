@@ -32,11 +32,14 @@ def file_revision(path):
     with path.open("rb") as stream:
         info = os.fstat(stream.fileno())
         change = _change(stream, info)
-        if change is None:
-            # Файловая система не дала время изменения. Не полагаемся
-            # на одно имя, размер и дату и не держим весь индекс в памяти.
+        if change is None or info.st_size <= 256 * 1024:
+            # Малые файлы успевают перезаписаться в пределах одного шага
+            # системных часов. При восстановленной дате даже ChangeTime
+            # бывает прежним. Крупный индекс читаем целиком только при
+            # отсутствии системной отметки изменения.
             digest = hashlib.sha256()
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            block_size = min(1024 * 1024, info.st_size + 1)
+            for chunk in iter(lambda: stream.read(block_size), b""):
                 digest.update(chunk)
-            change = digest.digest()
+            change = (change, digest.digest())
     return str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, change
