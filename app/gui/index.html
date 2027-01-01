@@ -549,6 +549,19 @@ dialog.pdfSigns::backdrop{background:rgba(15,35,47,.65)}
 .sourceCanvas{position:relative;width:100%}
 .sourceCanvas img{display:block;border:0}
 .sourceMarker{position:absolute;background:#ffd64047;outline:2px solid #aa5705;pointer-events:none}
+.durationScroll{max-height:clamp(185px,42vh,500px);overflow:auto;margin:8px 0}
+.durationRows{width:100%;border-collapse:collapse;line-height:1.45}
+.durationRows td{border-block-end:1px solid var(--line);padding:10px 6px;vertical-align:top}
+.durationRows td:first-child{width:75px}
+.durationRows tr.marked td{background:#ffedbb}
+.durationRows button{white-space:nowrap}
+.reviewSheet .toDuration{display:none}
+@media(max-width:850px){.reviewSheet .toDuration{display:inline-block;margin:4px 0}}
+@media(min-width:851px){
+  .reviewSheet:has(.durationRows) :is(#sourceImage,#readSourceImage){max-height:clamp(180px,calc(92vh - 360px),65vh)}
+  .reviewSheet:has(.durationRows) .reviewAside .reviewBtns{gap:5px}
+  .reviewSheet:has(.durationRows) .reviewAside .sec{font-size:13px;padding:7px 9px}
+}
 #noisePanel,#readNoisePanel{overflow-wrap:anywhere;min-width:0}
 .noiseList{max-height:58vh;overflow:auto;padding-right:6px;margin:12px 0}
 .noiseList details{border:1px solid var(--line);border-radius:8px;margin-bottom:8px}
@@ -4280,6 +4293,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null,ta
         <button type="button" class="sec" id="bookNext" aria-label="Следующая страница" disabled>→</button>
         <button type="button" class="act" id="bookGo" disabled>Открыть</button>
         <button type="button" class="sec" id="bookZoom" disabled>Увеличить</button>
+        <button type="button" class="sec" id="bookDuration" disabled>Проверить сроки</button>
         <button type="button" class="sec" id="bookNoise" disabled>Проверить суммы шума</button>
         <button type="button" class="act" id="bookMass" hidden disabled>Проверить массу бетонного лома</button>
         <button type="button" class="sec" id="bookBack" hidden>Назад</button>
@@ -4296,7 +4310,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null,ta
   let list=[],active=null,seq=0,file=null,at=0,total=0,nav=null,wide=false,history=[];
   let caption=null;
   const links=el("bookLinks"),noise=el("bookNoise");
-  const mass=el("bookMass");
+  const mass=el("bookMass"),duration=el("bookDuration");
   const current=()=>dlg.open&&P===args.project&&(window._ans||[])[window._ansSel]===a&&a.revision===args.revision&&String(a.number)===args.number;
   const close=()=>{seq++;file=null;dlg.close();dlg.remove();start?.onReturn?.();};
   el("bookToSheet").onclick=()=>{if(current())scrollToPdf(box,780);};
@@ -4384,7 +4398,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null,ta
     more();
   }
   function clearPage(){
-    noise.disabled=true;caption=null;mark();
+    duration.disabled=noise.disabled=true;caption=null;mark();
     mass.disabled=mass.hidden=true;
     box.hidden=true;box.replaceChildren();el("bookToSheet").hidden=true;el("bookSigns").replaceChildren();el("bookPick").hidden=true;
     el("bookPrev").disabled=el("bookNext").disabled=zoom.disabled=true;
@@ -4456,7 +4470,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null,ta
       }
       image.onload=()=>{
         if(!valid())return;
-        noise.disabled=false;
+        duration.disabled=noise.disabled=false;
         mass.disabled=mass.hidden=caption?.dataset.mass!=="1";
         pdfSignTools(el("bookSigns"),data,image,valid);
         el("bookToSheet").hidden=false;
@@ -4493,6 +4507,7 @@ async function openProjectBook(a=(window._ans||[])[window._ansSel],start=null,ta
     inspectSource(a,null,false,null,null,0,{...active,page:at,pages:total,copy:file,table,kind,
       returnToCard:start?false:close});
   }
+  duration.onclick=()=>reviewPage("duration");
   noise.onclick=()=>reviewPage("noise");
   mass.onclick=()=>reviewPage("mass");
   el("hintFilter").oninput=showHints;
@@ -6724,6 +6739,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
           <button class="sec" id="sourceZoom" disabled>Увеличить</button>
           <button type="button" class="sec" id="sourceBook" disabled>Листы тома</button>
           <button type="button" class="sec" id="tkrCheck" disabled>Сверить разборку бортового камня</button>
+          <button type="button" class="sec" id="durationCheck" disabled>Проверить сроки</button>
           <button type="button" class="sec" id="noiseCheck" disabled>Проверить суммы шума</button>
           <button type="button" class="sec" id="wasteCheck" disabled>Проверить расчёт ТКО</button>
           <button type="button" class="sec" id="massCheck" disabled>Проверить массу бетонного лома</button>
@@ -6748,7 +6764,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   let saving=false,seq=0,file=null,selected=null,at=0,total=0;
   const dirty=()=>!!note.value.trim();
   const unload=e=>{if(saving||dirty()){e.preventDefault();e.returnValue="";}};
-  const close=()=>{seq++;pair.hide();window.removeEventListener("beforeunload",unload);dlg.close();dlg.remove();file=null;};
+  const close=()=>{seq++;window.removeEventListener("resize",resizeFormula);pair.hide();window.removeEventListener("beforeunload",unload);dlg.close();dlg.remove();file=null;};
   const leave=()=>{if(!saving&&(!dirty()||confirm("Закрыть без сохранения основания изменения?"))) close();};
   dlg.oncancel=e=>{e.preventDefault();if(pair.open())pair.back();else leave();};
   el("sourceClose").onclick=leave;
@@ -6759,7 +6775,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
   el("sourceAside").hidden=!pdf;
   const check=el("noiseCheck"),panel=el("noisePanel"),report=el("noiseResult");
   const waste=el("wasteCheck"),mass=el("massCheck");
-  const tkr=el("tkrCheck");
+  const tkr=el("tkrCheck"),duration=el("durationCheck");
   tkr.hidden=!/ТКР|бортов(?:ого|ых)\s+кам/i.test([source.file,source.snippet,a.remark].join(" "));
   let returnTo=check;
   let shown=null,canvas=null,marker=null,marked=null,task=0,alignStart=false,view;
@@ -6800,8 +6816,11 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     button.textContent=textOnly()?"Использовать только текст из индекса · PDF "+missingPage:
       away()?"Вернуться к выбранной странице PDF "+selected.page:normalAction;
   }
-  pages.oninput=updateSource;
-  const disableChecks=value=>{check.disabled=waste.disabled=mass.disabled=tkr.disabled=value;updateSource();};
+  pages.oninput=()=>{
+    if(!panel.hidden&&returnTo===duration&&Number(pages.value)!==at)back();
+    updateSource();
+  };
+  const disableChecks=value=>{check.disabled=waste.disabled=mass.disabled=tkr.disabled=duration.disabled=value;updateSource();};
   function unmark(){
     marker?.remove();marker=null;alignStart=false;
     marked?.classList.remove("marked");marked=null;
@@ -6812,7 +6831,15 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     panel.hidden=true;el("sourceEvidence").hidden=false;
     report.textContent="";disableChecks(!shown);
   }
-  el("noiseBack").onclick=()=>{back();returnTo.focus();};
+  el("noiseBack").onclick=()=>{
+    back();
+    if(returnTo===duration&&window.innerWidth<=850){
+      dlg.scrollTop=0;
+      const evidence=el("sourceEvidence");
+      evidence.tabIndex=-1;
+      evidence.focus({preventScroll:true});
+    }else returnTo.focus();
+  };
   function centerMark(){
     if(!marker||!canvas)return;
     imageBox.scrollTop=marker.offsetTop+(marker.offsetHeight-imageBox.clientHeight)/2;
@@ -6889,6 +6916,85 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       catch{if(current()&&text.isConnected){text.select();notice.textContent="Нажмите Ctrl+C";}}
     };
   }
+  function revealFormula(showImage=true){
+    if(!current()||returnTo!==duration||!marked||!marker||panel.hidden||!marked.isConnected)return;
+    const scroller=marked.closest(".durationScroll");
+    if(!scroller)return;
+    const row=marked.getBoundingClientRect(),clip=scroller.getBoundingClientRect();
+    if(row.bottom>clip.bottom||row.top<clip.top)
+      scroller.scrollTop+=row.top-clip.top-Math.max(0,(clip.height-row.height)/2);
+    if(!showImage)return;
+    centerMark();
+    if(window.innerWidth<=850){
+      dlg.scrollTop+=message.getBoundingClientRect().top-dlg.querySelector(".actions").getBoundingClientRect().bottom-8;
+    }else dlg.scrollTop=0;
+  }
+  function resizeFormula(){if(marked&&returnTo===duration)requestAnimationFrame(()=>revealFormula());}
+  window.addEventListener("resize",resizeFormula);
+  function showDurations(data,valid){
+    const values=data.durations,size=data.page_size;
+    const decimal=v=>typeof v==="string"&&/^\d{1,20}(?:[.,]\d{1,12})?$/.test(v)&&v.length<=33;
+    const number=v=>Number(v.replace(",","."));
+    const validFormula=f=>{
+      if(!f||![f.coefficient,f.numerator,f.denominator,f.printed,f.computed,f.rounded].every(decimal))return false;
+      const terms=[f.coefficient,f.numerator,f.denominator].map(number);
+      const rect=f.bbox,precision=(f.printed.split(/[.,]/)[1]||"").length;
+      return terms.every(n=>n>0)&&f.places===precision&&
+        (f.rounded.split(/[.,]/)[1]||"").length===precision&&
+        f.matches===(number(f.rounded)===number(f.printed))&&
+        Array.isArray(rect)&&rect.length===4&&rect.every(Number.isFinite)&&
+        rect[0]>=0&&rect[1]>=0&&rect[2]<=size[0]&&rect[3]<=size[1]&&rect[0]<rect[2]&&rect[1]<rect[3];
+    };
+    if(!Array.isArray(size)||size.length!==2||!size.every(v=>Number.isFinite(v)&&v>0&&v<=7200)||
+       !Array.isArray(values)||values.length>12||!values.every(validFormula))
+      throw new Error("Не удалось сверить все значения с листом. Проверьте формулу вручную.");
+    const box=document.createElement("section");
+    box.id=key("durationResult");
+    const help='<p class="msg">Проверяются только сроки в месяцах с кубическим корнем из дроби. Сверьте коэффициент, степень и дробь с листом. Единицы исходных величин и выбор метода требуют отдельной проверки.</p>';
+    if(!values.length){
+      box.innerHTML='<b>На этом листе не удалось однозначно прочитать формулы сроков.</b>'+help+
+        '<p>Проверьте расчёт вручную, особенно на сканах и продолжениях формул.</p>';
+      report.replaceChildren(box);
+      return;
+    }
+    const shown=values.map((f,i)=>{
+      const caption=f.matches?"Совпало при округлении":"Уточните округление";
+      return '<tr><td><button class="sec" type="button" aria-label="Показать формулу '+(i+1)+' на листе">№ '+(i+1)+'</button></td>'+
+        '<td><b>'+esc(f.coefficient)+' × ∛('+esc(f.numerator)+' / '+esc(f.denominator)+')</b>'+
+        '<div>В документе '+esc(f.printed)+' мес.</div>'+
+        '<div>Пересчёт '+esc(f.computed)+' мес. · до указанного разряда '+esc(f.rounded)+' мес.</div>'+
+        '<b class="'+(f.matches?'':'warn')+'">'+caption+'</b></td></tr>';
+    });
+    const count=values.length===12?"Показаны первые 12 формул. Остальные проверьте вручную.":"Распознано формул "+values.length;
+    box.innerHTML='<b>Страница PDF '+data.page+' · '+count+'</b>'+
+      '<p class="msg">Нажмите номер, чтобы увидеть формулу на листе. Сравнение по напечатанным значениям, ровно половина округляется вверх. В проекте может применяться другой шаг.</p>'+
+      '<div class="durationScroll"><table class="durationRows"><tbody>'+shown.join('')+'</tbody></table></div>'+help;
+    report.replaceChildren(box);
+    const buttons=box.querySelectorAll("button");
+    buttons.forEach((button,i)=>{
+      button.onclick=()=>{
+        if(!valid()||saving||panel.hidden||!box.isConnected||Number(pages.value)!==at)return;
+        highlight({button,page:data.page,size,boxes:[values[i].bbox],columns:1,alignStart:true});
+        if(!marked)return;
+        const f=values[i];
+        message.textContent="№ "+(i+1)+" · PDF "+data.page+". В документе "+f.printed+
+          " мес. Пересчёт с округлением "+f.rounded+" мес."+(f.matches?"":" Уточните шаг округления.");
+        const link=document.createElement("button");
+        link.type="button";link.className="sec toDuration";link.textContent="К расчёту";
+        link.onclick=()=>{
+          if(!valid()||panel.hidden||!marked)return;
+          revealFormula(false);
+          dlg.scrollTop+=marked.getBoundingClientRect().top-dlg.querySelector(".actions").getBoundingClientRect().bottom-12;
+          button.focus({preventScroll:true});
+        };
+        message.append(" ",link);
+        revealFormula();
+      };
+    });
+    const first=Math.max(0,values.findIndex(v=>!v.matches));
+    buttons[first].click();
+  }
+  duration.onclick=()=>checkPage("duration");
   check.onclick=()=>checkPage("noise");
   waste.onclick=()=>checkPage("waste");
   mass.onclick=()=>checkPage("mass");
@@ -7137,10 +7243,11 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     back();
     const id=++task,requested=seq,snapshot=shown;
     const valid=()=>current()&&requested===seq&&task===id&&shown===snapshot;
-    returnTo=isTkr?tkr:isMass?mass:isWaste?waste:check;
+    const isDuration=kind==="duration";
+    returnTo=isDuration?duration:isTkr?tkr:isMass?mass:isWaste?waste:check;
     disableChecks(true);el("sourceEvidence").hidden=true;panel.hidden=false;
-    el("reviewTitle").textContent=isTkr?"Ведомость ТКР.АД":isMass?"Масса бетонного лома":isWaste?"Сверка бытовых отходов":"Сверка уровней звука";
-    report.textContent=isTkr?"Сверяю графы, титулы и штамп…":isWaste||isMass?"Проверяю объём и массу по строкам PDF…":"Проверяю суммы по исходным строкам PDF…";
+    el("reviewTitle").textContent=isDuration?"Сверка сроков по формуле":isTkr?"Ведомость ТКР.АД":isMass?"Масса бетонного лома":isWaste?"Сверка бытовых отходов":"Сверка уровней звука";
+    report.textContent=isDuration?"Сверяю формулы с расположением чисел на листе…":isTkr?"Сверяю графы, титулы и штамп…":isWaste||isMass?"Проверяю объём и массу по строкам PDF…":"Проверяю суммы по исходным строкам PDF…";
     dlg.scrollTop=0;el("noiseBack").focus({preventScroll:true});
     try{
       const request={...args,page:at,check:kind,shown_sha:snapshot.sha256};
@@ -7152,6 +7259,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       if(Number(pages.value)!==at)throw new Error("Номер страницы изменился. Откройте введённую страницу и повторите проверку.");
       if(data.missing||data.page!==at||data.pages!==total||data.sha256!==snapshot.sha256||data.file!==snapshot.file)
         throw new Error("Сверка прервана. Заново откройте страницу той же редакции.");
+      if(isDuration){showDurations(data,valid);return;}
       if(!(isTkr?tkrDataValid:isMass?massDataValid:isWaste?wasteDataValid:noiseDataValid)(data))throw new Error("Неполные данные сверки. Проверьте строки по оригиналу.");
       if(reading&&isMass&&(data.tables.length!==1||data.tables[0].number!==reading.table||data.tables[0].start!==at))
         throw new Error("Сверка прервана. Номер таблицы не совпал с выбранной подписью.");
@@ -7213,7 +7321,7 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
         throw new Error("Сверка прервана. Заново откройте том и уточните редакцию.");
       if(hit&&(data.sha256!==hit.sha||data.file!==hit.file||data.pages!==hit.pages))
         throw new Error("Изменилась редакция PDF. Откройте страницу заново.");
-      at=n;total=data.pages;pages.value=n;pages.max=total;
+      at=n;total=data.pages;pages.max=total;
       el("sourcePages").textContent="из "+total;
       el("sourcePrev").disabled=n===1;el("sourceNext").disabled=n===total;
       el("sourcePick").hidden=true;
@@ -7238,9 +7346,11 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
       message.textContent=data.origin+" · редакция PDF совпала с индексом.";
       canvas.appendChild(image);imageBox.replaceChildren(canvas);imageBox.scrollTop=imageBox.scrollLeft=0;
       shown={sha256:data.sha256,page:n,file:data.file,origin:data.origin};disableChecks(false);
-      if(hit)highlight(hit);
+      if(Number(pages.value)!==at){
+        message.textContent="Открыта страница PDF "+at+". Чтобы перейти к введённому номеру, нажмите «Открыть».";
+      }else if(hit)highlight(hit);
       el("sourceBook").disabled=zoom.disabled=false;zoom.textContent="Увеличить";
-      zoom.onclick=()=>{const wide=canvas.style.width==="185%";canvas.style.width=wide?"100%":"185%";zoom.textContent=wide?"Увеличить":"По ширине";centerMark();};
+      zoom.onclick=()=>{const wide=canvas.style.width==="185%";canvas.style.width=wide?"100%":"185%";zoom.textContent=wide?"Увеличить":"По ширине";centerMark();revealFormula();};
     }catch(e){
       if(current()&&seq===request){shown=null;back();message.textContent=e.message;el("sourcePick").hidden=false;file=null;}
     }
@@ -7264,6 +7374,8 @@ async function inspectSource(a,ordinal,found=false,lookup=null,display=ordinal+1
     el("sourceBook").hidden=tkr.hidden=waste.hidden=true;
     mass.hidden=reading.kind!=="mass";
     check.hidden=reading.kind==="mass";
+    if(reading.kind==="duration")check.hidden=true;
+    duration.hidden=reading.kind!=="duration";
     el("sourceEvidence").innerHTML="<b>"+esc(source.file)+"</b><p>"+esc(a.remark)+
       "</p><p class='msg'>Сверка по открытой странице. Источники и решение по замечанию не меняются.</p>";
     await page(reading.page,null,false);

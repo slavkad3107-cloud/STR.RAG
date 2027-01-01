@@ -26,7 +26,7 @@ def run(raw: bytes, page: int, kind: str, message: str) -> dict:
     if type(page) is not int or page < 1:
         raise ValueError("Для сверки откройте нужную страницу PDF.")
     if kind not in ("noise", "waste", "mass", "mass_ledger", "tkr", "staff", "staff_pos", "staff_waste",
-                    "diesel", "fee", "wash", "wash_link", "wash_pos", "cost"):
+                    "diesel", "fee", "wash", "wash_link", "wash_pos", "cost", "duration"):
         raise ValueError("Неизвестный вид проверки страницы.")
     # Отдельный процесс изолирует состояние PyMuPDF от других потоков сервера.
     # Контролируем время даже при остановке внутри нативной функции.
@@ -46,6 +46,9 @@ def run(raw: bytes, page: int, kind: str, message: str) -> dict:
         if kind == "mass_ledger":
             from .mass_ledger_review import validate
             return validate(result, raw)
+        if kind == "duration":
+            from .duration_review import validate
+            return validate(result, raw, page)
         if kind == "cost":
             from .cost_review import validate
             return validate(result, raw)
@@ -101,6 +104,8 @@ def run(raw: bytes, page: int, kind: str, message: str) -> dict:
                     table["individual_error"] = "Данные индивидуальных расчётов противоречивы. Сверьте строки вручную."
         return result
     except subprocess.TimeoutExpired as exc:
+        if kind == "duration":
+            raise ValueError("Разбор сроков занял слишком много времени. Проверьте формулу вручную.") from exc
         if kind == "staff":
             raise ValueError("Поиск численности занял слишком много времени. Проверьте разделы ООС вручную.") from exc
         raise ValueError("Превышено время разбора таблицы. Сверьте страницу вручную.") from exc

@@ -128,7 +128,7 @@ def read(body, answer, raw):
     project = body["project"]
     book, root, index, initial = _select(body, answer)
     name = book["file"]
-    if check and (body["check"] not in ("mass", "mass_ledger", "mass_fee", "noise") or body.get("shown_sha") != book["sha256"]):
+    if check and (body["check"] not in ("mass", "mass_ledger", "mass_fee", "noise", "duration") or body.get("shown_sha") != book["sha256"]):
         raise ValueError("Откройте страницу той же редакции перед сверкой.")
 
     def navigation(count, data):
@@ -176,6 +176,9 @@ def read(body, answer, raw):
 
         result = source_page.read_page(project, name, book["sha256"], int(page),
                                        raw=raw or None, mass=True, mass_guard=verify)
+    elif body.get("check") == "duration":
+        result = source_page.read_page(project, name, book["sha256"], int(page),
+                                       raw=raw or None, duration=True)
     elif check:
         from .noise_request import guard
         result = source_page.read_page(project, name, book["sha256"], int(page), raw=raw or None, noise=True,

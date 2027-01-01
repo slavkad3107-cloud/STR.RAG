@@ -215,11 +215,11 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
               staff_pos: bool = False, staff_waste: bool = False, mass: bool = False,
               tkr: bool = False, diesel: bool = False, fee: bool = False, wash: bool = False,
               wash_fee: bool = False, fee_summary: bool = False, navigation=None, mass_guard=None,
-              noise_guard=None, wash_link: bool = False, wash_pos: bool = False,
+              noise_guard=None, wash_link: bool = False, wash_pos: bool = False, duration: bool = False,
               signs: bool = False) -> dict:
     """Номер физической страницы начинается с 1. Копия из браузера остаётся в памяти."""
     if sum(map(bool, (noise, waste, mass, tkr, staff, staff_pos, staff_waste, diesel,
-                      fee, wash, wash_fee, fee_summary, navigation, wash_link, wash_pos))) > 1:
+                      fee, wash, wash_fee, fee_summary, navigation, wash_link, wash_pos, duration))) > 1:
         raise ValueError("Выберите один вид проверки страницы.")
     name = _relative(name)
     if not name.lower().endswith(".pdf"):
@@ -253,7 +253,10 @@ def read_page(project: str, name: str, sha256: str, page: int, raw: bytes | None
             raise ValueError(_BAD_SHA)
         if not raw.startswith(b"%PDF-"):
             raise ValueError("В выбранном файле не найден заголовок PDF.")
-        if tkr:
+        if duration:
+            from .duration_review import analyze
+            result = analyze(raw, page)
+        elif tkr:
             from .tkr_review import analyze
             result = analyze(raw, page, name)
         elif wash or wash_fee or wash_link:

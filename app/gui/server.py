@@ -2059,11 +2059,17 @@ def api_source_page(q, raw):
         if expected != issue_sources._sha(source["doc_sha"]):
             raise ValueError("Редакция извлечённого текста не совпадает. Сверьте источник заново.")
     review = q.get("check", "")
-    if review not in ("", "noise", "waste", "mass", "tkr"):
+    if review not in ("", "noise", "waste", "mass", "tkr", "duration"):
         raise ValueError("Неизвестный вид проверки страницы.")
     if review and issue_sources._sha(q.get("shown_sha")) != sha:
         raise ValueError("Редакция изменилась. Откройте страницу ещё раз.")
     options = {}
+    if review == "duration":
+        fields = {"project", "number", "revision", "page", "ordinal", "pool", "lookup",
+                  "citation_key", "check", "shown_sha"}
+        if set(q) - fields or not re.fullmatch(r"[1-9][0-9]{0,6}", str(q.get("page", ""))):
+            raise ValueError("Откройте страницу PDF заново и проверьте её номер.")
+        options["duration"] = True
     if review == "noise":
         from pmoos.output.noise_request import guard
         options["noise_guard"] = guard(q, original_answer, name, sha)
